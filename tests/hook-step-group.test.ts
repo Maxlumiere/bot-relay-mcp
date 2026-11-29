@@ -92,6 +92,26 @@ describe("the budgeted step's process group: the deadline holds for a forking wr
     expect(fs.existsSync(path.join(bare, ".bot-relay")), "the relay home was not created").toBe(false);
     expect([loud(a.stderr).length, loud(b.stderr).length], "no cache: each load says it").toEqual([1, 1]);
   }, 30_000);
+  it.skipIf(process.platform === "win32")("ruling cbcc7f10: a TAMPERED cache entry claiming grouped where perl is MISSING → mode 0, and the step still RUNS, bounded (never below main)", () => {
+    const tools = fs.mkdtempSync(path.join(os.tmpdir(), "step-group-tamper-"));
+    try {
+      for (const t of ["sh", "sleep", "cat", "grep", "sed", "tr", "uname", "head", "date", "mkdir", "mv", "rm"]) {
+        const real = spawnSync("/bin/sh", ["-c", `command -v ${t}`], { encoding: "utf8" }).stdout.trim();
+        if (real) fs.symlinkSync(real, path.join(tools, t));
+      }
+      const home = freshHome();
+      fs.mkdirSync(path.join(home, ".bot-relay", "hook-state"), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(home, ".bot-relay", "hook-state", "run-group-no_perl"), "1\n", { mode: 0o600 });
+      const bin = fs.mkdtempSync(path.join(os.tmpdir(), "step-group-tamper-bin-"));
+      fs.writeFileSync(path.join(bin, "fakecmd"), "#!/bin/sh\necho ran\n", { mode: 0o755 });
+      const x = spawnSync(BASH, ["-c", '. "$1"; out=$(relay_run_streamed 2 fakecmd); printf "rc=%s out=%s mode=%s" "$?" "$out" "${RELAY_RUN_GROUP:-unset}"', "run", HELPER], { encoding: "utf8", env: { HOME: home, PATH: `${bin}:${tools}` }, timeout: 20_000 });
+      fs.rmSync(bin, { recursive: true, force: true });
+      expect(x.stdout, `precondition: the tampered entry was read (no loud line means it was): ${x.stderr}`).toBe("rc=0 out=ran mode=0");
+      expect(x.stderr, "the cached entry was used, so the decision was not re-made").not.toMatch(LOUD);
+    } finally {
+      fs.rmSync(tools, { recursive: true, force: true });
+    }
+  }, 30_000);
   it("(1) a FORKING wrapper (its child holds the pipe) → the deadline holds (grouped), and its child is gone", () => {
     const pidFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "step-group-pid-")), "child");
     const host = hostMode();

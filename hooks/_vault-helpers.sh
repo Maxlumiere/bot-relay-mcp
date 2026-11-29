@@ -527,6 +527,8 @@ relay_owner_session() {
 # intermittent is exactly what a runtime probe cannot measure, and a hook that hangs is worse than a coverage gap, so
 # Windows keeps today's direct-child bound (no regression) and CI prints the "[coverage gap]" line. A wrapper that
 # LEAVES the group (setsid) still escapes everywhere: a named limit.
+# The kernel name, read ONCE per load and reused by every check below (ruling 55bc3538: one fork, not one per use).
+RELAY_UNAME=$(uname -s 2>/dev/null)
 RELAY_RUN_GROUP_PROBE='exit((eval { setpgrp(0, 0); 1 } && getpgrp(0) == $$) ? 0 : 1)'
 # stat comes from a FIXED list of system paths, never PATH (ruling 40431fc6): it reads file identities and owners.
 RELAY_SYS_STAT_PATHS='/usr/bin/stat /bin/stat'
@@ -541,7 +543,7 @@ relay_file_identity() {
 }
 relay_run_group_decide() {
   command -v perl >/dev/null 2>&1 || { printf '0 perl not found'; return; }
-  case "$(uname -s 2>/dev/null)" in
+  case "$RELAY_UNAME" in
     MINGW*|MSYS*|CYGWIN*) printf '0 the group kill is not proven under msys perl (Windows)'; return ;;
   esac
   if perl -e "$RELAY_RUN_GROUP_PROBE" 2>/dev/null; then printf '1'; else printf '0 perl cannot start a process group (setpgrp)'; fi
@@ -574,6 +576,11 @@ case "$RELAY_RUN_GROUP_DECISION" in
     ;;
 esac
 RELAY_RUN_GROUP="${RELAY_RUN_GROUP_DECISION%% *}"
+# The cache lives in user-writable hook state, so it is trusted for the MODE alone, and the worst a tampered entry can
+# do is fall back to today's direct-child bound, never below main: grouped is honoured only with perl present (else no
+# supervised step could even start), and where setpgrp fails the supervisor's own check skips the group kill while its
+# alarm still bounds the direct child.
+if [ "$RELAY_RUN_GROUP" = 1 ] && ! command -v perl >/dev/null 2>&1; then RELAY_RUN_GROUP=0; fi
 unset RELAY_RUN_GROUP_P RELAY_RUN_GROUP_ID
 RELAY_RUN_GROUP_PL='my $secs = shift @ARGV; shift @ARGV if @ARGV && $ARGV[0] eq "--";
 my $orig = getpgrp(0);
@@ -1167,12 +1174,12 @@ relay_sys_pick() {
 }
 RELAY_SYS_PS=""
 RELAY_SYS_READLINK=""
-case "$(uname -s 2>/dev/null)" in
+case "$RELAY_UNAME" in
   MINGW*|MSYS*|CYGWIN*) ;;
   *)
     RELAY_SYS_PS=$(relay_sys_pick "$RELAY_SYS_PS_PATHS") \
       || echo "relay hook: no system ps qualifies (root-owned, not group/world-writable: $RELAY_SYS_PS_PATHS): the PATH ps runs supervised" >&2
-    if [ "$(uname -s 2>/dev/null)" = Linux ]; then
+    if [ "$RELAY_UNAME" = Linux ]; then
       RELAY_SYS_READLINK=$(relay_sys_pick "$RELAY_SYS_READLINK_PATHS") \
         || echo "relay hook: no system readlink qualifies (root-owned, not group/world-writable: $RELAY_SYS_READLINK_PATHS): the PATH readlink runs supervised" >&2
     fi
@@ -1204,7 +1211,7 @@ relay_agent_pid() {
   local pid ppid comm exe args depth=0 pat linux=0 rc
   pat='claude|codex|node|bun|deno'
   [ -n "${RELAY_AGENT_PROCESS_PATTERN:-}" ] && pat="${pat}|${RELAY_AGENT_PROCESS_PATTERN}"
-  case "$(uname -s 2>/dev/null)" in
+  case "$RELAY_UNAME" in
     MINGW*|MSYS*|CYGWIN*) return ;;
     Linux) linux=1 ;;
   esac
@@ -1250,7 +1257,7 @@ RELAY_START_TOKEN_UTC_SUFFIX=' UTC'
 # check then trusts the pid (its existing safe side for an unreadable start: "alive", never "dead"). The limit: a
 # reused pid reads as the old agent alive.
 relay_start_unread_on_windows() {
-  case "$(uname -s 2>/dev/null)" in
+  case "$RELAY_UNAME" in
     MINGW*|MSYS*|CYGWIN*)
       echo "[bot-relay] the agent's start time is not read on Windows (msys ps has no lstart): a reused pid would read as the old agent alive." >&2
       return 0 ;;
@@ -1372,7 +1379,7 @@ relay_anchor_liveness() {
 # empty output → the field is omitted from the register call (graceful: Tether
 # falls back to name matching).
 relay_machine_guid() {
-  case "$(uname -s 2>/dev/null)" in
+  case "$RELAY_UNAME" in
     Darwin)
       ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null \
         | sed -nE 's/.*"IOPlatformUUID" = "([^"]+)".*/\1/p' | head -1 ;;
@@ -1391,7 +1398,7 @@ relay_machine_guid() {
 # stops at init.
 relay_pid_chain() {
   local pid=$$ chain="" depth=0 ppid wtable
-  case "$(uname -s 2>/dev/null)" in
+  case "$RELAY_UNAME" in
     MINGW*|MSYS*|CYGWIN*)
       wtable=$(wmic process get ProcessId,ParentProcessId /format:csv 2>/dev/null)
       [ -z "$wtable" ] && { printf '[]'; return; }
