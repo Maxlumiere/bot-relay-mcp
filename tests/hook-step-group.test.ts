@@ -234,35 +234,52 @@ describe("the budgeted step's process group: the deadline holds for a forking wr
     expect(kills, `the live step ${step} was killed at its deadline: ${JSON.stringify(kills)}`).toContain(`KILL ${step}`);
     expect(r.ms, `a hang guard only: ${diag(r)}`).toBeLessThan(10_000);
   }, 30_000);
-  // RULING 03c12b89: an OUTCOME assertion. The shipped supervisor, launched by `env --ignore-signal=CHLD`, reports the
-  // step's status faithfully (rc 0, 7 and the 124 deadline). Its starting SigIgn is printed, report only, with no
-  // precondition: perl 5.40.1 started the supervisor with SIGCHLD not ignored even when exec'd with it ignored (MEASURED),
-  // so this row passes with or without the DEFAULT line today; its value is the contract (a future perl that keeps the
-  // ignore, with the line removed, fails it).
-  const SIGCHLD_SKIP = "the launch uses env --ignore-signal and /proc SigIgn, both Linux here";
-  // the skip reason rides in the title off Linux (a collection-time console line is not shown by the reporter)
-  const SIGCHLD_ROW = "the supervisor reports faithful status when launched with SIGCHLD ignored";
-  it.skipIf(process.platform !== "linux")(process.platform === "linux" ? SIGCHLD_ROW : `${SIGCHLD_ROW} [skipped on ${process.platform}: ${SIGCHLD_SKIP}]`, () => {
-    const shipped = (fs.readFileSync(HELPER, "utf-8").match(/RELAY_RUN_GROUP_PL='([^']*)'/) ?? [])[1] ?? "";
-    expect(shipped.startsWith('$SIG{CHLD} = "DEFAULT";\n'), "the shipped supervisor keeps its defensive SIGCHLD reset").toBe(true);
+  // RULING 87cf27c4: the row that tests the DEFAULT reset itself. `$SIG{CHLD}="IGNORE";` is in force when the shipped
+  // supervisor code starts (same process), so only the reset can bring the step's status back. MEASURED (not shipped):
+  // with the DEFAULT line stripped the result is rc 127 / 127 / 124 on macOS and on Linux; as shipped, 0 / 7 / 124.
+  const shippedSupervisor = () => (fs.readFileSync(HELPER, "utf-8").match(/RELAY_RUN_GROUP_PL='([^']*)'/) ?? [])[1] ?? "";
+  const runSupervisor = (code: string, body: string) => {
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), "step-group-chld-"));
+    try {
+      const cmd = path.join(bin, "fakecmd");
+      fs.writeFileSync(cmd, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+      const r = spawnSync("perl", ["-e", code, "1", "--", cmd], { encoding: "utf8", timeout: 25_000 });
+      return { rc: r.status, signal: r.signal, err: (r.stderr ?? "").slice(0, 400) };
+    } finally {
+      fs.rmSync(bin, { recursive: true, force: true });
+    }
+  };
+  const SIGCHLD_CASES: [string, number][] = [["exit 0", 0], ["exit 7", 7], ["exec sleep 30", 124]];
+  const RESET_ROW = "a supervisor started with SIGCHLD ignored still reports faithful status (the DEFAULT reset)";
+  // the skip reason rides in the title on Windows (a collection-time console line is not shown by the reporter)
+  it.skipIf(process.platform === "win32")(process.platform === "win32" ? `${RESET_ROW} [skipped on win32: the supervisor never runs on Windows]` : RESET_ROW, () => {
+    const shipped = shippedSupervisor();
+    expect(shipped.startsWith('$SIG{CHLD} = "DEFAULT";\n'), "the shipped supervisor keeps its SIGCHLD reset as its first line").toBe(true);
+    for (const [body, want] of SIGCHLD_CASES) {
+      const r = runSupervisor(`$SIG{CHLD}="IGNORE";\n${shipped}`, body);
+      expect(r.signal, `finished on its own (${body}): ${JSON.stringify(r)}`).toBeNull();
+      expect(r.rc, `the step's status comes back faithfully with SIGCHLD ignored at the supervisor's start (${body}): ${JSON.stringify(r)}`).toBe(want);
+    }
+  }, 120_000);
+  // REPORT ONLY (ruling 03c12b89, kept by 87cf27c4): the shipped supervisor launched by `env --ignore-signal=CHLD`. perl
+  // 5.40.1 started it with SIGCHLD not ignored (MEASURED), so this launch does not exercise the reset; it is printed.
+  const LAUNCH_ROW = "REPORT ONLY: the supervisor launched by env --ignore-signal=CHLD (rc, and whether SIGCHLD was ignored at its start)";
+  it.skipIf(process.platform !== "linux")(process.platform === "linux" ? LAUNCH_ROW : `${LAUNCH_ROW} [skipped on ${process.platform}: env --ignore-signal and /proc SigIgn, Linux here]`, () => {
     const seam = 'open my $SF, "<", "/proc/$$/status"; while (<$SF>) { print STDERR "SUPERVISOR-SIGIGN=$1\\n" if /^SigIgn:\\s*([0-9a-f]+)/ } close $SF;\n';
-    const cases: [string, number][] = [["exit 0", 0], ["exit 7", 7], ["exec sleep 30", 124]];
-    const seen: string[] = [];
-    for (const [body, want] of cases) {
+    const seen = SIGCHLD_CASES.map(([body]) => {
       const bin = fs.mkdtempSync(path.join(os.tmpdir(), "step-group-chld-"));
       try {
         const cmd = path.join(bin, "fakecmd");
         fs.writeFileSync(cmd, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-        const r = spawnSync("env", ["--ignore-signal=CHLD", "perl", "-e", seam + shipped, "1", "--", cmd], { encoding: "utf8", timeout: 25_000 });
-        const ign = (/SUPERVISOR-SIGIGN=([0-9a-f]+)/.exec(r.stderr ?? "") ?? [])[1] ?? "absent";
-        seen.push(`${body} -> rc=${r.status} (supervisor SigIgn ${ign})`);
-        expect(r.signal, `finished on its own (${body}): ${JSON.stringify({ rc: r.status, err: (r.stderr ?? "").slice(0, 400) })}`).toBeNull();
-        expect(r.status, `the step's status comes back faithfully (${body}): ${JSON.stringify({ rc: r.status, ign, err: (r.stderr ?? "").slice(0, 400) })}`).toBe(want);
+        const r = spawnSync("env", ["--ignore-signal=CHLD", "perl", "-e", seam + shippedSupervisor(), "1", "--", cmd], { encoding: "utf8", timeout: 25_000 });
+        const ign = (/SUPERVISOR-SIGIGN=([0-9a-f]+)/.exec(r.stderr ?? "") ?? [])[1];
+        const ignored = ign === undefined ? "unknown (no SigIgn read)" : (BigInt(`0x${ign}`) & (1n << 16n)) !== 0n ? "yes" : "no";
+        return `${body} -> rc=${r.status}, CHLD ignored at supervisor start: ${ignored}`;
       } finally {
         fs.rmSync(bin, { recursive: true, force: true });
       }
-    }
-    console.log(`[03c12b89] launched by env --ignore-signal=CHLD on ${process.platform}, report only: ${seen.join("; ")}`);
+    });
+    console.log(`[87cf27c4] launched by env --ignore-signal=CHLD on ${process.platform}, report only: ${seen.join("; ")}`);
   }, 120_000);
   // RULING fcf5f94a: the supervisor writes WNOHANG as a literal (POSIX would load on every step); this pins it against
   // POSIX's own value on every OS that runs the supervisor. POSIX loads HERE only, never in the step.
