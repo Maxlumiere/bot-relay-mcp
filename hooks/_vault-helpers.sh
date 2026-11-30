@@ -589,7 +589,7 @@ unset RELAY_RUN_GROUP_P RELAY_RUN_GROUP_ID
 # The main loop clears the step pid the moment it reaps it, and accepts a status a handler already kept. WNOHANG is a
 # literal: loading POSIX for the constant would cost every step its startup time. SIGCHLD is reset to the default first
 # (an inherited ignore makes the kernel reap the step itself, and the supervisor's waitpid would lose its status):
-# bash clears an inherited SIGCHLD ignore (MEASURED on ubuntu), so the hook path cannot produce it today; the line keeps the supervisor correct if it is ever started another way.
+# Children of bash inherit an ignored SIGCHLD (MEASURED, ubuntu, bash 5.3.9). perl 5.40.1 started the supervisor with SIGCHLD not ignored even when exec'd with it ignored (MEASURED; why is REPORTED, not verified). The DEFAULT line is defensive, for a perl version or launch path that does not.
 RELAY_RUN_GROUP_PL='$SIG{CHLD} = "DEFAULT";
 my $secs = shift @ARGV; shift @ARGV if @ARGV && $ARGV[0] eq "--";
 my $orig = getpgrp(0);
