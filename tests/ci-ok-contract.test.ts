@@ -71,6 +71,27 @@ function load(file: string): Workflow {
 }
 const all = () => Object.fromEntries(workflowFiles().map((f) => [f, load(f)])) as Record<string, Workflow>;
 
+/** Why a setup-node step does NOT resolve to the pinned legs (null = resolved). */
+function unresolvedNode(job: Job, s: Step): string | null {
+  const w = s.with ?? {};
+  if (w["node-version-file"] !== undefined) return "node-version-file (a version read from a file, not pinned here)";
+  const v = w["node-version"];
+  if (v === undefined) return "no node-version (the runner's default node)";
+  const m = typeof v === "string" ? /^\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}$/.exec(v) : null;
+  if (m) {
+    const key = m[1]!;
+    const matrix = job.strategy?.matrix ?? {};
+    const list = matrix[key];
+    if (!Array.isArray(list)) return `\${{ matrix.${key} }} is not a literal list`;
+    const extra = [...((matrix.include as unknown[]) ?? []), ...((matrix.exclude as unknown[]) ?? [])].some((e) => typeof e === "object" && e !== null && key in e);
+    if (extra) return `matrix include/exclude can change matrix.${key}`;
+    const off = list.filter((x) => !NODE_LEGS.includes(String(x)));
+    return off.length ? `matrix.${key} holds ${JSON.stringify(off)}, outside the pinned legs ${JSON.stringify(NODE_LEGS)}` : null;
+  }
+  if (typeof v === "string" && v.includes("${{")) return `an expression (${v}), not a literal or exactly \${{ matrix.<key> }}`;
+  return NODE_LEGS.includes(String(v)) ? null : `node-version ${JSON.stringify(v)}, outside the pinned legs ${JSON.stringify(NODE_LEGS)}`;
+}
+
 /** Pure: what breaks the ci-ok contract in a set of parsed workflows (empty = it holds). */
 function ciOkProblems(wfs: Record<string, Workflow>): string[] {
   const problems: string[] = [];
@@ -94,6 +115,17 @@ function ciOkProblems(wfs: Record<string, Workflow>): string[] {
   };
   walk("ci-ok");
   for (const f of [...floating].sort()) if (reach.has(f)) problems.push(`the floating job "${f}" is in a required job's needs`);
+  // RULING e476be4f, by REJECTION: every setup-node step on a required path (ci-ok's needs, transitively) must RESOLVE
+  // to the pinned legs: a literal node-version in the pinned set, or exactly `${{ matrix.<key> }}` over a literal matrix
+  // list whose every value is in the set. Anything else (node-version-file, another expression, no node-version, a
+  // literal outside the set, a matrix the include/exclude lists can change) fails, naming the job and the step.
+  for (const k of [...reach].sort()) {
+    (jobs[k]?.steps ?? []).forEach((s, i) => {
+      if (!String(s.uses ?? "").includes("actions/setup-node")) return;
+      const why = unresolvedNode(jobs[k]!, s);
+      if (why) problems.push(`the setup-node step ${s.name ? `"${s.name}"` : `#${i + 1}`} of the required-path job "${k}" is unresolved: ${why}`);
+    });
+  }
   return problems;
 }
 
@@ -156,6 +188,30 @@ describe("the workflows parse, and ci-ok's needs cover the pinned required legs"
       }).join("; "),
       "an unpinned Node version, two needs away from a required job",
     ).toContain('"lts-node" is in a required job\'s needs');
+    // RULING e476be4f: every setup-node on a required path must RESOLVE to the pinned legs, else it fails, named
+    expect(
+      mutate((c) => {
+        const j = c["ci.yml"]!.jobs!;
+        j["lint-prep"] = { name: "Lint prep", steps: [{ name: "Node from a file", uses: "actions/setup-node@v7", with: { "node-version-file": ".nvmrc" } }] };
+        j.lint!.needs = [...needsOf(j.lint), "lint-prep"];
+      }).join("; "),
+      "node-version-file on a job lint needs",
+    ).toMatch(/"Node from a file" of the required-path job "lint-prep" is unresolved: node-version-file/);
+    expect(
+      mutate((c) => {
+        const s = c["ci.yml"]!.jobs!.checks!.steps!.find((x) => String(x.uses).includes("setup-node"))!;
+        s.with = { ...s.with, "node-version": "${{ env.NODE }}" };
+      }).join("; "),
+      "an ${{ env.NODE }} expression",
+    ).toMatch(/required-path job "checks" is unresolved: an expression/);
+    expect(mutate((c) => (c["ci.yml"]!.jobs!.smoke!.strategy!.matrix!.node = ["22", "24.13.0", "25"])).join("; "), "a matrix value outside the set").toMatch(/required-path job "smoke" is unresolved: matrix\.node holds \["25"\]/);
+    expect(
+      mutate((c) => {
+        const s = c["ci.yml"]!.jobs!["test-macos"]!.steps!.find((x) => String(x.uses).includes("setup-node"))!;
+        s.with = { cache: "npm" };
+      }).join("; "),
+      "setup-node with no node-version",
+    ).toMatch(/required-path job "test-macos" is unresolved: no node-version/);
   });
   it("the floating DISCOVERY sees exactly today's floating jobs, and no required job is floating", () => {
     const jobs = all()["ci.yml"]!.jobs!;
