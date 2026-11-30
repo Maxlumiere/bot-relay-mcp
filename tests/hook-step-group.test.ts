@@ -178,6 +178,62 @@ describe("the budgeted step's process group: the deadline holds for a forking wr
     expect(modeOf(r.out)).toBe("0");
     expect(r.err.split("\n").filter((l) => /step budget covers the direct child only: perl cannot start a process group/.test(l)), "ONE loud line").toHaveLength(1);
   }, 30_000);
+  // RULING fc75ef0a (2): a signal handler never KILLs a reaped (so free, recyclable) step pid. The seam RECORDS every
+  // kill target the supervisor sends (perl's kill overridden) and injects a signal right AFTER the main loop reaps the
+  // step, the window where a handler still holds the step's old pid.
+  const reaped = "my $w = waitpid($c, 0); if ($w == $c) { $st = $?;";
+  const recordingHelper = (killLog: string, inject: string) =>
+    helperCopy((src) => {
+      expect(src, "precondition: the supervisor's main loop reaps the step").toContain(reaped);
+      expect(src, "precondition: the supervisor's perl").toContain("RELAY_RUN_GROUP_PL='");
+      // replacer FUNCTIONS: a replacement string would turn the injected `$$` into `$`
+      return src
+        .replace("RELAY_RUN_GROUP_PL='", () => `RELAY_RUN_GROUP_PL='BEGIN { *CORE::GLOBAL::kill = sub { open my $L, ">>", "${fwd(killLog)}"; print $L "@_\\n"; close $L; CORE::kill(@_) } } `)
+        .replace(reaped, () => `${reaped} ${inject}`);
+    });
+  const killsIn = (f: string) => (fs.existsSync(f) ? fs.readFileSync(f, "utf-8").split("\n").filter(Boolean) : []);
+  it("(R2 a) a TERM arriving AFTER the step is reaped never sends KILL to the step's (now free) pid", () => {
+    const host = hostMode();
+    if (host.mode !== "1") return void expect(host.err, "the direct-child bound, said loudly").toMatch(LOUD);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "step-group-r2a-"));
+    const killLog = path.join(dir, "kills");
+    const pidFile = path.join(dir, "step");
+    const r = run(`echo $$ > "${fwd(pidFile)}"\necho done\nexit 0`, { helper: recordingHelper(killLog, 'kill "TERM", $$;') });
+    const step = fs.readFileSync(pidFile, "utf-8").trim();
+    const kills = killsIn(killLog);
+    expect(r.signal, `finished on its own: ${diag(r)}`).toBeNull();
+    expect(kills.some((l) => /^TERM \d+$/.test(l)), `the seam is live: the injected TERM went through the recorder: ${JSON.stringify(kills)}`).toBe(true);
+    expect(kills, `no KILL to the reaped step ${step}: ${JSON.stringify(kills)} ${diag(r)}`).not.toContain(`KILL ${step}`);
+    expect(r.out, `the signal is still reported (128 + 15): ${diag(r)}`).toMatch(/^rc=143 /);
+  }, 30_000);
+  it("(R2 b) an ALRM arriving AFTER the step is reaped is NOT a timeout: the step's own status, and no KILL to its pid", () => {
+    const host = hostMode();
+    if (host.mode !== "1") return void expect(host.err, "the direct-child bound, said loudly").toMatch(LOUD);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "step-group-r2b-"));
+    const killLog = path.join(dir, "kills");
+    const pidFile = path.join(dir, "step");
+    const r = run(`echo $$ > "${fwd(pidFile)}"\necho done\nexit 0`, { helper: recordingHelper(killLog, 'kill "ALRM", $$;') });
+    const step = fs.readFileSync(pidFile, "utf-8").trim();
+    const kills = killsIn(killLog);
+    expect(r.signal, `finished on its own: ${diag(r)}`).toBeNull();
+    expect(kills.some((l) => /^ALRM \d+$/.test(l)), `the seam is live: the injected ALRM went through the recorder: ${JSON.stringify(kills)}`).toBe(true);
+    expect(kills, `no KILL to the reaped step ${step}: ${JSON.stringify(kills)} ${diag(r)}`).not.toContain(`KILL ${step}`);
+    expect(r.out, `the step finished before the deadline: its own status: ${diag(r)}`).toMatch(/^rc=0 out=done /);
+  }, 30_000);
+  it("(R2 c) ALRM on a LIVE step still times it out: 124, and the recorder shows the KILL to the step", () => {
+    const host = hostMode();
+    if (host.mode !== "1") return void expect(host.err, "the direct-child bound, said loudly").toMatch(LOUD);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "step-group-r2c-"));
+    const killLog = path.join(dir, "kills");
+    const pidFile = path.join(dir, "step");
+    const r = run(`echo $$ > "${fwd(pidFile)}"\nexec sleep 30`, { helper: recordingHelper(killLog, "") });
+    const step = fs.readFileSync(pidFile, "utf-8").trim();
+    const kills = killsIn(killLog);
+    expect(r.signal, `finished on its own: ${diag(r)}`).toBeNull();
+    expect(r.out, diag(r)).toMatch(/^rc=124 /);
+    expect(kills, `the live step ${step} was killed at its deadline: ${JSON.stringify(kills)}`).toContain(`KILL ${step}`);
+    expect(r.ms, `a hang guard only: ${diag(r)}`).toBeLessThan(10_000);
+  }, 30_000);
   it("MEASURED, report only (e6458926 3): the per-step overhead of the supervisor, against the hook budget", () => {
     // Two loops of N steps in ONE shell each, timed from here: (grouped − plain) / N is the supervisor's cost per step.
     const N = 15;
