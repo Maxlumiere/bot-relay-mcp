@@ -14,7 +14,9 @@
  */
 import { describe, it, expect } from "vitest";
 import fs from "fs";
+import os from "os";
 import path from "path";
+import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import { parseDocument } from "yaml";
 import { scope, isDocPath } from "../scripts/ci-scope.mjs";
@@ -24,12 +26,39 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WF = path.join(ROOT, ".github", "workflows");
 /** The required legs: every one must be in ci-ok's needs (PINNED here; adding a leg is a deliberate edit of this list). */
 const REQUIRED = ["changes", "shard", "checks", "timing-bars", "test", "test-windows", "test-macos", "smoke", "secrets", "lint"];
-/** The floating latest-24 jobs: never in a required job's needs (a new Node release can never block a merge). */
-const FLOATING = ["shard-latest", "test-latest", "timing-bars-latest"];
+/** Today's floating latest-24 jobs (a sanity pin on the DISCOVERY below, never the check itself). */
+const KNOWN_FLOATING = ["shard-latest", "test-latest", "timing-bars-latest"];
 const NODE_LEGS = ["22", "24.13.0"];
 const MATRIX_JOBS = ["shard", "timing-bars", "smoke"];
 
-type Job = { name?: string; needs?: string | string[]; if?: string; permissions?: unknown; strategy?: { matrix?: Record<string, unknown> }; steps?: { name?: string; id?: string; if?: string; run?: string; env?: Record<string, string> }[] };
+type Step = { name?: string; id?: string; if?: string; uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, string> };
+type Job = { name?: string; needs?: string | string[]; if?: string; permissions?: unknown; strategy?: { matrix?: Record<string, unknown> }; steps?: Step[] };
+/** The check name a job posts: its `name`, else its key (GitHub's default). */
+const effectiveName = (key: string, j: Job): string => (typeof j.name === "string" ? j.name : key);
+/**
+ * A job is FLOATING (a new Node release could change or block it) when: a setup-node step asks for the latest
+ * (`check-latest: true`) or a version outside the pinned legs (a `${{ matrix.node }}` version is read from the matrix);
+ * or its name says latest / not required; or it waits on a floating job (transitively), since it can be blocked by one.
+ */
+function floatingJobs(jobs: Record<string, Job>): Set<string> {
+  const own = (key: string, j: Job): boolean => {
+    if (/\blatest\b|not required/i.test(effectiveName(key, j))) return true;
+    for (const s of j.steps ?? []) {
+      if (!String(s.uses ?? "").includes("actions/setup-node")) continue;
+      if (s.with?.["check-latest"] === true || s.with?.["check-latest"] === "true") return true;
+      const v = s.with?.["node-version"];
+      const versions = typeof v === "string" && /\$\{\{\s*matrix\.node\s*\}\}/.test(v) ? ((j.strategy?.matrix?.node as unknown[]) ?? [v]) : [v];
+      if (versions.some((x) => x !== undefined && !NODE_LEGS.includes(String(x)))) return true;
+    }
+    return false;
+  };
+  const floating = new Set(Object.entries(jobs).filter(([k, j]) => own(k, j)).map(([k]) => k));
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [k, j] of Object.entries(jobs)) if (!floating.has(k) && needsOf(j).some((n) => floating.has(n))) (floating.add(k), (grew = true));
+  }
+  return floating;
+}
 type Workflow = { permissions?: unknown; jobs?: Record<string, Job> };
 const needsOf = (j: Job | undefined): string[] => (j?.needs === undefined ? [] : Array.isArray(j.needs) ? j.needs : [j.needs]);
 const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T;
@@ -45,7 +74,8 @@ const all = () => Object.fromEntries(workflowFiles().map((f) => [f, load(f)])) a
 /** Pure: what breaks the ci-ok contract in a set of parsed workflows (empty = it holds). */
 function ciOkProblems(wfs: Record<string, Workflow>): string[] {
   const problems: string[] = [];
-  const named = Object.entries(wfs).flatMap(([file, wf]) => Object.entries(wf.jobs ?? {}).filter(([, j]) => j.name === "ci-ok").map(([key]) => `${file}:${key}`));
+  // the EFFECTIVE check name: a job keyed ci-ok with no `name` posts a check named ci-ok too
+  const named = Object.entries(wfs).flatMap(([file, wf]) => Object.entries(wf.jobs ?? {}).filter(([key, j]) => effectiveName(key, j) === "ci-ok").map(([key]) => `${file}:${key}`));
   if (named.length !== 1 || named[0] !== "ci.yml:ci-ok") return [`exactly one job named "ci-ok", in ci.yml (found: ${JSON.stringify(named)})`];
   const jobs = wfs["ci.yml"]!.jobs!;
   const ciOk = jobs["ci-ok"]!;
@@ -55,13 +85,15 @@ function ciOkProblems(wfs: Record<string, Workflow>): string[] {
     const legs = jobs[m]?.strategy?.matrix?.node;
     if (JSON.stringify(legs) !== JSON.stringify(NODE_LEGS)) problems.push(`${m}'s node legs are ${JSON.stringify(legs)}, not ${JSON.stringify(NODE_LEGS)}`);
   }
-  // the floating jobs: absent from ci-ok's needs and from the TRANSITIVE needs of every required job
+  // the floating jobs (DISCOVERED from the workflow): absent from ci-ok's needs and from the TRANSITIVE needs of every
+  // required job
+  const floating = floatingJobs(jobs);
   const reach = new Set<string>();
   const walk = (k: string) => {
     for (const n of needsOf(jobs[k])) if (!reach.has(n)) (reach.add(n), walk(n));
   };
   walk("ci-ok");
-  for (const f of FLOATING) if (reach.has(f)) problems.push(`the floating job "${f}" is in a required job's needs`);
+  for (const f of [...floating].sort()) if (reach.has(f)) problems.push(`the floating job "${f}" is in a required job's needs`);
   return problems;
 }
 
@@ -84,7 +116,7 @@ describe("the workflows parse, and ci-ok's needs cover the pinned required legs"
     for (const r of REQUIRED) {
       expect(mutate((c) => (c["ci.yml"]!.jobs!["ci-ok"]!.needs = needsOf(c["ci.yml"]!.jobs!["ci-ok"]).filter((n) => n !== r))).join("; "), `dropping "${r}"`).toContain(`miss the required leg "${r}"`);
     }
-    for (const fl of FLOATING) {
+    for (const fl of KNOWN_FLOATING) {
       expect(mutate((c) => (c["ci.yml"]!.jobs!["ci-ok"]!.needs = [...needsOf(c["ci.yml"]!.jobs!["ci-ok"]), fl])).join("; "), `adding "${fl}" to ci-ok`).toContain(`"${fl}" is in a required job's needs`);
       expect(mutate((c) => (c["ci.yml"]!.jobs!.test!.needs = [...needsOf(c["ci.yml"]!.jobs!.test), fl])).join("; "), `adding "${fl}" to a required job (transitive)`).toContain(`"${fl}" is in a required job's needs`);
     }
@@ -92,6 +124,43 @@ describe("the workflows parse, and ci-ok's needs cover the pinned required legs"
     expect(mutate((c) => (c["ci.yml"]!.jobs!["ci-ok"]!.name = "ci ok")).join("; ")).toContain('exactly one job named "ci-ok"');
     expect(mutate((c) => (c["ci.yml"]!.jobs!.lint!.name = "ci-ok")).join("; ")).toContain('exactly one job named "ci-ok"');
     expect(mutate((c) => delete c["ci.yml"]!.jobs!["ci-ok"]!.if).join("; ")).toContain("always()");
+    // R1: a job KEYED ci-ok with no `name` (in another workflow) posts a check named ci-ok too
+    expect(mutate((c) => (c["other.yml"] = { jobs: { "ci-ok": { steps: [] } } })).join("; "), "a keyed ci-ok, no name").toContain('exactly one job named "ci-ok"');
+    // R1: floating jobs are DISCOVERED: a NEW one (by its setup-node), a RENAMED one, one on an unpinned version, each
+    // reached only through an indirect need of a required job
+    const latestNode: Step = { uses: "actions/setup-node@v7", with: { "node-version": "24", "check-latest": true } };
+    expect(
+      mutate((c) => {
+        const j = c["ci.yml"]!.jobs!;
+        j["new-node"] = { name: "Test (new)", steps: [latestNode] };
+        j.smoke!.needs = [...needsOf(j.smoke), "new-node"];
+      }).join("; "),
+      "a NEW floating job, needed by a required job",
+    ).toContain('"new-node" is in a required job\'s needs');
+    expect(
+      mutate((c) => {
+        const j = c["ci.yml"]!.jobs!;
+        j["shard-floating"] = { ...j["shard-latest"]!, name: "Test shard (floating)" };
+        delete j["shard-latest"];
+        j["test-latest"]!.needs = ["shard-floating"];
+        j.checks!.needs = [...needsOf(j.checks), "shard-floating"];
+      }).join("; "),
+      "a RENAMED floating job, needed by a required job",
+    ).toContain('"shard-floating" is in a required job\'s needs');
+    expect(
+      mutate((c) => {
+        const j = c["ci.yml"]!.jobs!;
+        j["lts-node"] = { name: "Extra checks", steps: [{ uses: "actions/setup-node@v7", with: { "node-version": "lts/*" } }] };
+        j["lint-pre"] = { name: "Lint prep", needs: "lts-node", steps: [] };
+        j.lint!.needs = [...needsOf(j.lint), "lint-pre"];
+      }).join("; "),
+      "an unpinned Node version, two needs away from a required job",
+    ).toContain('"lts-node" is in a required job\'s needs');
+  });
+  it("the floating DISCOVERY sees exactly today's floating jobs, and no required job is floating", () => {
+    const jobs = all()["ci.yml"]!.jobs!;
+    expect([...floatingJobs(jobs)].sort()).toEqual([...KNOWN_FLOATING].sort());
+    for (const r of REQUIRED) expect(floatingJobs(jobs).has(r), r).toBe(false);
   });
 });
 
@@ -156,7 +225,37 @@ describe("ci-ok fails closed when its run was draft-scoped but the pull request 
     expect(ciOk.permissions, "ci-ok: contents read (as the workflow) + pull-requests read (the only addition)").toEqual({ contents: "read", "pull-requests": "read" });
     const live = (ciOk.steps ?? []).find((s) => s.id === "live");
     expect(live, "ci-ok has a step id=live that reads the PR's draft state").toBeDefined();
-    expect(live!.if, "the live read runs on pull_request events only").toBe("github.event_name == 'pull_request'");
+    expect(live!.if, "the live read runs ONLY on a draft-scoped pull_request run").toBe("github.event_name == 'pull_request' && needs.changes.outputs.draft_scoped == 'true'");
     for (const [k, j] of Object.entries(ci.jobs!)) if (k !== "ci-ok") expect(j.permissions, `${k} keeps the workflow's permissions`).toBeUndefined();
+  });
+  it("a full-scope run never depends on the live read: its verdict is unchanged with the live state unknown", () => {
+    const full = { ...reduced(false, false), changes: { result: "success", outputs: { full: "true", docs_only: "false", draft_scoped: "false" } }, "timing-bars": { result: "success" }, "test-windows": { result: "success" }, "test-macos": { result: "success" } };
+    expect(verdict(full, "all", { draft: null, error: "gh api exit 4" })).toEqual({ ok: true, problems: [] });
+  });
+  it.skipIf(process.platform === "win32")("the live-read step, run as Actions runs it (bash -e -o pipefail): never fails itself, and names an error class even with no HTTP status", () => {
+    const run = (load("ci.yml").jobs!["ci-ok"]!.steps ?? []).find((s) => s.id === "live")!.run!;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ci-live-"));
+    try {
+      const cases: [string, string, string][] = [
+        ["ready", "echo false", "draft=false"],
+        ["draft", "echo true", "draft=true"],
+        ["http", 'echo "gh: Server Error (HTTP 502) ghs_NOTATOKENNOTATOKEN" >&2; exit 1', "draft=|error=gh api HTTP 502"],
+        ["dns", 'echo "error connecting to api.github.com: lookup failed ghs_NOTATOKENNOTATOKEN" >&2; exit 4', "draft=|error=gh api exit 4"],
+      ];
+      for (const [name, body, want] of cases) {
+        const bin = path.join(dir, name);
+        fs.mkdirSync(bin);
+        fs.writeFileSync(path.join(bin, "gh"), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+        const out = path.join(dir, `${name}.out`);
+        fs.writeFileSync(out, "");
+        const r = spawnSync("bash", ["-e", "-o", "pipefail", "-c", run], { cwd: dir, encoding: "utf8", env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`, GITHUB_OUTPUT: out, GITHUB_REPOSITORY: "o/r", PR: "1", GH_TOKEN: "x" } });
+        const got = fs.readFileSync(out, "utf8").split("\n").filter(Boolean).join("|");
+        expect(r.status, `${name}: the step never fails itself (${r.stderr})`).toBe(0);
+        expect(got, name).toBe(want);
+        expect(got, `${name}: no token-shaped text reaches the output`).not.toMatch(/ghs_|token/i);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
