@@ -234,47 +234,42 @@ describe("the budgeted step's process group: the deadline holds for a forking wr
     expect(kills, `the live step ${step} was killed at its deadline: ${JSON.stringify(kills)}`).toContain(`KILL ${step}`);
     expect(r.ms, `a hang guard only: ${diag(r)}`).toBeLessThan(10_000);
   }, 30_000);
-  // RULING a09e123c (3): a parent that IGNORES SIGCHLD and then execs the hook shell must not cost the step its status
-  // (an inherited ignore makes the kernel reap the step itself, so the supervisor's waitpid would find no child). The
-  // supervisor resets SIGCHLD first. Linux only: on macOS the status came back faithful WITHOUT the reset (MEASURED).
-  const SIGCHLD_SKIP = "an inherited SIGCHLD ignore loses the step's status only on Linux (MEASURED on macOS: rc 0, 7 and 124 come back faithfully without the reset)";
+  // RULING 6e8375d1: the supervisor is robust to an inherited SIGCHLD ignore. bash clears such an ignore (MEASURED on
+  // ubuntu: the hook shell's SigIgn showed SIGQUIT only), so the hook path cannot produce it today; this row starts the
+  // SHIPPED supervisor directly from a parent that ignores SIGCHLD. A seam line prepended to the supervisor prints its
+  // OWN starting SigIgn: the precondition is the supervisor's, and a missing ignore FAILS the row, never skips it.
+  const SIGCHLD_SKIP = "/proc SigIgn (the precondition) is Linux only, and on macOS the status came back faithful without the reset (MEASURED)";
   // the skip reason rides in the title off Linux (a collection-time console line is not shown by the reporter)
-  const SIGCHLD_ROW = "(a09e123c 3) a parent that IGNORES SIGCHLD, then execs the hook shell: rc 0 and rc 7 come back faithfully, and a sleeping step still gives 124";
+  const SIGCHLD_ROW = "the supervisor is robust to an inherited SIGCHLD ignore (not a path the hooks take today)";
   it.skipIf(process.platform !== "linux")(process.platform === "linux" ? SIGCHLD_ROW : `${SIGCHLD_ROW} [skipped on ${process.platform}: ${SIGCHLD_SKIP}]`, () => {
-    const host = hostMode();
-    if (host.mode !== "1") return void expect(host.err, "the direct-child bound, said loudly").toMatch(LOUD);
-    const viaIgnoringParent = (body: string, helper = HELPER) => {
+    const shipped = (fs.readFileSync(HELPER, "utf-8").match(/RELAY_RUN_GROUP_PL='([^']*)'/) ?? [])[1] ?? "";
+    const RESET = '$SIG{CHLD} = "DEFAULT";\n';
+    expect(shipped.startsWith(RESET), "precondition: the shipped supervisor resets SIGCHLD first").toBe(true);
+    const seam = 'open my $SF, "<", "/proc/$$/status"; while (<$SF>) { print STDERR "SUPERVISOR-SIGIGN=$1\\n" if /^SigIgn:\\s*([0-9a-f]+)/ } close $SF;\n';
+    const underIgnoringParent = (pl: string, body: string) => {
       const bin = fs.mkdtempSync(path.join(os.tmpdir(), "step-group-chld-"));
       try {
-        fs.writeFileSync(path.join(bin, "fakecmd"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-        const script = '. "$1"; ign=$(sed -n "s/^SigIgn:[[:space:]]*//p" /proc/$$/status); out=$(relay_run_streamed 1 fakecmd); printf "rc=%s ign=%s" "$?" "$ign"';
-        const r = spawnSync("perl", ["-e", '$SIG{CHLD} = "IGNORE"; exec "/bin/bash", "-c", $ARGV[0], "run", $ARGV[1]', script, helper], {
-          encoding: "utf8",
-          env: { ...process.env, HOME: freshHome(), PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}` },
-          timeout: 25_000,
-        });
-        return { out: r.stdout ?? "", err: r.stderr ?? "", signal: r.signal };
+        const cmd = path.join(bin, "fakecmd");
+        fs.writeFileSync(cmd, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+        const r = spawnSync("perl", ["-e", '$SIG{CHLD} = "IGNORE"; exec "perl", "-e", @ARGV', seam + pl, "1", "--", cmd], { encoding: "utf8", timeout: 25_000 });
+        const ign = (/SUPERVISOR-SIGIGN=([0-9a-f]+)/.exec(r.stderr ?? "") ?? [])[1];
+        return { rc: r.status, signal: r.signal, ign: ign ?? "absent", err: (r.stderr ?? "").slice(0, 400) };
       } finally {
         fs.rmSync(bin, { recursive: true, force: true });
       }
     };
-    const chldIgnored = (out: string) => {
-      const m = /ign=([0-9a-f]+)/.exec(out);
-      return m ? (BigInt(`0x${m[1]}`) & (1n << 16n)) !== 0n : false; // SIGCHLD is signal 17 on Linux: bit 16
-    };
-    const cases: [string, string][] = [["exit 0", "rc=0"], ["exit 7", "rc=7"], ["exec sleep 30", "rc=124"]];
+    const chldIgnored = (ign: string) => /^[0-9a-f]+$/.test(ign) && (BigInt(`0x${ign}`) & (1n << 16n)) !== 0n; // SIGCHLD = 17 on Linux: bit 16
+    const cases: [string, number][] = [["exit 0", 0], ["exit 7", 7], ["exec sleep 30", 124]];
     for (const [body, want] of cases) {
-      const r = viaIgnoringParent(body);
-      expect(chldIgnored(r.out), `precondition: the hook shell inherited SIGCHLD ignored (${body}): ${JSON.stringify(r)}`).toBe(true);
+      const r = underIgnoringParent(shipped, body);
+      expect(chldIgnored(r.ign), `precondition: the SUPERVISOR started with SIGCHLD ignored (${body}): SigIgn ${r.ign} ${JSON.stringify(r)}`).toBe(true);
       expect(r.signal, `finished on its own (${body}): ${JSON.stringify(r)}`).toBeNull();
-      expect(r.out.split(" ")[0], `the step's status comes back faithfully (${body}): ${JSON.stringify(r)}`).toBe(want);
+      expect(r.rc, `the step's status comes back faithfully (${body}): ${JSON.stringify(r)}`).toBe(want);
     }
-    // REPORT ONLY: the same cases through a helper copy WITHOUT the reset (the row's discrimination on this runner)
-    const noReset = helperCopy((src) => {
-      expect(src, "precondition: the supervisor resets SIGCHLD first").toContain(`RELAY_RUN_GROUP_PL='$SIG{CHLD} = "DEFAULT";\n`);
-      return src.replace(`RELAY_RUN_GROUP_PL='$SIG{CHLD} = "DEFAULT";\n`, () => "RELAY_RUN_GROUP_PL='");
-    });
-    console.log(`[a09e123c 3] without the reset on ${process.platform}: ${cases.map(([body]) => `${body} -> ${viaIgnoringParent(body, noReset).out}`).join("; ")}`);
+    // MEASURED, report only: the same cases through the shipped supervisor WITHOUT the reset (the row's discrimination)
+    const noReset = shipped.slice(RESET.length);
+    console.log(`[6e8375d1] without the reset on ${process.platform}: ${cases.map(([body]) => { const r = underIgnoringParent(noReset, body); return `${body} -> rc=${r.rc} (supervisor SigIgn ${r.ign})`; }).join("; ")}`);
+    console.log(`[6e8375d1] with the reset on ${process.platform}: ${cases.map(([body]) => { const r = underIgnoringParent(shipped, body); return `${body} -> rc=${r.rc} (supervisor SigIgn ${r.ign})`; }).join("; ")}`);
   }, 120_000);
   // RULING fcf5f94a: the supervisor writes WNOHANG as a literal (POSIX would load on every step); this pins it against
   // POSIX's own value on every OS that runs the supervisor. POSIX loads HERE only, never in the step.

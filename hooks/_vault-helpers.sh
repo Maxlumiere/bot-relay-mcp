@@ -587,9 +587,9 @@ unset RELAY_RUN_GROUP_P RELAY_RUN_GROUP_ID
 # waitpid(step, WNOHANG) first (0 = still live: kill it; the step = it just exited: keep its status, never kill; -1 =
 # already reaped: nothing). A reaped step's pid is free for any same-user process to take, so it is never a kill target.
 # The main loop clears the step pid the moment it reaps it, and accepts a status a handler already kept. WNOHANG is a
-# literal: loading POSIX for the constant would cost every step its startup time. SIGCHLD is reset to the default first:
-# an ignore inherited from a parent that then exec'd the hook shell makes the kernel reap the step itself, and the
-# supervisor's waitpid would find no child (its status lost).
+# literal: loading POSIX for the constant would cost every step its startup time. SIGCHLD is reset to the default first
+# (an inherited ignore makes the kernel reap the step itself, and the supervisor's waitpid would lose its status):
+# bash clears an inherited SIGCHLD ignore (MEASURED on ubuntu), so the hook path cannot produce it today; the line keeps the supervisor correct if it is ever started another way.
 RELAY_RUN_GROUP_PL='$SIG{CHLD} = "DEFAULT";
 my $secs = shift @ARGV; shift @ARGV if @ARGV && $ARGV[0] eq "--";
 my $orig = getpgrp(0);
