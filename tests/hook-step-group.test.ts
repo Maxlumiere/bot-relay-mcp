@@ -234,6 +234,48 @@ describe("the budgeted step's process group: the deadline holds for a forking wr
     expect(kills, `the live step ${step} was killed at its deadline: ${JSON.stringify(kills)}`).toContain(`KILL ${step}`);
     expect(r.ms, `a hang guard only: ${diag(r)}`).toBeLessThan(10_000);
   }, 30_000);
+  // RULING a09e123c (3): a parent that IGNORES SIGCHLD and then execs the hook shell must not cost the step its status
+  // (an inherited ignore makes the kernel reap the step itself, so the supervisor's waitpid would find no child). The
+  // supervisor resets SIGCHLD first. Linux only: on macOS the status came back faithful WITHOUT the reset (MEASURED).
+  const SIGCHLD_SKIP = "an inherited SIGCHLD ignore loses the step's status only on Linux (MEASURED on macOS: rc 0, 7 and 124 come back faithfully without the reset)";
+  // the skip reason rides in the title off Linux (a collection-time console line is not shown by the reporter)
+  const SIGCHLD_ROW = "(a09e123c 3) a parent that IGNORES SIGCHLD, then execs the hook shell: rc 0 and rc 7 come back faithfully, and a sleeping step still gives 124";
+  it.skipIf(process.platform !== "linux")(process.platform === "linux" ? SIGCHLD_ROW : `${SIGCHLD_ROW} [skipped on ${process.platform}: ${SIGCHLD_SKIP}]`, () => {
+    const host = hostMode();
+    if (host.mode !== "1") return void expect(host.err, "the direct-child bound, said loudly").toMatch(LOUD);
+    const viaIgnoringParent = (body: string, helper = HELPER) => {
+      const bin = fs.mkdtempSync(path.join(os.tmpdir(), "step-group-chld-"));
+      try {
+        fs.writeFileSync(path.join(bin, "fakecmd"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+        const script = '. "$1"; ign=$(sed -n "s/^SigIgn:[[:space:]]*//p" /proc/$$/status); out=$(relay_run_streamed 1 fakecmd); printf "rc=%s ign=%s" "$?" "$ign"';
+        const r = spawnSync("perl", ["-e", '$SIG{CHLD} = "IGNORE"; exec "/bin/bash", "-c", $ARGV[0], "run", $ARGV[1]', script, helper], {
+          encoding: "utf8",
+          env: { ...process.env, HOME: freshHome(), PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}` },
+          timeout: 25_000,
+        });
+        return { out: r.stdout ?? "", err: r.stderr ?? "", signal: r.signal };
+      } finally {
+        fs.rmSync(bin, { recursive: true, force: true });
+      }
+    };
+    const chldIgnored = (out: string) => {
+      const m = /ign=([0-9a-f]+)/.exec(out);
+      return m ? (BigInt(`0x${m[1]}`) & (1n << 16n)) !== 0n : false; // SIGCHLD is signal 17 on Linux: bit 16
+    };
+    const cases: [string, string][] = [["exit 0", "rc=0"], ["exit 7", "rc=7"], ["exec sleep 30", "rc=124"]];
+    for (const [body, want] of cases) {
+      const r = viaIgnoringParent(body);
+      expect(chldIgnored(r.out), `precondition: the hook shell inherited SIGCHLD ignored (${body}): ${JSON.stringify(r)}`).toBe(true);
+      expect(r.signal, `finished on its own (${body}): ${JSON.stringify(r)}`).toBeNull();
+      expect(r.out.split(" ")[0], `the step's status comes back faithfully (${body}): ${JSON.stringify(r)}`).toBe(want);
+    }
+    // REPORT ONLY: the same cases through a helper copy WITHOUT the reset (the row's discrimination on this runner)
+    const noReset = helperCopy((src) => {
+      expect(src, "precondition: the supervisor resets SIGCHLD first").toContain(`RELAY_RUN_GROUP_PL='$SIG{CHLD} = "DEFAULT";\n`);
+      return src.replace(`RELAY_RUN_GROUP_PL='$SIG{CHLD} = "DEFAULT";\n`, () => "RELAY_RUN_GROUP_PL='");
+    });
+    console.log(`[a09e123c 3] without the reset on ${process.platform}: ${cases.map(([body]) => `${body} -> ${viaIgnoringParent(body, noReset).out}`).join("; ")}`);
+  }, 120_000);
   // RULING fcf5f94a: the supervisor writes WNOHANG as a literal (POSIX would load on every step); this pins it against
   // POSIX's own value on every OS that runs the supervisor. POSIX loads HERE only, never in the step.
   it.skipIf(process.platform === "win32")("(fcf5f94a) the supervisor WNOHANG literal equals POSIX WNOHANG on this OS", () => {

@@ -92,9 +92,11 @@ When the SessionStart hook runs twice in one window, its second `register_agent`
 
 Those three values are the caller's own claims. This guards against an accidental second holder, which presents its own process and so collides. It is not an authority boundary: a same-user process that holds the name's token can copy a live holder's values and receive a refresh. It gains nothing it did not already have, since the token lets it read and send as that name.
 
-### A stopped step supervisor outlives the hook step's deadline
+### A stopped or killed step supervisor lets the step outlive its deadline
 
-A same-user process that stops the step supervisor can outlive the step deadline; the backstop then kills only the supervisor.
+A same-user process that stops or kills the step supervisor lets the step (and its group) run past the step deadline, and a caller reading the step's output waits until it exits; the backstop kills only the supervisor.
+
+The hook shell's backstop may signal a freed pid in a narrow window: the supervisor must exit more than one second past its own alarm, and its pid must be reused before the backstop is stopped.
 
 This document describes the threat model bot-relay-mcp defends against, the mechanisms that enforce those defenses, and — crucially — what the project does NOT protect. It closes with the vulnerability-disclosure process.
 

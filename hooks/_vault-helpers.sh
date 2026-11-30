@@ -516,8 +516,9 @@ relay_owner_session() {
 # NEVER A RECYCLED ID: group N is killed only by the supervisor while it is alive (pid N held: the kernel never reuses
 # a live pid as a group id); the step is killed before it is reaped (a zombie still holds its pid). The shell's
 # watchdog is a BACKSTOP one second after the deadline: it sends the supervisor TERM (its trap kills the group), and
-# KILL only after a one-second grace; the supervisor's pid is reaped only by the `wait` below, after which the
-# watchdog is stopped (as before this change).
+# KILL only after a one-second grace; bash may reap the supervisor before the `wait` below (bash 3.2 reaps background
+# children eagerly), so the watchdog's TERM/KILL to its pid can reach a freed pid if the supervisor exits after the
+# backstop wakes; see SECURITY.md.
 # THE MODE (rulings c9695b22, a6aa5826) is decided once per PERL BINARY (its path and file identity) and CACHED under
 # the relay's hook state, so the probe's perl start is not paid on every hook run and its loud line is printed ONCE,
 # when the cache is created (alarm fatigue), never on every run. The direct-child bound is kept, with its reason, when:
@@ -586,8 +587,11 @@ unset RELAY_RUN_GROUP_P RELAY_RUN_GROUP_ID
 # waitpid(step, WNOHANG) first (0 = still live: kill it; the step = it just exited: keep its status, never kill; -1 =
 # already reaped: nothing). A reaped step's pid is free for any same-user process to take, so it is never a kill target.
 # The main loop clears the step pid the moment it reaps it, and accepts a status a handler already kept. WNOHANG is a
-# literal: loading POSIX for the constant would cost every step its startup time.
-RELAY_RUN_GROUP_PL='my $secs = shift @ARGV; shift @ARGV if @ARGV && $ARGV[0] eq "--";
+# literal: loading POSIX for the constant would cost every step its startup time. SIGCHLD is reset to the default first:
+# an ignore inherited from a parent that then exec'd the hook shell makes the kernel reap the step itself, and the
+# supervisor's waitpid would find no child (its status lost).
+RELAY_RUN_GROUP_PL='$SIG{CHLD} = "DEFAULT";
+my $secs = shift @ARGV; shift @ARGV if @ARGV && $ARGV[0] eq "--";
 my $orig = getpgrp(0);
 my $grouped = eval { setpgrp(0, 0); 1 } && getpgrp(0) == $$;
 my ($c, $timed, $signum) = (0, 0, 0);
