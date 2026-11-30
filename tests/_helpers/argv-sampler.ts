@@ -351,6 +351,8 @@ export function startArgvSampler(
     killer?: (p: ChildProcess, attempt: number, run: RunHelper) => unknown;
     /** The by-pid confirmation of a tree's death (default: the real check); the sampler's own tests make it linger. */
     confirm?: (p: ChildProcess, run: RunHelper, budget: () => number) => Promise<boolean>;
+    /** The kill of a ONE-SHOT observer's group (default: the real group kill); the sampler's own tests inject a no-op. */
+    oneShotKill?: (p: ChildProcess) => void;
   } = {},
 ): ArgvSampler {
   /** The deadline (Infinity until stop()), and every helper process this sampler started that has not exited yet. */
@@ -379,6 +381,20 @@ export function startArgvSampler(
   let done = false;
   let inFlight: ChildProcess | null = null;
   const holds = new Set<Hold>();
+  /**
+   * THE CENSUS, BY HANDLE: every observer this sampler spawns, one-shot or framed, enters this set at spawn and leaves
+   * it only on its `exit` event (or an error before it ever started). stop() names every member still unexited;
+   * killIfStillOurs looks pids up here.
+   */
+  const liveObservers = new Set<ChildProcess>();
+  const track = (p: ChildProcess): void => {
+    liveObservers.add(p);
+    p.on("exit", () => liveObservers.delete(p));
+    p.on("error", () => {
+      if (p.pid === undefined) liveObservers.delete(p); // never started
+    });
+  };
+  const killOneShot = opts.oneShotKill ?? killGroup;
 
   /**
    * One observation, bounded; its own process group, killed and REAPED as a group on timeout. One that stop() ends is
@@ -389,6 +405,7 @@ export function startArgvSampler(
       let settled = false;
       const [cmd, args] = opts.ps ?? ["ps", ["-axww", "-o", "pid=,args="]];
       const p = spawn(cmd, args, { stdio: ["ignore", "pipe", "ignore"], detached: process.platform !== "win32" });
+      track(p);
       inFlight = p;
       let o = "";
       let timedOut = false;
@@ -409,7 +426,7 @@ export function startArgvSampler(
       });
       const timer = setTimeout(() => {
         timedOut = true;
-        killGroup(p);
+        killOneShot(p);
       }, opts.sampleTimeoutMs ?? 5_000);
     });
 
@@ -495,6 +512,7 @@ export function startArgvSampler(
   };
   const startObserver = (cmd: string, args: string[]): Observer => {
     const p = spawn(cmd, args, { stdio: ["pipe", "pipe", "ignore"], detached: process.platform !== "win32", windowsHide: true });
+    track(p);
     STARTED.set(p, Date.now());
     if (p.pid) observerPids.push(p.pid); // AT SPAWN: before the observer can publish anything
     let markClosed!: () => void;
@@ -603,7 +621,7 @@ export function startArgvSampler(
       return observerPids;
     },
     killIfStillOurs(pid) {
-      const p = observers.find((o) => o.p.pid === pid)?.p ?? [...liveHelpers.keys()].find((h) => h.pid === pid);
+      const p = [...liveObservers].find((h) => h.pid === pid) ?? [...liveHelpers.keys()].find((h) => h.pid === pid);
       if (!p) return "not ours";
       if (p.exitCode !== null || p.signalCode !== null) return "already exited";
       try {
@@ -649,7 +667,7 @@ export function startArgvSampler(
         for (const h of [...holds]) h.settle(false);
         stopFrame?.();
         const p = inFlight as ChildProcess | null;
-        if (p && p.exitCode === null && p.signalCode === null) killGroup(p);
+        if (p && p.exitCode === null && p.signalCode === null) killOneShot(p);
         await within(loop, remaining());
         const o = observer as Observer | null;
         if (o) {
@@ -669,8 +687,12 @@ export function startArgvSampler(
           })(),
           remaining(),
         );
-        // EXHAUSTION IS VISIBLE: every observer whose tree was never confirmed gone is NAMED.
-        for (const ob of observers) if (!confirmed.has(ob) && ob.p.pid) failures.push(`possible surviving observer process: ${ob.p.pid}`);
+        // EXHAUSTION IS VISIBLE: every framed observer whose tree was never confirmed gone, and every observer (one-shot
+        // or framed) whose handle has still not exited, is NAMED, whether or not the loop finished.
+        const named = new Set<number>();
+        for (const ob of observers) if (!confirmed.has(ob) && ob.p.pid) named.add(ob.p.pid);
+        for (const h of liveObservers) if (h.exitCode === null && h.signalCode === null && h.pid) named.add(h.pid);
+        for (const pid of named) failures.push(`possible surviving observer process: ${pid}`);
         // No helper outlives stop(): the deadline is every helper's timeout; one still running after its kill plus the
         // grace is NAMED and does not hold stop() open.
         for (const [h, sig] of liveHelpers) {
