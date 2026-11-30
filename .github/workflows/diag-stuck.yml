@@ -1,0 +1,50 @@
+name: DIAG argv-sampler STUCK row (Windows, report only)
+
+# THROWAWAY DIAGNOSTIC (a draft that is never merged): repeats the argv sampler's STUCK-observer row on windows-2022,
+# 4 jobs x 40 iterations, with the real step's two files running alongside (the same load). Report only.
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    paths:
+      - "tests/zz-diag-stuck.test.ts"
+      - ".github/workflows/diag-stuck.yml"
+
+jobs:
+  diag:
+    name: DIAG stuck row (windows-2022, shard ${{ matrix.shard }})
+    runs-on: windows-2022
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: The STUCK row x40, with the real step's files alongside
+        continue-on-error: true
+        env:
+          DIAG_N: "40"
+          DIAG_OUT: diag-stuck.jsonl
+        run: npx vitest run tests/zz-diag-stuck.test.ts tests/argv-sampler.test.ts tests/pr-d-mint-gate.test.ts --reporter=verbose
+
+      - name: The diagnostic record
+        if: ${{ always() }}
+        run: Get-Content diag-stuck.jsonl
