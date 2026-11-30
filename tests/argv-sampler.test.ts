@@ -27,6 +27,20 @@ const alive = (pid: number): boolean => {
     return false;
   }
 };
+/**
+ * A pid that MUST be gone is polled to its EXIT within a bound, the ms printed; on timeout the row fails naming the pid
+ * and the ms. No kill of its own before the assertion. A fixed sleep is not enough: MEASURED on windows-2022 (#475,
+ * 2 of 160 iterations), a killed process read alive (`process.kill(pid, 0)`) 313 ms after stop() while the system's
+ * process list already had no process with that pid, and it was dead at the next poll with no further kill.
+ */
+async function expectGoneWithin(pid: number, ms: number, label: string): Promise<void> {
+  const t0 = Date.now();
+  while (alive(pid) && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 20));
+  const took = Date.now() - t0;
+  const gone = !alive(pid);
+  console.log(`[gone-within] ${label}: pid ${pid} ${gone ? "gone" : "STILL ALIVE"} after ${took} ms`);
+  expect(gone, `${label}: pid ${pid} is still alive after ${took} ms (bound ${ms} ms)`).toBe(true);
+}
 const recorded: number[] = []; // grandchildren the rows record, killed by pid if a row fails mid-way
 afterEach(() => {
   for (const pid of recorded.splice(0)) if (alive(pid)) process.kill(pid, "SIGKILL");
@@ -128,8 +142,7 @@ describe.skipIf(WIN)("the argv sampler", () => {
     const pid = Number(fs.readFileSync(pidFile, "utf-8").trim());
     recorded.push(pid);
     expect(pid).toBeGreaterThan(1);
-    await new Promise((r) => setTimeout(r, 200));
-    expect(alive(pid), `the grandchild ${pid} must not survive its group's kill`).toBe(false);
+    await expectGoneWithin(pid, 5_000, "the grandchild must not survive its group's kill");
     expect(s.failures.some((f) => /timed out/.test(f)), JSON.stringify(s.failures)).toBe(true);
     expect(s.sampled).toBe(0);
   }, 15_000);
@@ -235,7 +248,9 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     it(`a ${mode.toUpperCase()} observer is a FAILURE, never a sample; the next sample gets a FRESH observer`, async () => {
       const f = fake(mode, `fail-${mode}`);
       const s = startArgvSampler("SECRET", W, { gapMs: 20, framed: f.framed });
-      await new Promise((r) => setTimeout(r, 1_200));
+      // By COUNT, not a fixed sleep: wait until a SECOND observer has started (the first was replaced), 8 s hang guard.
+      const t0 = Date.now();
+      while (pids(f.pidFile).length < 2 && Date.now() - t0 < 8_000) await new Promise((r) => setTimeout(r, 20));
       await s.stop();
       expect(s.sampled).toBe(0);
       expect(s.failures.length, JSON.stringify(s.failures)).toBeGreaterThan(0);
@@ -254,11 +269,10 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     recorded.push(grand);
     expect(observer).toBeGreaterThan(1);
     expect(grand).toBeGreaterThan(1);
-    await new Promise((r) => setTimeout(r, 300));
-    expect(alive(observer), `the observer ${observer} must not survive`).toBe(false);
-    expect(alive(grand), `its child ${grand} must not survive (the tree is killed)`).toBe(false);
+    await expectGoneWithin(observer, 5_000, "the observer must not survive");
+    await expectGoneWithin(grand, 5_000, "its child must not survive (the tree is killed)");
     expect(s.failures.some((x) => /timed out/.test(x)), JSON.stringify(s.failures)).toBe(true);
-  }, 15_000);
+  }, 25_000);
 
   it("a kill the observer SURVIVES is retried: the handle is RETAINED, killed again and its exit CONFIRMED (asserted by pid)", async () => {
     const f = fake("stuck", "survive-once");
@@ -270,8 +284,7 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     for (const pid of pids(f.pidFile)) recorded.push(pid);
     // Observers retire concurrently, so attempts interleave: what matters is that a SURVIVED kill is attempted again.
     expect(calls, "a survived kill is attempted AGAIN").toContain(2);
-    await new Promise((r) => setTimeout(r, 200));
-    for (const pid of pids(f.pidFile)) expect(alive(pid), `observer ${pid} confirmed gone`).toBe(false);
+    for (const pid of pids(f.pidFile)) await expectGoneWithin(pid, 5_000, "observer confirmed gone");
     expect(s.failures.some((x) => /possible surviving observer process/.test(x)), "a retried, confirmed kill is not a survivor").toBe(false);
   }, 30_000);
 
@@ -295,8 +308,7 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     const grands = pids(`${f.pidFile}.grand`);
     for (const pid of [...grands, ...pids(f.pidFile)]) recorded.push(pid);
     expect(grands.length, "precondition: an observer left a grandchild").toBeGreaterThan(0);
-    await new Promise((r) => setTimeout(r, 200));
-    for (const pid of grands) expect(alive(pid), `the grandchild ${pid} of an exited observer must not survive`).toBe(false);
+    for (const pid of grands) await expectGoneWithin(pid, 5_000, "the grandchild of an exited observer must not survive");
     expect(s.failures.some((x) => /possible surviving/.test(x)), JSON.stringify(s.failures)).toBe(false);
   }, 30_000);
 
