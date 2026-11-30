@@ -1,0 +1,31 @@
+name: DIAG inherited SIGCHLD ignore (ubuntu, report only)
+
+# THROWAWAY DIAGNOSTIC (a draft that is never merged): which parent hands an inherited SIGCHLD ignore to an exec'd
+# child, does bash clear it, and does the shipped supervisor keep the step's status under a non-perl ignoring parent.
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    paths:
+      - "diag/sigchld-probes.sh"
+      - ".github/workflows/diag-sigchld.yml"
+
+jobs:
+  diag:
+    name: DIAG SIGCHLD probes (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: The probes
+        run: bash diag/sigchld-probes.sh
