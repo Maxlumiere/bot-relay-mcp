@@ -241,6 +241,17 @@ async function dbDump(c: Case): Promise<Record<string, unknown[][]>> {
   return out;
 }
 
+/**
+ * The hook's OWN skip line for a step, exactly as relay_budget_for prints it, matched as a COMPLETE line (anchored per
+ * line, with its "[bot-relay] " prefix and ": skipped." suffix); its reading and budget as numbers. Anything else
+ * (a diagnostic that merely contains the words, another step, a different suffix) is not the hook's skip line: null.
+ */
+function hookSkipLine(out: string, step: string): { spent: number; budget: number } | null {
+  const esc = step.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const m = new RegExp(`^\\[bot-relay\\] no time budget left for ${esc} \\((\\d+)s of (\\d+)s spent\\): skipped\\.$`, "m").exec(out);
+  return m ? { spent: Number(m[1]), budget: Number(m[2]) } : null;
+}
+
 describe("hook PR 1: the owner record and the owner door (every OS)", () => {
   it("a wasm DAEMON owner writes its record (version 3, #433) after listening (POSIX 0600; Windows owner-only ACL), never deleted; GET /owner-id is retired", async () => {
     const c = newCase("record");
@@ -1206,7 +1217,6 @@ describe.skipIf(WIN_NO_BASH_HOOKS)("hook PR 1: the hooks read mail through the o
     // (A) a door skipped for time, with the hook's OWN skip line, is re-run, at most 3 attempts, each printed; 3 of 3
     // skipped FAILS, named. Any other miss of the precondition, or a door that ran but whose bound failed, FAILS at once.
     const doorStep = hook === "check-relay.sh" ? "the owner door check" : "the owner door read";
-    const doorSkip = new RegExp(`no time budget left for ${doorStep} \\((\\d+)s of (\\d+)s spent\\)`);
     const budgetLog = path.join(c.home, `budget-log-${crypto.randomBytes(4).toString("hex")}.txt`);
     const run = (extra: Record<string, string>) =>
       runHook(c, hook, { RELAY_AGENT_TOKEN: token, FAKE_NODE_HANG: "owner peek", FAKE_NODE_SLOW: "2", RELAY_TEST_BUDGET_LOG: budgetLog, ...instant, ...extra }, inputFor(hook), REAL_BUDGET_HOOKS);
@@ -1223,9 +1233,9 @@ describe.skipIf(WIN_NO_BASH_HOOKS)("hook PR 1: the hooks read mail through the o
       const ran = r.argv.includes("owner peek");
       console.log(`[hung peek ${hook}] attempt ${attempt}: SECONDS at ${doorStep} = ${atDoor}; the hung step ${ran ? "ran" : "did NOT run"}`);
       if (ran) break;
-      const skip = doorSkip.exec(r.out);
-      expect(skip, `precondition: the hung step ran, or the hook printed its OWN skip line for ${doorStep} (attempt ${attempt})\n${r.out}`).not.toBeNull();
-      skipped.push(`attempt ${attempt}: ${skip![1]}s of ${skip![2]}s spent (SECONDS at the door ${atDoor})`);
+      const skip = hookSkipLine(r.out, doorStep);
+      expect(skip, `precondition: the hung step ran, or the hook printed its OWN complete skip line for ${doorStep} (attempt ${attempt}; anything else fails at once, no retry)\n${r.out}`).not.toBeNull();
+      skipped.push(`attempt ${attempt}: ${skip!.spent}s of ${skip!.budget}s spent (SECONDS at the door ${atDoor})`);
       if (attempt === 3) throw new Error(`the owner door was skipped for time on 3 of 3 attempts: ${skipped.join("; ")}`);
     }
     expect(r.argv, `precondition: the hung step ran\n${r.out}`).toContain("owner peek");
@@ -1237,6 +1247,23 @@ describe.skipIf(WIN_NO_BASH_HOOKS)("hook PR 1: the hooks read mail through the o
     await stopDaemon(d.child);
   }, 120_000);
 
+  it("the hung-peek retry accepts ONLY the hook's own COMPLETE skip line for the door: a near-miss is no skip line (the attempt fails at once, no retry)", () => {
+    const own = "[bot-relay] no time budget left for the owner door read (2s of 5s spent): skipped.";
+    expect(hookSkipLine(`some output\n${own}\n[RELAY] VERDICT=DEGRADED reason="no time budget left for the owner door read"`, "the owner door read")).toEqual({ spent: 2, budget: 5 });
+    expect(hookSkipLine("[bot-relay] no time budget left for the owner door check (3s of 10s spent): skipped.", "the owner door check")).toEqual({ spent: 3, budget: 10 });
+    for (const near of [
+      "diagnostic: no time budget left for the owner door read (2s of 5s spent): unexpected error",
+      "no time budget left for the owner door read (2s of 5s spent): skipped.",
+      "prefix [bot-relay] no time budget left for the owner door read (2s of 5s spent): skipped.",
+      "[bot-relay] no time budget left for the owner door read (2s of 5s spent): skipped. then something else",
+      "[bot-relay] no time budget left for the owner door read (2s of 5s spent)",
+      "[bot-relay] no time budget left for the owner door read (Ns of 5s spent): skipped.",
+      "[bot-relay] no time budget left for the owner door check (2s of 5s spent): skipped.",
+      '[RELAY] VERDICT=DEGRADED reason="no time budget left for the owner door read"',
+    ]) {
+      expect(hookSkipLine(near, "the owner door read"), near).toBeNull();
+    }
+  });
   it("SessionStart's mail RENDERER (node) on the owner route is bounded too: a hung renderer ends inside the budget, named", async () => {
     const c = newCase("hang-render");
     const token = seedWasmDb(c, "pr1 render mail");
