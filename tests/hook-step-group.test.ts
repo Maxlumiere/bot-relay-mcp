@@ -234,6 +234,17 @@ describe("the budgeted step's process group: the deadline holds for a forking wr
     expect(kills, `the live step ${step} was killed at its deadline: ${JSON.stringify(kills)}`).toContain(`KILL ${step}`);
     expect(r.ms, `a hang guard only: ${diag(r)}`).toBeLessThan(10_000);
   }, 30_000);
+  // RULING fcf5f94a: the supervisor writes WNOHANG as a literal (POSIX would load on every step); this pins it against
+  // POSIX's own value on every OS that runs the supervisor. POSIX loads HERE only, never in the step.
+  it.skipIf(process.platform === "win32")("(fcf5f94a) the supervisor WNOHANG literal equals POSIX WNOHANG on this OS", () => {
+    const src = fs.readFileSync(HELPER, "utf-8");
+    const pl = (src.match(/RELAY_RUN_GROUP_PL='([^']*)'/) ?? [])[1] ?? "";
+    const literals = [...pl.matchAll(/my \$live = sub \{[^\n]*?waitpid\(\$c, (\d+)\)/g)].map((m) => m[1]);
+    expect(literals, "the supervisor's non-blocking reap check ($live): exactly one waitpid with a numeric flag").toHaveLength(1);
+    const posix = spawnSync("perl", ["-MPOSIX", "-e", "print WNOHANG"], { encoding: "utf8" });
+    expect(posix.status, `perl -MPOSIX ran on ${process.platform}: ${posix.stderr}`).toBe(0);
+    expect(literals[0], `the shipped WNOHANG literal matches POSIX::WNOHANG on ${process.platform}`).toBe(posix.stdout.trim());
+  });
   it("MEASURED, report only (e6458926 3): the per-step overhead of the supervisor, against the hook budget", () => {
     // Two loops of N steps in ONE shell each, timed from here: (grouped − plain) / N is the supervisor's cost per step.
     const N = 15;

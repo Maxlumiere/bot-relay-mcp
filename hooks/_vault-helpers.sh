@@ -582,18 +582,25 @@ RELAY_RUN_GROUP="${RELAY_RUN_GROUP_DECISION%% *}"
 # alarm still bounds the direct child.
 if [ "$RELAY_RUN_GROUP" = 1 ] && ! command -v perl >/dev/null 2>&1; then RELAY_RUN_GROUP=0; fi
 unset RELAY_RUN_GROUP_P RELAY_RUN_GROUP_ID
+# A signal handler (HUP/INT/TERM, and the deadline's ALRM) KILLs the step only while it is UNREAPED: it asks
+# waitpid(step, WNOHANG) first (0 = still live: kill it; the step = it just exited: keep its status, never kill; -1 =
+# already reaped: nothing). A reaped step's pid is free for any same-user process to take, so it is never a kill target.
+# The main loop clears the step pid the moment it reaps it, and accepts a status a handler already kept. WNOHANG is a
+# literal: loading POSIX for the constant would cost every step its startup time.
 RELAY_RUN_GROUP_PL='my $secs = shift @ARGV; shift @ARGV if @ARGV && $ARGV[0] eq "--";
 my $orig = getpgrp(0);
 my $grouped = eval { setpgrp(0, 0); 1 } && getpgrp(0) == $$;
 my ($c, $timed, $signum) = (0, 0, 0);
 my %num = (HUP => 1, INT => 2, TERM => 15);
-for my $s (keys %num) { $SIG{$s} = sub { $signum = $num{$s}; kill "KILL", $c if $c } }
+my $st;
+# WNOHANG = 1 on Linux, macOS and the BSDs, pinned by "(fcf5f94a) the supervisor WNOHANG literal equals POSIX WNOHANG on this OS"; the supervisor never runs on Windows.
+my $live = sub { return 0 unless $c; my $w = waitpid($c, 1); if ($w == 0) { return 1 } if ($w == $c) { $st = $?; $c = 0 } return 0 };
+for my $s (keys %num) { $SIG{$s} = sub { $signum = $num{$s}; kill "KILL", $c if $live->() } }
 $c = fork; exit 127 unless defined $c;
 if ($c == 0) { $SIG{$_} = "DEFAULT" for keys %num; exec { $ARGV[0] } @ARGV; exit 127 }
-$SIG{ALRM} = sub { $timed = 1; kill "KILL", $c };
+$SIG{ALRM} = sub { if ($live->()) { $timed = 1; kill "KILL", $c } };
 alarm $secs;
-my $st;
-while (1) { my $w = waitpid($c, 0); if ($w == $c) { $st = $?; last } last if $w == -1 && !$!{EINTR} }
+while ($c) { my $w = waitpid($c, 0); if ($w == $c) { $st = $?; $c = 0; last } last if $w == -1 && !$!{EINTR} }
 alarm 0;
 if ($grouped && eval { setpgrp(0, $orig); 1 } && getpgrp(0) != $$) { kill "KILL", -$$ }
 exit 124 if $timed;
