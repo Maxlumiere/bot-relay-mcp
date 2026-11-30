@@ -1199,12 +1199,35 @@ describe.skipIf(WIN_NO_BASH_HOOKS)("hook PR 1: the hooks read mail through the o
     const pending = spawnSync(process.execPath, [RELAY, "pending", AGENT, "--json"], { encoding: "utf-8", env: baseEnv(c, { RELAY_AGENT_TOKEN: token }) });
     expect([0, 3, null], `precondition: the real mail read fails as on a wasm DB (exit ${pending.status})\n${pending.stderr}`).not.toContain(pending.status);
     const instant = { FAKE_WHERE_FILE: whereFile, FAKE_PENDING_RC: String(pending.status) };
+    // RULING ad4ef9ec. The budget arithmetic reads bash's whole-second SECONDS (ASSUMED: whole wall-clock seconds from
+    // the shell's start), so a hook started late in a second reads 2s spent after ~1s of real work and SKIPS the owner
+    // door on a slow runner: the property was then never evaluated. (B) each attempt starts the hook just after a
+    // wall-clock second boundary, and prints the hook's own SECONDS reading at the door (the budgetTree log seam);
+    // (A) a door skipped for time, with the hook's OWN skip line, is re-run, at most 3 attempts, each printed; 3 of 3
+    // skipped FAILS, named. Any other miss of the precondition, or a door that ran but whose bound failed, FAILS at once.
+    const doorStep = hook === "check-relay.sh" ? "the owner door check" : "the owner door read";
+    const doorSkip = new RegExp(`no time budget left for ${doorStep} \\((\\d+)s of (\\d+)s spent\\)`);
+    const budgetLog = path.join(c.home, `budget-log-${crypto.randomBytes(4).toString("hex")}.txt`);
     const run = (extra: Record<string, string>) =>
-      runHook(c, hook, { RELAY_AGENT_TOKEN: token, FAKE_NODE_HANG: "owner peek", FAKE_NODE_SLOW: "2", ...instant, ...extra }, inputFor(hook), REAL_BUDGET_HOOKS);
-    const r =
-      hook === "check-relay.sh"
-        ? await run({ RELAY_TEST_CLOCK: "" })
-        : await runHookRealBudgetAsync({ label: `${hook} hung owner peek`, hooksDir: REAL_BUDGET_HOOKS, env: {}, clock: "real", assertsCut: /timed out|no time budget|could not be read/i, run });
+      runHook(c, hook, { RELAY_AGENT_TOKEN: token, FAKE_NODE_HANG: "owner peek", FAKE_NODE_SLOW: "2", RELAY_TEST_BUDGET_LOG: budgetLog, ...instant, ...extra }, inputFor(hook), REAL_BUDGET_HOOKS);
+    const skipped: string[] = [];
+    let r!: Awaited<ReturnType<typeof run>>;
+    for (let attempt = 1; ; attempt++) {
+      await new Promise((res) => setTimeout(res, 1000 - (Date.now() % 1000) + 20)); // just after a second boundary
+      fs.writeFileSync(budgetLog, "");
+      r =
+        hook === "check-relay.sh"
+          ? await run({ RELAY_TEST_CLOCK: "" })
+          : await runHookRealBudgetAsync({ label: `${hook} hung owner peek`, hooksDir: REAL_BUDGET_HOOKS, env: {}, clock: "real", assertsCut: /timed out|no time budget|could not be read/i, run });
+      const atDoor = fs.readFileSync(budgetLog, "utf-8").split("\n").find((l) => l.startsWith(`${doorStep}|`))?.split("|")[1] ?? "not reached";
+      const ran = r.argv.includes("owner peek");
+      console.log(`[hung peek ${hook}] attempt ${attempt}: SECONDS at ${doorStep} = ${atDoor}; the hung step ${ran ? "ran" : "did NOT run"}`);
+      if (ran) break;
+      const skip = doorSkip.exec(r.out);
+      expect(skip, `precondition: the hung step ran, or the hook printed its OWN skip line for ${doorStep} (attempt ${attempt})\n${r.out}`).not.toBeNull();
+      skipped.push(`attempt ${attempt}: ${skip![1]}s of ${skip![2]}s spent (SECONDS at the door ${atDoor})`);
+      if (attempt === 3) throw new Error(`the owner door was skipped for time on 3 of 3 attempts: ${skipped.join("; ")}`);
+    }
     expect(r.argv, `precondition: the hung step ran\n${r.out}`).toContain("owner peek");
     expect(r.out, "precondition: no step up to the owner door was skipped for time").not.toMatch(/no time budget left for (the mail read|the resolver|the owner door read)/);
     expect(fs.readFileSync(whereFile, "utf-8"), "the served answer is the one captured for this case").toBe(where.raw);

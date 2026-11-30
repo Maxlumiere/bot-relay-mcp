@@ -149,7 +149,10 @@ export function budgetTree(dir: string, hooksDir: string, binDir: string, opts: 
           "",
           "# TEST ONLY (budgetTree): RELAY_TEST_STARVE. See tests/_helpers/hook-budget-tree.ts.",
           `eval "$(declare -f relay_budget_for | sed '1s/^relay_budget_for/relay_budget_for_real/')"`,
-          'relay_budget_for() { case "$1" in ${RELAY_TEST_ELAPSED_AT:-}) local RELAY_TEST_CLOCK="${RELAY_TEST_ELAPSED:?RELAY_TEST_ELAPSED_AT needs RELAY_TEST_ELAPSED}"; relay_budget_for_real "$@"; return ;; esac; case "$1" in ${RELAY_TEST_STARVE:-}) relay_test_starve_now && { relay_budget_for_real "$1" 0 "${3:-}"; return; }; relay_budget_for_real "$@" ;; *) relay_budget_for_real "$@" ;; esac; }',
+          // RELAY_TEST_BUDGET_LOG=<file>: every budget check appends "<step>|<the hook's own SECONDS>" (report only; a
+          // row prints what the budget arithmetic read at a step, e.g. the owner door). Inert when unset. Written as
+          // "$SECONDS", not the budget read form: the copy keeps exactly one (seamed) budget read per function.
+          'relay_budget_for() { if [ -n "${RELAY_TEST_BUDGET_LOG:-}" ]; then printf \'%s|%s\\n\' "$1" "$SECONDS" >> "$RELAY_TEST_BUDGET_LOG"; fi; case "$1" in ${RELAY_TEST_ELAPSED_AT:-}) local RELAY_TEST_CLOCK="${RELAY_TEST_ELAPSED:?RELAY_TEST_ELAPSED_AT needs RELAY_TEST_ELAPSED}"; relay_budget_for_real "$@"; return ;; esac; case "$1" in ${RELAY_TEST_STARVE:-}) relay_test_starve_now && { relay_budget_for_real "$1" 0 "${3:-}"; return; }; relay_budget_for_real "$@" ;; *) relay_budget_for_real "$@" ;; esac; }',
           'relay_test_starve_now() { [ -n "${RELAY_TEST_STARVE_AFTER:-}" ] && [ -n "${RELAY_TEST_STARVE_COUNT:-}" ] || return 0; local n; n=$(cat "$RELAY_TEST_STARVE_COUNT" 2>/dev/null); n=$(( ${n:-0} + 1 )); printf \'%s\' "$n" > "$RELAY_TEST_STARVE_COUNT"; [ "$n" -gt "$RELAY_TEST_STARVE_AFTER" ]; }',
           "",
         ].join("\n"),
