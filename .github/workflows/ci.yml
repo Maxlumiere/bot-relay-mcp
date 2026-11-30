@@ -746,11 +746,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       # A draft-scoped run (a draft without ci-full) is the merge verdict only while the PR is still a draft: read its
-      # LIVE draft state (pull_request events only; push, the nightly and a dispatch are full-scope by construction). A
-      # failed read names its cause as an error class (the HTTP status or the exit code), never the response or a token.
-      - name: The pull request's live draft state (pull_request events only)
+      # LIVE draft state, ONLY for a draft-scoped pull_request run (a full-scope verdict never depends on this read;
+      # push, the nightly and a dispatch are full-scope by construction). A failed read names its cause as an error
+      # class (the HTTP status or the exit code), never the response or a token; the step itself never fails (Actions
+      # runs it under `bash -e -o pipefail`, so the extraction must not end it).
+      - name: The pull request's live draft state (draft-scoped pull_request runs only)
         id: live
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && needs.changes.outputs.draft_scoped == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
@@ -759,7 +761,7 @@ jobs:
             echo "draft=$d" >> "$GITHUB_OUTPUT"
           else
             rc=$?
-            code=$(grep -oE 'HTTP [0-9]{3}' gh-err.txt | head -1)
+            code=$(grep -oE 'HTTP [0-9]{3}' gh-err.txt | head -1 || true)
             echo "draft=" >> "$GITHUB_OUTPUT"
             echo "error=gh api ${code:-exit $rc}" >> "$GITHUB_OUTPUT"
           fi
