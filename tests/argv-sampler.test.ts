@@ -13,8 +13,8 @@ import { describe, it, expect, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
-import { startArgvSampler, argvVerdict, sanitizeDiagnostic, witnesses, argvSamplerProbe, killObserverTree, drainSamplers, STOP_BUDGET_MS, STOP_GRACE_MS, type RunHelper } from "./_helpers/argv-sampler.js";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { startArgvSampler, argvVerdict, sanitizeDiagnostic, witnesses, argvSamplerProbe, killObserverTree, drainSamplers, helperRunner, STOP_BUDGET_MS, STOP_GRACE_MS, type RunHelper, type LiveHelpers, type ArgvSampler } from "./_helpers/argv-sampler.js";
 
 const WIN = process.platform === "win32";
 const W = "the-witness-marker"; // the target's non-secret argv marker
@@ -53,16 +53,63 @@ async function stopTimed(s: { stop(): Promise<void> }): Promise<void> {
   await s.stop();
   console.log(`[argv-sampler] stop() took ${Date.now() - t0} ms`);
 }
-const recorded: number[] = []; // grandchildren the rows record, killed by pid if a row fails mid-way
-/** Registers pids for afterEach, de-duplicated: rows call it BEFORE stop() (a stop() that stalls to the row's timeout
- * would otherwise leave afterEach nothing to kill) and again after it (pids that appeared meanwhile). */
-const record = (...pids: number[]): void => {
-  for (const pid of pids) if (pid > 1 && !recorded.includes(pid)) recorded.push(pid);
+/**
+ * What the cleanup may kill, each with its IDENTITY FIXED AT BIRTH (ruling d2a3c796), never first read at cleanup:
+ *  - a ChildProcess HANDLE the test spawned: killed only through the handle, while it has not exited;
+ *  - a SAMPLER: its observers and helpers killed only through s.killIfStillOurs (its own handles);
+ *  - a GRANDCHILD pid (from a pid file) with the per-row NONCE the fixture put on its own argv at birth: killed only
+ *    while its command line still holds that nonce.
+ * Dead, mismatched or unreadable means NO kill, with a line naming the pid and the reason (a mismatch does not fail
+ * the row: ours is already gone).
+ * NAMED RESIDUAL: the microseconds between a grandchild's command-line check and its kill (a pid freed and reused in
+ * that gap, by a process carrying the same nonce, is the only way to kill a newcomer).
+ */
+type Kept = { handle: ChildProcess } | { sampler: ArgvSampler; extra: number[] } | { grand: number; nonce: string };
+const kept: Kept[] = [];
+const keepHandle = (h: ChildProcess): void => void kept.push({ handle: h });
+const keepSampler = (s: ArgvSampler, ...extra: number[]): void => {
+  const k = kept.find((x): x is { sampler: ArgvSampler; extra: number[] } => "sampler" in x && x.sampler === s);
+  if (k) k.extra.push(...extra);
+  else kept.push({ sampler: s, extra: [...extra] });
 };
-/** After every row: FIRST drain every sampler's stop() (the join), THEN the pid-only kills of what is still alive. */
-async function afterRow(kill: (pid: number) => void = (pid) => process.kill(pid, "SIGKILL")): Promise<void> {
+const keepGrand = (nonce: string, ...pids: number[]): void => {
+  for (const pid of pids) if (pid > 1 && !kept.some((x) => "grand" in x && x.grand === pid)) kept.push({ grand: pid, nonce });
+};
+/** A live process's command line, or null (dead, or unreadable). */
+function commandLineOf(pid: number): string | null {
+  const r = WIN
+    ? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId=${pid}').CommandLine`], { encoding: "utf-8", timeout: 20_000, windowsHide: true })
+    : spawnSync("ps", ["-ww", "-o", "command=", "-p", String(pid)], { encoding: "utf-8", timeout: 5_000 });
+  const out = (r.stdout ?? "").trim();
+  return r.error || r.status !== 0 || out === "" ? null : out;
+}
+/** After every row: FIRST drain every sampler's stop() (the join), THEN the identity-checked kills of what is left. */
+async function afterRow(onKill: (what: string) => void = () => {}): Promise<void> {
   await drainSamplers();
-  for (const pid of recorded.splice(0)) if (alive(pid)) kill(pid);
+  for (const k of kept.splice(0)) {
+    if ("handle" in k) {
+      const h = k.handle;
+      if (h.exitCode === null && h.signalCode === null) {
+        onKill(`handle ${h.pid}`);
+        h.kill("SIGKILL"); // the same synchronous turn as the check
+      }
+    } else if ("sampler" in k) {
+      const helpers = k.sampler.failures.map((x) => /^possible surviving helper process: (\d+)$/.exec(x)?.[1]).filter(Boolean).map(Number);
+      for (const pid of [...k.sampler.observerPids, ...helpers, ...k.extra]) if (k.sampler.killIfStillOurs(pid) === "killed") onKill(`sampler child ${pid}`);
+    } else {
+      const cmd = commandLineOf(k.grand);
+      if (cmd === null) console.log(`[afterRow] pid ${k.grand}: dead or unreadable: not killed`);
+      else if (!cmd.includes(k.nonce)) console.log(`[afterRow] pid ${k.grand}: identity mismatch (its argv lacks ${k.nonce}): not killed`);
+      else {
+        onKill(`grandchild ${k.grand}`);
+        try {
+          process.kill(k.grand, "SIGKILL");
+        } catch {
+          /* gone */
+        }
+      }
+    }
+  }
 }
 afterEach(() => afterRow());
 
@@ -154,15 +201,16 @@ describe.skipIf(WIN)("the argv sampler", () => {
   it("a STUCK observer: its whole process GROUP is killed and reaped at the timeout (no survivor, asserted by pid); stop() is bounded", async () => {
     const pidFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sampler-stuck-")), "grandchild.pid");
     // sh forks a grandchild (sleep) and waits on it: killing sh alone would leave the sleep behind.
-    const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, ps: sh(`sleep 30 & echo $! > ${JSON.stringify(pidFile)}; wait`) });
+    const nonce = `grandchild-nonce-ps-stuck-${process.pid}-${Date.now()}`;
+    const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, ps: sh(`${JSON.stringify(process.execPath)} -e "setInterval(() => {}, 1000)" ${nonce} & echo $! > ${JSON.stringify(pidFile)}; wait`) });
     await new Promise((r) => setTimeout(r, 900)); // past the first timeout: its group was killed and reaped
     const pidNow = () => (fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf-8").trim()) : 0);
-    record(pidNow());
+    keepGrand(nonce, pidNow());
     const t0 = Date.now();
     await stopTimed(s);
     expect(Date.now() - t0, "stop() is bounded").toBeLessThan(3_000);
     const pid = pidNow();
-    record(pid);
+    keepGrand(nonce, pid);
     expect(pid).toBeGreaterThan(1);
     await expectGoneWithin(pid, 5_000, "the grandchild must not survive its group's kill");
     expect(s.failures.some((f) => /timed out/.test(f)), JSON.stringify(s.failures)).toBe(true);
@@ -209,11 +257,11 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       "import fs from \"node:fs\";",
       "import readline from \"node:readline\";",
       "import { spawn } from \"node:child_process\";",
-      "const [mode, pidFile, W] = process.argv.slice(2);",
+      "const [mode, pidFile, W, NONCE] = process.argv.slice(2);",
       // late-pid: an observer that publishes its pid only after 3 s (a replacement killed before it publishes)
       "if (mode === \"late-pid\") setTimeout(() => fs.appendFileSync(pidFile, process.pid + \"\\n\"), 3000); else fs.appendFileSync(pidFile, process.pid + \"\\n\");",
       "if (mode === \"exit\") process.exit(3);",
-      "if (mode === \"stuck-child\") { const c = spawn(process.execPath, [\"-e\", \"setInterval(() => {}, 1000)\"], { stdio: \"ignore\", detached: process.platform === \"win32\" }); fs.appendFileSync(pidFile + \".grand\", c.pid + \"\\n\"); }",
+      "if (mode === \"stuck-child\") { const c = spawn(process.execPath, [\"-e\", \"setInterval(() => {}, 1000)\", NONCE], { stdio: \"ignore\", detached: process.platform === \"win32\" }); fs.appendFileSync(pidFile + \".grand\", c.pid + \"\\n\"); }",
       "let answered = 0;",
       "const w = (t) => process.stdout.write(t);",
       "readline.createInterface({ input: process.stdin }).on(\"line\", async (line) => {",
@@ -228,14 +276,15 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       "  const end = mode === \"badend\" ? \"999999\" : seq;",
       "  const body = mode === \"blind\" ? \"\" : \"  \" + process.pid + \" node target \" + W + \"\\n  43 has-SECRET-inside\\n\";",
       "  w(\"@@BEGIN \" + begin + \"\\n\" + body + \"@@END \" + end + \"\\n\");",
-      "  if (mode === \"exit-leave-child\" && ++answered === 1) { const c = spawn(process.execPath, [\"-e\", \"setInterval(() => {}, 1000)\"], { stdio: \"ignore\", detached: process.platform === \"win32\" }); fs.appendFileSync(pidFile + \".grand\", c.pid + \"\\n\"); setTimeout(() => process.exit(0), 30); }",
+      "  if (mode === \"exit-leave-child\" && ++answered === 1) { const c = spawn(process.execPath, [\"-e\", \"setInterval(() => {}, 1000)\", NONCE], { stdio: \"ignore\", detached: process.platform === \"win32\" }); fs.appendFileSync(pidFile + \".grand\", c.pid + \"\\n\"); setTimeout(() => process.exit(0), 30); }",
       "});",
     ].join("\n")
   );
   const pids = (f: string): number[] => (fs.existsSync(f) ? fs.readFileSync(f, "utf-8").split("\n").filter(Boolean).map(Number) : []);
   const fake = (mode: string, tag: string) => {
     const pidFile = path.join(dir, `${tag}.pids`);
-    return { pidFile, framed: [process.execPath, [FAKE, mode, pidFile, W]] as [string, string[]] };
+    const nonce = `grandchild-nonce-${tag}-${process.pid}-${Date.now()}`; // its grandchildren carry it on their argv
+    return { pidFile, nonce, framed: [process.execPath, [FAKE, mode, pidFile, W, nonce]] as [string, string[]] };
   };
 
   it("ONE observer process serves many samples: each frame that witnesses the target is a sample; a held hold settles TRUE", async () => {
@@ -274,9 +323,9 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       // By COUNT, not a fixed sleep: wait until a SECOND observer has started (the first was replaced), 8 s hang guard.
       const t0 = Date.now();
       while ([...s.observerPids].length < 2 && Date.now() - t0 < 8_000) await new Promise((r) => setTimeout(r, 20));
-      record(...[...s.observerPids]);
+      keepSampler(s);
       await stopTimed(s);
-      record(...[...s.observerPids]);
+      keepSampler(s);
       expect(s.sampled).toBe(0);
       expect(s.failures.length, JSON.stringify(s.failures)).toBeGreaterThan(0);
       expect(s.failures.some((x) => why.test(x)), JSON.stringify(s.failures)).toBe(true);
@@ -288,11 +337,12 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     const f = fake("stuck-child", "stuck");
     const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, framed: f.framed });
     await new Promise((r) => setTimeout(r, 900));
-    record(...[...s.observerPids], ...pids(`${f.pidFile}.grand`));
+    keepSampler(s);
+    keepGrand(f.nonce, ...pids(`${f.pidFile}.grand`));
     await stopTimed(s);
     const observers = [...s.observerPids];
     const grands = pids(`${f.pidFile}.grand`);
-    record(...observers, ...grands);
+    keepGrand(f.nonce, ...grands);
     expect(observers.length, "precondition: an observer started").toBeGreaterThan(0);
     expect(grands.length, "precondition: an observer started its child").toBeGreaterThan(0);
     // EVERY observer and EVERY grandchild (a replacement observer's child is as much a leak as the first one's), polled
@@ -310,9 +360,9 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     // The FIRST kill attempt on each observer is ignored (the process survives it); later attempts are real.
     const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, framed: f.framed, killer: (p, attempt) => (calls.push(attempt), attempt >= 2 && killObserverTree(p)) });
     await new Promise((r) => setTimeout(r, 700));
-    record(...[...s.observerPids]);
+    keepSampler(s);
     await stopTimed(s);
-    record(...[...s.observerPids]);
+    keepSampler(s);
     // Observers retire concurrently, so attempts interleave: what matters is that a SURVIVED kill is attempted again.
     expect(calls, "a survived kill is attempted AGAIN").toContain(2);
     await Promise.all([...s.observerPids].map((pid) => expectGoneWithin(pid, 5_000, "observer confirmed gone")));
@@ -325,7 +375,7 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     await new Promise((r) => setTimeout(r, 500));
     await s.stop();
     const left = [...s.observerPids];
-    for (const pid of left) recorded.push(pid); // killed by pid in afterEach
+    keepSampler(s);
     expect(left.length).toBeGreaterThan(0);
     expect(s.failures.some((x) => /possible surviving observer process: \d+/.test(x)), JSON.stringify(s.failures)).toBe(true);
     expect(left.some((pid) => s.failures.some((x) => x.includes(String(pid)))), "the survivor is named by its pid").toBe(true);
@@ -335,10 +385,11 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     const f = fake("exit-leave-child", "leave-child");
     const s = startArgvSampler("SECRET", W, { gapMs: 100, framed: f.framed });
     await new Promise((r) => setTimeout(r, 900)); // the first observer answered, left its grandchild and exited; later ones too
-    record(...pids(`${f.pidFile}.grand`), ...[...s.observerPids]);
+    keepSampler(s);
+    keepGrand(f.nonce, ...pids(`${f.pidFile}.grand`));
     await stopTimed(s);
     const grands = pids(`${f.pidFile}.grand`);
-    record(...grands, ...[...s.observerPids]);
+    keepGrand(f.nonce, ...grands);
     expect(grands.length, "precondition: an observer left a grandchild").toBeGreaterThan(0);
     await Promise.all(grands.map((pid) => expectGoneWithin(pid, 5_000, "the grandchild of an exited observer must not survive")));
     expect(s.failures.some((x) => /possible surviving/.test(x)), JSON.stringify(s.failures)).toBe(false);
@@ -350,7 +401,8 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     const s = startArgvSampler("SECRET", W, { gapMs: 100, framed: f.framed, killer: (p) => (killed.push(p.pid ?? -1), killObserverTree(p)) });
     await new Promise((r) => setTimeout(r, 900));
     await s.stop();
-    for (const pid of [...pids(`${f.pidFile}.grand`), ...[...s.observerPids]]) recorded.push(pid);
+    keepSampler(s);
+    keepGrand(f.nonce, ...pids(`${f.pidFile}.grand`));
     const first = [...s.observerPids][0]!;
     expect(killed, `the exited observer ${first} still had its tree kill issued`).toContain(first);
   }, 30_000);
@@ -360,7 +412,8 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, framed: f.framed, killer: () => false });
     await new Promise((r) => setTimeout(r, 500));
     await s.stop();
-    for (const pid of [...pids(`${f.pidFile}.grand`), ...[...s.observerPids]]) recorded.push(pid); // killed by pid in afterEach
+    keepSampler(s);
+    keepGrand(f.nonce, ...pids(`${f.pidFile}.grand`));
     const observers = [...s.observerPids];
     expect(s.failures.some((x) => observers.some((pid) => x === `possible surviving observer process: ${pid}`)), JSON.stringify(s.failures)).toBe(true);
   }, 60_000);
@@ -379,7 +432,8 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, framed: f.framed, killer: parentOnly });
     await new Promise((r) => setTimeout(r, 500));
     await s.stop();
-    for (const pid of [...pids(`${f.pidFile}.grand`), ...[...s.observerPids]]) recorded.push(pid); // killed by pid in afterEach
+    keepSampler(s);
+    keepGrand(f.nonce, ...pids(`${f.pidFile}.grand`));
     expect(s.failures.some((x) => /^possible surviving observer process: \d+$/.test(x)), JSON.stringify(s.failures)).toBe(true);
   }, 60_000);
 
@@ -388,7 +442,7 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, framed: f.framed, killer: (p) => (killObserverTree(p), false) });
     await new Promise((r) => setTimeout(r, 500));
     await s.stop();
-    for (const pid of [...s.observerPids]) recorded.push(pid);
+    keepSampler(s);
     expect(s.failures.some((x) => /^possible surviving observer process: \d+$/.test(x)), JSON.stringify(s.failures)).toBe(true);
   }, 60_000);
 
@@ -425,11 +479,11 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     const f = fake("stuck", "never-settles");
     const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, framed: f.framed, killer: () => new Promise(() => {}) });
     await sleep(700);
-    record(...[...s.observerPids]); // the killer never kills: afterRow kills them by pid
+    keepSampler(s); // the killer never kills: the cleanup kills them through the sampler's own handles
     const t0 = Date.now();
     await s.stop();
     const ms = Date.now() - t0;
-    record(...[...s.observerPids]);
+    keepSampler(s);
     console.log(`[argv-sampler] stop() took ${ms} ms (a killer that never settles)`);
     expect(ms, `stop() returns inside the budget plus the grace (${stopLimit()} ms)`).toBeLessThan(stopLimit());
     for (const pid of [...s.observerPids]) expect(s.failures, `the unconfirmed observer ${pid} is named`).toContain(`possible surviving observer process: ${pid}`);
@@ -450,11 +504,11 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       },
     });
     await sleep(700);
-    record(...[...s.observerPids]);
+    keepSampler(s);
     const t0 = Date.now();
     await s.stop();
     const ms = Date.now() - t0;
-    record(...helpers, ...[...s.observerPids]);
+    keepSampler(s, ...helpers);
     console.log(`[argv-sampler] stop() took ${ms} ms (a helper that ignores its kill)`);
     expect(s.failures.some((x) => /^possible surviving helper process: \d+$/.test(x)), JSON.stringify(s.failures)).toBe(true);
     expect(ms, `stop() returns inside the budget plus the grace (${stopLimit()} ms)`).toBeLessThan(stopLimit());
@@ -466,12 +520,100 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     await sleep(500);
     void s.stop().then(() => order.push("stop resolved")); // a row that never awaited its stop()
     const victim = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
-    record(victim.pid!, ...[...s.observerPids]);
-    await afterRow((pid) => (order.push(`pid kill ${pid}`), process.kill(pid, "SIGKILL")));
+    keepHandle(victim);
+    keepSampler(s);
+    await afterRow((what) => order.push(`pid kill ${what}`));
     const firstKill = order.findIndex((x) => x.startsWith("pid kill"));
     expect(firstKill, `the pid-only kills ran: ${JSON.stringify(order)}`).toBeGreaterThanOrEqual(0);
     expect(order.indexOf("stop resolved"), `stop() resolved BEFORE the first pid-only kill: ${JSON.stringify(order)}`).toBeGreaterThanOrEqual(0);
     expect(order.indexOf("stop resolved")).toBeLessThan(firstKill);
+  }, 30_000);
+  // Review R1 (1), as ruled (d2a3c796): ONE grace in total. Attempt 4 "succeeds" and its CONFIRMATION NEVER RESOLVES
+  // (the opts.confirm seam, used only by rows): the confirmation is raced against the deadline, so stop() returns
+  // under BUDGET + 1.5 x GRACE (1.5 separates one grace from two).
+  it("ONE GRACE: a last confirmation that never resolves cannot extend stop() past the deadline plus one grace", async () => {
+    const f = fake("stuck", "one-grace");
+    const s = startArgvSampler("SECRET", W, {
+      gapMs: 10,
+      sampleTimeoutMs: 300,
+      framed: f.framed,
+      killer: (_p: ChildProcess, attempt: number) => attempt >= 4, // attempts 1-3 fail at once; attempt 4 "succeeds"
+      confirm: () => new Promise<boolean>(() => {}),
+    });
+    keepSampler(s);
+    await sleep(500);
+    // The row races its own wait against the bar, so an overrun fails HERE, named, never as a bare vitest timeout.
+    const bar = STOP_BUDGET_MS + 1.5 * STOP_GRACE_MS;
+    const t0 = Date.now();
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([s.stop().then(() => "stopped"), new Promise<string>((res) => (timer = setTimeout(() => res("overran"), bar)))]);
+    clearTimeout(timer);
+    const ms = Date.now() - t0;
+    console.log(`[argv-sampler] stop() took ${ms} ms${outcome === "overran" ? " (the bar passed: still running)" : ""} (a last confirmation that never resolves)`);
+    expect(outcome, `one grace: stop() did not resolve under STOP_BUDGET_MS + 1.5 x STOP_GRACE_MS (${bar} ms); it was still running at ${ms} ms`).toBe("stopped");
+    for (const pid of s.observerPids) expect(s.failures, `the unconfirmed observer ${pid} is named`).toContain(`possible surviving observer process: ${pid}`);
+  }, 30_000);
+  // Review R1 (2): the runner ENFORCES the deadline: a killer that wakes after stop() resolved spawns nothing, and the
+  // refusal is recorded.
+  it("REFUSED: a helper asked for after stop()'s deadline is never spawned, and the refusal is recorded", async () => {
+    const f = fake("stuck", "refused");
+    let late: { pid?: number; error?: string } | null = null;
+    const s = startArgvSampler("SECRET", W, {
+      gapMs: 10,
+      sampleTimeoutMs: 300,
+      framed: f.framed,
+      killer: async (_p: ChildProcess, _attempt: number, run: RunHelper) => {
+        await sleep(STOP_BUDGET_MS + STOP_GRACE_MS + 1_500);
+        late = await run(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { timeoutMs: 5_000 });
+        return true;
+      },
+    });
+    await sleep(500);
+    await s.stop();
+    keepSampler(s);
+    for (const end = Date.now() + 10_000; late === null && Date.now() < end; ) await sleep(50);
+    const got = late as { pid?: number; error?: string } | null;
+    if (got?.pid) keepSampler(s, got.pid);
+    expect(got, "precondition: the late killer asked for its helper").not.toBeNull();
+    expect(got!.pid, `nothing was spawned after the deadline: ${JSON.stringify(got)}`).toBeUndefined();
+    expect(s.failures, JSON.stringify(s.failures)).toContain("helper refused: stop()'s deadline had passed");
+  }, 30_000);
+  // Review R1 (3): an `error` after a successful spawn (e.g. a failed kill) never untracks a LIVING helper.
+  it("TRACKED: an error on a living helper keeps it tracked until its actual exit", async () => {
+    const live: LiveHelpers = new Map();
+    const run = helperRunner(live);
+    const pending = run(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { timeoutMs: 60_000 });
+    for (const end = Date.now() + 5_000; live.size === 0 && Date.now() < end; ) await sleep(20);
+    const [p] = [...live.keys()];
+    expect(p, "precondition: the helper is tracked").toBeDefined();
+    keepHandle(p!);
+    p!.emit("error", new Error("simulated EPERM on a kill"));
+    expect(live.has(p!), "still alive, still tracked, after an error").toBe(true);
+    p!.kill("SIGKILL");
+    const r = await pending;
+    expect(live.has(p!), "untracked only at its actual exit").toBe(false);
+    expect(r.error, "the error is reported").toContain("simulated EPERM");
+  }, 20_000);
+  // Review R1 (4), as ruled (d2a3c796): identity fixed AT BIRTH. A kept grandchild pid is killed only while its own argv
+  // still holds the row's nonce: a live process under that pid with a DIFFERENT nonce (a reused pid) is never killed.
+  it("IDENTITY: the cleanup kills a kept grandchild only while its argv holds the row's nonce; a stranger under that pid is never killed", async () => {
+    const strangerNonce = `stranger-nonce-${process.pid}-${Date.now()}`;
+    const oursNonce = `grandchild-nonce-identity-${process.pid}-${Date.now()}`;
+    const stranger = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", strangerNonce], { stdio: "ignore" });
+    const ours = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", oursNonce], { stdio: "ignore" });
+    try {
+      for (const end = Date.now() + 10_000; Date.now() < end && !(commandLineOf(stranger.pid!)?.includes(strangerNonce) && commandLineOf(ours.pid!)?.includes(oursNonce)); ) await sleep(50);
+      expect(commandLineOf(stranger.pid!), "precondition: the stranger's command line is readable").toContain(strangerNonce);
+      keepGrand(oursNonce, stranger.pid!); // the entry expects OUR nonce; the live process under the pid carries another
+      keepGrand(oursNonce, ours.pid!); // the positive control: identity holds
+      const killed: string[] = [];
+      await afterRow((what) => killed.push(what));
+      expect(killed, `only the matching grandchild is killed: ${JSON.stringify(killed)}`).toEqual([`grandchild ${ours.pid}`]);
+      expect(stranger.exitCode === null && stranger.signalCode === null, "the stranger is still alive").toBe(true);
+      await expectGoneWithin(ours.pid!, 5_000, "the grandchild whose identity held");
+    } finally {
+      for (const h of [stranger, ours]) if (h.exitCode === null && h.signalCode === null) h.kill("SIGKILL"); // its own handle
+    }
   }, 30_000);
   it("COMPLETE: s.observerPids holds an observer spawned in the last loop turn even when stop() lands in that turn, before it published its pid", async () => {
     const f = fake("late-pid", "late-publisher");
@@ -480,7 +622,7 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     const published = pids(f.pidFile);
     await s.stop();
     const spawned = s.observerPids;
-    record(...(spawned ?? []));
+    keepSampler(s);
     expect(published, "precondition: the observer had NOT published its pid when stop() landed").toEqual([]);
     expect(spawned, "the sampler exposes every observer pid it spawned").toBeDefined();
     expect(spawned!.length, `the unpublished observer is in observerPids: ${JSON.stringify(spawned)}`).toBe(1);
@@ -499,7 +641,7 @@ describe.skipIf(!WIN)("the WINDOWS observer (PowerShell, Win32_Process CommandLi
     const secret = `win-planted-${process.pid}-${Date.now()}`;
     const marker = `win-witness-${process.pid}-${Date.now()}`;
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", marker, secret], { stdio: "ignore" });
-    recorded.push(child.pid!);
+    keepHandle(child);
     try {
       const s = startArgvSampler(secret, marker, { gapMs: 20, sampleTimeoutMs: 20_000 });
       const ok = await s.waitForSamples(2, 45_000);

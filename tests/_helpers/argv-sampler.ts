@@ -37,16 +37,29 @@ export const STOP_GRACE_MS = 1_000;
 export type HelperResult = { pid?: number; status: number | null; stdout: string; error?: string; timedOut: boolean; survived: boolean };
 /** Runs a helper process, bounded by `timeoutMs` (then `killSignal`, SIGKILL by default, and the grace). */
 export type RunHelper = (cmd: string, args: string[], o: { timeoutMs: number; killSignal?: NodeJS.Signals }) => Promise<HelperResult>;
-type LiveHelpers = Map<ChildProcess, NodeJS.Signals>;
+/** The helpers a runner has spawned and not yet seen EXIT, with the signal each is killed with. */
+export type LiveHelpers = Map<ChildProcess, NodeJS.Signals>;
 
-/** A helper runner; every helper it starts is in `live` until it EXITS (stop() kills and names what is left). */
-function helperRunner(live: LiveHelpers): RunHelper {
+/**
+ * A helper runner; every helper it SPAWNED is in `live` until it actually EXITS (stop() kills and names what is left).
+ * An `error` after a successful spawn (e.g. a failed kill) never untracks a living helper: only a helper that never
+ * started (no pid) is dropped on error. `gate()` (the sampler's) is asked before each spawn: a refusal (stop()'s
+ * deadline has passed) spawns nothing and is returned as the error. `cap(ms)` bounds each timeout by the time left.
+ * Exported for the sampler's own tests.
+ */
+export function helperRunner(live: LiveHelpers, gate: () => string | null = () => null, cap: (ms: number) => number = (ms) => ms): RunHelper {
   return (cmd, args, o) =>
     new Promise<HelperResult>((resolve) => {
+      const refused = gate();
+      if (refused) {
+        resolve({ status: null, stdout: "", error: refused, timedOut: false, survived: false });
+        return;
+      }
       let out = "";
       let settled = false;
       let timedOut = false;
       let exited = false;
+      let lastError: string | undefined;
       let timer: NodeJS.Timeout | undefined;
       let grace: NodeJS.Timeout | undefined;
       let p: ChildProcess;
@@ -70,10 +83,15 @@ function helperRunner(live: LiveHelpers): RunHelper {
         live.delete(p);
       });
       p.on("error", (e) => {
-        live.delete(p);
-        done({ status: null, stdout: out, error: sanitizeDiagnostic(e.message), survived: false });
+        lastError = sanitizeDiagnostic(e.message);
+        if (p.pid === undefined) {
+          // never started: nothing to track or reap
+          live.delete(p);
+          done({ status: null, stdout: out, error: lastError, survived: false });
+        }
+        // a living helper stays tracked (and awaited) until its actual exit, or its timeout and the grace
       });
-      p.on("close", (code) => done({ status: code, stdout: out, survived: false }));
+      p.on("close", (code) => done({ status: code, stdout: out, error: lastError, survived: false }));
       timer = setTimeout(() => {
         timedOut = true;
         try {
@@ -81,8 +99,8 @@ function helperRunner(live: LiveHelpers): RunHelper {
         } catch {
           /* already gone */
         }
-        grace = setTimeout(() => done({ status: null, stdout: out, survived: !exited }), STOP_GRACE_MS);
-      }, Math.max(0, o.timeoutMs));
+        grace = setTimeout(() => done({ status: null, stdout: out, error: lastError, survived: !exited }), STOP_GRACE_MS);
+      }, Math.max(0, cap(o.timeoutMs)));
     });
 }
 /** The runner of a helper called outside a sampler (untracked; still bounded by its own timeout and the grace). */
@@ -280,6 +298,12 @@ export interface ArgvSampler {
    * read of a pid file.
    */
   readonly observerPids: readonly number[];
+  /**
+   * Kills a process THIS sampler spawned (an observer, or a helper still tracked), through its own ChildProcess
+   * handle, and only while that handle has not exited (checked in the same synchronous turn as the kill: Node reaps a
+   * child only between turns, so its pid cannot have been reused yet). A pid it did not spawn is never killed.
+   */
+  killIfStillOurs(pid: number): "killed" | "already exited" | "not ours";
   /** true once `n` held samples completed inside this hold; false past `deadlineMs`. Settles exactly once. */
   waitForSamples(n: number, deadlineMs: number): Promise<boolean>;
   /**
@@ -325,18 +349,33 @@ export function startArgvSampler(
      * inject one that fails.
      */
     killer?: (p: ChildProcess, attempt: number, run: RunHelper) => unknown;
+    /** The by-pid confirmation of a tree's death (default: the real check); the sampler's own tests make it linger. */
+    confirm?: (p: ChildProcess, run: RunHelper, budget: () => number) => Promise<boolean>;
   } = {},
 ): ArgvSampler {
   /** The deadline (Infinity until stop()), and every helper process this sampler started that has not exited yet. */
   let deadlineAt = Infinity;
+  let stopped = false; // stop() has resolved (its census is taken)
   const remaining = (): number => deadlineAt - Date.now();
   const liveHelpers: LiveHelpers = new Map();
-  const run = helperRunner(liveHelpers);
+  // The runner ENFORCES the deadline: every helper's timeout is capped by the time left, and once the deadline has
+  // passed (or stop() has resolved) it spawns nothing, recording the refusal (a helper started after the census would
+  // get no cleanup and no survivor line).
+  const failures: string[] = [];
+  const run = helperRunner(
+    liveHelpers,
+    () => {
+      if (!stopped && remaining() > 0) return null;
+      const why = "helper refused: stop()'s deadline had passed";
+      failures.push(why);
+      return why;
+    },
+    (ms) => Math.max(0, Math.min(ms, remaining())),
+  );
   let sampled = 0;
   let heldSamples = 0;
   let blindSamples = 0;
   let leaked = "";
-  const failures: string[] = [];
   let done = false;
   let inFlight: ChildProcess | null = null;
   const holds = new Set<Hold>();
@@ -429,7 +468,7 @@ export function startArgvSampler(
   const treeGoneWithin = async (p: ChildProcess, ms: number): Promise<boolean> => {
     const until = Math.min(Date.now() + ms, deadlineAt);
     for (;;) {
-      if (await treeGone(p, run, remaining)) return true;
+      if (await (opts.confirm ?? treeGone)(p, run, remaining)) return true;
       if (Date.now() >= until) return false;
       await new Promise((r) => setTimeout(r, 50));
     }
@@ -563,6 +602,17 @@ export function startArgvSampler(
     get observerPids() {
       return observerPids;
     },
+    killIfStillOurs(pid) {
+      const p = observers.find((o) => o.p.pid === pid)?.p ?? [...liveHelpers.keys()].find((h) => h.pid === pid);
+      if (!p) return "not ours";
+      if (p.exitCode !== null || p.signalCode !== null) return "already exited";
+      try {
+        p.kill("SIGKILL"); // the same synchronous turn as the check above
+      } catch {
+        return "already exited";
+      }
+      return "killed";
+    },
     get sampled() {
       return sampled;
     },
@@ -608,10 +658,17 @@ export function startArgvSampler(
           observer = null;
         }
         await within(Promise.all(retiring), remaining());
-        for (const r of retained.splice(0)) {
-          if (remaining() <= 0) break;
-          if ((await issue(r, 4)) && (await treeGoneWithin(r.p, 2_000))) confirmed.add(r); // one more attempt, if time is left
-        }
+        // One more attempt on each retained observer, if time is left: the kill AND its confirmation raced against the
+        // ONE deadline (a confirmation that lingers on a helper never extends it).
+        await within(
+          (async () => {
+            for (const r of retained.splice(0)) {
+              if (remaining() <= 0) break;
+              if ((await issue(r, 4)) && (await treeGoneWithin(r.p, 2_000))) confirmed.add(r);
+            }
+          })(),
+          remaining(),
+        );
         // EXHAUSTION IS VISIBLE: every observer whose tree was never confirmed gone is NAMED.
         for (const ob of observers) if (!confirmed.has(ob) && ob.p.pid) failures.push(`possible surviving observer process: ${ob.p.pid}`);
         // No helper outlives stop(): the deadline is every helper's timeout; one still running after its kill plus the
@@ -623,8 +680,10 @@ export function startArgvSampler(
             /* already gone */
           }
         }
-        for (const until = Date.now() + STOP_GRACE_MS; liveHelpers.size > 0 && Date.now() < until; ) await new Promise((r) => setTimeout(r, 20));
+        // ONE grace in total, anchored at the deadline (or now, if stop() finished before it).
+        for (const until = Math.min(Date.now(), deadlineAt) + STOP_GRACE_MS; liveHelpers.size > 0 && Date.now() < until; ) await new Promise((r) => setTimeout(r, 20));
         for (const h of liveHelpers.keys()) failures.push(`possible surviving helper process: ${h.pid}`);
+        stopped = true; // the census is taken: the runner spawns nothing more
       })());
     },
   };
