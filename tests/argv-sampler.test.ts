@@ -15,6 +15,9 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { startArgvSampler, argvVerdict, sanitizeDiagnostic, witnesses, argvSamplerProbe, killObserverTree } from "./_helpers/argv-sampler.js";
+// The bounded-stop surface (ruling 1a576cb0), read through the namespace so this file loads before it exists.
+import * as S from "./_helpers/argv-sampler.js";
+const SX = S as unknown as { STOP_BUDGET_MS?: number; STOP_GRACE_MS?: number; drainSamplers?: () => Promise<void> };
 
 const WIN = process.platform === "win32";
 const W = "the-witness-marker"; // the target's non-secret argv marker
@@ -59,9 +62,12 @@ const recorded: number[] = []; // grandchildren the rows record, killed by pid i
 const record = (...pids: number[]): void => {
   for (const pid of pids) if (pid > 1 && !recorded.includes(pid)) recorded.push(pid);
 };
-afterEach(() => {
-  for (const pid of recorded.splice(0)) if (alive(pid)) process.kill(pid, "SIGKILL");
-});
+/** After every row: FIRST drain every sampler's stop() (the join), THEN the pid-only kills of what is still alive. */
+async function afterRow(kill: (pid: number) => void = (pid) => process.kill(pid, "SIGKILL")): Promise<void> {
+  await SX.drainSamplers?.();
+  for (const pid of recorded.splice(0)) if (alive(pid)) kill(pid);
+}
+afterEach(() => afterRow());
 
 describe("the witness and the diagnostics (pure)", () => {
   it("a table WITNESSES the target only with a line holding a pid AND the marker", () => {
@@ -207,14 +213,15 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       "import readline from \"node:readline\";",
       "import { spawn } from \"node:child_process\";",
       "const [mode, pidFile, W] = process.argv.slice(2);",
-      "fs.appendFileSync(pidFile, process.pid + \"\\n\");",
+      // late-pid: an observer that publishes its pid only after 3 s (a replacement killed before it publishes)
+      "if (mode === \"late-pid\") setTimeout(() => fs.appendFileSync(pidFile, process.pid + \"\\n\"), 3000); else fs.appendFileSync(pidFile, process.pid + \"\\n\");",
       "if (mode === \"exit\") process.exit(3);",
       "if (mode === \"stuck-child\") { const c = spawn(process.execPath, [\"-e\", \"setInterval(() => {}, 1000)\"], { stdio: \"ignore\", detached: process.platform === \"win32\" }); fs.appendFileSync(pidFile + \".grand\", c.pid + \"\\n\"); }",
       "let answered = 0;",
       "const w = (t) => process.stdout.write(t);",
       "readline.createInterface({ input: process.stdin }).on(\"line\", async (line) => {",
       "  const seq = line.trim();",
-      "  if (mode === \"stuck\" || mode === \"stuck-child\") return;",
+      "  if (mode === \"stuck\" || mode === \"stuck-child\" || mode === \"late-pid\") return;",
       "  if (mode === \"slow\") await new Promise((r) => setTimeout(r, 700));",
       "  if (mode === \"slow1500\") await new Promise((r) => setTimeout(r, 1500));",
       "  if (mode === \"slow200\") await new Promise((r) => setTimeout(r, 200));",
@@ -410,6 +417,80 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     expect(ok).toBe(false);
     expect(s.sampled, "the frames did complete").toBeGreaterThanOrEqual(2);
     expect(s.heldSamples, "a frame completing after the release is not held").toBe(0);
+  }, 20_000);
+
+  // RULING 1a576cb0 (xxvii): stop() is BOUNDED by ONE pre-registered deadline (STOP_BUDGET_MS) plus a named grace
+  // (STOP_GRACE_MS); whatever is not confirmed by then is NAMED, never silent. Every run prints stop()'s ms.
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const stopLimit = () => (SX.STOP_BUDGET_MS ?? 5_000) + (SX.STOP_GRACE_MS ?? 1_000);
+  it("BOUNDED: a killer that never settles cannot hold stop() past STOP_BUDGET_MS + STOP_GRACE_MS, and every unconfirmed observer is NAMED", async () => {
+    const f = fake("stuck", "never-settles");
+    const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, framed: f.framed, killer: () => new Promise(() => {}) });
+    await sleep(700);
+    record(...pids(f.pidFile)); // the killer never kills: afterRow kills them by pid
+    const t0 = Date.now();
+    await s.stop();
+    const ms = Date.now() - t0;
+    record(...pids(f.pidFile));
+    console.log(`[argv-sampler] stop() took ${ms} ms (a killer that never settles)`);
+    expect(ms, `stop() returns inside the budget plus the grace (${stopLimit()} ms)`).toBeLessThan(stopLimit());
+    for (const pid of pids(f.pidFile)) expect(s.failures, `the unconfirmed observer ${pid} is named`).toContain(`possible surviving observer process: ${pid}`);
+    expect(typeof SX.STOP_BUDGET_MS, "the pre-registered budget is the helper's constant").toBe("number");
+    expect(typeof SX.STOP_GRACE_MS, "the named grace is the helper's constant").toBe("number");
+  }, 30_000);
+  // Windows ends a process unconditionally (TerminateProcess), so a helper that ignores its kill cannot be made there.
+  it.skipIf(WIN)("a HELPER still running after its own timeout's kill plus STOP_GRACE_MS does not hold stop() open: it is NAMED", async () => {
+    const f = fake("stuck", "helper-survives");
+    const helpers: number[] = [];
+    type Run = (cmd: string, args: string[], o: { timeoutMs: number; killSignal?: NodeJS.Signals }) => Promise<{ pid?: number }>;
+    const s = startArgvSampler("SECRET", W, {
+      gapMs: 10,
+      sampleTimeoutMs: 300,
+      framed: f.framed,
+      killer: (async (p: ChildProcess, _attempt: number, run?: Run) => {
+        if (typeof run !== "function") return false; // no helper runner: nothing to measure (the row then fails, named)
+        const r = await run(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { timeoutMs: 200, killSignal: "SIGTERM" });
+        if (r.pid) helpers.push(r.pid);
+        return killObserverTree(p);
+      }) as (p: ChildProcess, attempt: number) => unknown,
+    });
+    await sleep(700);
+    record(...pids(f.pidFile));
+    const t0 = Date.now();
+    await s.stop();
+    const ms = Date.now() - t0;
+    record(...helpers, ...pids(f.pidFile));
+    console.log(`[argv-sampler] stop() took ${ms} ms (a helper that ignores its kill)`);
+    expect(s.failures.some((x) => /^possible surviving helper process: \d+$/.test(x)), JSON.stringify(s.failures)).toBe(true);
+    expect(ms, `stop() returns inside the budget plus the grace (${stopLimit()} ms)`).toBeLessThan(stopLimit());
+  }, 30_000);
+  it("THE JOIN: the cleanup drains every sampler's stop() BEFORE any pid-only kill (a recorded order)", async () => {
+    expect(typeof SX.drainSamplers, "the helper exports drainSamplers()").toBe("function");
+    const order: string[] = [];
+    const f = fake("stuck", "join");
+    const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, framed: f.framed, killer: async (p: ChildProcess) => (await sleep(300), killObserverTree(p)) });
+    await sleep(500);
+    void s.stop().then(() => order.push("stop resolved")); // a row that never awaited its stop()
+    const victim = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    record(victim.pid!, ...pids(f.pidFile));
+    await afterRow((pid) => (order.push(`pid kill ${pid}`), process.kill(pid, "SIGKILL")));
+    const firstKill = order.findIndex((x) => x.startsWith("pid kill"));
+    expect(firstKill, `the pid-only kills ran: ${JSON.stringify(order)}`).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("stop resolved"), `stop() resolved BEFORE the first pid-only kill: ${JSON.stringify(order)}`).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("stop resolved")).toBeLessThan(firstKill);
+  }, 30_000);
+  it("COMPLETE: s.observerPids holds an observer spawned in the last loop turn even when stop() lands in that turn, before it published its pid", async () => {
+    const f = fake("late-pid", "late-publisher");
+    const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 5_000, framed: f.framed });
+    await sleep(150);
+    const published = pids(f.pidFile);
+    await s.stop();
+    const spawned = (s as { observerPids?: readonly number[] }).observerPids;
+    record(...(spawned ?? []));
+    expect(published, "precondition: the observer had NOT published its pid when stop() landed").toEqual([]);
+    expect(spawned, "the sampler exposes every observer pid it spawned").toBeDefined();
+    expect(spawned!.length, `the unpublished observer is in observerPids: ${JSON.stringify(spawned)}`).toBe(1);
+    await expectGoneWithin(spawned![0]!, 5_000, "the unpublished observer");
   }, 20_000);
 });
 
