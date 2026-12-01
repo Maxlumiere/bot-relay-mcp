@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Dependency advisories: cross-spawn, hono, @hono/node-server
+
+- **Security:** `cross-spawn` resolves to 7.1.x (CRITICAL GHSA-ghv9-86vm-4v8m, command injection on Windows when spawning batch files). It comes in through the MCP SDK, whose only user of it is the stdio client transport, which neither the relay nor the Tether extension loads. The fix comes from range resolution; no override is added.
+- **Security:** the `hono` override floor rises to `^4.13.16` in both manifests, for five advisories (four MODERATE, one LOW) fixed in 4.13.16.
+- **Security:** `@hono/node-server` is held on the 1.x line at `^1.19.18` by a new override in both manifests (1.19.19 resolved), which fixes GHSA-jpvv-r467-5p4w. GHSA-frvp-7c67-39w9 and GHSA-rmxm-3fg6-px4f are fixed only in 2.x; both concern `serveStatic`, which nothing here reaches, and stay accepted until the 2.x bump lands in its own PR. The SDK's streamable-HTTP server transport runs on `@hono/node-server` (`getRequestListener`).
+
 ### The hooks' credential writers re-check the instance at write time
 
 - **Changed:** `relay where --fields` prints a 9th line: the instance directory the resolver's layout test finds for the DB, spelled under the instances root, or an empty line outside the layout. A script that checks for exactly 8 lines must accept 9.
