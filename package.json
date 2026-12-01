@@ -87,7 +87,6 @@
   },
   "overrides": {
     "hono": "^4.13.16",
-    "@hono/node-server": "^1.19.18",
     "fast-uri": "^4.2.3",
     "ip-address": "^10.7.4"
   }

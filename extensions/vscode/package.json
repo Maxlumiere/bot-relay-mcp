@@ -208,7 +208,6 @@
     "vite": "^7.3.7",
     "esbuild": "$esbuild",
     "hono": "^4.13.16",
-    "@hono/node-server": "^1.19.18",
     "qs": "^6.16.1",
     "@azure/msal-node": "7.1.0",
     "fast-uri": "^4.2.3"
