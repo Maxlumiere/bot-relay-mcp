@@ -27,7 +27,38 @@ const alive = (pid: number): boolean => {
     return false;
   }
 };
+/**
+ * A pid that MUST be gone is polled to its EXIT within a bound, the ms printed; on timeout the row fails naming the pid
+ * and the ms. No kill of its own before the assertion. A fixed sleep is not enough: MEASURED on windows-2022 (#475,
+ * 2 of 160 iterations), a killed process read alive (`process.kill(pid, 0)`) 313 ms after stop() while the system's
+ * process list already had no process with that pid, and it was dead at the next poll with no further kill.
+ */
+async function expectGoneWithin(pid: number, ms: number, label: string): Promise<void> {
+  const t0 = Date.now();
+  while (alive(pid) && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 20));
+  const took = Date.now() - t0;
+  const gone = !alive(pid);
+  console.log(`[gone-within] ${label}: pid ${pid} ${gone ? "gone" : "STILL ALIVE"} after ${took} ms`);
+  expect(gone, `${label}: pid ${pid} is still alive after ${took} ms (bound ${ms} ms)`).toBe(true);
+}
+/**
+ * stop(), with how long it took printed on every run (pass or fail, every OS). There is NO in-row deadline: on Windows
+ * the helpers' kill and CIM calls are synchronous, so an in-process timer could not interrupt them. A stalled stop()
+ * ends at the row's vitest timeout (a hang guard, not a bound); its pids were recorded before stop(), so afterEach still
+ * kills them. POSIX's declared stop() worst case, used in the timeout arithmetic: the loop race (10 s) + a retire's three
+ * 2 s confirm windows + stop()'s last 2 s attempt = 18 s. Windows declares none.
+ */
+async function stopTimed(s: { stop(): Promise<void> }): Promise<void> {
+  const t0 = Date.now();
+  await s.stop();
+  console.log(`[argv-sampler] stop() took ${Date.now() - t0} ms`);
+}
 const recorded: number[] = []; // grandchildren the rows record, killed by pid if a row fails mid-way
+/** Registers pids for afterEach, de-duplicated: rows call it BEFORE stop() (a stop() that stalls to the row's timeout
+ * would otherwise leave afterEach nothing to kill) and again after it (pids that appeared meanwhile). */
+const record = (...pids: number[]): void => {
+  for (const pid of pids) if (pid > 1 && !recorded.includes(pid)) recorded.push(pid);
+};
 afterEach(() => {
   for (const pid of recorded.splice(0)) if (alive(pid)) process.kill(pid, "SIGKILL");
 });
@@ -122,17 +153,18 @@ describe.skipIf(WIN)("the argv sampler", () => {
     // sh forks a grandchild (sleep) and waits on it: killing sh alone would leave the sleep behind.
     const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, ps: sh(`sleep 30 & echo $! > ${JSON.stringify(pidFile)}; wait`) });
     await new Promise((r) => setTimeout(r, 900)); // past the first timeout: its group was killed and reaped
+    const pidNow = () => (fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf-8").trim()) : 0);
+    record(pidNow());
     const t0 = Date.now();
-    await s.stop();
+    await stopTimed(s);
     expect(Date.now() - t0, "stop() is bounded").toBeLessThan(3_000);
-    const pid = Number(fs.readFileSync(pidFile, "utf-8").trim());
-    recorded.push(pid);
+    const pid = pidNow();
+    record(pid);
     expect(pid).toBeGreaterThan(1);
-    await new Promise((r) => setTimeout(r, 200));
-    expect(alive(pid), `the grandchild ${pid} must not survive its group's kill`).toBe(false);
+    await expectGoneWithin(pid, 5_000, "the grandchild must not survive its group's kill");
     expect(s.failures.some((f) => /timed out/.test(f)), JSON.stringify(s.failures)).toBe(true);
     expect(s.sampled).toBe(0);
-  }, 15_000);
+  }, 26_000); // a hang guard, not a bound: 900 ms + stop() (POSIX declared 18 s) + gone-within 5 s + 2 s
 
   it("a sample that stop() ENDS (killed in flight) is neither a sample nor a failure", async () => {
     // A slow observer is in flight when stop() lands: our own kill must never read as the observer failing.
@@ -235,30 +267,38 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     it(`a ${mode.toUpperCase()} observer is a FAILURE, never a sample; the next sample gets a FRESH observer`, async () => {
       const f = fake(mode, `fail-${mode}`);
       const s = startArgvSampler("SECRET", W, { gapMs: 20, framed: f.framed });
-      await new Promise((r) => setTimeout(r, 1_200));
-      await s.stop();
+      // By COUNT, not a fixed sleep: wait until a SECOND observer has started (the first was replaced), 8 s hang guard.
+      const t0 = Date.now();
+      while (pids(f.pidFile).length < 2 && Date.now() - t0 < 8_000) await new Promise((r) => setTimeout(r, 20));
+      record(...pids(f.pidFile));
+      await stopTimed(s);
+      record(...pids(f.pidFile));
       expect(s.sampled).toBe(0);
       expect(s.failures.length, JSON.stringify(s.failures)).toBeGreaterThan(0);
       expect(s.failures.some((x) => why.test(x)), JSON.stringify(s.failures)).toBe(true);
       expect(pids(f.pidFile).length, "a broken observer is replaced, not reused").toBeGreaterThanOrEqual(2);
-    }, 15_000);
+    }, 28_000); // a hang guard, not a bound: the count guard 8 s + stop() (POSIX declared 18 s) + 2 s
   }
 
   it("a STUCK observer: the sample times out (a failure) and the observer's whole TREE is killed (asserted by pid)", async () => {
     const f = fake("stuck-child", "stuck");
     const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, framed: f.framed });
     await new Promise((r) => setTimeout(r, 900));
-    await s.stop();
-    const observer = pids(f.pidFile)[0]!;
-    const grand = pids(`${f.pidFile}.grand`)[0]!;
-    recorded.push(grand);
-    expect(observer).toBeGreaterThan(1);
-    expect(grand).toBeGreaterThan(1);
-    await new Promise((r) => setTimeout(r, 300));
-    expect(alive(observer), `the observer ${observer} must not survive`).toBe(false);
-    expect(alive(grand), `its child ${grand} must not survive (the tree is killed)`).toBe(false);
+    record(...pids(f.pidFile), ...pids(`${f.pidFile}.grand`));
+    await stopTimed(s);
+    const observers = pids(f.pidFile);
+    const grands = pids(`${f.pidFile}.grand`);
+    record(...observers, ...grands);
+    expect(observers.length, "precondition: an observer started").toBeGreaterThan(0);
+    expect(grands.length, "precondition: an observer started its child").toBeGreaterThan(0);
+    // EVERY observer and EVERY grandchild (a replacement observer's child is as much a leak as the first one's), polled
+    // in parallel: one 5 s bound for the row
+    await Promise.all([
+      ...observers.map((pid) => expectGoneWithin(pid, 5_000, "the observer must not survive")),
+      ...grands.map((pid) => expectGoneWithin(pid, 5_000, "its child must not survive (the tree is killed)")),
+    ]);
     expect(s.failures.some((x) => /timed out/.test(x)), JSON.stringify(s.failures)).toBe(true);
-  }, 15_000);
+  }, 26_000); // a hang guard, not a bound: 900 ms + stop() (POSIX declared 18 s) + gone-within 5 s (parallel) + 2 s
 
   it("a kill the observer SURVIVES is retried: the handle is RETAINED, killed again and its exit CONFIRMED (asserted by pid)", async () => {
     const f = fake("stuck", "survive-once");
@@ -266,14 +306,14 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     // The FIRST kill attempt on each observer is ignored (the process survives it); later attempts are real.
     const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, framed: f.framed, killer: (p, attempt) => (calls.push(attempt), attempt >= 2 && killObserverTree(p)) });
     await new Promise((r) => setTimeout(r, 700));
-    await s.stop();
-    for (const pid of pids(f.pidFile)) recorded.push(pid);
+    record(...pids(f.pidFile));
+    await stopTimed(s);
+    record(...pids(f.pidFile));
     // Observers retire concurrently, so attempts interleave: what matters is that a SURVIVED kill is attempted again.
     expect(calls, "a survived kill is attempted AGAIN").toContain(2);
-    await new Promise((r) => setTimeout(r, 200));
-    for (const pid of pids(f.pidFile)) expect(alive(pid), `observer ${pid} confirmed gone`).toBe(false);
+    await Promise.all(pids(f.pidFile).map((pid) => expectGoneWithin(pid, 5_000, "observer confirmed gone")));
     expect(s.failures.some((x) => /possible surviving observer process/.test(x)), "a retried, confirmed kill is not a survivor").toBe(false);
-  }, 30_000);
+  }, 30_000); // a hang guard, not a bound: 700 ms + stop() (POSIX declared 18 s) + gone-within 5 s (parallel) + 2 s = 25.7 s
 
   it("an observer that survives EVERY kill is REPORTED by stop() (a visible failure naming it), never lost", async () => {
     const f = fake("stuck", "survive-all");
@@ -291,14 +331,14 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     const f = fake("exit-leave-child", "leave-child");
     const s = startArgvSampler("SECRET", W, { gapMs: 100, framed: f.framed });
     await new Promise((r) => setTimeout(r, 900)); // the first observer answered, left its grandchild and exited; later ones too
-    await s.stop();
+    record(...pids(`${f.pidFile}.grand`), ...pids(f.pidFile));
+    await stopTimed(s);
     const grands = pids(`${f.pidFile}.grand`);
-    for (const pid of [...grands, ...pids(f.pidFile)]) recorded.push(pid);
+    record(...grands, ...pids(f.pidFile));
     expect(grands.length, "precondition: an observer left a grandchild").toBeGreaterThan(0);
-    await new Promise((r) => setTimeout(r, 200));
-    for (const pid of grands) expect(alive(pid), `the grandchild ${pid} of an exited observer must not survive`).toBe(false);
+    await Promise.all(grands.map((pid) => expectGoneWithin(pid, 5_000, "the grandchild of an exited observer must not survive")));
     expect(s.failures.some((x) => /possible surviving/.test(x)), JSON.stringify(s.failures)).toBe(false);
-  }, 30_000);
+  }, 30_000); // a hang guard, not a bound: 900 ms + stop() (POSIX declared 18 s) + gone-within 5 s (parallel) + 2 s = 25.9 s
 
   it("an observer whose parent has ALREADY closed still gets its TREE kill issued", async () => {
     const f = fake("exit-leave-child", "closed-parent");
