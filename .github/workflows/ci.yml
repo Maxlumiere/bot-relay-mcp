@@ -44,6 +44,7 @@ jobs:
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
       full: ${{ steps.scope.outputs.full }}
+      draft_scoped: ${{ steps.scope.outputs.draft_scoped }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -737,11 +738,37 @@ jobs:
     needs: [changes, shard, checks, timing-bars, test, test-windows, test-macos, smoke, secrets, lint]
     if: always()
     runs-on: ubuntu-latest
+    # The workflow's contents: read, plus pull-requests: read for the live draft state (the only added permission).
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+      # A draft-scoped run (a draft without ci-full) is the merge verdict only while the PR is still a draft: read its
+      # LIVE draft state, ONLY for a draft-scoped pull_request run (a full-scope verdict never depends on this read;
+      # push, the nightly and a dispatch are full-scope by construction). A failed read names its cause as an error
+      # class (the HTTP status or the exit code), never the response or a token; the step itself never fails (Actions
+      # runs it under `bash -e -o pipefail`, so the extraction must not end it).
+      - name: The pull request's live draft state (draft-scoped pull_request runs only)
+        id: live
+        if: github.event_name == 'pull_request' && needs.changes.outputs.draft_scoped == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if d=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .draft 2>gh-err.txt); then
+            echo "draft=$d" >> "$GITHUB_OUTPUT"
+          else
+            rc=$?
+            code=$(grep -oE 'HTTP [0-9]{3}' gh-err.txt | head -1 || true)
+            echo "draft=" >> "$GITHUB_OUTPUT"
+            echo "error=gh api ${code:-exit $rc}" >> "$GITHUB_OUTPUT"
+          fi
       # A skip is accepted only for a job the Scope excluded; the smoke and the Linux jobs must always succeed.
       - name: Every job succeeded, or was skipped because the Scope excluded it
         env:
           NEEDS: ${{ toJSON(needs) }}
+          LIVE_DRAFT: ${{ steps.live.outputs.draft }}
+          LIVE_DRAFT_ERROR: ${{ steps.live.outputs.error }}
         run: printf '%s' "$NEEDS" | node scripts/ci-verdict.mjs all

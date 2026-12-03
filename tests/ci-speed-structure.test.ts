@@ -49,20 +49,20 @@ describe("scope: docs-only and full", () => {
   });
   it("the scope table", () => {
     const pr = (o: object) => scope({ event: "pull_request", draft: false, ciFull: false, changed: ["src/a.ts"], ...o });
-    expect(pr({})).toEqual({ docsOnly: false, full: true });
-    expect(pr({ draft: true })).toEqual({ docsOnly: false, full: false });
-    expect(pr({ draft: true, ciFull: true })).toEqual({ docsOnly: false, full: true });
-    expect(pr({ changed: ["README.md", "docs/a.md"] })).toEqual({ docsOnly: true, full: false });
-    expect(pr({ changed: ["README.md", "src/a.ts"] })).toEqual({ docsOnly: false, full: true });
+    expect(pr({})).toEqual({ docsOnly: false, full: true, draftScoped: false });
+    expect(pr({ draft: true })).toEqual({ docsOnly: false, full: false, draftScoped: true });
+    expect(pr({ draft: true, ciFull: true })).toEqual({ docsOnly: false, full: true, draftScoped: false });
+    expect(pr({ changed: ["README.md", "docs/a.md"] })).toEqual({ docsOnly: true, full: false, draftScoped: false });
+    expect(pr({ changed: ["README.md", "src/a.ts"] })).toEqual({ docsOnly: false, full: true, draftScoped: false });
     // Fail SAFE: unknown or empty changes are never docs-only.
-    expect(pr({ changed: null })).toEqual({ docsOnly: false, full: true });
-    expect(pr({ changed: [] })).toEqual({ docsOnly: false, full: true });
-    expect(scope({ event: "push", draft: false, ciFull: false, changed: ["src/a.ts"] })).toEqual({ docsOnly: false, full: true });
+    expect(pr({ changed: null })).toEqual({ docsOnly: false, full: true, draftScoped: false });
+    expect(pr({ changed: [] })).toEqual({ docsOnly: false, full: true, draftScoped: false });
+    expect(scope({ event: "push", draft: false, ciFull: false, changed: ["src/a.ts"] })).toEqual({ docsOnly: false, full: true, draftScoped: false });
     // A push to main (and the nightly, and a dispatch) NEVER takes the docs-only path: main always runs the full scope.
-    expect(scope({ event: "push", draft: false, ciFull: false, changed: ["CHANGELOG.md"] })).toEqual({ docsOnly: false, full: true });
+    expect(scope({ event: "push", draft: false, ciFull: false, changed: ["CHANGELOG.md"] })).toEqual({ docsOnly: false, full: true, draftScoped: false });
     for (const event of ["schedule", "workflow_dispatch"]) {
-      expect(scope({ event, draft: false, ciFull: false, changed: null })).toEqual({ docsOnly: false, full: true });
-      expect(scope({ event, draft: false, ciFull: false, changed: ["README.md"] })).toEqual({ docsOnly: false, full: true });
+      expect(scope({ event, draft: false, ciFull: false, changed: null })).toEqual({ docsOnly: false, full: true, draftScoped: false });
+      expect(scope({ event, draft: false, ciFull: false, changed: ["README.md"] })).toEqual({ docsOnly: false, full: true, draftScoped: false });
     }
   });
 });
