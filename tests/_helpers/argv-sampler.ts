@@ -19,6 +19,95 @@
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 
+/**
+ * stop()'s ONE deadline (ruling 1a576cb0), PRE-REGISTERED, the same on every OS: every attempt on every observer, and
+ * every helper process (taskkill, the CIM queries), shares it. Basis, MEASURED before it was set: #476's printed
+ * "[argv-sampler] stop() took N ms" over 56 Windows samples (7 CI runs): 7 to 35 ms normally, 579 to 807 ms when an
+ * observer is retired through taskkill + CIM; max 807 ms. A revisit needs at least 30 more runs per OS, and its value
+ * is pre-registered before it is applied (no refit from the same data).
+ */
+export const STOP_BUDGET_MS = 5_000;
+/**
+ * The named grace after a helper's kill (its own timeout, or stop()'s deadline): a helper still running after it does
+ * NOT hold stop() open; stop() resolves and names it ("possible surviving helper process: <pid>").
+ */
+export const STOP_GRACE_MS = 1_000;
+
+/** A helper process's outcome. `survived`: still running after its kill plus STOP_GRACE_MS. */
+export type HelperResult = { pid?: number; status: number | null; stdout: string; error?: string; timedOut: boolean; survived: boolean };
+/** Runs a helper process, bounded by `timeoutMs` (then `killSignal`, SIGKILL by default, and the grace). */
+export type RunHelper = (cmd: string, args: string[], o: { timeoutMs: number; killSignal?: NodeJS.Signals }) => Promise<HelperResult>;
+/** The helpers a runner has spawned and not yet seen EXIT, with the signal each is killed with. */
+export type LiveHelpers = Map<ChildProcess, NodeJS.Signals>;
+
+/**
+ * A helper runner; every helper it SPAWNED is in `live` until it actually EXITS (stop() kills and names what is left).
+ * An `error` after a successful spawn (e.g. a failed kill) never untracks a living helper: only a helper that never
+ * started (no pid) is dropped on error. `gate()` (the sampler's) is asked before each spawn: a refusal (stop()'s
+ * deadline has passed) spawns nothing and is returned as the error. `cap(ms)` bounds each timeout by the time left.
+ * Exported for the sampler's own tests.
+ */
+export function helperRunner(live: LiveHelpers, gate: () => string | null = () => null, cap: (ms: number) => number = (ms) => ms): RunHelper {
+  return (cmd, args, o) =>
+    new Promise<HelperResult>((resolve) => {
+      const refused = gate();
+      if (refused) {
+        resolve({ status: null, stdout: "", error: refused, timedOut: false, survived: false });
+        return;
+      }
+      let out = "";
+      let settled = false;
+      let timedOut = false;
+      let exited = false;
+      let lastError: string | undefined;
+      let timer: NodeJS.Timeout | undefined;
+      let grace: NodeJS.Timeout | undefined;
+      let p: ChildProcess;
+      const done = (r: Omit<HelperResult, "pid" | "timedOut">) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearTimeout(grace);
+        resolve({ pid: p?.pid, timedOut, ...r });
+      };
+      try {
+        p = spawn(cmd, args, { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+      } catch (e) {
+        resolve({ status: null, stdout: "", error: sanitizeDiagnostic(String(e)), timedOut: false, survived: false });
+        return;
+      }
+      live.set(p, o.killSignal ?? "SIGKILL");
+      p.stdout?.on("data", (d: Buffer) => (out += d));
+      p.on("exit", () => {
+        exited = true;
+        live.delete(p);
+      });
+      p.on("error", (e) => {
+        lastError = sanitizeDiagnostic(e.message);
+        if (p.pid === undefined) {
+          // never started: nothing to track or reap
+          live.delete(p);
+          done({ status: null, stdout: out, error: lastError, survived: false });
+        }
+        // a living helper stays tracked (and awaited) until its actual exit, or its timeout and the grace
+      });
+      p.on("close", (code) => done({ status: code, stdout: out, error: lastError, survived: false }));
+      timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          p.kill(o.killSignal ?? "SIGKILL");
+        } catch {
+          /* already gone */
+        }
+        grace = setTimeout(() => done({ status: null, stdout: out, error: lastError, survived: !exited }), STOP_GRACE_MS);
+      }, Math.max(0, cap(o.timeoutMs)));
+    });
+}
+/** The runner of a helper called outside a sampler (untracked; still bounded by its own timeout and the grace). */
+const untrackedRun = helperRunner(new Map());
+/** Each helper call's timeout: its own, or what is left of the deadline, whichever is shorter (0 = do not start). */
+const capped = (own: number, budget: () => number): number => Math.max(0, Math.min(own, budget()));
+
 /** Diagnostics are printed: strip control characters and cap the length (never more than a short reason). */
 export function sanitizeDiagnostic(s: string, max = 160): string {
   const clean = s.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
@@ -63,23 +152,26 @@ export function windowsObserver(powershell = "powershell.exe"): [string, string[
 
 /**
  * REQUEST the kill of an observer's whole TREE: its process group (POSIX, spawned detached) or `taskkill /T /F`
- * (Windows). Returns whether the request was accepted (taskkill's status checked); termination itself is CONFIRMED only
- * by the process closing, which the caller awaits (bounded).
+ * (Windows). Resolves whether the request was accepted (taskkill's status checked); termination itself is CONFIRMED
+ * only by PID afterwards (bounded). ASYNC: each helper (taskkill, the CIM sweep) runs through `run` with a timeout
+ * capped by `budget()` (what is left of stop()'s deadline); none starts once it is spent.
  */
-export function killObserverTree(p: ChildProcess): boolean {
+export async function killObserverTree(p: ChildProcess, run: RunHelper = untrackedRun, budget: () => number = () => Infinity): Promise<boolean> {
   if (!p.pid) return false;
-  try {
-    if (process.platform === "win32") {
-      // The observer (if alive) and its tree; then any child it left that names it as parent (Windows does not reparent
-      // orphans, and `taskkill /T` cannot walk the tree of a parent that is already gone).
-      const r = spawnSync("taskkill", ["/T", "/F", "/PID", String(p.pid)], { stdio: "ignore", timeout: 10_000, windowsHide: true });
-      let ok = !r.error && (r.status === 0 || r.status === 128); // 128: no such process (the parent had already exited)
-      for (const child of windowsChildren(p.pid, STARTED.get(p) ?? 0) ?? []) {
-        const k = spawnSync("taskkill", ["/T", "/F", "/PID", String(child)], { stdio: "ignore", timeout: 10_000, windowsHide: true });
-        ok = ok && !k.error && k.status === 0;
-      }
-      return ok;
+  if (process.platform === "win32") {
+    // The observer (if alive) and its tree; then any child it left that names it as parent (Windows does not reparent
+    // orphans, and `taskkill /T` cannot walk the tree of a parent that is already gone).
+    if (capped(10_000, budget) <= 0) return false;
+    const r = await run("taskkill", ["/T", "/F", "/PID", String(p.pid)], { timeoutMs: capped(10_000, budget) });
+    let ok = !r.error && !r.timedOut && (r.status === 0 || r.status === 128); // 128: no such process (the parent had already exited)
+    for (const child of (await windowsChildren(p.pid, STARTED.get(p) ?? 0, run, budget)) ?? []) {
+      if (capped(10_000, budget) <= 0) return false;
+      const k = await run("taskkill", ["/T", "/F", "/PID", String(child)], { timeoutMs: capped(10_000, budget) });
+      ok = ok && !k.error && !k.timedOut && k.status === 0;
     }
+    return ok;
+  }
+  try {
     process.kill(-p.pid, "SIGKILL"); // the whole process group (the observer was spawned detached: its pgid is its pid)
     return true;
   } catch (e) {
@@ -90,12 +182,14 @@ export function killObserverTree(p: ChildProcess): boolean {
 /** When each framed observer started (the Windows pid-reuse check: a child created before it is not its child). */
 const STARTED = new WeakMap<ChildProcess, number>();
 
-/** Windows: the pids naming `pid` as their parent and created since `since` (ms epoch); null when the query fails. */
-function windowsChildren(pid: number, since: number): number[] | null {
+/** Windows: the pids naming `pid` as their parent and created since `since` (ms epoch); null when the query fails,
+ * times out, or the budget is spent (never a confirmation). */
+async function windowsChildren(pid: number, since: number, run: RunHelper, budget: () => number): Promise<number[] | null> {
+  if (capped(20_000, budget) <= 0) return null;
   const q = `Get-CimInstance -ClassName Win32_Process -Filter 'ParentProcessId=${pid}' | ForEach-Object { [string]$_.ProcessId + ' ' + $_.CreationDate.ToUniversalTime().ToString('o') }`;
-  const r = spawnSync("powershell.exe", psArgs(q), { encoding: "utf-8", timeout: 20_000, windowsHide: true });
-  if (r.error || r.status !== 0) return null;
-  return (r.stdout ?? "")
+  const r = await run("powershell.exe", psArgs(q), { timeoutMs: capped(20_000, budget) });
+  if (r.error || r.timedOut || r.status !== 0) return null;
+  return r.stdout
     .split("\n")
     .map((l) => /^(\d+) (\S+)/.exec(l.trim()))
     .filter((m): m is RegExpExecArray => m !== null && Date.parse(m[2]!) >= since - 2_000)
@@ -105,9 +199,9 @@ function windowsChildren(pid: number, since: number): number[] | null {
 /**
  * Is an observer's whole TREE gone, confirmed BY PID (a `close` event confirms only the parent)? POSIX: its process
  * group has no member (kill(-pgid, 0) → ESRCH). Windows: the observer pid is gone AND no process created since it
- * started names it as parent (a failed query is NOT a confirmation).
+ * started names it as parent (a failed or budget-cut query is NOT a confirmation).
  */
-function treeGone(p: ChildProcess): boolean {
+async function treeGone(p: ChildProcess, run: RunHelper, budget: () => number): Promise<boolean> {
   if (!p.pid) return true; // never started: nothing to reap
   if (process.platform !== "win32") {
     try {
@@ -123,8 +217,20 @@ function treeGone(p: ChildProcess): boolean {
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ESRCH") return false;
   }
-  const kids = windowsChildren(p.pid, STARTED.get(p) ?? 0);
+  const kids = await windowsChildren(p.pid, STARTED.get(p) ?? 0, run, budget);
   return kids !== null && kids.length === 0;
+}
+
+/**
+ * Every live sampler (registered at start). drainSamplers() awaits every one's stop() (memoized: one stop per
+ * sampler) and then clears the registry: the test file's cleanup calls it FIRST, so no pid-only kill runs while a
+ * stop() is still working.
+ */
+const SAMPLERS = new Set<ArgvSampler>();
+export async function drainSamplers(): Promise<void> {
+  const all = [...SAMPLERS];
+  await Promise.all(all.map((s) => s.stop()));
+  for (const s of all) SAMPLERS.delete(s);
 }
 
 /** The Windows probe: a marker child must appear in a PowerShell table with its pid AND its full command line. */
@@ -185,9 +291,26 @@ export interface ArgvSampler {
   readonly leaked: string;
   /** Every FAILED observation (never counted as a sample), sanitized. */
   readonly failures: readonly string[];
+  /**
+   * Every framed observer's pid, recorded AT SPAWN (before it can publish anything): complete once stop() resolves,
+   * since no observer starts after the loop ends. NAMED LIMIT: a grandchild of an observer that died before writing
+   * its pid line is caught only by the helper's own by-parent sweep (Windows) or group kill (POSIX), never by a row's
+   * read of a pid file.
+   */
+  readonly observerPids: readonly number[];
+  /**
+   * Kills a process THIS sampler spawned (an observer, or a helper still tracked), through its own ChildProcess
+   * handle, and only while that handle has not exited (checked in the same synchronous turn as the kill: Node reaps a
+   * child only between turns, so its pid cannot have been reused yet). A pid it did not spawn is never killed.
+   */
+  killIfStillOurs(pid: number): "killed" | "already exited" | "not ours";
   /** true once `n` held samples completed inside this hold; false past `deadlineMs`. Settles exactly once. */
   waitForSamples(n: number, deadlineMs: number): Promise<boolean>;
-  /** Stops the loop; kills and reaps the sample in flight (its whole group). Bounded. */
+  /**
+   * Stops the loop and retires every observer, BOUNDED by one deadline (STOP_BUDGET_MS) plus the grace
+   * (STOP_GRACE_MS): whatever is not confirmed gone by then is NAMED in `failures`, never silent. Memoized: every call
+   * returns the same promise.
+   */
   stop(): Promise<void>;
 }
 
@@ -220,18 +343,58 @@ export function startArgvSampler(
     sampleTimeoutMs?: number;
     ps?: [string, string[]];
     framed?: [string, string[]];
-    /** The kill used on a framed observer (attempt 1, 2, …); the sampler's own tests inject one that fails. */
-    killer?: (p: ChildProcess, attempt: number) => unknown;
+    /**
+     * The kill used on a framed observer (attempt 1, 2, …), given the sampler's tracked helper runner; it may return a
+     * value or a promise (a promise not settled by the deadline is an unconfirmed attempt). The sampler's own tests
+     * inject one that fails.
+     */
+    killer?: (p: ChildProcess, attempt: number, run: RunHelper) => unknown;
+    /** The by-pid confirmation of a tree's death (default: the real check); the sampler's own tests make it linger. */
+    confirm?: (p: ChildProcess, run: RunHelper, budget: () => number) => Promise<boolean>;
+    /** The kill of a ONE-SHOT observer's group (default: the real group kill); the sampler's own tests inject a no-op. */
+    oneShotKill?: (p: ChildProcess) => void;
   } = {},
 ): ArgvSampler {
+  /** The deadline (Infinity until stop()), and every helper process this sampler started that has not exited yet. */
+  let deadlineAt = Infinity;
+  let stopped = false; // stop() has resolved (its census is taken)
+  const remaining = (): number => deadlineAt - Date.now();
+  const liveHelpers: LiveHelpers = new Map();
+  // The runner ENFORCES the deadline: every helper's timeout is capped by the time left, and once the deadline has
+  // passed (or stop() has resolved) it spawns nothing, recording the refusal (a helper started after the census would
+  // get no cleanup and no survivor line).
+  const failures: string[] = [];
+  const run = helperRunner(
+    liveHelpers,
+    () => {
+      if (!stopped && remaining() > 0) return null;
+      const why = "helper refused: stop()'s deadline had passed";
+      failures.push(why);
+      return why;
+    },
+    (ms) => Math.max(0, Math.min(ms, remaining())),
+  );
   let sampled = 0;
   let heldSamples = 0;
   let blindSamples = 0;
   let leaked = "";
-  const failures: string[] = [];
   let done = false;
   let inFlight: ChildProcess | null = null;
   const holds = new Set<Hold>();
+  /**
+   * THE CENSUS, BY HANDLE: every observer this sampler spawns, one-shot or framed, enters this set at spawn and leaves
+   * it only on its `exit` event (or an error before it ever started). stop() names every member still unexited;
+   * killIfStillOurs looks pids up here.
+   */
+  const liveObservers = new Set<ChildProcess>();
+  const track = (p: ChildProcess): void => {
+    liveObservers.add(p);
+    p.on("exit", () => liveObservers.delete(p));
+    p.on("error", () => {
+      if (p.pid === undefined) liveObservers.delete(p); // never started
+    });
+  };
+  const killOneShot = opts.oneShotKill ?? killGroup;
 
   /**
    * One observation, bounded; its own process group, killed and REAPED as a group on timeout. One that stop() ends is
@@ -242,6 +405,7 @@ export function startArgvSampler(
       let settled = false;
       const [cmd, args] = opts.ps ?? ["ps", ["-axww", "-o", "pid=,args="]];
       const p = spawn(cmd, args, { stdio: ["ignore", "pipe", "ignore"], detached: process.platform !== "win32" });
+      track(p);
       inFlight = p;
       let o = "";
       let timedOut = false;
@@ -262,7 +426,7 @@ export function startArgvSampler(
       });
       const timer = setTimeout(() => {
         timedOut = true;
-        killGroup(p);
+        killOneShot(p);
       }, opts.sampleTimeoutMs ?? 5_000);
     });
 
@@ -292,27 +456,55 @@ export function startArgvSampler(
    */
   const retiring: Promise<void>[] = [];
   const retained: Observer[] = [];
-  const kill = opts.killer ?? ((p: ChildProcess) => killObserverTree(p));
-  /** Polls the tree's death by pid until `ms` passes (each wait settles: no timer outlives this). */
+  /** Every observer started, and those whose tree was CONFIRMED gone (stop() names the rest). */
+  const observers: Observer[] = [];
+  const observerPids: number[] = [];
+  const confirmed = new Set<Observer>();
+  const kill = opts.killer ?? ((p: ChildProcess, _attempt: number, r: RunHelper) => killObserverTree(p, r, remaining));
+  /** Resolves at the deadline (never before stop(): Infinity), or `ms` whichever is first; its timer is cleared. */
+  const within = async <T>(work: Promise<T>, ms: number): Promise<T | "late"> => {
+    if (ms === Infinity) return work;
+    let t: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([work, new Promise<"late">((res) => (t = setTimeout(() => res("late"), Math.max(0, ms))))]);
+    } finally {
+      clearTimeout(t);
+    }
+  };
+  /** One kill attempt: the killer's result (a value or a promise), CHECKED; unsettled by the deadline = unconfirmed. */
+  const issue = async (o: Observer, attempt: number): Promise<boolean> => {
+    const v = await within(
+      Promise.resolve()
+        .then(() => kill(o.p, attempt, run))
+        .catch(() => false),
+      remaining(),
+    );
+    return v !== "late" && v !== false;
+  };
+  /** Polls the tree's death by pid until `ms` passes or the deadline does (each wait settles: no timer outlives this). */
   const treeGoneWithin = async (p: ChildProcess, ms: number): Promise<boolean> => {
-    const deadline = Date.now() + ms;
+    const until = Math.min(Date.now() + ms, deadlineAt);
     for (;;) {
-      if (treeGone(p)) return true;
-      if (Date.now() >= deadline) return false;
+      if (await (opts.confirm ?? treeGone)(p, run, remaining)) return true;
+      if (Date.now() >= until) return false;
       await new Promise((r) => setTimeout(r, 50));
     }
   };
   /**
    * RETIRING an observer: the tree kill is ALWAYS issued (even when its parent already closed: a grandchild may live
    * on), the killer's result is CHECKED (a failed kill is an unconfirmed attempt), and the tree's death is CONFIRMED BY
-   * PID within a bound; up to 3 attempts. An observer never confirmed gone is RETAINED: stop() reports it.
+   * PID within a bound; up to 3 attempts, none started once stop()'s deadline is spent. An observer never confirmed gone
+   * is RETAINED: stop() tries once more if time is left, and NAMES every observer not confirmed gone.
    */
   const retire = (o: Observer): void => {
     retiring.push(
       (async () => {
         for (let attempt = 1; attempt <= 3; attempt++) {
-          const issued = kill(o.p, attempt) !== false;
-          if (issued && (await treeGoneWithin(o.p, 2_000))) return;
+          if (remaining() <= 0) break;
+          if ((await issue(o, attempt)) && (await treeGoneWithin(o.p, 2_000))) {
+            confirmed.add(o);
+            return;
+          }
         }
         retained.push(o);
       })()
@@ -320,7 +512,9 @@ export function startArgvSampler(
   };
   const startObserver = (cmd: string, args: string[]): Observer => {
     const p = spawn(cmd, args, { stdio: ["pipe", "pipe", "ignore"], detached: process.platform !== "win32", windowsHide: true });
+    track(p);
     STARTED.set(p, Date.now());
+    if (p.pid) observerPids.push(p.pid); // AT SPAWN: before the observer can publish anything
     let markClosed!: () => void;
     const o: Observer = { p, buf: "", dead: null, closed: false, closedP: new Promise<void>((r) => (markClosed = r)), onLine: null, onExit: null };
     p.on("close", () => {
@@ -349,6 +543,7 @@ export function startArgvSampler(
     });
     p.on("exit", (code, signal) => gone(`observer exited ${code ?? signal}`));
     p.stdin!.on("error", () => {}); // a write to an observer that just died: its exit is the failure
+    observers.push(o);
     return o;
   };
   const framedSample = (cmd: string, args: string[]): Promise<{ out: string } | { failed: string } | { stopped: true }> =>
@@ -420,7 +615,22 @@ export function startArgvSampler(
     }
   })();
 
-  return {
+  let stopping: Promise<void> | null = null;
+  const api: ArgvSampler = {
+    get observerPids() {
+      return observerPids;
+    },
+    killIfStillOurs(pid) {
+      const p = [...liveObservers].find((h) => h.pid === pid) ?? [...liveHelpers.keys()].find((h) => h.pid === pid);
+      if (!p) return "not ours";
+      if (p.exitCode !== null || p.signalCode !== null) return "already exited";
+      try {
+        p.kill("SIGKILL"); // the same synchronous turn as the check above
+      } catch {
+        return "already exited";
+      }
+      return "killed";
+    },
     get sampled() {
       return sampled;
     },
@@ -450,31 +660,57 @@ export function startArgvSampler(
         holds.add(h);
       });
     },
-    async stop() {
-      done = true;
-      for (const h of [...holds]) h.settle(false);
-      stopFrame?.();
-      const p = inFlight as ChildProcess | null;
-      if (p && p.exitCode === null && p.signalCode === null) killGroup(p);
-      let timer: NodeJS.Timeout | undefined;
-      try {
-        await Promise.race([loop, new Promise((res) => (timer = setTimeout(res, 10_000)))]);
-      } finally {
-        clearTimeout(timer); // the losing race timer is cancelled
+    stop() {
+      return (stopping ??= (async () => {
+        deadlineAt = Date.now() + STOP_BUDGET_MS; // ONE deadline for everything below, and for every helper call
+        done = true;
+        for (const h of [...holds]) h.settle(false);
+        stopFrame?.();
+        const p = inFlight as ChildProcess | null;
+        if (p && p.exitCode === null && p.signalCode === null) killOneShot(p);
+        await within(loop, remaining());
         const o = observer as Observer | null;
         if (o) {
           o.onExit = null;
           retire(o); // the framed observer between frames
           observer = null;
         }
-      }
-      await Promise.all(retiring);
-      for (const r of retained.splice(0)) {
-        const issued = kill(r.p, 4) !== false; // one more attempt; a survivor is then REPORTED, never silent
-        if (!issued || !(await treeGoneWithin(r.p, 2_000))) failures.push(`possible surviving observer process: ${r.p.pid}`);
-      }
+        await within(Promise.all(retiring), remaining());
+        // One more attempt on each retained observer, if time is left: the kill AND its confirmation raced against the
+        // ONE deadline (a confirmation that lingers on a helper never extends it).
+        await within(
+          (async () => {
+            for (const r of retained.splice(0)) {
+              if (remaining() <= 0) break;
+              if ((await issue(r, 4)) && (await treeGoneWithin(r.p, 2_000))) confirmed.add(r);
+            }
+          })(),
+          remaining(),
+        );
+        // EXHAUSTION IS VISIBLE: every framed observer whose tree was never confirmed gone, and every observer (one-shot
+        // or framed) whose handle has still not exited, is NAMED, whether or not the loop finished.
+        const named = new Set<number>();
+        for (const ob of observers) if (!confirmed.has(ob) && ob.p.pid) named.add(ob.p.pid);
+        for (const h of liveObservers) if (h.exitCode === null && h.signalCode === null && h.pid) named.add(h.pid);
+        for (const pid of named) failures.push(`possible surviving observer process: ${pid}`);
+        // No helper outlives stop(): the deadline is every helper's timeout; one still running after its kill plus the
+        // grace is NAMED and does not hold stop() open.
+        for (const [h, sig] of liveHelpers) {
+          try {
+            h.kill(sig);
+          } catch {
+            /* already gone */
+          }
+        }
+        // ONE grace in total, anchored at the deadline (or now, if stop() finished before it).
+        for (const until = Math.min(Date.now(), deadlineAt) + STOP_GRACE_MS; liveHelpers.size > 0 && Date.now() < until; ) await new Promise((r) => setTimeout(r, 20));
+        for (const h of liveHelpers.keys()) failures.push(`possible surviving helper process: ${h.pid}`);
+        stopped = true; // the census is taken: the runner spawns nothing more
+      })());
     },
   };
+  SAMPLERS.add(api);
+  return api;
 }
 
 export type ArgvVerdict = { kind: "PASS" } | { kind: "FAIL"; why: string } | { kind: "NOT_EVALUATED"; why: string };
