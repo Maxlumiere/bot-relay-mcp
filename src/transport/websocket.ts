@@ -282,6 +282,8 @@ export function attachDashboardWs(server: HttpServer): void {
     clients.add(ws);
     baselineGeneration++;
     ws.on("close", () => clients.delete(ws));
+    // LOAD-BEARING: an over-cap message (DASHBOARD_WS_MAX_PAYLOAD) is emitted here as a RangeError
+    // (WS_ERR_UNSUPPORTED_MESSAGE_LENGTH); with no "error" listener it is unhandled and ends the daemon.
     ws.on("error", () => clients.delete(ws));
     // Send a hello so clients can confirm auth + subscribe-loop handshake.
     // setImmediate defers the send one tick so the client's "open" handler
