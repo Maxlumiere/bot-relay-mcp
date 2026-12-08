@@ -19,7 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { scope, depsChanged, isDepsPath, rangeFor, changedFiles, DEPS_GATE_FILES } from "../scripts/ci-scope.mjs";
+import { scope, depsChanged, isDepsPath, rangeFor, changedFiles, changedFor, DEPS_GATE_FILES } from "../scripts/ci-scope.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MODE_LIB = path.join(ROOT, "scripts", "lib", "audit-mode.sh");
@@ -100,6 +100,23 @@ describe("deps_changed: which changes can move the audit (C1, C2)", () => {
       const changed = changedFiles(`${base}...${head}`, repo);
       expect(changed).toEqual(["pakete/grün/package.json"]);
       expect(depsChanged(changed)).toBe(true);
+      git("reset", "-q", "--hard", base);
+    });
+    it("a FORCED push (a divergent replacement touching only src/) is a deps change; the fast-forward TWIN is not", () => {
+      fs.writeFileSync(path.join(repo, "a.ts"), "first\n");
+      const ff = commit("fast-forward");
+      const push = (before: string, sha: string, forced = "false") => ({ EVENT: "push", PUSH_BEFORE: before, PUSH_SHA: sha, PUSH_FORCED: forced });
+      // Fast-forward base -> ff, source only: known, not a deps change.
+      expect(changedFor(push(base, ff), repo)).toEqual(["a.ts"]);
+      expect(depsChanged(changedFor(push(base, ff), repo))).toBe(false);
+      // GitHub's forced flag alone makes it unknown.
+      expect(changedFor(push(base, ff, "true"), repo)).toBeNull();
+      // A divergent replacement: ff is dropped, a new commit on base takes its place (before = ff is not an ancestor).
+      git("reset", "-q", "--hard", base);
+      fs.writeFileSync(path.join(repo, "a.ts"), "replaced\n");
+      const replaced = commit("replacement");
+      expect(changedFor(push(ff, replaced), repo)).toBeNull();
+      expect(depsChanged(changedFor(push(ff, replaced), repo))).toBe(true);
       git("reset", "-q", "--hard", base);
     });
     it("TWIN: a source-only change is not a deps change; an unknown range is", () => {
@@ -203,6 +220,19 @@ describe("audit-with-retry.sh --report-only: only a REAL high+ finding is downgr
     expect(JSON.parse(fs.readFileSync(out, "utf8")).metadata.vulnerabilities.high).toBe(1);
     expect(wrapper("exit 0", "high", "--bogus").status).toBe(2);
     expect(wrapper("exit 0", "high", "--json-out").status).toBe(2);
+  });
+  it("an advisory title cannot break out of its annotation: CR, LF and `::` are neutralised", () => {
+    const hostile = JSON.stringify({
+      vulnerabilities: { x: { severity: "high", via: [{ source: 9, name: "x", title: "line1\r::error::forged\nline2", url: "https://github.com/advisories/GHSA-xxxx-yyyy-zzzz", severity: "high", range: "*" }] } },
+      metadata: { vulnerabilities: { high: 1, critical: 0 } },
+    });
+    const r = wrapper(`cat <<'EOF'\n${hostile}\nEOF\nexit 1`, "high", "--report-only");
+    expect(r.status).toBe(0);
+    expect(r.stdout).not.toMatch(/\r/);
+    const lines = r.stdout.split("\n").filter((l) => l.includes("GHSA-xxxx-yyyy-zzzz"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^::warning title=npm audit \(report-only\)::x high: line1 : :error: :forged line2 /);
+    expect(r.stdout.split("\n").filter((l) => l.startsWith("::error"))).toEqual([]);
   });
   it("a clean audit is still exit 0 with or without the flag", () => {
     const clean = `echo '{"metadata":{"vulnerabilities":{"high":0,"critical":0}}}'; exit 0`;

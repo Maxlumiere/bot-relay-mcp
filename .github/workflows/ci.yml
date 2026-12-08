@@ -61,6 +61,7 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_SHA: ${{ github.sha }}
+          PUSH_FORCED: ${{ github.event.forced }}
           DRAFT: ${{ github.event.pull_request.draft }}
           CI_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         run: node scripts/ci-scope.mjs >> "$GITHUB_OUTPUT"

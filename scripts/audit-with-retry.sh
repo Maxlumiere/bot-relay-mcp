@@ -126,7 +126,7 @@ for name, v in sorted((d.get("vulnerabilities") or {}).items()):
         if url in seen:
             continue
         seen.add(url)
-        title = str(via.get("title") or "").replace("\n", " ").replace("::", ": :")
+        title = str(via.get("title") or "").replace("\r", " ").replace("\n", " ").replace("::", ": :")
         print("::warning title=npm audit (report-only)::%s %s: %s %s (range %s)" % (via.get("name") or name, via["severity"], title, url, via.get("range") or "?"))
 if not seen:
     print("::warning title=npm audit (report-only)::high+ findings present (no advisory entries to itemise)")

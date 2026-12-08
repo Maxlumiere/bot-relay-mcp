@@ -15,7 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { check, findLockfiles } from "../scripts/check-lock-sources.mjs";
+import { check, findLockfiles, walkRepo } from "../scripts/check-lock-sources.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ok = { version: "1.0.0", resolved: "https://registry.npmjs.org/a/-/a-1.0.0.tgz", integrity: "sha512-x" };
@@ -58,6 +58,59 @@ describe("check-lock-sources: this repository", () => {
     expect(files).toEqual(expect.arrayContaining(["package-lock.json", "extensions/vscode/package-lock.json", "tools/lint/package-lock.json"]));
     expect(files.some((f) => f.split(path.sep).includes("node_modules"))).toBe(false);
     for (const f of files) expect(check(JSON.parse(fs.readFileSync(path.join(ROOT, f), "utf8"))), f).toEqual([]);
+  });
+});
+
+describe("check-lock-sources: a symbolic link never lets a tree escape (--all)", () => {
+  // A throwaway repository laid out like this one: the script at <repo>/scripts/, so --all walks <repo>.
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "lock links "));
+  const outside = path.join(base, "outside");
+  const BAD = JSON.stringify(L({ ...ok, resolved: "https://example.invalid/a-1.0.0.tgz" }));
+  fs.mkdirSync(path.join(outside, "tree"), { recursive: true });
+  fs.writeFileSync(path.join(outside, "package-lock.json"), JSON.stringify(L(ok)));
+  fs.writeFileSync(path.join(outside, "tree", "package-lock.json"), BAD);
+  let n = 0;
+  const repo = (setup: (r: string) => void) => {
+    const r = path.join(base, `repo${n++}`);
+    fs.mkdirSync(path.join(r, "scripts"), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, "scripts", "check-lock-sources.mjs"), path.join(r, "scripts", "check-lock-sources.mjs"));
+    fs.writeFileSync(path.join(r, "package-lock.json"), JSON.stringify(L(ok)));
+    setup(r);
+    return r;
+  };
+  const runAll = (r: string) => spawnSync(process.execPath, [path.join(r, "scripts", "check-lock-sources.mjs"), "--all"], { encoding: "utf8" });
+  afterAll(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  it("CONTROL: a repository with only real lockfiles passes (rc 0)", () => {
+    const r = repo(() => {});
+    expect(runAll(r).status).toBe(0);
+    expect(walkRepo(r)).toEqual({ lockfiles: ["package-lock.json"], links: [] });
+  });
+  it("a LINKED lockfile is a finding (rc 1), and it is never read through", () => {
+    const r = repo((d) => {
+      fs.mkdirSync(path.join(d, "sub"));
+      fs.symlinkSync(path.join(outside, "package-lock.json"), path.join(d, "sub", "package-lock.json"));
+    });
+    const res = runAll(r);
+    expect(res.status).toBe(1);
+    expect(res.stdout).toMatch(/sub\/package-lock\.json: a symbolic link/);
+    expect(walkRepo(r)).toEqual({ lockfiles: ["package-lock.json"], links: ["sub/package-lock.json"] });
+  });
+  it("a LINKED folder holding a bad lockfile is a finding (rc 1)", () => {
+    const r = repo((d) => fs.symlinkSync(path.join(outside, "tree"), path.join(d, "vendored"), "dir"));
+    const res = runAll(r);
+    expect(res.status).toBe(1);
+    expect(res.stdout).toMatch(/vendored: a symbolic link/);
+  });
+  it("a linked package.json or .npmrc is a finding too; a linked ordinary file is not", () => {
+    const r = repo((d) => {
+      fs.writeFileSync(path.join(outside, "notes.txt"), "x");
+      fs.symlinkSync(path.join(outside, "notes.txt"), path.join(d, "package.json"));
+      fs.symlinkSync(path.join(outside, "notes.txt"), path.join(d, ".npmrc"));
+      fs.symlinkSync(path.join(outside, "notes.txt"), path.join(d, "README.txt"));
+    });
+    expect(walkRepo(r).links).toEqual([".npmrc", "package.json"]);
+    expect(runAll(r).status).toBe(1);
   });
 });
 

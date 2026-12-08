@@ -8,7 +8,8 @@
  * Refuse a package-lock.json / npm-shrinkwrap.json whose packages do not all come from the public npm registry.
  *   node scripts/check-lock-sources.mjs <lockfile>...   check those files
  *   node scripts/check-lock-sources.mjs --all           check EVERY lockfile in the repository, found by basename
- *                                                       (outside node_modules/ and .git/), so a new tree is covered
+ *                                                       (outside node_modules/ and .git/), so a new tree is covered;
+ *                                                       a symlinked lockfile, manifest, .npmrc or folder is a finding
  * Exit 0 = every file clean, 1 = a finding, 2 = cannot read or nothing to check (fail closed).
  * Runs on a deps change (ci.yml checks, when the audit mode is blocking) and in the publish gate.
  *
@@ -22,7 +23,7 @@
  *      inside the repo, a workspace's own source folder (key outside node_modules/, inside the repo), or bundled
  *      inside its parent (`inBundle`).
  */
-import { readFileSync, readdirSync, realpathSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -70,34 +71,57 @@ export function check(lock) {
   return problems;
 }
 
-/** Every lockfile under `root`, by basename, skipping node_modules/ and .git/ (sorted, repo-relative). */
-export function findLockfiles(root) {
-  const out = [];
+/** Basenames whose SYMLINK is refused: a linked lockfile, manifest or .npmrc would be judged by what it points at. */
+export const LINK_REFUSED_BASENAMES = new Set([...LOCK_BASENAMES, "package.json", ".npmrc"]);
+
+/**
+ * Walk the repository (skipping node_modules/ and .git/): every lockfile by basename, and every symbolic link that
+ * would let a tree drop out of the audit unseen. A link is never followed. It is REFUSED (listed in `links`) when its
+ * name is a lockfile, manifest or .npmrc basename, or when it points at a directory (a linked folder can hold a whole
+ * tree). Both lists are sorted and repo-relative.
+ */
+export function walkRepo(root) {
+  const lockfiles = [];
+  const links = [];
   const walk = (dir) => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
-      if (e.isDirectory()) {
+      const full = path.join(dir, e.name);
+      if (e.isSymbolicLink()) {
+        let isDir = false;
+        try { isDir = statSync(full).isDirectory(); } catch { /* a dangling link: refused only by name */ }
+        if (isDir || LINK_REFUSED_BASENAMES.has(e.name)) links.push(path.relative(root, full));
+      } else if (e.isDirectory()) {
         if (e.name === "node_modules" || e.name === ".git") continue;
-        walk(path.join(dir, e.name));
+        walk(full);
       } else if (e.isFile() && LOCK_BASENAMES.has(e.name)) {
-        out.push(path.relative(root, path.join(dir, e.name)));
+        lockfiles.push(path.relative(root, full));
       }
     }
   };
   walk(root);
-  return out.sort();
+  return { lockfiles: lockfiles.sort(), links: links.sort() };
 }
+
+/** Every lockfile under `root`, by basename (see walkRepo; links are reported there, never followed). */
+export const findLockfiles = (root) => walkRepo(root).lockfiles;
 
 // Path comparison, not a "file://" string: a URL percent-encodes spaces, so a string compare is false in a folder
 // whose name has a space, and the CLI would print nothing and exit 0 (a vacuous pass).
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const args = process.argv.slice(2);
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const files = args.length === 1 && args[0] === "--all" ? findLockfiles(root).map((f) => path.join(root, f)) : args;
-  if (files.length === 0) {
+  const all = args.length === 1 && args[0] === "--all";
+  const walked = all ? walkRepo(root) : { lockfiles: [], links: [] };
+  const files = all ? walked.lockfiles.map((f) => path.join(root, f)) : args;
+  if (files.length === 0 && walked.links.length === 0) {
     console.error(args.length === 0 ? "usage: check-lock-sources.mjs <lockfile>... | --all" : "check-lock-sources: no lockfile found");
     process.exit(2);
   }
   let bad = 0;
+  for (const l of walked.links) {
+    console.log(`${l}: a symbolic link (a linked lockfile, manifest, .npmrc or folder is refused: the tree behind it would escape the audit)`);
+    bad++;
+  }
   for (const f of files) {
     let lock;
     try {

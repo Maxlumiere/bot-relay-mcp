@@ -11,13 +11,17 @@
  * same high+ threshold as the gate, and keeps ONE GitHub issue per advisory:
  *   - the issue's title carries the advisory id (GHSA-...), and it has the `advisory` label; issues are searched
  *     across open AND closed, so a reappearing advisory REOPENS its issue and a known one is UPDATED, never duplicated;
- *   - an open advisory issue whose advisory no longer shows in any tree is closed, with a comment;
- *   - DEADLINE: an advisory first reported more than 7 days ago, with no open pull request naming its id and no
- *     mention of its id in SECURITY.md (where a written reachability acceptance goes), is flagged for a maintainer
- *     decision;
- *   - SILENCE: if the last successful SCHEDULED run of this workflow is older than 36 hours, that is flagged. (Named
- *     limit, REPORTED by GitHub's docs: GitHub disables a schedule after 60 days without repository activity.)
- * The job is RED while any high+ advisory is open, a tree's audit failed, or a flag is raised.
+ *   - a tree counts as audited only when its report carries npm's `metadata.vulnerabilities`; a symlinked lockfile,
+ *     manifest, .npmrc or folder is never followed and makes the run incomplete;
+ *   - an open advisory issue whose advisory no longer shows in any tree is closed, with a comment, but ONLY on a run
+ *     that audited every tree;
+ *   - DEADLINE: an advisory first reported more than 7 days ago (a reopen keeps the first date), with no open pull
+ *     request by an owner, member or collaborator naming its id and no mention of its id in SECURITY.md (where a
+ *     written reachability acceptance goes), is flagged for a maintainer decision;
+ *   - SILENCE: if the latest completed SCHEDULED run that executed its audit step (red or green) started more than 36
+ *     hours ago, or none ever has and the workflow is older than that, it is flagged. (Named limit, REPORTED by
+ *     GitHub's docs: GitHub disables a schedule after 60 days without repository activity.)
+ * The job is RED while any high+ advisory is open, a tree was not audited, or a flag is raised.
  * Advisory text (third-party) reaches gh only as an argument vector or a --body-file, never through a shell.
  *
  * Env: GITHUB_REPOSITORY (owner/name), GH_TOKEN (for gh), GITHUB_STEP_SUMMARY (optional), GITHUB_SERVER_URL +
@@ -29,7 +33,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { findLockfiles } from "./check-lock-sources.mjs";
+import { walkRepo } from "./check-lock-sources.mjs";
 
 export const LABEL = "advisory";
 export const DEADLINE_DAYS = 7;
@@ -82,7 +86,7 @@ export function issueBody(a, firstReported, runUrl) {
  * Pure: what to do with the issues. `existing` = every `advisory`-labelled issue, open and closed:
  * [{ number, title, state: "OPEN"|"CLOSED", body }]. Returns the actions, in order.
  */
-export function planIssues(advisories, existing, nowIso, runUrl = "") {
+export function planIssues(advisories, existing, nowIso, runUrl = "", { allowClose = true } = {}) {
   const byId = new Map();
   for (const i of existing) {
     const id = idOfTitle(i.title);
@@ -97,12 +101,16 @@ export function planIssues(advisories, existing, nowIso, runUrl = "") {
     if (!i) {
       actions.push({ kind: "create", id: a.id, title: issueTitle(a), body: issueBody(a, nowIso, runUrl) });
     } else if (i.state !== "OPEN") {
-      actions.push({ kind: "reopen", id: a.id, number: i.number, body: issueBody(a, nowIso, runUrl) });
+      // The deadline runs from the FIRST report, so a reopen keeps the closed issue's date (never resets it).
+      const first = String(i.body ?? "").match(FIRST_MARK)?.[1] ?? nowIso;
+      actions.push({ kind: "reopen", id: a.id, number: i.number, body: issueBody(a, first, runUrl), firstReported: first });
     } else {
       const first = String(i.body ?? "").match(FIRST_MARK)?.[1] ?? nowIso;
       actions.push({ kind: "update", id: a.id, number: i.number, body: issueBody(a, first, runUrl), firstReported: first });
     }
   }
+  // Closing needs COMPLETE coverage: an advisory missing from a tree that was not audited is not "no longer reported".
+  if (!allowClose) return actions;
   const live = new Set([...advisories.keys()].map((k) => k.toUpperCase()));
   for (const [id, i] of byId) {
     if (i.state === "OPEN" && !live.has(id)) actions.push({ kind: "close", id, number: i.number });
@@ -118,13 +126,37 @@ export function deadlineFlag({ id, firstReported, nowIso, hasFixPr, inSecurityMd
   return `${id}: first reported ${firstReported} (over ${DEADLINE_DAYS} days), no open pull request names it and SECURITY.md does not: needs a maintainer decision`;
 }
 
-/** Pure: the silence verdict. `lastScheduledOk` = ISO of the last successful scheduled run, or null for none yet. */
-export function silenceFlag(lastScheduledOk, nowIso) {
-  if (lastScheduledOk === null) return { flag: null, note: "no successful scheduled run recorded yet (a new workflow?)" };
-  const age = Date.parse(nowIso) - Date.parse(lastScheduledOk);
-  if (age > SILENCE_HOURS * 3600_000) return { flag: `the last successful scheduled run was ${lastScheduledOk} (over ${SILENCE_HOURS} h ago): the nightly is silent`, note: null };
+/**
+ * Pure: the silence verdict. `lastScheduled` = ISO start of the latest COMPLETED scheduled run whose audit step
+ * executed (red or green: an open advisory or one outage must not read as silence), or null when none has.
+ * `workflowCreated` = ISO creation of this workflow: a schedule that never fired is silence once the workflow has
+ * existed for longer than the bound.
+ */
+export function silenceFlag(lastScheduled, nowIso, workflowCreated = null) {
+  const hours = (iso) => (Date.parse(nowIso) - Date.parse(iso)) / 3600_000;
+  if (lastScheduled === null) {
+    if (workflowCreated && hours(workflowCreated) > SILENCE_HOURS) {
+      return { flag: `no scheduled run has executed its audit, and this workflow has existed since ${workflowCreated} (over ${SILENCE_HOURS} h): the nightly is silent`, note: null };
+    }
+    return { flag: null, note: `no scheduled run has executed its audit yet (the workflow was created ${workflowCreated ?? "at an unknown time"})` };
+  }
+  if (hours(lastScheduled) > SILENCE_HOURS) return { flag: `the last scheduled run that executed its audit started ${lastScheduled} (over ${SILENCE_HOURS} h ago): the nightly is silent`, note: null };
   return { flag: null, note: null };
 }
+
+/** Pure: an audit report counts only if it carries npm's `metadata.vulnerabilities` counts. */
+export const isCompleteReport = (json) =>
+  !!json && typeof json === "object" && !!json.metadata && typeof json.metadata.vulnerabilities === "object" && json.metadata.vulnerabilities !== null;
+
+/** Pure: whether an open pull request by a trusted author names the advisory id (an outsider's PR does not count). */
+export const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+export function hasTrustedFixPr(pulls, id) {
+  const want = id.toUpperCase();
+  return pulls.some((p) => TRUSTED_ASSOCIATIONS.has(p.author_association) && `${p.title ?? ""}\n${p.body ?? ""}`.toUpperCase().includes(want));
+}
+
+/** The audit step's name in advisory-watch.yml: the silence check counts a scheduled run only if this step executed. */
+export const AUDIT_STEP = "Audit every tree; keep one issue per advisory";
 
 function gh(args, { allowFail = false } = {}) {
   const r = spawnSync(process.env.RELAY_TEST_GH || "gh", args, { encoding: "utf8", maxBuffer: 64 << 20 });
@@ -143,26 +175,37 @@ function main() {
   const summary = ["## Advisory watch", ""];
 
   // 1. Audit every tree through the wrapper (report-only: a finding is data here; an unknown failure still fails).
+  // A tree counts as audited only when its report carries npm's vulnerability counts. Anything else (no lockfile,
+  // malformed or empty JSON, an npm error object, the wrapper's soft pass after repeated registry errors) is a tree
+  // NOT audited: the run is red, and no issue is closed on that run's evidence.
   const reports = [];
-  for (const lock of findLockfiles(root)) {
+  const notAudited = [];
+  const walked = walkRepo(root);
+  for (const l of walked.links) notAudited.push(`${l} is a symbolic link (a linked lockfile, manifest, .npmrc or folder is never followed)`);
+  for (const lock of walked.lockfiles) {
     const tree = path.dirname(lock) === "." ? "root" : path.dirname(lock).split(path.sep).join("/");
-    const out = path.join(tmp, `${reports.length}.json`);
+    const out = path.join(tmp, `${reports.length + notAudited.length}.json`);
     const r = spawnSync("bash", [path.join(root, "scripts", "audit-with-retry.sh"), "high", "--report-only", "--json-out", out], { cwd: path.join(root, path.dirname(lock)), encoding: "utf8" });
     if (r.status !== 0) {
-      red.push(`the audit of ${tree} FAILED (rc ${r.status}): ${(r.stderr || "").trim().split("\n").slice(-3).join(" / ")}`);
+      notAudited.push(`${tree}: the audit FAILED (rc ${r.status}): ${(r.stderr || "").trim().split("\n").slice(-3).join(" / ")}`);
       continue;
     }
-    let json = {};
-    try { json = JSON.parse(fs.readFileSync(out, "utf8") || "{}"); } catch { red.push(`the audit report of ${tree} could not be read`); continue; }
+    let json = null;
+    try { json = JSON.parse(fs.readFileSync(out, "utf8")); } catch { /* judged below */ }
+    if (!isCompleteReport(json)) {
+      notAudited.push(`${tree}: no complete audit report (no metadata.vulnerabilities: a registry outage, an npm error or an unreadable report)`);
+      continue;
+    }
     reports.push({ tree, json });
   }
+  for (const n of notAudited) red.push(`NOT AUDITED ${n}`);
   const advisories = collectAdvisories(reports);
-  summary.push(`Trees audited: ${reports.map((r) => r.tree).join(", ") || "none"}. High+ advisories: ${advisories.size}.`, "");
+  summary.push(`Trees audited: ${reports.map((r) => r.tree).join(", ") || "none"}. Not audited: ${notAudited.length}. High+ advisories: ${advisories.size}.`, "");
 
   // 2. One issue per advisory id.
   gh(["label", "create", LABEL, "--repo", repo, "--color", "B60205", "--description", "A high+ dependency advisory (kept by the advisory watch)", "--force"]);
   const existing = JSON.parse(gh(["issue", "list", "--repo", repo, "--label", LABEL, "--state", "all", "--limit", "1000", "--json", "number,title,state,body"]).stdout || "[]");
-  const actions = planIssues(advisories, existing, nowIso, runUrl);
+  const actions = planIssues(advisories, existing, nowIso, runUrl, { allowClose: notAudited.length === 0 });
   const security = fs.existsSync(path.join(root, "SECURITY.md")) ? fs.readFileSync(path.join(root, "SECURITY.md"), "utf8") : "";
   for (const act of actions) {
     const bodyFile = path.join(tmp, `body-${act.kind}-${act.number ?? "new"}.md`);
@@ -180,18 +223,31 @@ function main() {
     summary.push(`- ${act.kind} ${act.number ? `#${act.number}` : ""} ${act.id}`);
   }
 
-  // 3. Every open advisory is red; past the deadline with no fix PR and no SECURITY.md mention, it is flagged.
-  for (const act of actions.filter((x) => x.kind !== "close")) {
+  // 3. Every open advisory is red; past the deadline with no fix PR (by an owner, member or collaborator) and no
+  //    SECURITY.md mention, it is flagged.
+  const open = actions.filter((x) => x.kind !== "close");
+  const pulls = open.length ? JSON.parse(gh(["api", "--paginate", "--slurp", `repos/${repo}/pulls?state=open&per_page=100`]).stdout || "[]").flat() : [];
+  for (const act of open) {
     red.push(`${act.id} is open (high+)`);
-    const prs = JSON.parse(gh(["pr", "list", "--repo", repo, "--state", "open", "--search", act.id, "--json", "number", "--limit", "20"]).stdout || "[]");
-    const flag = deadlineFlag({ id: act.id, firstReported: act.firstReported ?? nowIso, nowIso, hasFixPr: prs.length > 0, inSecurityMd: security.toUpperCase().includes(act.id.toUpperCase()) });
+    const flag = deadlineFlag({ id: act.id, firstReported: act.firstReported ?? nowIso, nowIso, hasFixPr: hasTrustedFixPr(pulls, act.id), inSecurityMd: security.toUpperCase().includes(act.id.toUpperCase()) });
     if (flag) red.push(`DEADLINE ${flag}`);
   }
 
-  // 4. Silence: the nightly must keep running.
-  const runs = JSON.parse(gh(["api", `repos/${repo}/actions/workflows/advisory-watch.yml/runs?event=schedule&status=success&per_page=1`]).stdout || "{}");
-  const last = runs.workflow_runs?.[0]?.created_at ?? null;
-  const s = silenceFlag(last, nowIso);
+  // 4. Silence: the latest COMPLETED scheduled run whose audit step executed (red or green), bounded by the
+  //    workflow's own age when none has.
+  const wfPath = `repos/${repo}/actions/workflows/advisory-watch.yml`;
+  const runs = JSON.parse(gh(["api", `${wfPath}/runs?event=schedule&status=completed&per_page=10`]).stdout || "{}").workflow_runs ?? [];
+  let last = null;
+  for (const run of runs) {
+    const jobs = JSON.parse(gh(["api", `repos/${repo}/actions/runs/${run.id}/jobs`]).stdout || "{}").jobs ?? [];
+    const executed = jobs.some((j) => (j.steps ?? []).some((st) => st.name === AUDIT_STEP && ["success", "failure"].includes(st.conclusion)));
+    if (executed) {
+      last = run.run_started_at ?? run.created_at;
+      break;
+    }
+  }
+  const created = last === null ? JSON.parse(gh(["api", wfPath]).stdout || "{}").created_at ?? null : null;
+  const s = silenceFlag(last, nowIso, created);
   if (s.flag) red.push(`SILENCE ${s.flag}`);
   if (s.note) summary.push("", `Note: ${s.note}`);
 

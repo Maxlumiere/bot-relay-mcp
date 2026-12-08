@@ -16,11 +16,13 @@
  *                 lockfile or .npmrc at ANY depth (by basename), anything under .github/, or one of the gate's own
  *                 files (DEPS_GATE_FILES). On a pull request the range is base...head; on a push, before..sha. The
  *                 nightly (schedule) is false: its audits report. A manual dispatch is TRUE (it can run on any
- *                 branch). An uncomputable range (a zero or missing `before`, a force push, a git error) is TRUE.
+ *                 branch). An uncomputable range (a zero or missing `before`, a forced push: GitHub's `forced` flag
+ *                 or a `before` that is not an ancestor of the new head, a git error) is TRUE.
  *                 When false, the audits in checks and the smoke REPORT high+ findings instead of failing
  *                 (scripts/lib/audit-mode.sh); a real publish always blocks.
  * Fails SAFE: any doubt means docs_only=false, full=true and deps_changed=true.
- * Inputs (env): EVENT, PR_BASE, PR_HEAD, PUSH_BEFORE, PUSH_SHA, DRAFT ("true"/"false"), CI_FULL ("true"/"false").
+ * Inputs (env): EVENT, PR_BASE, PR_HEAD, PUSH_BEFORE, PUSH_SHA, PUSH_FORCED ("true"/"false"), DRAFT ("true"/"false"),
+ * CI_FULL ("true"/"false").
  */
 import { execFileSync } from "child_process";
 import path from "path";
@@ -83,9 +85,31 @@ export function changedFiles(range, cwd) {
   }
 }
 
+/** Whether `before` is an ancestor of `sha` (false on any git error: unknown is never "an ancestor"). */
+export function isAncestor(before, sha, cwd) {
+  try {
+    execFileSync("git", ["merge-base", "--is-ancestor", before, sha], { cwd, stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The changed paths for this event, or null when they cannot be trusted. A FORCED push (GitHub's `forced` flag, or a
+ * `before` that is not an ancestor of the new head) replaced history: `before..sha` would describe the wrong change, so
+ * it is unknown (= deps_changed=true).
+ */
+export function changedFor(env, cwd) {
+  const range = rangeFor(env);
+  if (range === null) return null;
+  if (env.EVENT === "push" && (env.PUSH_FORCED === "true" || !isAncestor(env.PUSH_BEFORE, env.PUSH_SHA, cwd))) return null;
+  return changedFiles(range, cwd);
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const env = process.env;
-  const changed = changedFiles(rangeFor(env));
+  const changed = changedFor(env);
   const s = scope({ event: env.EVENT, draft: env.DRAFT === "true", ciFull: env.CI_FULL === "true", changed });
   process.stderr.write(`scope: event=${env.EVENT} draft=${env.DRAFT} ci-full=${env.CI_FULL} changed=${changed === null ? "unknown" : changed.length} -> docs_only=${s.docsOnly} full=${s.full} deps_changed=${s.depsChanged}\n`);
   process.stdout.write(`docs_only=${s.docsOnly}\nfull=${s.full}\ndeps_changed=${s.depsChanged}\n`);
