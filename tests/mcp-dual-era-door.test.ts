@@ -122,6 +122,24 @@ describe("modern requests (MCP 2026-07-28) through the relay's one tool dispatch
     const d = await send("DELETE", { "MCP-Protocol-Version": MODERN });
     expect([g.status, d.status]).toEqual([405, 405]);
   });
+  it("GET/DELETE with NO MCP-Protocol-Version (and no session id) stays legacy: today's 400", async () => {
+    const g = await send("GET", { Accept: "text/event-stream" });
+    const d = await send("DELETE", {});
+    expect([g.status, d.status]).toEqual([400, 400]);
+    expect(g.text).toContain("requires the mcp-session-id header");
+    expect(d.text).toContain("requires the mcp-session-id header");
+  });
+  it("subscriptions/listen is refused by the door itself (404 / -32601, JSON, no event stream), with or without a token or listChanged", async () => {
+    const reg = db.registerAgent("door-listener", "r", []);
+    for (const token of [undefined, reg.plaintext_token as string]) {
+      for (const params of [{ _meta: meta() }, { notifications: { toolsListChanged: true }, _meta: meta() }]) {
+        const r = await post({ ...modernHeaders("subscriptions/listen"), ...(token ? { "X-Agent-Token": token } : {}) }, { jsonrpc: "2.0", id: 30, method: "subscriptions/listen", params });
+        expect(r.status, JSON.stringify({ token: !!token, params })).toBe(404);
+        expect(r.headers.get("content-type")).toMatch(/^application\/json/);
+        expect(r.json).toMatchObject({ jsonrpc: "2.0", id: 30, error: { code: -32601 } });
+      }
+    }
+  });
   it("TWINS: a GET/DELETE with a LEGACY revision, or with a session id, stays on the legacy wiring (unchanged)", async () => {
     const gLegacy = await send("GET", { "MCP-Protocol-Version": "2025-06-18", Accept: "text/event-stream" });
     const dLegacy = await send("DELETE", { "MCP-Protocol-Version": "2025-06-18" });
@@ -144,6 +162,17 @@ describe("legacy requests: the existing wiring, unchanged", () => {
     expect(r.status).toBe(200);
     expect(r.headers.get("mcp-session-id")).toMatch(/^[0-9a-f-]{36}$/);
     expect(r.text).toContain('"protocolVersion":"2025-06-18"');
+  });
+  it("an UNPARSED body (text/plain) is never read by the classifier: today's 415, at 5 MiB and small, with or without modern headers", async () => {
+    // MEASURED on main 614ee12 before this change: 415 with exactly this body, for both sizes.
+    const TODAY = '{"jsonrpc":"2.0","error":{"code":-32000,"message":"Unsupported Media Type: Content-Type must be application/json"},"id":null}';
+    for (const size of [5 * 1024 * 1024, 200]) {
+      const body = JSON.stringify(callBody(40, "health_check", { pad: "x".repeat(Math.max(0, size - 150)) }, true));
+      for (const extra of [{}, modernHeaders("tools/call", "health_check")]) {
+        const r = await send("POST", { ...extra, "Content-Type": "text/plain" }, body);
+        expect({ size, modernHeaders: Object.keys(extra).length > 0, status: r.status, text: r.text }).toEqual({ size, modernHeaders: Object.keys(extra).length > 0, status: 415, text: TODAY });
+      }
+    }
   });
   it("a claim-less one-shot tools/call (what the hooks send)", async () => {
     const r = await post({}, callBody(11, "health_check", {}, false));

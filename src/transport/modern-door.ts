@@ -32,6 +32,8 @@ const modernHandler = createMcpHandler(
     // "http": a call that ever arrived outside the /mcp route's request context would fail closed on local-only
     // capabilities (src/remote-privilege.ts), as on the legacy wiring.
     const { tools } = createRelayServer({ transport: "http" });
+    // Tools ONLY. Adding listChanged, resources/subscribe or anything that enables subscriptions/listen would re-open
+    // long-lived streams that the SDK serves outside the relay's dispatch, so without the agent-token check.
     const server = new ModernServer({ name: "bot-relay", version: VERSION }, { capabilities: { tools: {} } });
     // The relay's tool definitions are the same JSON Schema objects the v1 server lists; typed loosely in ToolDispatch.
     server.setRequestHandler("tools/list", async () => (await tools.listTools()) as unknown as ListToolsResult);
@@ -64,14 +66,33 @@ export async function isModernMcpRequest(req: Request): Promise<boolean> {
     if (typeof session === "string" && session.length > 0) return false;
     return typeof version === "string" && version.length > 0 && !LEGACY_REVISIONS.has(version);
   }
-  const body = req.method === "POST" ? req.body : undefined;
-  return !(await isLegacyRequest(await toWebRequest(req, body), body));
+  if (req.method !== "POST") return false;
+  // Classify ONLY from what Express already parsed (the JSON body) plus the headers. A body Express did not parse (a
+  // non-JSON Content-Type) is legacy, untouched: its stream is never read here, so the legacy wiring answers it
+  // exactly as before (e.g. 415 for text/plain, whatever its size).
+  if (!req.is("application/json")) return false;
+  return !(await isLegacyRequest(await toWebRequest(req, req.body), req.body));
 }
 
 /** The 2025-era revisions, as the v2 SDK lists them (the sessionful protocol the legacy wiring serves). */
 const LEGACY_REVISIONS: ReadonlySet<string> = new Set(SUPPORTED_PROTOCOL_VERSIONS);
 
-/** Serve a modern request (the SDK writes the whole response, including its 400/405 answers). */
+/** A modern method the door refuses itself: the SDK would answer it inside createMcpHandler, before the relay dispatch. */
+const REFUSED_MODERN_METHODS: ReadonlySet<string> = new Set(["subscriptions/listen"]);
+
+/**
+ * Serve a modern request (the SDK writes the whole response, including its 400/405 answers). `subscriptions/listen` is
+ * refused HERE, before the SDK handler: the SDK would open a long-lived stream for it without the relay's dispatch
+ * (and so without the agent-token check). Answer: 404 with JSON-RPC -32601 (the spec's unknown-method answer).
+ */
 export async function serveModernMcp(req: Request, res: Response): Promise<void> {
-  await serveNode(req, res, req.method === "POST" ? req.body : undefined);
+  const body: unknown = req.method === "POST" ? req.body : undefined;
+  const messages = Array.isArray(body) ? body : [body];
+  const refused = messages.find((m) => m && typeof m === "object" && REFUSED_MODERN_METHODS.has(String((m as { method?: unknown }).method)));
+  if (refused) {
+    const id = (refused as { id?: unknown }).id ?? null;
+    res.status(404).json({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${(refused as { method: string }).method} is not served by this relay (modern scope: server/discover, tools/list, tools/call)` } });
+    return;
+  }
+  await serveNode(req, res, body);
 }
