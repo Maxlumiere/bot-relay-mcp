@@ -6,6 +6,13 @@
 
 - **Security:** the `ws` dependency floor rises to `^8.23.1` (HIGH GHSA-37g9-w4hg-h9qr, memory exhaustion through unbounded automatic pong responses, fixed in 8.23.0). The relay's HTTP daemon accepts WebSocket connections on `/dashboard/ws` (with no dashboard secret, any loopback peer; with one, any holder of the secret), so a peer that flooded pings while it stopped reading could end the daemon. `ws` now ends such a connection after 60 pending automatic pongs, and the relay uses that default.
 
+### Privileged capabilities are local-only over HTTP
+
+- **Security:** over HTTP, a capability that gates a tool is now usable by a remote client only if it is `tasks`, `broadcast`, `webhooks` or `channels`. Every other gating capability (today `spawn`, `manage_schemas`, `admin`, `rotate_others` and `manage_others`) is refused with `CAP_DENIED` at `register_agent`, at `expand_capabilities` and when a tool that needs it is called, unless the request is pure loopback: a loopback bind, no `trusted_proxies`, and no `Forwarded`, `X-Forwarded-For`, `X-Real-IP` or `Via` header. Before this, an HTTP client that could register a name could ask for `spawn` and launch processes on the relay's machine, or ask for `rotate_others` and then receive an unmanaged agent's new token from `rotate_token_admin`.
+- **Changed (behaviour):** an agent that already holds one of these capabilities keeps it, but its calls to `spawn_agent`, `register_task_schema`, `revoke_token`, `rotate_token_admin`, `expand_capabilities` and `set_dashboard_theme` are refused from a request that is not pure loopback. stdio and the owner door are unchanged. Free-form capabilities that gate no tool (routing labels) are unchanged.
+- **Added:** `RELAY_ALLOW_REMOTE_PRIVILEGED=1` lifts the rule; the relay logs a DANGER line at every start while it is set.
+- **Named limit:** a same-machine reverse proxy that strips every forwarding header and forwards to a loopback bind looks like a local client.
+
 ### Dependency advisories: cross-spawn, hono, @hono/node-server
 
 - **Security:** `cross-spawn` resolves to 7.1.x (CRITICAL GHSA-ghv9-86vm-4v8m, command injection on Windows when spawning batch files). It comes in through the MCP SDK, whose only user of it is the stdio client transport, which neither the relay nor the Tether extension loads. The fix comes from range resolution; no override is added.

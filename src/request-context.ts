@@ -21,6 +21,12 @@ export interface RequestContext {
   authenticated?: boolean;
   /** Transport origin: 'stdio' or 'http'. */
   transport: "stdio" | "http";
+  /**
+   * HTTP only: whether this request came through a PURE-LOOPBACK deployment (loopback bind, no trusted_proxies, no
+   * forwarding header), or through the owner door (same-user sealed). Local-only capabilities need it
+   * (src/remote-privilege.ts). Absent on HTTP = NOT pure loopback.
+   */
+  pureLoopback?: boolean;
   /** v1.7: HTTP caller's X-Agent-Token header value (if any). */
   headerAgentToken?: string;
   /**

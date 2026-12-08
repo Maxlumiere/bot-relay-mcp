@@ -77,6 +77,7 @@ import { revalidate, type AuthVerdict } from "./auth-verdict.js";
 import { ERROR_CODES, type ErrorCode } from "./error-codes.js";
 import { ZodError } from "zod/v3";
 import { authenticateAgent, TOOL_CAPABILITY, TOOLS_NO_AUTH, isLegacyGraceActive, type AuthResult } from "./auth.js";
+import { capabilityNeedsLocal, firstLocalOnlyCapability, privilegedAllowed, REMOTE_PRIVILEGE_REFUSAL } from "./remote-privilege.js";
 import { verifySecretHash, authSource } from "./token-verify.js";
 import { checkMintGate } from "./mint-gate.js";
 import { mintRefusalTake } from "./auth-throttle.js";
@@ -1084,6 +1085,13 @@ export function createServer(): Server {
     //   recovery_pending   → require a valid recovery_token in args
     //   active             → standard re-register, valid token required
     if (toolName === "register_agent") {
+      // Remote-privilege gate, REGISTER side (src/remote-privilege.ts): over HTTP, a request for a privileged
+      // capability is refused unless the deployment is pure loopback (or the operator opted in). Before every
+      // other register branch, so a bootstrap AND a re-register are both covered.
+      const privilegedAsked = firstLocalOnlyCapability(args?.capabilities);
+      if (privilegedAsked !== undefined && !privilegedAllowed(currentContext())) {
+        return authError(`Capability "${privilegedAsked}" ${REMOTE_PRIVILEGE_REFUSAL}`, ERROR_CODES.CAP_DENIED, "remote_privilege");
+      }
       const claimedName = typeof args?.name === "string" ? args.name : null;
       if (!claimedName) return allow({ kind: "none", why: "validation" }); // let zod produce the validation error
       const genAtRegister = getAuthGeneration(); // read WITH the row, before any awaited verify
@@ -1229,6 +1237,22 @@ export function createServer(): Server {
     }
 
     if (TOOLS_NO_AUTH.has(toolName)) return allow({ kind: "none", why: "no-auth-tool" });
+
+    // Remote-privilege gate, CALL side (src/remote-privilege.ts): a tool that needs a privileged capability is
+    // refused over a non-pure-loopback HTTP request, BEFORE any token check, so an agent that already holds the
+    // capability (no migration) cannot use it remotely either.
+    const privilegedCap = TOOL_CAPABILITY[toolName];
+    if (privilegedCap !== undefined && capabilityNeedsLocal(privilegedCap) && !privilegedAllowed(currentContext())) {
+      return authError(`Tool "${toolName}" needs capability "${privilegedCap}", which ${REMOTE_PRIVILEGE_REFUSAL}`, ERROR_CODES.CAP_DENIED, "remote_privilege");
+    }
+    // ...and a capability GRANT is held to the same rule as a register request (defense in depth: expand_capabilities
+    // is itself admin-gated above, so this fires only if that mapping ever changes).
+    if (toolName === "expand_capabilities") {
+      const granted = firstLocalOnlyCapability(args?.new_capabilities);
+      if (granted !== undefined && !privilegedAllowed(currentContext())) {
+        return authError(`Capability "${granted}" ${REMOTE_PRIVILEGE_REFUSAL}`, ERROR_CODES.CAP_DENIED, "remote_privilege");
+      }
+    }
 
     const explicitCaller = agentFromArgs(toolName, args);
     const token = resolveToken(args);
