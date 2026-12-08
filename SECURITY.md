@@ -376,6 +376,17 @@ An advisory published after a change merged used to turn main's required check r
 - **What is audited:** the root package and the Tether extension (both shipped, both in the publish gate) and `tools/lint`, the lint toolchain's own tree (eslint, typescript, typescript-eslint). `tools/lint` is audited under the same pull-request and watch rules but is not in the publish gate, because it is not shipped. `dashboard/` has no dependencies; the basename rule covers it if it ever gains a `package.json`.
 - **Lockfile sources:** every lockfile in the repository must take every package from `https://registry.npmjs.org/`, as its own name@version, with an sha512 integrity (in-repo links, workspace folders and bundled entries excepted). `scripts/check-lock-sources.mjs` checks this in CI and in the publish gate.
 
+### Two MCP SDK lines ship (the dual-era door)
+
+The relay serves both MCP eras on `/mcp`: the 2025-era protocol (`initialize`, sessions) and the 2026-07-28 revision (stateless: per-request `_meta`, `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name`). Two official SDK lines therefore ship side by side, each pinned with `~`:
+
+- `@modelcontextprotocol/sdk ~1.32` serves stdio and every legacy HTTP request, unchanged.
+- `@modelcontextprotocol/server ~2.4` (Apache-2.0, node >=20) serves the modern requests, with `@modelcontextprotocol/node ~2.1` (Apache-2.0, node >=20) as its Node bridge. The bridge depends on `hono` and `@hono/node-server`, which are already in the tree and covered by the overrides below.
+
+The v2 SDK's own classifier (`isLegacyRequest`) decides the era of a POST. A modern request reaches the relay's single tool dispatch, the same one the v1 server calls, so every gate (auth, revalidation, rate limit, audit, schemas) is shared. Identity is the agent token header, as before.
+
+The modern scope is `server/discover`, `tools/list` and `tools/call`; prompts, resources and subscriptions are not served there. A modern GET or DELETE on `/mcp` is answered 405, and a modern request's `Mcp-Session-Id` is ignored. An advisory in either line is triaged here. Moving off the 1.x line entirely is a separate decision, triggered by a 1.x advisory with no fix or by 1.x end of support.
+
 ### Dependency `overrides` — rationale & retirement (standing practice)
 
 **An npm `override` DEFEATS Dependabot's security auto-fix for that package.** Measured 2026-08-07: Dependabot's security update for `js-yaml` in `/extensions/vscode` (actions run 31167590033) died with a `conflicting-dependencies` error — its updater is direct-only and cannot move a version our override pins — and that failure is *silent* (no PR, no red on a branch). So an override that outlives its reason stops being a pin and becomes a **permanent silent blocker on security updates** — which is exactly how a HIGH can sit unfixed with nothing complaining.
