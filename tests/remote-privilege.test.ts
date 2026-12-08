@@ -31,7 +31,6 @@ for (const k of ["RELAY_HTTP_SECRET", "RELAY_DASHBOARD_SECRET", "RELAY_TRUSTED_P
 const { startHttpServer } = await import("../src/transport/http.js");
 const { createServer } = await import("../src/server.js");
 const { closeDb, getDb, registerAgent, getAgentAuthData } = await import("../src/db.js");
-const { log } = await import("../src/logger.js");
 const { TOOL_CAPABILITY } = await import("../src/auth.js");
 const rp = await import("../src/remote-privilege.js");
 const { ownerEndpointPath } = await import("../src/owner-endpoint.js");
@@ -84,13 +83,29 @@ function gatedArgs(tool: string, holder: string, token: string): Record<string, 
 
 let shared: { server: HttpServer; base: string };
 let holderToken = "";
-const startWarn: string[] = [];
+let startStderr = "";
+
+/** Start a daemon while capturing the REAL stderr stream (what the operator sees), not a logger spy. */
+async function startCapturing(host: string): Promise<{ s: { server: HttpServer; base: string }; stderr: string }> {
+  let stderr = "";
+  const orig = process.stderr.write.bind(process.stderr);
+  const spy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array, ...rest: unknown[]) => {
+    stderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf-8");
+    return (orig as (...a: unknown[]) => boolean)(chunk, ...rest);
+  }) as typeof process.stderr.write);
+  try {
+    const s = await startOn(host);
+    return { s, stderr };
+  } finally {
+    spy.mockRestore();
+  }
+}
 
 beforeAll(async () => {
   getDb();
-  const warn = vi.spyOn(log, "warn").mockImplementation((...a: unknown[]) => void startWarn.push(a.map(String).join(" ")));
-  shared = await startOn("127.0.0.1");
-  warn.mockRestore();
+  const started = await startCapturing("127.0.0.1");
+  shared = started.s;
+  startStderr = started.stderr;
   holderToken = registerAgent("holder", "r", [...PINNED_LOCAL_ONLY]).plaintext_token!;
 });
 afterAll(async () => {
@@ -218,21 +233,32 @@ describe("the deployment half (bind, trusted_proxies)", () => {
 });
 
 describe("the operator opt-in", () => {
-  it("without it, the daemon logs no DANGER line about it at start", () => {
-    expect(startWarn.some((l) => l.includes("RELAY_ALLOW_REMOTE_PRIVILEGED"))).toBe(false);
+  it("without it, the daemon writes no DANGER line about it to stderr at start", () => {
+    expect(startStderr).toContain("HTTP server listening"); // control: the capture really saw the start
+    expect(startStderr).not.toContain("RELAY_ALLOW_REMOTE_PRIVILEGED");
   });
-  it("RELAY_ALLOW_REMOTE_PRIVILEGED=1: DANGER at start, and a forwarded register with spawn is allowed", async () => {
+  it("RELAY_ALLOW_REMOTE_PRIVILEGED=1: DANGER on stderr at start, and a forwarded register with spawn is allowed", async () => {
     process.env.RELAY_ALLOW_REMOTE_PRIVILEGED = "1";
-    const lines: string[] = [];
-    const warn = vi.spyOn(log, "warn").mockImplementation((...a: unknown[]) => void lines.push(a.map(String).join(" ")));
-    const s = await startOn("127.0.0.1");
-    warn.mockRestore();
+    const { s, stderr } = await startCapturing("127.0.0.1");
     try {
-      expect(lines.some((l) => l.includes("DANGER") && l.includes("RELAY_ALLOW_REMOTE_PRIVILEGED=1")), lines.join("\n")).toBe(true);
+      expect(stderr).toMatch(/DANGER: RELAY_ALLOW_REMOTE_PRIVILEGED=1 is set/);
       const p = await call(s.base, "register_agent", { name: "optin-reg", role: "r", capabilities: ["spawn"] }, XFF);
       expect(p.success, JSON.stringify(p)).toBe(true);
     } finally {
       delete process.env.RELAY_ALLOW_REMOTE_PRIVILEGED;
+      await stop(s.server);
+    }
+  });
+  it("the DANGER line is written even with RELAY_LOG_LEVEL=error (the level filter never hides it)", async () => {
+    process.env.RELAY_ALLOW_REMOTE_PRIVILEGED = "1";
+    process.env.RELAY_LOG_LEVEL = "error";
+    const { s, stderr } = await startCapturing("127.0.0.1");
+    try {
+      expect(stderr).not.toContain("HTTP server listening"); // control: the level really filtered the info lines
+      expect(stderr).toMatch(/DANGER: RELAY_ALLOW_REMOTE_PRIVILEGED=1 is set/);
+    } finally {
+      delete process.env.RELAY_ALLOW_REMOTE_PRIVILEGED;
+      delete process.env.RELAY_LOG_LEVEL;
       await stop(s.server);
     }
   });

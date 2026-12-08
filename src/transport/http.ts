@@ -527,7 +527,8 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // broadcast, webhooks, channels) need a PURE-LOOPBACK request. The bind half is fixed for the process; the header half is per request.
   const bindIsLoopback = LOOPBACK_HOSTS.has(host.trim().toLowerCase());
   if (!ownerPeek && remotePrivilegeOptIn()) {
-    log.warn(
+    // log.danger: printed whatever RELAY_LOG_LEVEL says (an operator who set the opt-in must always see it).
+    log.danger(
       `[http] DANGER: ${REMOTE_PRIVILEGE_OPT_IN}=1 is set. Local-only capabilities (every capability that gates a tool except tasks, broadcast, webhooks and channels: today spawn, manage_schemas, admin, rotate_others, manage_others) are granted and usable over HTTP from ANY client that reaches this relay, including through a proxy or a non-loopback bind ("${host}"). spawn_agent launches processes on this machine. Unset it unless every HTTP client is trusted.`
     );
   }

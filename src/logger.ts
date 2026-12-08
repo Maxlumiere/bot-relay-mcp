@@ -109,8 +109,8 @@ export function redactSecrets(line: string): string {
   return redactRegisteredValues(anchored);
 }
 
-function write(level: LogLevel, args: unknown[]): void {
-  if (LEVEL_ORDER[level] < minLevel()) return;
+function write(level: LogLevel, args: unknown[], always = false): void {
+  if (!always && LEVEL_ORDER[level] < minLevel()) return;
   const parts = args.map((a) => {
     if (a instanceof Error) return a.stack || a.message;
     if (typeof a === "object") return JSON.stringify(a, bigintSafeReplacer); // a bigint never makes a log line throw
@@ -125,4 +125,9 @@ export const log = {
   info: (...args: unknown[]) => write("info", args),
   warn: (...args: unknown[]) => write("warn", args),
   error: (...args: unknown[]) => write("error", args),
+  /**
+   * A DANGER notice the operator must see whatever RELAY_LOG_LEVEL says (an opt-in that weakens a security rule):
+   * written at the warn label, redacted like every line, but never filtered by the level.
+   */
+  danger: (...args: unknown[]) => write("warn", args, true),
 };
