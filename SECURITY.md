@@ -267,6 +267,11 @@ Webhook targets are re-validated at fire time: `validateWebhookUrl` re-resolves 
 
 Every HTTP route (dashboard + `/mcp`) now enforces a Host-header allowlist (default loopback-hostname-only, override via `RELAY_HTTP_ALLOWED_HOSTS` — `RELAY_DASHBOARD_HOSTS` preserved as the v2.1 alias) so an external attacker can't use DNS rebinding to reach `127.0.0.1:3777` through a browser. Pre-v2.1.7 this gate was dashboard-only, leaving `/mcp` exposed — see Item 1 above.
 
+**`/mcp` also checks `Origin`, on every method.**
+- **The rule:** a request with no `Origin` header is served. A request whose `Origin` is not on `allowed_mcp_origins` (default **empty**, so any `Origin`, `"null"` included) gets a 403 that names the setting. Override the list with `RELAY_MCP_ALLOWED_ORIGINS` (comma-separated); a malformed value refuses to start. This is not CORS: an allowed origin gets no `Access-Control-*` headers and no preflight answer.
+- **Why it breaks no client:** every client checked sends no `Origin` (MEASURED before the change with a header-capture server): the hooks' curl, the relay CLI, the MCP SDK 1.32 client, Tether and Claude Code 2.1.332, on POST and on the GET stream. Codex reaches the relay over stdio, and the owner door has its own `/owner/v1/*` paths.
+- **Limit:** a third-party HTTP MCP client configured by `relay pair` (anything other than Claude Code) was not measured. If one sends an `Origin`, it gets the 403 and its message names the setting to allow it with.
+
 See `src/url-safety.ts`, `src/dashboard.ts`, `src/transport/http.ts`.
 
 ---

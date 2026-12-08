@@ -79,6 +79,14 @@ export interface RelayConfig {
    * needs a present trusted Origin (or Sec-Fetch-Site: same-origin). /health is exempt.
    */
   allowed_dashboard_origins: string[];
+  /**
+   * Origins allowed to reach /mcp (every method, both MCP eras). Default EMPTY: a request that carries ANY Origin
+   * header (including "null") is refused with 403, which names this setting; a request with no Origin header is
+   * served. Every MCP client the relay runs sends none (the hooks' curl, the relay CLI, the MCP SDK client, Tether,
+   * Claude Code; Codex uses stdio). Same pattern forms as allowed_dashboard_origins. Env override:
+   * RELAY_MCP_ALLOWED_ORIGINS (comma-separated).
+   */
+  allowed_mcp_origins: string[];
 }
 
 export const DEFAULT_CONFIG: RelayConfig = {
@@ -97,6 +105,7 @@ export const DEFAULT_CONFIG: RelayConfig = {
   rate_limit_spawns_per_hour: 50,
   trusted_proxies: [],
   allowed_dashboard_origins: [],
+  allowed_mcp_origins: [],
 };
 
 export function getConfigPath(): string {
@@ -250,6 +259,9 @@ export function loadConfig(): RelayConfig {
   const envProxies = process.env.RELAY_TRUSTED_PROXIES
     ? process.env.RELAY_TRUSTED_PROXIES.split(",").map((s) => s.trim()).filter(Boolean)
     : undefined;
+  const envMcpOrigins = process.env.RELAY_MCP_ALLOWED_ORIGINS
+    ? process.env.RELAY_MCP_ALLOWED_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean)
+    : undefined;
   // v1 Kanban dashboard — outbound snapshot push (off unless a URL is set).
   const envPushUrl = process.env.RELAY_DASHBOARD_PUSH_URL;
   const envPushSecret = process.env.RELAY_DASHBOARD_PUSH_SECRET;
@@ -266,6 +278,7 @@ export function loadConfig(): RelayConfig {
     ...(envPushSecret ? { dashboard_push_secret: envPushSecret } : {}),
     ...(envPrevSecrets ? { http_secrets_previous: envPrevSecrets } : {}),
     ...(envProxies ? { trusted_proxies: envProxies } : {}),
+    ...(envMcpOrigins ? { allowed_mcp_origins: envMcpOrigins } : {}),
   };
 }
 
@@ -459,6 +472,9 @@ export function validateConfigAndEnv(config: RelayConfig): void {
   if (config.rate_limit_messages_per_hour < 0) errors.push(`rate_limit_messages_per_hour must be >= 0`);
   if (config.rate_limit_tasks_per_hour < 0) errors.push(`rate_limit_tasks_per_hour must be >= 0`);
   if (config.rate_limit_spawns_per_hour < 0) errors.push(`rate_limit_spawns_per_hour must be >= 0`);
+  if (!Array.isArray(config.allowed_mcp_origins) || config.allowed_mcp_origins.some((o) => typeof o !== "string" || o.length === 0)) {
+    errors.push(`allowed_mcp_origins must be an array of non-empty origin strings (got ${JSON.stringify(config.allowed_mcp_origins)})`);
+  }
 
   if (errors.length > 0) {
     throw new InvalidConfigError(

@@ -39,6 +39,7 @@ export const CONFIG_ARCHIVE_CLASS: { readonly [K in keyof RelayConfig]-?: Config
   rate_limit_spawns_per_hour: "copy",
   trusted_proxies: "copy",
   allowed_dashboard_origins: "copy",
+  allowed_mcp_origins: "copy",
 };
 
 export interface ArchivedConfig {

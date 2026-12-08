@@ -62,6 +62,10 @@
 - **Changed:** the cause (the secret's path, and the account or mode of a folder that is not private) is reported only by `relay doctor`, which runs as the same user on the same machine, and in the daemon's own log. Before, a caller on the same machine got it from `/health`.
 - **Changed:** `/health` returns exactly `status`, `version`, `protocol_version`, `resolver_revision`, `build`, `transport`, `auth_required`, `mint`, `uptime_seconds` and `filesystem_markers`.
 
+### /mcp checks Origin
+
+- **Changed (security):** every method on `/mcp` checks the `Origin` header after the Host check. No `Origin` = served, as before. An `Origin` that is not on the new `allowed_mcp_origins` setting (default empty, so any `Origin`, `"null"` included) gets 403, and the response names the setting. Override: `RELAY_MCP_ALLOWED_ORIGINS` (comma-separated); a malformed value refuses to start. Every client checked sends no `Origin`: the hooks, the relay CLI, the MCP SDK client, Tether and Claude Code; Codex uses stdio. A third-party HTTP client set up with `relay pair` was not measured.
+
 ### Node 24.23 in the fleet classifier's option table
 
 - **Fixed:** `relay fleet` knows the options node 24.23 adds (3 that take a value, 9 flags, and `--config-file`, a flag), and reads `--experimental-config-file` both ways because it takes the next argument on some node versions and not on others (readings that disagree make the process UNKNOWN).

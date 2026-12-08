@@ -987,6 +987,21 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // regardless of HTTP secret state — 421 is distinct from 401/403 so
   // browsers/curl do not retry an auth handshake against a wrong Host.
   app.use(httpHostCheck);
+  // The /mcp Origin gate: every method on /mcp, after the Host check and before any MCP handling. No Origin header =
+  // served (no MCP client the relay runs sends one: the hooks' curl, the relay CLI, the MCP SDK client, Tether,
+  // Claude Code; Codex uses stdio). An Origin that is not on allowed_mcp_origins (default EMPTY, so any Origin,
+  // "null" included) = 403, naming the setting. This is not CORS: an allowed origin gets no Access-Control-* headers
+  // and no preflight answer.
+  app.use("/mcp", (req: Request, res: Response, next: NextFunction) => {
+    const r = checkOrigin(req.headers.origin, config.allowed_mcp_origins);
+    if (r.ok) return next();
+    res.status(403).json({
+      error: "Origin not allowed on /mcp",
+      origin: r.origin,
+      setting: "allowed_mcp_origins",
+      fix: "Add this origin to allowed_mcp_origins in the relay config (or RELAY_MCP_ALLOWED_ORIGINS, comma-separated). A client that sends no Origin header is never refused.",
+    });
+  });
   // Hook PR 1 (as ruled after Codex #418 R1): THE OWNER DOOR. No bearer credential: the request and the reply are
   // MAC'd with this owner's key (src/owner-endpoint.ts verifyDoorRequest / signDoorResponse), so a process on the port
   // without the key learns nothing it can reuse and cannot forge a reply. Only a wasm OWNER answers (else 404). AFTER
