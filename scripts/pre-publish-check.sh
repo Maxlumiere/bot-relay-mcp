@@ -135,6 +135,8 @@ fi
 # Extension deps: install when a tool the extension steps run is missing, not only when
 # node_modules is absent (an EMPTY node_modules skipped the install; see the helper).
 . "$PROJECT_ROOT/scripts/lib/ext-deps.sh"
+# Whether the two dependency audits below block or only report (scripts/lib/audit-mode.sh decides).
+. "$PROJECT_ROOT/scripts/lib/audit-mode.sh"
 
 FAIL=0
 STEPS=()
@@ -364,7 +366,23 @@ step "timing bars (serial, isolated; the exact set must run)" timing_bars_step |
 # this threshold, or add an allowlist entry to get moving. A gate that can be
 # waived under deadline pressure is decoration. If an advisory has NO clean fix,
 # that is an escalation to the maintainer — not a waiver.
-step "npm audit (high+)" bash "$PROJECT_ROOT/scripts/audit-with-retry.sh" high || exit 1
+#
+# REPORT ONLY in exactly one case: the CI smoke (RELAY_SMOKE_ONLY=1, never under a real publish) of a change the
+# Scope job proved does not touch dependencies or this gate (scripts/lib/audit-mode.sh). A new advisory then shows
+# as an annotation and an advisory-watch issue instead of blocking unrelated work; a deps change, an unknown scope
+# and every publish still block. That is not a waiver: the finding still stops the next deps change and the publish.
+_relay_smoke_audit_flag() {
+  if _relay_is_ci_smoke; then
+    relay_audit_flag
+  else
+    echo "audit mode: blocking (not the CI smoke: a publish or a local run)" >&2
+  fi
+}
+AUDIT_FLAG=$(_relay_smoke_audit_flag)
+step "npm audit (high+)" bash "$PROJECT_ROOT/scripts/audit-with-retry.sh" high $AUDIT_FLAG || exit 1
+# Every lockfile in the repository takes every package from the public npm registry (name@version, sha512).
+# Always blocking, here and in CI (scripts/check-lock-sources.mjs).
+step "lockfile sources (public npm registry only)" node "$PROJECT_ROOT/scripts/check-lock-sources.mjs" --all || exit 1
 
 # --- 4. Production build --- (moved to step 2, above — the vitest steps import
 #      from dist/ and must run against a freshly-built tree; see the note there.)
@@ -452,7 +470,9 @@ extension_audit() {
     echo "  SKIP  extensions/vscode not present"
     return 0
   fi
-  ( cd "$ext_dir" && bash "$PROJECT_ROOT/scripts/audit-with-retry.sh" high )
+  local flag
+  flag=$(_relay_smoke_audit_flag)
+  ( cd "$ext_dir" && bash "$PROJECT_ROOT/scripts/audit-with-retry.sh" high $flag )
 }
 step "extension npm audit (high+, parity with root)" extension_audit || exit 1
 

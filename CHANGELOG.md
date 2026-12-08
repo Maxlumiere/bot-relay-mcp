@@ -19,6 +19,13 @@
 - **Fixed:** `revoke_token`'s description named a `revoke_others` capability; the tool needs `admin` (a missing capability is `CAP_DENIED`).
 - **Named limit:** a same-machine reverse proxy that strips every forwarding header and forwards to a loopback bind looks like a local client.
 
+### A new advisory no longer blocks unrelated changes; the advisory watch tracks it
+
+- **Changed (CI):** a high+ `npm audit` finding blocks a change that touches dependencies or the audit gate. That covers any `package.json`, lockfile, shrinkwrap or `.npmrc` at any depth, `.github/`, the gate's own files, a manual dispatch, and any run whose scope cannot be computed. On every other pull request, push to main and the nightly, the audits still run, and a finding is reported as one annotation per advisory. A publish always blocks. The decision lives in one place, `scripts/lib/audit-mode.sh`, and `scripts/audit-with-retry.sh` gains `--report-only`, which downgrades only a real high+ finding; an unknown failure stays red.
+- **Added:** `.github/workflows/advisory-watch.yml` (push to main, nightly, manual; not part of `ci-ok`). It keeps one issue per advisory id, flags an advisory open more than 7 days with no fix pull request and no SECURITY.md acceptance, and flags a nightly that has been silent for 36 hours.
+- **Added:** `tools/lint` is audited in CI. `scripts/check-lock-sources.mjs` refuses a lockfile entry that does not come from the public npm registry, in CI and in the publish gate.
+- **Security:** `tools/lint` resolves `cross-spawn` 7.1.2 (CRITICAL GHSA-ghv9-86vm-4v8m and two related advisories, in the lint toolchain only, which is not shipped).
+
 ### Dependency advisories: cross-spawn, hono, @hono/node-server
 
 - **Security:** `cross-spawn` resolves to 7.1.x (CRITICAL GHSA-ghv9-86vm-4v8m, command injection on Windows when spawning batch files). It comes in through the MCP SDK, whose only user of it is the stdio client transport, which neither the relay nor the Tether extension loads. The fix comes from range resolution; no override is added.

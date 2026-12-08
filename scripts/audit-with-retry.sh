@@ -30,9 +30,29 @@
 # Usage:
 #   bash scripts/audit-with-retry.sh           # defaults to level=high
 #   bash scripts/audit-with-retry.sh moderate  # explicit level
+#   bash scripts/audit-with-retry.sh high --report-only
+#       REPORT ONLY: a REAL high+ finding prints one `::warning::` line per advisory and exits 0. Nothing else
+#       changes: a transient registry error still retries, and an unknown failure (no lockfile, an unparsable
+#       report, any other error) still exits 1. Who may ask for it is decided in ONE place, scripts/lib/audit-mode.sh;
+#       a real publish never does.
+#   bash scripts/audit-with-retry.sh high --json-out <file>
+#       also write the last attempt's raw `npm audit --json` report to <file> (the advisory watch reads it).
 set -uo pipefail
 
-LEVEL="${1:-high}"
+LEVEL="high"
+REPORT_ONLY=""
+JSON_OUT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --report-only) REPORT_ONLY=1 ;;
+    --json-out)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "audit-with-retry.sh: --json-out needs a file" >&2; exit 2; }
+      JSON_OUT="$2"; shift ;;
+    -*) echo "audit-with-retry.sh: unknown option $1" >&2; exit 2 ;;
+    *) LEVEL="$1" ;;
+  esac
+  shift
+done
 MAX_ATTEMPTS="${RELAY_AUDIT_MAX_ATTEMPTS:-3}"
 BACKOFF_SECS=(5 15 30)
 
@@ -87,6 +107,32 @@ sys.exit(0 if high > 0 else 1)  # 0 = real finding, 1 = no finding
 '
 }
 
+# One `::warning::` line per high+ advisory in an `npm audit --json` report (stdin), deduplicated by advisory URL.
+# A report it cannot read still yields one warning, so report-only never passes silently.
+report_advisories() {
+  python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("::warning title=npm audit (report-only)::high+ findings present; the report could not be itemised")
+    sys.exit(0)
+seen = set()
+for name, v in sorted((d.get("vulnerabilities") or {}).items()):
+    for via in v.get("via") or []:
+        if not isinstance(via, dict) or via.get("severity") not in ("high", "critical"):
+            continue
+        url = via.get("url") or ""
+        if url in seen:
+            continue
+        seen.add(url)
+        title = str(via.get("title") or "").replace("\n", " ").replace("::", ": :")
+        print("::warning title=npm audit (report-only)::%s %s: %s %s (range %s)" % (via.get("name") or name, via["severity"], title, url, via.get("range") or "?"))
+if not seen:
+    print("::warning title=npm audit (report-only)::high+ findings present (no advisory entries to itemise)")
+'
+}
+
 attempt=1
 while :; do
   err_file=$(mktemp)
@@ -98,6 +144,9 @@ while :; do
 
   stdout_text=$(cat "$out_file" 2>/dev/null || true)
   stderr_text=$(cat "$err_file" 2>/dev/null || true)
+  if [ -n "$JSON_OUT" ]; then
+    cp "$out_file" "$JSON_OUT" || { echo "audit-with-retry.sh: cannot write $JSON_OUT" >&2; rm -f "$err_file" "$out_file"; exit 1; }
+  fi
   rm -f "$err_file" "$out_file"
 
   # Fast path: clean exit means audit passed at threshold.
@@ -112,6 +161,13 @@ while :; do
   is_real_high_vuln "$stdout_text"
   vuln_rc=$?
   set -e
+  if [ $vuln_rc -eq 0 ] && [ -n "$REPORT_ONLY" ]; then
+    # One annotation per advisory (the GitHub UI and the job log both show it), then a pass: this run's scope says
+    # the change cannot move the audit (scripts/lib/audit-mode.sh). The advisory watch tracks the finding.
+    printf '%s' "$stdout_text" | report_advisories
+    echo "npm audit (level=$LEVEL): high+ findings REPORTED, not blocking (report-only: this change does not touch dependencies)"
+    exit 0
+  fi
   if [ $vuln_rc -eq 0 ]; then
     echo "npm audit FAILED (level=$LEVEL): high+ vulnerabilities found:" >&2
     echo "$stdout_text" >&2

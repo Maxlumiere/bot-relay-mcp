@@ -1,0 +1,89 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * scripts/check-lock-sources.mjs: every lockfile entry must come from the public npm registry, as its own
+ * name@version, with an sha512 integrity (or be an in-repo link, a workspace folder, or a bundled entry). The rows
+ * below are the accepted controls and the hostile entries it must refuse; the CLI rows run it from a folder whose name
+ * holds a space (a `file://` string compare of the entry point would print nothing there and exit 0).
+ */
+import { describe, it, expect, afterAll } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { check, findLockfiles } from "../scripts/check-lock-sources.mjs";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const ok = { version: "1.0.0", resolved: "https://registry.npmjs.org/a/-/a-1.0.0.tgz", integrity: "sha512-x" };
+const L = (entry: unknown, key = "node_modules/a") => ({ lockfileVersion: 3, packages: { "": { name: "root" }, [key]: entry } });
+
+const ACCEPTED: Array<[string, unknown]> = [
+  ["a plain registry entry", L(ok)],
+  ["a scoped package", L({ version: "2.0.0", resolved: "https://registry.npmjs.org/@s/b/-/b-2.0.0.tgz", integrity: "sha512-y" }, "node_modules/@s/b")],
+  ["an npm: alias, checked against its real name", L({ name: "real", version: "1.2.3", resolved: "https://registry.npmjs.org/real/-/real-1.2.3.tgz", integrity: "sha512-z" }, "node_modules/alias")],
+  ["a workspace link inside the repo", L({ link: true, resolved: "extensions/vscode" }, "node_modules/ext")],
+  ["a bundled entry", L({ version: "1.0.0", inBundle: true })],
+  ["a workspace's own source folder", L({ name: "w", version: "0.0.1" }, "packages/w")],
+];
+const REFUSED: Array<[string, unknown]> = [
+  ["a git+ssh dependency", L({ ...ok, resolved: "git+ssh://git@github.com/x/a.git#abc" })],
+  ["an http (not https) registry", L({ ...ok, resolved: "http://registry.npmjs.org/a/-/a-1.0.0.tgz" })],
+  ["a look-alike host", L({ ...ok, resolved: "https://registry.npmjs.org.evil.example/a/-/a-1.0.0.tgz" })],
+  ["another tarball host", L({ ...ok, resolved: "https://example.invalid/a-1.0.0.tgz" })],
+  ["a file: tarball", L({ ...ok, resolved: "file:vendor/a-1.0.0.tgz" })],
+  ["entry a whose tarball is b", L({ ...ok, resolved: "https://registry.npmjs.org/b/-/b-1.0.0.tgz" })],
+  ["a version mismatch", L({ ...ok, resolved: "https://registry.npmjs.org/a/-/a-9.9.9.tgz" })],
+  ["no integrity", L({ version: "1.0.0", resolved: ok.resolved })],
+  ["an sha1-only integrity", L({ ...ok, integrity: "sha1-abc" })],
+  ["no resolved, and not a link or a bundled entry", L({ version: "1.0.0" })],
+  ["a link to ../../", L({ link: true, resolved: "../../elsewhere" }, "node_modules/ext")],
+  ["an absolute link", L({ link: true, resolved: "/tmp/x" }, "node_modules/ext")],
+  ["a workspace folder ../w", L({ name: "w", version: "0.0.1" }, "../w")],
+  ["lockfileVersion 1", { lockfileVersion: 1, dependencies: {} }],
+  ["an entry that is not an object", L(null)],
+];
+
+describe("check-lock-sources: the rules", () => {
+  for (const [name, lock] of ACCEPTED) it(`ACCEPTS ${name}`, () => expect(check(lock)).toEqual([]));
+  for (const [name, lock] of REFUSED) it(`REFUSES ${name}`, () => expect(check(lock).length).toBeGreaterThan(0));
+});
+
+describe("check-lock-sources: this repository", () => {
+  it("finds every lockfile by basename (root, extensions/vscode, tools/lint), and each is clean", () => {
+    const files = findLockfiles(ROOT);
+    expect(files).toEqual(expect.arrayContaining(["package-lock.json", "extensions/vscode/package-lock.json", "tools/lint/package-lock.json"]));
+    expect(files.some((f) => f.split(path.sep).includes("node_modules"))).toBe(false);
+    for (const f of files) expect(check(JSON.parse(fs.readFileSync(path.join(ROOT, f), "utf8"))), f).toEqual([]);
+  });
+});
+
+describe("check-lock-sources: the CLI, run from a folder whose name holds a space", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lock sources "));
+  fs.copyFileSync(path.join(ROOT, "scripts", "check-lock-sources.mjs"), path.join(dir, "check-lock-sources.mjs"));
+  const put = (name: string, body: string) => {
+    fs.writeFileSync(path.join(dir, name), body);
+    return path.join(dir, name);
+  };
+  const run = (...args: string[]) => spawnSync(process.execPath, [path.join(dir, "check-lock-sources.mjs"), ...args], { encoding: "utf8" });
+  afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  it("a clean lockfile: rc 0, and the per-file line is printed (the entry point ran)", () => {
+    const r = run(put("clean.json", JSON.stringify(L(ok))));
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/clean\.json: 2 entries, 0 finding\(s\)/);
+  });
+  it("a finding: rc 1, naming the entry", () => {
+    const r = run(put("bad.json", JSON.stringify(L({ ...ok, resolved: "https://example.invalid/a-1.0.0.tgz" }))));
+    expect(r.status).toBe(1);
+    expect(r.stdout).toMatch(/node_modules\/a: non-registry source/);
+  });
+  it("broken JSON, a missing file, or no arguments: rc 2 (fail closed)", () => {
+    expect(run(put("broken.json", "{ not json")).status).toBe(2);
+    expect(run(path.join(dir, "missing.json")).status).toBe(2);
+    expect(run().status).toBe(2);
+  });
+});
