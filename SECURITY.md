@@ -283,7 +283,7 @@ A capability that gates a tool is usable by a remote HTTP client only if it is o
 
 The refusal is `CAP_DENIED`. The local-only set is derived from the tool-capability map, so a capability that gates a new tool is local-only unless it is added to the remote list. A free-form capability that gates no tool (a routing label such as `review`) is not affected: `post_to_capability` and `post_task_auto` route to remote agents as before. An agent that already holds a local-only capability keeps it, but cannot use it from a request that is not pure loopback. stdio is not affected, and neither is the owner door (each request is sealed with a key only a same-user process can read).
 
-`webhooks` is local-only because a webhook has no owner: a `*` subscription receives every agent's message content. On a loopback hub today, any local agent holding `webhooks` can register a global webhook and read every agent's messages; that is inside the same-user boundary, and webhooks become per-owner before any remote device may hold them.
+`webhooks` is local-only because a webhook has no owner: a `*` subscription receives every agent's message content and task titles and results. On a loopback hub today, any local agent holding `webhooks` can register a global webhook and read all of it; that is inside the same-user boundary (new names need the registration secret, a 0600 file; `RELAY_ALLOW_OPEN_MINT=1` removes that), and webhooks become per-owner before any remote device may hold them (except under `RELAY_ALLOW_REMOTE_PRIVILEGED=1`).
 
 `RELAY_ALLOW_REMOTE_PRIVILEGED=1` lifts the rule; the relay logs a DANGER line at every start while it is set.
 
