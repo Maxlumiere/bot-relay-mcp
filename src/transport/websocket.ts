@@ -258,6 +258,14 @@ function upgradeHeadersValid(req: IncomingMessage): boolean {
 }
 
 /**
+ * The largest message the dashboard WebSocket accepts FROM a client, in bytes. The channel only sends: the server
+ * registers no message handler and the dashboard page never sends. Without a cap, `ws` accepts and buffers up to its
+ * 100 MiB default before discarding the message. Past this cap, `ws` closes THAT connection with 1009 (Message Too
+ * Big), checked from the frame header before the payload is read; every other client is unaffected.
+ */
+export const DASHBOARD_WS_MAX_PAYLOAD = 4 * 1024;
+
+/**
  * Attach a WebSocket server to the running http.Server. Hijacks only the
  * /dashboard/ws upgrade path; every other upgrade is left for future
  * transports to handle (currently none).
@@ -267,7 +275,7 @@ export function attachDashboardWs(server: HttpServer): void {
     log.warn("[dashboard-ws] attachDashboardWs called twice — ignoring duplicate attach");
     return;
   }
-  wss = new WebSocketServer({ noServer: true });
+  wss = new WebSocketServer({ noServer: true, maxPayload: DASHBOARD_WS_MAX_PAYLOAD });
 
   wss.on("connection", (ws: WebSocket) => {
     log.debug(`[dashboard-ws] client connected, total=${clients.size + 1}`);
