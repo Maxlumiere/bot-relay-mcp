@@ -127,7 +127,9 @@ export function matchesOrigin(origin: string, pattern: string): boolean {
   if (pattern.endsWith(":*")) {
     const prefix = pattern.slice(0, -1); // drop the trailing *
     const remainder = origin.slice(prefix.length);
-    return origin.startsWith(prefix) && /^\d+(\/.*)?$/.test(remainder);
+    // Digits ONLY after the colon: an Origin is scheme://host[:port] with no path, and a tail would let a joined
+    // value such as "http://127.0.0.1:1/, http://evil.example" through.
+    return origin.startsWith(prefix) && /^\d+$/.test(remainder);
   }
   return false;
 }

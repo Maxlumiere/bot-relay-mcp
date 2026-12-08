@@ -993,11 +993,19 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // "null" included) = 403, naming the setting. This is not CORS: an allowed origin gets no Access-Control-* headers
   // and no preflight answer.
   app.use("/mcp", (req: Request, res: Response, next: NextFunction) => {
-    const r = checkOrigin(req.headers.origin, config.allowed_mcp_origins);
-    if (r.ok) return next();
+    const origin = req.headers.origin;
+    // ABSENT (header not sent) is served. A PRESENT value, empty or whitespace included, must be on the allowlist:
+    // checkOrigin alone treats "" as absent, so presence is decided here.
+    if (origin === undefined) return next();
+    if (origin.trim() !== "" && checkOrigin(origin, config.allowed_mcp_origins).ok) return next();
+    // A bounded echo (a long Origin is cut, marked as such) and no MIME sniffing on the refusal.
+    const MAX = 256;
+    const MARK = "...(truncated)";
+    const echo = origin.length > MAX ? origin.slice(0, MAX - MARK.length) + MARK : origin;
+    res.setHeader("X-Content-Type-Options", "nosniff");
     res.status(403).json({
       error: "Origin not allowed on /mcp",
-      origin: r.origin,
+      origin: echo,
       setting: "allowed_mcp_origins",
       fix: "Add this origin to allowed_mcp_origins in the relay config (or RELAY_MCP_ALLOWED_ORIGINS, comma-separated). A client that sends no Origin header is never refused.",
     });
