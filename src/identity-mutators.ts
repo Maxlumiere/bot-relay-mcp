@@ -91,7 +91,7 @@ export const VERIFY_SITES: Readonly<Record<string, VerifySite>> = Object.freeze(
     writes: "the verified-token cache (bound to the generation the CALLER read with the row, before its verify); the digest heal (a CAS); first_authed_at + established_at (monotonic)",
   },
   "src/db.ts:abandonRegistration": { awaits: ["verifySecretHash"], kind: "guarded", writes: "the abandon delete: a CAS on the verified registration-recovery hash" },
-  "src/server.ts:createServer": {
+  "src/server.ts:createRelayServer": {
     awaits: ["verifySecretHash", "authenticateAgent", "verifySecretHash", "authenticateAgent", "explicitCallerCachePut", "resolveCallerByToken"],
     kind: "dispatcher",
     writes: "the tool handlers' writes, after the final auth-generation re-check; the explicit-caller cache via explicitCallerCachePut (generation read with the row)",
