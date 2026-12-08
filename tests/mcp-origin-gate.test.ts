@@ -107,7 +107,8 @@ describe("a malformed allowed_mcp_origins is refused at startup, loudly, naming 
   });
   it("each entry must be an exact origin or host:*; every reject case names the entry", () => {
     const base = loadConfig();
-    for (const bad of ["garbage", "*", "http://x/path", "http://x/", "http://exämple.com", "http://user@x.example", "http://x.example?q=1", "ftp://x.example", "", "http://x.example:99999x", 42]) {
+    const label64 = "a".repeat(64);
+    for (const bad of ["garbage", "*", "http://x/path", "http://x/", "http://exämple.com", "http://user@x.example", "http://x.example?q=1", "ftp://x.example", "", "http://x.example:99999x", 42, "http://[:::]:80", "http://[.]:80", "http://x:99999", "http://x.example:0", `http://${label64}.example`, "http://-x.example", "http://x-.example", "http://999.1.1.1", "http://x..example"]) {
       let message = "";
       try {
         validateConfigAndEnv({ ...base, allowed_mcp_origins: [bad as unknown as string] });
@@ -116,7 +117,7 @@ describe("a malformed allowed_mcp_origins is refused at startup, loudly, naming 
       }
       expect(message, JSON.stringify(bad)).toContain(`allowed_mcp_origins entry ${JSON.stringify(bad)} is not an exact origin`);
     }
-    expect(() => validateConfigAndEnv({ ...base, allowed_mcp_origins: ["http://allowed.example", "https://a.example:8443", "http://127.0.0.1:*", "http://[::1]:3000", "http://xn--exmple-cua.com"] })).not.toThrow();
+    expect(() => validateConfigAndEnv({ ...base, allowed_mcp_origins: ["http://allowed.example", "https://a.example:8443", "http://127.0.0.1:*", "http://[::1]:3000", "http://xn--exmple-cua.com", "http://localhost", "https://x.example:65535", `http://${"a".repeat(63)}.example`] })).not.toThrow();
   });
   it("EMPTY entries from RELAY_MCP_ALLOWED_ORIGINS (\"a,,b\", a trailing comma) are refused, not silently dropped", () => {
     for (const env of ["http://a.example,,http://b.example", "http://a.example,"]) {

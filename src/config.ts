@@ -7,6 +7,7 @@ import { isValidExactOriginEntry } from "./transport/origin-canon.js";
 import fs from "fs";
 import path from "path";
 import os from "os";
+import net from "net";
 import { validateKeyringStrict } from "./encryption.js";
 import { resolveInstanceConfigPath } from "./instance.js";
 import { checkContainment } from "./approved-roots.js";
@@ -326,10 +327,41 @@ function parseStrictInt(raw: string): { value: number } | { invalid: string } {
 }
 
 /**
- * One allowed_mcp_origins entry: an exact origin `http(s)://host[:port]` (an ASCII host name, an IPv4 literal or a
- * bracketed IPv6 literal; no path, query, trailing slash or userinfo), or the same with `:*` for any port.
+ * One allowed_mcp_origins entry, validated SEMANTICALLY: an exact origin `http(s)://host[:port]`, or `:*` for any
+ * port. The host is a bracketed IPv6 literal (net.isIPv6), a dotted-numeric IPv4 literal (net.isIPv4), or an ASCII
+ * DNS name (labels 1-63 chars of letters, digits and inner hyphens; 253 chars at most; unicode must be punycode). The
+ * port is an integer 1-65535. No path, query, fragment, trailing slash or userinfo.
  */
-const MCP_ORIGIN_ENTRY = /^https?:\/\/(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*|\[[0-9A-Fa-f:.]+\])(?::(?:\d{1,5}|\*))?$/;
+export function isValidMcpOriginEntry(entry: unknown): boolean {
+  if (typeof entry !== "string") return false;
+  const m = /^(https?):\/\/(.+)$/.exec(entry);
+  if (!m) return false;
+  let rest = m[2];
+  let host: string;
+  if (rest.startsWith("[")) {
+    const close = rest.indexOf("]");
+    if (close < 0) return false;
+    host = rest.slice(1, close);
+    if (!net.isIPv6(host)) return false;
+    rest = rest.slice(close + 1);
+  } else {
+    const colon = rest.lastIndexOf(":");
+    host = colon < 0 ? rest : rest.slice(0, colon);
+    rest = colon < 0 ? "" : rest.slice(colon);
+    if (/^[0-9.]+$/.test(host)) {
+      if (!net.isIPv4(host)) return false;
+    } else {
+      if (host.length === 0 || host.length > 253) return false;
+      const label = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+      if (!host.split(".").every((l) => label.test(l))) return false;
+    }
+  }
+  if (rest === "") return true;
+  if (rest === ":*") return true;
+  if (!/^:\d{1,5}$/.test(rest)) return false;
+  const port = Number(rest.slice(1));
+  return port >= 1 && port <= 65535;
+}
 
 export function validateConfigAndEnv(config: RelayConfig): void {
   const errors: string[] = [];
@@ -484,7 +516,7 @@ export function validateConfigAndEnv(config: RelayConfig): void {
     errors.push(`allowed_mcp_origins must be an array of origin strings (got ${JSON.stringify(config.allowed_mcp_origins)})`);
   } else {
     for (const entry of config.allowed_mcp_origins as unknown[]) {
-      if (typeof entry !== "string" || !MCP_ORIGIN_ENTRY.test(entry)) {
+      if (!isValidMcpOriginEntry(entry)) {
         errors.push(
           `allowed_mcp_origins entry ${JSON.stringify(entry)} is not an exact origin: use scheme://host[:port] (http or https, an ASCII host, punycode for unicode, no path, query, trailing slash or userinfo) or scheme://host:* for any port`,
         );
