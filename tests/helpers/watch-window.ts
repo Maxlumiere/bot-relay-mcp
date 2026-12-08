@@ -55,6 +55,8 @@ export interface WindowRun {
   err: () => string;
   /** Resolves with the exit code once the run ends (polls its code file); -1 if the window closed first. */
   exited: Promise<number>;
+  /** The exit code read NOW, synchronously, from the same code file (null while the run has not ended). */
+  code: () => number | null;
 }
 
 export interface TestWindow {
@@ -371,7 +373,11 @@ export function openWindow(dir: string, env: Record<string, string>, opts: Windo
         await sleep(50);
       }
     })();
-    return { id, pid, out: () => read(O), err: () => read(E), exited };
+    const code = (): number | null => {
+      const t = read(C).trim();
+      return /^\d+$/.test(t) ? Number(t) : null;
+    };
+    return { id, pid, out: () => read(O), err: () => read(E), exited, code };
   };
   const envPrefix = (env?: Readonly<Record<string, string>>): string =>
     Object.entries(env ?? {})

@@ -347,7 +347,7 @@ const LIVE_DEADLINE_MS = 15_000;
 const STDERR_TAIL_BYTES = 2048;
 /** The watch's DORMANT announcement (src/cli/watch-until-wake.ts; pinned against that source by a row below). */
 const DORMANT_MARK = "is DORMANT (";
-type LiveRun = { pid: () => Promise<number>; err: () => string; exited: Promise<number> };
+type LiveRun = { pid: () => Promise<number>; err: () => string; exited: Promise<number>; code: () => number | null };
 const pidAlive = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
@@ -383,8 +383,14 @@ async function waitLive(r: LiveRun, status: (timeoutMs: number) => string, opts:
     throw new Error(`${why}: last --lock-status ${JSON.stringify(last)} after ${polls} poll(s), ${elapsed()} ms; ${who}; stderr tail: ${JSON.stringify(tail)}`);
   };
   const settle = () => new Promise<void>((res) => setImmediate(res));
-  /** The exit or DORMANT failure, if either holds now (they beat any status). */
+  /**
+   * The exit or DORMANT failure, if either holds now (they beat any status). The exit is read SYNCHRONOUSLY from its
+   * source (the run's code file, r.code()): the `exited` promise is fed by a 50 ms poll of that file, so an exit
+   * written during a read could otherwise land after the verdict.
+   */
   const blocked = (): Promise<never> | null => {
+    const now = r.code();
+    if (now !== null) exitCode = now;
     if (exitCode !== null) return fail(`the watch EXITED with rc ${exitCode} before it was live`);
     const dormant = r.err().split("\n").find((l) => l.includes(DORMANT_MARK));
     return dormant ? fail(`the watch is DORMANT: ${dormant.slice(0, 500)}`) : null;
@@ -418,13 +424,25 @@ async function waitLive(r: LiveRun, status: (timeoutMs: number) => string, opts:
 }
 
 describe("waitLive: ends on the first decisive event, and names it", () => {
-  const run = (o: { err?: string; exited?: Promise<number>; pid?: number | null } = {}): LiveRun => ({
+  const run = (o: { err?: string; exited?: Promise<number>; pid?: number | null; code?: () => number | null } = {}): LiveRun => ({
     pid: async () => {
       if (o.pid === null) throw new Error("never started");
       return o.pid ?? process.pid;
     },
     err: () => o.err ?? "",
     exited: o.exited ?? new Promise<number>(() => {}),
+    code: o.code ?? (() => null),
+  });
+  it("an exit WRITTEN during the final live read (the exit promise not yet fed by its poll) is EXITED, not a pass", async () => {
+    let written: number | null = null;
+    let reads = 0;
+    // The first live read is followed by the re-read; the watch's exit file is written while that re-read runs.
+    const status = () => {
+      reads++;
+      if (reads === 2) written = 3;
+      return "live";
+    };
+    await expect(waitLive(run({ code: () => written }), status, { pollMs: 10 })).rejects.toThrow(/^the watch EXITED with rc 3 before it was live/);
   });
   const seq = (...s: string[]) => {
     let i = 0;
