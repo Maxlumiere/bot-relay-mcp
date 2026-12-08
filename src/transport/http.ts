@@ -55,6 +55,7 @@ import { startWakeCoverageSweep } from "../wake-coverage-detector.js";
 import { fireWebhooks } from "../webhooks.js";
 import { broadcastDashboardEvent, dashboardBaselineGeneration } from "./websocket.js";
 import { attachDashboardWs } from "./websocket.js";
+import { isModernRequest, serveModern } from "./modern-door.js"; // SPIKE (spike/mcp-v2-step0)
 import {
   DashboardStateBroadcaster,
   resolveTickIntervalMs,
@@ -2044,6 +2045,8 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       { sourceIp, authenticated, transport: "http", headerAgentToken, presentedSecret },
       async () => {
         try {
+          // SPIKE (spike/mcp-v2-step0): a modern (2026-07-28) request goes to the v2 SDK door; legacy is unchanged.
+          if (await isModernRequest(req)) return await serveModern(req, res);
           const headerSession = req.headers["mcp-session-id"];
           if (typeof headerSession === "string" && headerSession.length > 0) {
             return await handleSessionRequest(req, res, headerSession, true);
