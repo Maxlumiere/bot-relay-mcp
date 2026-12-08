@@ -27,7 +27,7 @@ afterAll(() => fs.rmSync(TMP, { recursive: true, force: true }));
 const ID = "GHSA-zz9z-zz9z-zz9z"; // made up: never named in SECURITY.md
 const report = (ids: string[]) => ({
   vulnerabilities: Object.fromEntries(ids.map((id, i) => [`pkg${i}`, { severity: "high", via: [{ source: i, name: `pkg${i}`, title: `Title ${i}`, url: `https://github.com/advisories/${id}`, severity: "high", range: "<9" }] }])),
-  metadata: { vulnerabilities: { high: ids.length, critical: 0 } },
+  metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: ids.length, critical: 0, total: ids.length } },
 });
 
 describe("advisory-watch: the plan (pure)", () => {
@@ -64,7 +64,25 @@ describe("advisory-watch: the plan (pure)", () => {
   });
   it("a report counts only with metadata.vulnerabilities", () => {
     expect(isCompleteReport(report([]))).toBe(true);
+    expect(isCompleteReport(report([ID]))).toBe(true);
     for (const bad of [null, {}, { error: { code: "ENOLOCK" } }, { metadata: {} }, { metadata: { vulnerabilities: null } }, "x"]) expect(isCompleteReport(bad), JSON.stringify(bad)).toBe(false);
+  });
+  it("COMPLETE and CONSISTENT: every count a non-negative integer summing to total, and the high+ details present", () => {
+    const counts = { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 };
+    // The two payloads the review MEASURED passing (and closing an issue) on the previous head.
+    expect(isCompleteReport({ metadata: { vulnerabilities: {} } })).toBe(false);
+    expect(isCompleteReport({ metadata: { vulnerabilities: { high: 1, critical: 0 } } })).toBe(false);
+    for (const k of Object.keys(counts)) {
+      const { [k]: _gone, ...missing } = counts;
+      expect(isCompleteReport({ metadata: { vulnerabilities: missing } }), `missing ${k}`).toBe(false);
+      for (const v of [-1, 1.5, "0", null]) expect(isCompleteReport({ metadata: { vulnerabilities: { ...counts, [k]: v } } }), `${k}=${v}`).toBe(false);
+    }
+    expect(isCompleteReport({ metadata: { vulnerabilities: { ...counts, total: 1 } } }), "total is not the sum").toBe(false);
+    // Counts that name a high finding the details do not carry.
+    expect(isCompleteReport({ vulnerabilities: {}, metadata: { vulnerabilities: { ...counts, high: 1, total: 1 } } })).toBe(false);
+    const transitiveOnly = { vulnerabilities: { a: { severity: "high", via: ["b"] } }, metadata: { vulnerabilities: { ...counts, high: 1, total: 1 } } };
+    expect(isCompleteReport(transitiveOnly), "a high entry with no advisory to itemise").toBe(false);
+    expect(isCompleteReport({ ...report([ID]), metadata: { vulnerabilities: { ...counts, high: 2, total: 2 } } }), "fewer high entries than counted").toBe(false);
   });
   it("deadline: over 7 days with no fix PR and no SECURITY.md mention is flagged; either one clears it", () => {
     const base = { id: ID, firstReported: "2026-12-01T00:00:00.000Z", hasFixPr: false, inSecurityMd: false };
@@ -87,6 +105,9 @@ describe("advisory-watch: the plan (pure)", () => {
     expect(silenceFlag("2026-12-09T20:00:00Z", now).flag).toMatch(/silent/); // 40 h
     expect(silenceFlag(null, now, "2026-12-09T12:00:00Z").flag).toMatch(/no scheduled run has executed its audit/); // 2 days
     expect(silenceFlag(null, now, "2026-12-11T02:00:00Z")).toMatchObject({ flag: null, note: expect.stringMatching(/not|no scheduled run/) });
+    // No creation time at all (the API did not say): fail closed.
+    expect(silenceFlag(null, now, null).flag).toMatch(/creation time is unknown/);
+    expect(silenceFlag(null, now, "not a date").flag).toMatch(/creation time is unknown/);
   });
   it("the step the silence check looks for is the workflow's audit step", () => {
     const wf = fs.readFileSync(path.join(ROOT, ".github", "workflows", "advisory-watch.yml"), "utf8");
@@ -179,6 +200,8 @@ process.stderr.write("fake gh: unhandled " + a.join(" ")); process.exit(9);
     ["an empty report", "exit 0"],
     ["a malformed report", "echo '{bad'; exit 0"],
     ["an npm error object (ENOLOCK-shaped, rc 0)", `echo '{"error":{"code":"ENOLOCK"}}'; exit 0`],
+    ["empty severity counts (review payload 1)", `echo '{"metadata":{"vulnerabilities":{}}}'; exit 0`],
+    ["a high count with no details (review payload 2)", `echo '{"metadata":{"vulnerabilities":{"high":1,"critical":0}}}'; exit 0`],
   ] as const) {
     it(`incomplete coverage, ${name}: RED, the tree named NOT AUDITED, and the open issue is NOT closed`, () => {
       const r = runCmd(cmd, "2026-12-16T04:00:00.000Z");

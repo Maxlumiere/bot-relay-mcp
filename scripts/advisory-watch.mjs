@@ -135,7 +135,11 @@ export function deadlineFlag({ id, firstReported, nowIso, hasFixPr, inSecurityMd
 export function silenceFlag(lastScheduled, nowIso, workflowCreated = null) {
   const hours = (iso) => (Date.parse(nowIso) - Date.parse(iso)) / 3600_000;
   if (lastScheduled === null) {
-    if (workflowCreated && hours(workflowCreated) > SILENCE_HOURS) {
+    // No creation time to bound by (the API did not say): fail closed.
+    if (!workflowCreated || Number.isNaN(Date.parse(workflowCreated))) {
+      return { flag: `no scheduled run has executed its audit, and the workflow's creation time is unknown: treated as silent`, note: null };
+    }
+    if (hours(workflowCreated) > SILENCE_HOURS) {
       return { flag: `no scheduled run has executed its audit, and this workflow has existed since ${workflowCreated} (over ${SILENCE_HOURS} h): the nightly is silent`, note: null };
     }
     return { flag: null, note: `no scheduled run has executed its audit yet (the workflow was created ${workflowCreated ?? "at an unknown time"})` };
@@ -144,9 +148,27 @@ export function silenceFlag(lastScheduled, nowIso, workflowCreated = null) {
   return { flag: null, note: null };
 }
 
-/** Pure: an audit report counts only if it carries npm's `metadata.vulnerabilities` counts. */
-export const isCompleteReport = (json) =>
-  !!json && typeof json === "object" && !!json.metadata && typeof json.metadata.vulnerabilities === "object" && json.metadata.vulnerabilities !== null;
+export const SEVERITIES = ["info", "low", "moderate", "high", "critical"];
+
+/**
+ * Pure: an audit report counts only when it is COMPLETE and CONSISTENT:
+ *   - `metadata.vulnerabilities` carries every count (info, low, moderate, high, critical, total), each a
+ *     non-negative integer, and total is their sum;
+ *   - the details back the high+ counts: at least high+critical package entries of that severity, and, when there is
+ *     any, at least one high/critical advisory to itemise (otherwise an issue could be closed on a report that names
+ *     a finding it does not describe).
+ */
+export function isCompleteReport(json) {
+  const v = json && typeof json === "object" ? json.metadata?.vulnerabilities : null;
+  if (!v || typeof v !== "object") return false;
+  for (const k of [...SEVERITIES, "total"]) if (!Number.isInteger(v[k]) || v[k] < 0) return false;
+  if (v.total !== SEVERITIES.reduce((s, k) => s + v[k], 0)) return false;
+  const highPlus = v.high + v.critical;
+  if (highPlus === 0) return true;
+  const entries = Object.values(json.vulnerabilities ?? {}).filter((e) => e && ["high", "critical"].includes(e.severity));
+  if (entries.length < highPlus) return false;
+  return collectAdvisories([{ tree: "-", json }]).size > 0;
+}
 
 /** Pure: whether an open pull request by a trusted author names the advisory id (an outsider's PR does not count). */
 export const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);

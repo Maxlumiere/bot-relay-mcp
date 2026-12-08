@@ -102,6 +102,26 @@ describe("check-lock-sources: a symbolic link never lets a tree escape (--all)",
     expect(res.status).toBe(1);
     expect(res.stdout).toMatch(/vendored: a symbolic link/);
   });
+  it("a LINKED node_modules (a --deps=link worktree) or .git is ignored, while a linked lockfile beside it is still refused", () => {
+    const deps = path.join(base, "shared-node_modules");
+    fs.mkdirSync(path.join(deps, "x"), { recursive: true });
+    fs.writeFileSync(path.join(deps, "x", "package-lock.json"), BAD);
+    const ignored = repo((d) => {
+      fs.symlinkSync(deps, path.join(d, "node_modules"), "dir");
+      fs.mkdirSync(path.join(d, "ext"));
+      fs.symlinkSync(deps, path.join(d, "ext", "node_modules"), "dir");
+      fs.symlinkSync(deps, path.join(d, ".git"), "dir");
+    });
+    expect(walkRepo(ignored)).toEqual({ lockfiles: ["package-lock.json"], links: [] });
+    expect(runAll(ignored).status).toBe(0);
+    const still = repo((d) => {
+      fs.symlinkSync(deps, path.join(d, "node_modules"), "dir");
+      fs.mkdirSync(path.join(d, "sub"));
+      fs.symlinkSync(path.join(outside, "package-lock.json"), path.join(d, "sub", "package-lock.json"));
+    });
+    expect(walkRepo(still).links).toEqual(["sub/package-lock.json"]);
+    expect(runAll(still).status).toBe(1);
+  });
   it("a linked package.json or .npmrc is a finding too; a linked ordinary file is not", () => {
     const r = repo((d) => {
       fs.writeFileSync(path.join(outside, "notes.txt"), "x");

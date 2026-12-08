@@ -85,13 +85,15 @@ export function walkRepo(root) {
   const links = [];
   const walk = (dir) => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
+      // node_modules/ and .git/ are never part of the scan, whatever they are: a worktree whose node_modules is a
+      // link to the main checkout (`new-worktree --deps=link`) is not a linked tree.
+      if (e.name === "node_modules" || e.name === ".git") continue;
       const full = path.join(dir, e.name);
       if (e.isSymbolicLink()) {
         let isDir = false;
         try { isDir = statSync(full).isDirectory(); } catch { /* a dangling link: refused only by name */ }
         if (isDir || LINK_REFUSED_BASENAMES.has(e.name)) links.push(path.relative(root, full));
       } else if (e.isDirectory()) {
-        if (e.name === "node_modules" || e.name === ".git") continue;
         walk(full);
       } else if (e.isFile() && LOCK_BASENAMES.has(e.name)) {
         lockfiles.push(path.relative(root, full));
