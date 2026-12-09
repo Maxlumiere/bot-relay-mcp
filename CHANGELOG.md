@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Dependency advisory: ws
+
+- **Security:** the `ws` dependency floor rises to `^8.23.1` (HIGH GHSA-37g9-w4hg-h9qr, memory exhaustion through unbounded automatic pong responses, fixed in 8.23.0). The relay's HTTP daemon accepts WebSocket connections on `/dashboard/ws` (with no dashboard secret, any loopback peer; with one, any holder of the secret), so a peer that flooded pings while it stopped reading could end the daemon. `ws` now ends such a connection after 60 pending automatic pongs, and the relay uses that default.
+
 ### Dependency advisories: cross-spawn, hono, @hono/node-server
 
 - **Security:** `cross-spawn` resolves to 7.1.x (CRITICAL GHSA-ghv9-86vm-4v8m, command injection on Windows when spawning batch files). It comes in through the MCP SDK, whose only user of it is the stdio client transport, which neither the relay nor the Tether extension loads. The fix comes from range resolution; no override is added.
