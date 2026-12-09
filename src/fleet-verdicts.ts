@@ -31,7 +31,7 @@ import fs from "fs";
 import path from "path";
 import { checkInstall, parseStamp, UNBUILT, type InstallCheck } from "./build-id.js";
 import { isUtcStartToken, probePid, type PidState, type ProcEntry, type ProcessStart } from "./liveness.js";
-import { NODE_FLAGS, NODE_NO_SCRIPT, NODE_OPTIONS_WITH_VALUE } from "./node-options.js";
+import { NODE_FLAGS, NODE_NO_SCRIPT, NODE_OPTIONS_ARITY_VARIES, NODE_OPTIONS_WITH_VALUE } from "./node-options.js";
 import { isRuntimeThreadName } from "./proc-exe.js";
 
 export type ConnectorVerdict = "CURRENT" | "STALE" | "UNKNOWN" | "INSTALL INCONSISTENT";
@@ -104,7 +104,7 @@ export const realClassifyFs: ClassifyFs = {
 };
 
 const NODE_EXECUTABLES = /^node(js)?(\.exe)?$/i;
-export { NODE_OPTIONS_WITH_VALUE, NODE_FLAGS, NODE_NO_SCRIPT };
+export { NODE_OPTIONS_WITH_VALUE, NODE_FLAGS, NODE_NO_SCRIPT, NODE_OPTIONS_ARITY_VARIES };
 
 /** A process, as the snapshot holds it. `argv` is the EXACT argv when the platform gives one (Linux /proc); else null. */
 export interface ProcessView {
@@ -131,9 +131,10 @@ type Reading = { index: number } | { none: string };
  * AFTER the positive-evidence gate (classifyProcess), so it can only choose between
  * CONNECTOR and UNKNOWN, never hide a connector or flag an unrelated process.
  */
-function readNodeOptions(args: string[]): { readings: Reading[]; unknownOptions: string[] } {
+function readNodeOptions(args: string[]): { readings: Reading[]; unknownOptions: string[]; varyingOptions: string[] } {
   const memo = new Map<number, Reading[]>();
   const unknownOptions: string[] = [];
+  const varyingOptions: string[] = [];
   const at = (i: number): Reading[] => {
     const hit = memo.get(i);
     if (hit) return hit;
@@ -147,7 +148,10 @@ function readNodeOptions(args: string[]): { readings: Reading[]; unknownOptions:
       const name = eq > 0 ? a.slice(0, eq) : a;
       if (NODE_NO_SCRIPT.has(name)) r = [{ none: `node ${name}: no script` }];
       else if (eq > 0) r = at(i + 1);
-      else if (NODE_OPTIONS_WITH_VALUE.has(a)) r = at(i + 2);
+      else if (NODE_OPTIONS_ARITY_VARIES.has(a)) {
+        varyingOptions.push(a); // a value on some node versions, a flag on others: both readings
+        r = [...at(i + 1), ...at(i + 2)];
+      } else if (NODE_OPTIONS_WITH_VALUE.has(a)) r = at(i + 2);
       else if (NODE_FLAGS.has(a) || a.startsWith("--no-")) r = at(i + 1);
       else {
         unknownOptions.push(a);
@@ -162,7 +166,7 @@ function readNodeOptions(args: string[]): { readings: Reading[]; unknownOptions:
     const k = JSON.stringify(r);
     return seen.has(k) ? false : (seen.add(k), true);
   });
-  return { readings, unknownOptions: [...new Set(unknownOptions)] };
+  return { readings, unknownOptions: [...new Set(unknownOptions)], varyingOptions: [...new Set(varyingOptions)] };
 }
 
 /** A relay connector entrypoint's shape: `<dir>/dist/index.js`. */
@@ -319,7 +323,7 @@ export function classifyProcess(p: ProcessView, listeners: ReadonlySet<number>, 
   const evidence = relayEvidence(args, exact, p.cwd !== null, absolute, fsx);
   if (!evidence) return { kind: "not-relay", why: "its argv names no relay entrypoint" };
 
-  const { readings, unknownOptions } = readNodeOptions(args);
+  const { readings, unknownOptions, varyingOptions } = readNodeOptions(args);
   const results = readings.map((r): Classification => ("none" in r ? { kind: "not-relay", why: r.none } : classifyScript(args, r.index, exact, absolute, fsx)));
   const first = results[0];
   if (results.every((c) => c.kind === "connector" && first.kind === "connector" && c.installDir === first.installDir && c.script === first.script)) return first;
@@ -327,10 +331,12 @@ export function classifyProcess(p: ProcessView, listeners: ReadonlySet<number>, 
     return first.kind === "unknown" ? first : { kind: "unknown", reason: `its argv names the relay entrypoint ${evidence}, but ${first.kind === "not-relay" ? first.why : "it is not the script"}` };
   }
   const inner = results.find((c) => c.kind === "unknown") as { reason: string } | undefined;
-  const options =
-    unknownOptions.length > 0
-      ? `the node option${unknownOptions.length > 1 ? "s" : ""} ${unknownOptions.join(", ")} ${unknownOptions.length > 1 ? "are" : "is"} not in node's option table (it may take a value)`
-      : "its node options";
+  const named: string[] = [];
+  if (unknownOptions.length > 0)
+    named.push(`the node option${unknownOptions.length > 1 ? "s" : ""} ${unknownOptions.join(", ")} ${unknownOptions.length > 1 ? "are" : "is"} not in node's option table (it may take a value)`);
+  if (varyingOptions.length > 0)
+    named.push(`the node option${varyingOptions.length > 1 ? "s" : ""} ${varyingOptions.join(", ")} ${varyingOptions.length > 1 ? "take" : "takes"} a value on some node versions and not on others`);
+  const options = named.length > 0 ? named.join("; ") : "its node options";
   return { kind: "unknown", reason: `its argv names the relay entrypoint ${evidence}, but ${options}: ${results.length} readings of its argv disagree${inner ? ` (${inner.reason})` : ""}` };
 }
 
