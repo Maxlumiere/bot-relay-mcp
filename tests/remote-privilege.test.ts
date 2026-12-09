@@ -5,9 +5,8 @@
 
 /**
  * Local-only capabilities over HTTP (src/remote-privilege.ts). Over HTTP, a capability that gates a tool and is NOT
- * one of tasks / broadcast / webhooks / channels is refused at register_agent, at expand_capabilities and at call
- * time, unless the request is PURE LOOPBACK (loopback bind, no trusted_proxies, no Forwarded / X-Forwarded-For /
- * X-Real-IP / Via header). RELAY_ALLOW_REMOTE_PRIVILEGED=1 lifts it and logs a DANGER line at every start. stdio and
+ * one of tasks / broadcast / channels is refused at register_agent, at expand_capabilities and at call
+ * time, unless the request is PURE LOOPBACK (loopback bind, no trusted_proxies, no forwarding header). RELAY_ALLOW_REMOTE_PRIVILEGED=1 lifts it and logs a DANGER line at every start. stdio and
  * the owner door are unaffected. Every row drives the REAL daemon (startHttpServer) or the REAL MCP server.
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
@@ -28,10 +27,11 @@ for (const k of ["RELAY_HTTP_SECRET", "RELAY_DASHBOARD_SECRET", "RELAY_TRUSTED_P
   delete process.env[k];
 }
 
-const { startHttpServer } = await import("../src/transport/http.js");
+const { startHttpServer, assertBindSafety } = await import("../src/transport/http.js");
 const { createServer } = await import("../src/server.js");
 const { closeDb, getDb, registerAgent, getAgentAuthData } = await import("../src/db.js");
 const { TOOL_CAPABILITY } = await import("../src/auth.js");
+const { log } = await import("../src/logger.js");
 const rp = await import("../src/remote-privilege.js");
 const { ownerEndpointPath } = await import("../src/owner-endpoint.js");
 const { doorExchange } = await import("../src/cli/owner.js");
@@ -39,10 +39,19 @@ const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.j
 const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
 
 /** The local-only set as ruled (derived from TOOL_CAPABILITY + the documented gates, minus the remote allowlist). */
-const PINNED_LOCAL_ONLY = ["admin", "manage_others", "manage_schemas", "rotate_others", "spawn"];
+const PINNED_LOCAL_ONLY = ["admin", "manage_others", "manage_schemas", "rotate_others", "spawn", "webhooks"];
 /** Every tool whose capability is local-only today (derived from TOOL_CAPABILITY; pinned so a change is visible). */
-const PINNED_GATED_TOOLS = ["expand_capabilities", "register_task_schema", "revoke_token", "rotate_token_admin", "set_dashboard_theme", "spawn_agent"];
-const FORWARDING = [["Forwarded", "for=203.0.113.9"], ["X-Forwarded-For", "203.0.113.9"], ["X-Real-IP", "203.0.113.9"], ["Via", "1.1 proxy"]] as const;
+const PINNED_GATED_TOOLS = [
+  "delete_webhook", "expand_capabilities", "list_webhooks", "register_task_schema", "register_webhook",
+  "revoke_token", "rotate_token_admin", "set_dashboard_theme", "spawn_agent",
+];
+const FORWARDING = [
+  ["Forwarded", "for=203.0.113.9"], ["X-Forwarded-For", "203.0.113.9"], ["X-Real-IP", "203.0.113.9"], ["Via", "1.1 proxy"],
+  // A forwarder that sends only these was served as pure loopback before the prefix rule:
+  ["X-Forwarded-Proto", "https"], ["X-Forwarded-Host", "relay.example"], ["Tailscale-User-Login", "someone@example.com"],
+  ["CF-Connecting-IP", "203.0.113.9"], ["True-Client-IP", "203.0.113.9"], ["X-Client-IP", "203.0.113.9"],
+  ["Forwarded-For", "203.0.113.9"], ["X-Original-Forwarded-For", "203.0.113.9"],
+] as const;
 const XFF = { "X-Forwarded-For": "203.0.113.9" };
 
 type Payload = Record<string, unknown> & { success?: boolean; error?: string; error_code?: string };
@@ -77,6 +86,9 @@ function gatedArgs(tool: string, holder: string, token: string): Record<string, 
     case "rotate_token_admin": return { target_agent_name: "victim-x", rotator_name: holder, agent_token: token };
     case "expand_capabilities": return { agent_name: holder, new_capabilities: [...PINNED_LOCAL_ONLY], agent_token: token };
     case "set_dashboard_theme": return { mode: "dark", agent_token: token };
+    case "register_webhook": return { url: "https://example.com/hook", event: "*", agent_token: token };
+    case "list_webhooks": return { agent_token: token };
+    case "delete_webhook": return { webhook_id: "wh-x", agent_token: token };
     default: throw new Error(`no args for ${tool}`);
   }
 }
@@ -85,8 +97,8 @@ let shared: { server: HttpServer; base: string };
 let holderToken = "";
 let startStderr = "";
 
-/** Start a daemon while capturing the REAL stderr stream (what the operator sees), not a logger spy. */
-async function startCapturing(host: string): Promise<{ s: { server: HttpServer; base: string }; stderr: string }> {
+/** Run `fn` while capturing the REAL stderr stream (what the operator sees), not a logger spy. */
+async function captureStderr<T>(fn: () => T | Promise<T>): Promise<{ value: T; stderr: string }> {
   let stderr = "";
   const orig = process.stderr.write.bind(process.stderr);
   const spy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array, ...rest: unknown[]) => {
@@ -94,11 +106,16 @@ async function startCapturing(host: string): Promise<{ s: { server: HttpServer; 
     return (orig as (...a: unknown[]) => boolean)(chunk, ...rest);
   }) as typeof process.stderr.write);
   try {
-    const s = await startOn(host);
-    return { s, stderr };
+    const value = await fn();
+    return { value, stderr };
   } finally {
     spy.mockRestore();
   }
+}
+/** Start a daemon while capturing the real stderr stream. */
+async function startCapturing(host: string): Promise<{ s: { server: HttpServer; base: string }; stderr: string }> {
+  const { value, stderr } = await captureStderr(() => startOn(host));
+  return { s: value, stderr };
 }
 
 beforeAll(async () => {
@@ -115,14 +132,23 @@ afterAll(async () => {
 });
 
 describe("the ruled set (derived, then pinned)", () => {
-  it("local-only = every gating capability except tasks, broadcast, webhooks, channels", () => {
+  it("local-only = every gating capability except tasks, broadcast, channels", () => {
     expect([...rp.gatingCapabilities()].filter((c) => rp.capabilityNeedsLocal(c)).sort()).toEqual(PINNED_LOCAL_ONLY);
     expect(Object.keys(TOOL_CAPABILITY).filter((t) => rp.capabilityNeedsLocal(TOOL_CAPABILITY[t]!)).sort()).toEqual(PINNED_GATED_TOOLS);
-    for (const c of ["tasks", "broadcast", "webhooks", "channels"]) expect(rp.capabilityNeedsLocal(c), c).toBe(false);
+    for (const c of ["tasks", "broadcast", "channels"]) expect(rp.capabilityNeedsLocal(c), c).toBe(false);
+    // webhooks are global (no owner): a remote `*` subscription would receive every agent's message content.
+    expect(rp.capabilityNeedsLocal("webhooks")).toBe(true);
   });
   it("a free-form routing label that gates nothing is NOT local-only; a NEW gating capability IS, by default", () => {
     for (const c of ["review", "build", "user"]) expect(rp.capabilityNeedsLocal(c), c).toBe(false);
     expect(rp.capabilityNeedsLocal("future_cap", { ...TOOL_CAPABILITY, future_tool: "future_cap" })).toBe(true);
+  });
+  it("forwarding headers: the exact list and the X-Forwarded-* / Tailscale-* prefixes; ordinary headers are not", () => {
+    for (const [h] of FORWARDING) expect(rp.hasForwardingHeader({ [h.toLowerCase()]: "v" }), h).toBe(true);
+    expect(rp.hasForwardingHeader({ "x-forwarded-port": "443" })).toBe(true);
+    expect(rp.hasForwardingHeader({ "x-forwarded-for": "" }), "empty value: presence is the signal").toBe(true);
+    expect(rp.hasForwardingHeader({ "user-agent": "curl", accept: "*/*", "x-relay-secret": "s", "x-agent-token": "t", host: "127.0.0.1" })).toBe(false);
+    expect(rp.hasForwardingHeader({ "x-forwarded-for": undefined }), "an absent value is no header").toBe(false);
   });
   it("pure loopback needs ALL THREE: loopback bind, no trusted_proxies, no forwarding header", () => {
     expect(rp.isPureLoopback({ bindIsLoopback: true, trustedProxies: [], forwardingHeader: false })).toBe(true);
@@ -162,8 +188,13 @@ describe("register_agent over HTTP", () => {
     }
   });
   it("the remote allowlist and free-form labels still register when forwarded", async () => {
-    const p = await call(shared.base, "register_agent", { name: "remote-ok", role: "r", capabilities: ["tasks", "broadcast", "webhooks", "channels", "review"] }, XFF);
+    const p = await call(shared.base, "register_agent", { name: "remote-ok", role: "r", capabilities: ["tasks", "broadcast", "channels", "review"] }, XFF);
     expect(p.success, JSON.stringify(p)).toBe(true);
+  });
+  it("webhooks is local-only: a forwarded register with [\"webhooks\"] is refused, no row created", async () => {
+    const p = await call(shared.base, "register_agent", { name: "remote-wh", role: "r", capabilities: ["webhooks"] }, XFF);
+    expect(refusedAsRemote(p), JSON.stringify(p)).toBe(true);
+    expect(getAgentAuthData("remote-wh")).toBeFalsy();
   });
   it("EACH forwarding header alone flips a register to refused", async () => {
     for (const [h, v] of FORWARDING) {
@@ -179,6 +210,10 @@ describe("call time over HTTP (an agent that ALREADY holds the capability: no mi
       const p = await call(shared.base, tool, gatedArgs(tool, "holder", holderToken), XFF);
       expect(refusedAsRemote(p), `${tool}: ${JSON.stringify(p)}`).toBe(true);
     }
+  });
+  it("a forwarded register_webhook (\"*\", the read-all-mail vector) is refused for a webhooks holder", async () => {
+    const p = await call(shared.base, "register_webhook", gatedArgs("register_webhook", "holder", holderToken), XFF);
+    expect(refusedAsRemote(p), JSON.stringify(p)).toBe(true);
   });
   it("EACH forwarding header alone flips a spawn_agent call to refused", async () => {
     for (const [h, v] of FORWARDING) {
@@ -260,6 +295,40 @@ describe("the operator opt-in", () => {
       delete process.env.RELAY_ALLOW_REMOTE_PRIVILEGED;
       delete process.env.RELAY_LOG_LEVEL;
       await stop(s.server);
+    }
+  });
+});
+
+describe("the open-bind DANGER line (RELAY_ALLOW_OPEN_PUBLIC) is never hidden by the log level", () => {
+  it("RELAY_ALLOW_OPEN_PUBLIC=1 + RELAY_LOG_LEVEL=error: the DANGER line still reaches stderr", async () => {
+    process.env.RELAY_ALLOW_OPEN_PUBLIC = "1";
+    process.env.RELAY_LOG_LEVEL = "error";
+    try {
+      const { stderr } = await captureStderr(() => assertBindSafety("0.0.0.0", null));
+      expect(stderr).toMatch(/DANGER: binding to "0\.0\.0\.0" with NO RELAY_HTTP_SECRET set/);
+      const probe = await captureStderr(() => log.warn("level-probe"));
+      expect(probe.stderr).toBe(""); // control: at this level an ordinary warn line really is filtered
+    } finally {
+      delete process.env.RELAY_ALLOW_OPEN_PUBLIC;
+      delete process.env.RELAY_LOG_LEVEL;
+    }
+  });
+});
+
+describe("fail CLOSED: an HTTP-transport server never treats a context-less call as stdio", () => {
+  it("createServer({ transport: \"http\" }) with no request context: a register with spawn is refused", async () => {
+    const server = createServer({ transport: "http" });
+    const [c, s] = InMemoryTransport.createLinkedPair();
+    await server.connect(s);
+    const client = new Client({ name: "ctxless-http", version: "1" });
+    await client.connect(c);
+    try {
+      const r = (await client.callTool({ name: "register_agent", arguments: { name: "ctxless-priv", role: "r", capabilities: ["spawn"] } })) as { content: Array<{ text: string }> };
+      const p = JSON.parse(r.content[0]!.text) as Payload;
+      expect(refusedAsRemote(p), JSON.stringify(p)).toBe(true);
+      expect(getAgentAuthData("ctxless-priv")).toBeFalsy();
+    } finally {
+      await client.close();
     }
   });
 });

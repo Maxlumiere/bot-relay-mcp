@@ -431,7 +431,8 @@ export function assertBindSafety(host: string, httpSecret: string | null): void 
   if (LOOPBACK_HOSTS.has(normalized)) return;
   if (httpSecret && httpSecret.length > 0) return;
   if (process.env.RELAY_ALLOW_OPEN_PUBLIC === "1") {
-    log.warn(
+    // log.danger: printed whatever RELAY_LOG_LEVEL says.
+    log.danger(
       `[http] DANGER: binding to "${host}" with NO RELAY_HTTP_SECRET set. Anonymous callers can register agents, create webhooks, and enumerate channels. Continuing only because RELAY_ALLOW_OPEN_PUBLIC=1 is explicitly set. Set RELAY_HTTP_SECRET=<strong-random-string> for production.`
     );
     return;
@@ -524,12 +525,12 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // public bind). Never fatal otherwise: an unusable secret fails closed at the gate, loudly.
   if (!ownerPeek) prepareMintSecret(LOOPBACK_HOSTS.has(host.trim().toLowerCase()), preflightConfig.http_secret ?? null, log);
   // Remote-privilege rule (src/remote-privilege.ts): local-only capabilities (every gating capability except tasks,
-  // broadcast, webhooks, channels) need a PURE-LOOPBACK request. The bind half is fixed for the process; the header half is per request.
+  // broadcast, channels) need a PURE-LOOPBACK request. The bind half is fixed for the process; the header half is per request.
   const bindIsLoopback = LOOPBACK_HOSTS.has(host.trim().toLowerCase());
   if (!ownerPeek && remotePrivilegeOptIn()) {
     // log.danger: printed whatever RELAY_LOG_LEVEL says (an operator who set the opt-in must always see it).
     log.danger(
-      `[http] DANGER: ${REMOTE_PRIVILEGE_OPT_IN}=1 is set. Local-only capabilities (every capability that gates a tool except tasks, broadcast, webhooks and channels: today spawn, manage_schemas, admin, rotate_others, manage_others) are granted and usable over HTTP from ANY client that reaches this relay, including through a proxy or a non-loopback bind ("${host}"). spawn_agent launches processes on this machine. Unset it unless every HTTP client is trusted.`
+      `[http] DANGER: ${REMOTE_PRIVILEGE_OPT_IN}=1 is set. Local-only capabilities (every capability that gates a tool except tasks, broadcast and channels: today spawn, manage_schemas, admin, rotate_others, webhooks, manage_others) are granted and usable over HTTP from ANY client that reaches this relay, including through a proxy or a non-loopback bind ("${host}"). spawn_agent launches processes on this machine. Unset it unless every HTTP client is trusted.`
     );
   }
 
@@ -794,7 +795,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       presentedSecret: mintSecret,
     };
     return requestContext.run(ctx, async () => {
-      const server = createServer();
+      const server = createServer({ transport: "http" });
       const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
       await server.connect(serverSide);
       const client = new McpClient({ name: "relay-owner-door", version: "1" });
@@ -1943,7 +1944,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
 
   /** Stateless one-shot path — pre-v2.5 behaviour, preserved verbatim. */
   async function handleStatelessOneShot(req: Request, res: Response): Promise<void> {
-    const server = createServer();
+    const server = createServer({ transport: "http" });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       // v2.22.0 (#3): non-streaming one-shot POSTs return plain
@@ -1981,7 +1982,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       });
       return;
     }
-    const server = createServer();
+    const server = createServer({ transport: "http" });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
     });

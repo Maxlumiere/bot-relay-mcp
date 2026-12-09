@@ -9,12 +9,12 @@ import { TOOL_CAPABILITY } from "./auth.js";
  * PRIVILEGED CAPABILITIES ARE LOCAL-ONLY ON HTTP (an ALLOWLIST).
  *
  * A capability that GATES something (a value of TOOL_CAPABILITY, or a capability documented as a gate below) may be
- * held or used by a remote HTTP caller only if it is in REMOTE_USABLE_CAPABILITIES (tasks, broadcast, webhooks,
- * channels). Every other gating capability (today spawn, manage_schemas, admin, rotate_others, manage_others) is
+ * held or used by a remote HTTP caller only if it is in REMOTE_USABLE_CAPABILITIES (tasks, broadcast, channels).
+ * Every other gating capability (today spawn, manage_schemas, admin, rotate_others, webhooks, manage_others) is
  * LOCAL-ONLY: refused at register_agent, at expand_capabilities, and at call time, unless the request is PURE LOOPBACK:
  *   - the HTTP listener is bound to a loopback literal (127.0.0.1, ::1, localhost), AND
  *   - no `trusted_proxies` are configured, AND
- *   - the request carries none of the forwarding headers `Forwarded`, `X-Forwarded-For`, `X-Real-IP`, `Via`.
+ *   - the request carries no forwarding header (FORWARDING_HEADERS, or any `X-Forwarded-*` / `Tailscale-*` header).
  * The gating set is DERIVED from TOOL_CAPABILITY at call time, so a capability added to that map later is local-only
  * by default unless it is added to the allowlist. Free-form routing labels that gate no tool ("review", "build") are
  * unaffected: post_to_capability and post_task_auto keep routing to remote agents.
@@ -29,8 +29,11 @@ import { TOOL_CAPABILITY } from "./auth.js";
  * indistinguishable from a local client here. Do not front a relay that grants these capabilities with such a proxy.
  */
 
-/** The ONLY gating capabilities a non-pure-loopback HTTP caller may hold or use. */
-export const REMOTE_USABLE_CAPABILITIES: ReadonlySet<string> = new Set(["tasks", "broadcast", "webhooks", "channels"]);
+/**
+ * The ONLY gating capabilities a non-pure-loopback HTTP caller may hold or use. NOT `webhooks`: webhooks are global
+ * (no owner), so a `*` subscription receives every agent's message content; a remote holder could read all mail.
+ */
+export const REMOTE_USABLE_CAPABILITIES: ReadonlySet<string> = new Set(["tasks", "broadcast", "channels"]);
 
 /**
  * Capabilities documented as a gate that no TOOL_CAPABILITY entry carries. Code read at 614ee12: `manage_others`
@@ -55,8 +58,20 @@ export function firstLocalOnlyCapability(requested: unknown): string | undefined
   return requested.find((c): c is string => typeof c === "string" && capabilityNeedsLocal(c));
 }
 
-/** Request headers that mean a proxy or forwarder is between the client and the relay (lower case). */
-export const FORWARDING_HEADERS: readonly string[] = ["forwarded", "x-forwarded-for", "x-real-ip", "via"];
+/** Request headers that mean a proxy or forwarder is between the client and the relay (lower case, exact). */
+export const FORWARDING_HEADERS: readonly string[] = [
+  "forwarded",
+  "forwarded-for",
+  "x-forwarded-for",
+  "x-original-forwarded-for",
+  "x-real-ip",
+  "x-client-ip",
+  "true-client-ip",
+  "cf-connecting-ip",
+  "via",
+];
+/** Header-name PREFIXES that also mean a forwarder (X-Forwarded-Proto / -Host / -Port ..., Tailscale-User-Login ...). */
+export const FORWARDING_HEADER_PREFIXES: readonly string[] = ["x-forwarded-", "tailscale-"];
 
 /** The operator opt-in that lifts the rule (logged as DANGER at every start). */
 export const REMOTE_PRIVILEGE_OPT_IN = "RELAY_ALLOW_REMOTE_PRIVILEGED";
@@ -67,7 +82,11 @@ export function remotePrivilegeOptIn(env: NodeJS.ProcessEnv = process.env): bool
 
 /** Whether any forwarding header is present (any value, empty included: presence is the signal). */
 export function hasForwardingHeader(headers: Record<string, string | string[] | undefined>): boolean {
-  return FORWARDING_HEADERS.some((h) => headers[h] !== undefined);
+  return Object.keys(headers).some((k) => {
+    if (headers[k] === undefined) return false;
+    const h = k.toLowerCase();
+    return FORWARDING_HEADERS.includes(h) || FORWARDING_HEADER_PREFIXES.some((p) => h.startsWith(p));
+  });
 }
 
 /** Pure: the PURE-LOOPBACK test for one HTTP request. */
@@ -78,7 +97,9 @@ export function isPureLoopback(input: { bindIsLoopback: boolean; trustedProxies:
 /**
  * Whether the caller in this request context may hold or use a local-only capability. stdio: yes. HTTP: only when the
  * request was judged pure loopback (`pureLoopback === true`; anything else, absent included, is NO), or the operator
- * opted in.
+ * opted in. An HTTP call never reaches here without a context: every HTTP entry runs inside requestContext.run, and
+ * a server the HTTP transport created (createServer({ transport: "http" })) gives a call that arrives outside one an
+ * HTTP context with no pureLoopback, so it fails CLOSED (src/server.ts). `undefined` is the stdio default only.
  */
 export function privilegedAllowed(ctx: { transport: "stdio" | "http"; pureLoopback?: boolean } | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
   if (!ctx || ctx.transport !== "http") return true;
@@ -87,4 +108,4 @@ export function privilegedAllowed(ctx: { transport: "stdio" | "http"; pureLoopba
 }
 
 export const REMOTE_PRIVILEGE_REFUSAL =
-  "is a local-only capability over HTTP: it is refused unless the relay is bound to loopback with no trusted_proxies and the request carries no forwarding header (Forwarded, X-Forwarded-For, X-Real-IP, Via). Use stdio or a loopback-bound relay, or set RELAY_ALLOW_REMOTE_PRIVILEGED=1 to accept the risk.";
+  "is a local-only capability over HTTP: it is refused unless the relay is bound to loopback with no trusted_proxies and the request carries no forwarding header (Forwarded, X-Forwarded-*, X-Real-IP, Via, Tailscale-*, and similar). Use stdio or a loopback-bound relay, or set RELAY_ALLOW_REMOTE_PRIVILEGED=1 to accept the risk.";
