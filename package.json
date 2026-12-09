@@ -69,7 +69,7 @@
     "better-sqlite3": "^13.0.3",
     "express": "^5.2.1",
     "uuid": "^14.0.1",
-    "ws": "^8.20.0",
+    "ws": "^8.23.1",
     "zod": "^4.6.7",
     "zod-to-json-schema": "^3.25.2"
   },
@@ -86,7 +86,8 @@
     "sql.js": "^1.14.1"
   },
   "overrides": {
-    "hono": "^4.13.7",
+    "hono": "^4.13.16",
+    "@hono/node-server": "^1.19.18",
     "fast-uri": "^4.2.3",
     "ip-address": "^10.7.4"
   }
