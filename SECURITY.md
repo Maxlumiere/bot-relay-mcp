@@ -96,6 +96,12 @@ Those three values are the caller's own claims. This guards against an accidenta
 
 A restore copies the archive's DB to a unique, exclusively created staging name beside the live DB. It checks that the staged name is still that regular file (one link, the same inode) right before it renames it onto the DB. A process that can write in the DB's own directory (the same-user boundary in § Threat model) could still replace the staged name between that check and the rename. Such a process can already overwrite the DB itself. After the rename, the restore checks that the DB name is the copy it staged. If not, it refuses loudly and names the safety backup to restore from. It does not roll back: a rollback would race the same writer. A DB path that is itself a link has its referent replaced, as designed (the link stays).
 
+### A stopped or killed step supervisor lets the step outlive its deadline
+
+A same-user process that stops or kills the step supervisor lets the step (and its group) run past the step deadline, and a caller reading the step's output waits until it exits; the backstop kills only the supervisor.
+
+The hook shell's backstop may signal a freed pid in a narrow window: the supervisor must exit more than one second past its own alarm, and its pid must be reused before the backstop is stopped.
+
 This document describes the threat model bot-relay-mcp defends against, the mechanisms that enforce those defenses, and — crucially — what the project does NOT protect. It closes with the vulnerability-disclosure process.
 
 ---
