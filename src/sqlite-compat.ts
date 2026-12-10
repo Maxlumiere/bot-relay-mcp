@@ -736,12 +736,33 @@ let wasmExport: (rawDb: any) => Uint8Array = (rawDb) => rawDb.export();
 const exportThenClose = (raw: any): Uint8Array => { try { return raw.export(); } finally { raw.close(); } };
 
 /**
- * Whether a pragma can change the database image (so the wasm adapter writes it back): an assignment
- * (`user_version = 7`), or a maintenance pragma that rewrites pages (wal_checkpoint, optimize, incremental_vacuum).
- * Everything else is a read and writes nothing back.
+ * The pragma READS the wasm adapter skips a write-back for: a closed set. Each, issued bare, only reads (data_version,
+ * page_count and freelist_count report; integrity_check and quick_check verify; the rest return their current value).
+ * Covers every read the codebase issues (a row in tests/wasm-pragma-parity.test.ts enumerates the call sites).
+ */
+export const WASM_PRAGMA_PURE_READS: readonly string[] = [
+  "data_version",
+  "user_version",
+  "application_id",
+  "integrity_check",
+  "quick_check",
+  "foreign_keys",
+  "journal_mode",
+  "busy_timeout",
+  "page_count",
+  "freelist_count",
+];
+const PURE_READ = new RegExp(`^\\s*(?:main\\.)?(?:${WASM_PRAGMA_PURE_READS.join("|")})\\s*;?$`, "i");
+
+/**
+ * Whether the wasm adapter writes the image back after this pragma. It fails SAFE: it writes back UNLESS the string is
+ * exactly a known read (optional whitespace, an optional `main.`, a name from WASM_PRAGMA_PURE_READS, optional
+ * whitespace, an optional single `;`). Anything else writes back: an assignment, a parenthesised setter
+ * (`user_version(5)`), a schema-prefixed maintenance pragma (`main.incremental_vacuum(1)`), a comment, a second
+ * statement, an unknown name. A false "write" costs one export; a false "read" would lose the change at exit.
  */
 export function pragmaWrites(source: string): boolean {
-  return /=/.test(source) || /^\s*(wal_checkpoint|optimize|incremental_vacuum)\b/i.test(source);
+  return !PURE_READ.test(source);
 }
 
 /**
@@ -876,8 +897,8 @@ class WasmDatabase implements CompatDatabase {
     // Errors propagate, as on native better-sqlite3: a malformed pragma throws (it used to be caught and turned into
     // undefined). An unknown pragma still returns undefined: SQLite ignores it on both engines (MEASURED).
     const result = this.db.exec(`PRAGMA ${source}`);
-    // A READ pragma (data_version, application_id, user_version, integrity_check, ...) writes nothing back. A writing
-    // one does, never inside a transaction (an export would end it; the outermost commit writes it back), and a
+    // A known READ (pragmaWrites: a closed set, exact forms only) writes nothing back. Anything else does, never inside
+    // a transaction (an export would end it; the outermost commit writes it back), and a
     // write-back failure is thrown, never swallowed (flush's fail-closed rule).
     if (this.txDepth === 0 && pragmaWrites(source)) this.flush();
     if (result.length > 0 && result[0].values.length > 0) {
