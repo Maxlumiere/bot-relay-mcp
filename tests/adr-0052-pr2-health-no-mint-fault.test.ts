@@ -110,6 +110,53 @@ describe("ADR-0052 PR2: /health carries no path, name or local identity (exact k
   });
 });
 
+describe("ADR-0052 PR2 (G1): the health_check TOOL over HTTP gives detail only to a valid agent token", () => {
+  /** health_check over /mcp; `headers` may carry X-Agent-Token. Returns the tool's JSON. */
+  async function healthTool(port: number, headers: Record<string, string> = {}): Promise<Record<string, unknown>> {
+    const r = await register(port, {}, headers, { name: "health_check", arguments: {} });
+    return r.body;
+  }
+  const DETAIL = ["agent_count", "agent_count_alive", "agent_count_unknown", "message_count_pending", "task_count_active", "task_count_queued", "channel_count", "edge_id", "surface", "legacy_grace_active"];
+  const TOKEN_FIELDS = ["token_validated", "auth_error", "auth_error_reason", "agent_name", "auth_state"];
+
+  it("no token: EXACTLY /health's key set (no counts, no edge_id, no hidden tool names)", async () => {
+    await withDaemon(async (port) => {
+      const t = await healthTool(port);
+      const h = await health(port);
+      expect(Object.keys(t).sort()).toEqual(Object.keys(h.body).sort());
+      expect(Object.keys(t).sort()).toEqual(HEALTH_KEYS);
+      expect(t.transport).toBe("http");
+    });
+  });
+
+  it("an INVALID token: /health's keys plus that token's own check (auth_error), and still no detail", async () => {
+    await withDaemon(async (port) => {
+      const t = await healthTool(port, { "X-Agent-Token": "not-a-real-token-value-000000000000" });
+      expect(t.auth_error).toBe(true);
+      expect(Object.keys(t).filter((k) => !TOKEN_FIELDS.includes(k)).sort()).toEqual(HEALTH_KEYS);
+      for (const k of DETAIL) expect(t, k).not.toHaveProperty(k);
+    });
+  });
+
+  it("a VALID token: the full detail (counts, edge_id, surface with hidden_tools)", async () => {
+    await withDaemon(async (port) => {
+      const { mintHeaders } = await import("./_helpers/mint.js");
+      const reg = await register(port, { name: "g1-holder" }, mintHeaders());
+      expect(reg.body.success, JSON.stringify(reg.body)).toBe(true);
+      const t = await healthTool(port, { "X-Agent-Token": reg.body.agent_token as string });
+      expect(t.auth_error).toBe(false);
+      for (const k of DETAIL) expect(t, k).toHaveProperty(k);
+      expect(Array.isArray((t.surface as { hidden_tools?: unknown }).hidden_tools)).toBe(true);
+    });
+  });
+
+  it("stdio (no HTTP request context): the full detail, unchanged, with no token", async () => {
+    const { handleHealthCheck } = await import("../src/tools/status.js");
+    const t = JSON.parse(((await handleHealthCheck({} as any)) as any).content[0].text);
+    for (const k of DETAIL) expect(t, k).toHaveProperty(k);
+  });
+});
+
 describe("ADR-0052 PR2: `relay doctor` is where the cause is named (same user, same machine)", () => {
   it.skipIf(process.platform === "win32")("the secrets dir opened to the group: FAIL, naming the dir and its mode", async () => {
     const { prepareMintSecret } = await import("../src/mint-gate.js");
@@ -135,11 +182,16 @@ describe("ADR-0052 PR2: `relay doctor` is where the cause is named (same user, s
 });
 
 /** One register_agent call over HTTP with extra request headers (no credential unless the caller adds one). */
-async function register(port: number, args: Record<string, unknown>, headers: Record<string, string> = {}): Promise<{ text: string; body: any }> {
+async function register(
+  port: number,
+  args: Record<string, unknown>,
+  headers: Record<string, string> = {},
+  params?: { name: string; arguments: Record<string, unknown> },
+): Promise<{ text: string; body: any }> {
   const r = await fetch(`http://127.0.0.1:${port}/mcp`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...headers },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "register_agent", arguments: { role: "worker", capabilities: [], ...args } } }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: params ?? { name: "register_agent", arguments: { role: "worker", capabilities: [], ...args } } }),
   });
   const raw = await r.text();
   const json = JSON.parse(raw.startsWith("event:") ? raw.split("\n").find((l) => l.startsWith("data:"))!.slice(5) : raw);

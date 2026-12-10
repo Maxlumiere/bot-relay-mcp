@@ -308,6 +308,14 @@ describe("boot A: a dashboard secret set, default limits", () => {
   }
   row("GET an unknown route", () => raw(port(), "GET", "/no-such-route"), 404);
 
+  // G1: the health_check TOOL with no token answers with /health's key set only (no counts, edge_id or tool names).
+  row("tools/call health_check, no token", () => raw(port(), "POST", "/mcp", MCP, JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "health_check", arguments: {} } })), 200, (s) => {
+    const t = toolText(s);
+    expect(Object.keys(t).sort()).toEqual(
+      ["auth_required", "build", "filesystem_markers", "mint", "protocol_version", "resolver_revision", "status", "transport", "uptime_seconds", "version"].sort(),
+    );
+  });
+
   // G2: a NON-validation exception inside a tool an unauthenticated caller can reach. The error's message names the
   // instance path (as an fs error would). The reply carries a generic message and a correlation id; the daemon's own
   // log carries the detail under the same id.
