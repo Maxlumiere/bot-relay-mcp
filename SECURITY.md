@@ -60,9 +60,9 @@ v2.2.0 shipped the first state-changing `/api/*` endpoint (`/api/focus-terminal`
   - The dashboard trusts its own origins: each hostname the Host check accepts, at the port the relay is bound to. A `host:port` entry in `RELAY_HTTP_ALLOWED_HOSTS` (a proxy or tunnel address) is trusted at that port.
   - `allowed_dashboard_origins` adds EXACT origins only (`http(s)://host[:port]`, no wildcard). A `:*` or `*.` entry refuses startup and names the entry.
   - A present Origin that is not trusted gets 403 on every dashboard route and on the dashboard WebSocket.
-  - A cookie-authenticated, state-changing `/api` request, and a cookie-authenticated WebSocket handshake, also need a present trusted Origin, or `Sec-Fetch-Site: same-origin` when the browser omits Origin.
+  - A cookie-authenticated, state-changing `/api` request also needs a present trusted Origin, or `Sec-Fetch-Site: same-origin` when the browser omits Origin. A cookie-authenticated WebSocket handshake needs a present trusted Origin, with no fallback (browsers always send Origin on a WebSocket).
   - `Authorization: Bearer` (and `?auth=`, `Sec-WebSocket-Protocol: bearer.<secret>`) requests are exempt: a web page cannot hold the secret.
-- **No framing:** every response carries `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`. A framed dashboard on another port's page would otherwise carry both the cookie and the relay's own Origin on every click (clickjacking).
+- **No framing:** every response carries `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`, early refusals (a 429, the owner-peek 403) and WebSocket refusals included. A framed dashboard on another port's page would otherwise carry both the cookie and the relay's own Origin on every click (clickjacking).
 - **Pinned:** the relay sends no `Access-Control-Allow-Credentials` and answers no CORS preflight with a grant. Every dashboard WebSocket frame is `{event, ts}` (hello) or exactly `{entity_id, event, kind, ts}`.
 - **Reaching the dashboard through a tunnel or proxy on another port** (for example `ssh -L 9000:localhost:3777`): add that exact origin (`http://localhost:9000`) to `allowed_dashboard_origins`.
 

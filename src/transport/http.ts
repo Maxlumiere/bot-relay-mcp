@@ -533,6 +533,15 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
 
   const app = express();
   let boundPort = port; // the port actually bound (set once listening: port 0 is the kernel's pick)
+  // The FIRST middleware, so every response carries it, early refusals included (the owner-peek 403, a 429, a 421).
+  // No page may frame the relay (clickjacking): a page on another localhost port is same-site, so a framed dashboard
+  // would carry the operator's cookie AND the relay's own Origin on every click. Set on every response (no route frames
+  // itself, and a CSP with only frame-ancestors restricts nothing else).
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+    next();
+  });
   // Hook PR 1 (Q9): the owner-peek gate is the FIRST middleware: method + path, before the rate limit, the body parser
   // and every route. (The JSON-RPC shape is checked right after the parse, below.)
   if (ownerPeek) {
@@ -640,14 +649,6 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     next();
   };
   app.use(rateLimitCheck);
-  // No page may frame the relay (clickjacking): a page on another localhost port is same-site, so a framed dashboard
-  // would carry the operator's cookie AND the relay's own Origin on every click. Set on every response (no route frames
-  // itself, and a CSP with only frame-ancestors restricts nothing else).
-  app.use((_req: Request, res: Response, next: NextFunction) => {
-    res.setHeader("X-Frame-Options", "DENY");
-    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
-    next();
-  });
 
   app.use(express.json({ limit: process.env.RELAY_HTTP_BODY_LIMIT || "1mb" }));
   // SEC-24: the parsed body's structural bound (arrays <= 1000, nesting <= 64), right after parsing and BEFORE auth and

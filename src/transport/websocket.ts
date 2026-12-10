@@ -222,6 +222,24 @@ export function dashboardWsAuthOk(req: IncomingMessage): { ok: boolean; reason?:
 }
 
 /**
+ * Refuse a dashboard WebSocket upgrade: a JSON body, the same framing headers every HTTP response carries
+ * (X-Frame-Options DENY, CSP frame-ancestors 'none'), then close. No upgrade happens.
+ */
+function refuseUpgrade(socket: { write: (s: string) => unknown; destroy: () => unknown }, status: string, bodyObj: Record<string, unknown>): void {
+  const body = JSON.stringify(bodyObj);
+  socket.write(
+    `HTTP/1.1 ${status}\r\n` +
+      "Content-Type: application/json\r\n" +
+      "X-Frame-Options: DENY\r\n" +
+      "Content-Security-Policy: frame-ancestors 'none'\r\n" +
+      `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+      "\r\n" +
+      body,
+  );
+  socket.destroy();
+}
+
+/**
  * Attach a WebSocket server to the running http.Server. Hijacks only the
  * /dashboard/ws upgrade path; every other upgrade is left for future
  * transports to handle (currently none).
@@ -273,16 +291,7 @@ export function attachDashboardWs(server: HttpServer): void {
     const hostRes = checkHostHeader(req.headers.host, hostAllowlistOverride);
     if (!hostRes.ok) {
       log.info(`[dashboard-ws] upgrade rejected (host): ${hostRes.reason}`);
-      const body = JSON.stringify({ error: "Misdirected Request", host: hostRes.host, reason: hostRes.reason });
-      socket.write(
-        "HTTP/1.1 421 Misdirected Request\r\n" +
-          "Content-Type: application/json\r\n" +
-          "Content-Length: " +
-          Buffer.byteLength(body) +
-          "\r\n\r\n" +
-          body
-      );
-      socket.destroy();
+      refuseUpgrade(socket, "421 Misdirected Request", { error: "Misdirected Request", host: hostRes.host, reason: hostRes.reason });
       return;
     }
 
@@ -305,16 +314,7 @@ export function attachDashboardWs(server: HttpServer): void {
       );
     if (!originOk) {
       log.info(`[dashboard-ws] upgrade rejected (origin): origin not allowed`);
-      const body = JSON.stringify({ error: "Origin not allowed", origin: wsOrigin });
-      socket.write(
-        "HTTP/1.1 403 Forbidden\r\n" +
-          "Content-Type: application/json\r\n" +
-          "Content-Length: " +
-          Buffer.byteLength(body) +
-          "\r\n\r\n" +
-          body
-      );
-      socket.destroy();
+      refuseUpgrade(socket, "403 Forbidden", { error: "Origin not allowed", origin: wsOrigin });
       return;
     }
 
@@ -322,25 +322,16 @@ export function attachDashboardWs(server: HttpServer): void {
     if (!authRes.ok) {
       // 401 response + close. No upgrade.
       log.info(`[dashboard-ws] upgrade rejected: ${authRes.reason}`);
-      socket.write(
-        "HTTP/1.1 401 Unauthorized\r\n" +
-          "Content-Type: application/json\r\n" +
-          "Content-Length: " +
-          Buffer.byteLength(JSON.stringify({ error: "Unauthorized", reason: authRes.reason })) +
-          "\r\n\r\n" +
-          JSON.stringify({ error: "Unauthorized", reason: authRes.reason })
-      );
-      socket.destroy();
+      refuseUpgrade(socket, "401 Unauthorized", { error: "Unauthorized", reason: authRes.reason });
       return;
     }
 
-    // A COOKIE-authenticated handshake needs a present exact Origin (checked above), or Sec-Fetch-Site: same-origin when
-    // the browser omits it. Bearer and ?auth= handshakes are exempt: a page cannot hold the secret.
-    if (authRes.channel === "cookie" && wsOrigin === undefined && req.headers["sec-fetch-site"] !== "same-origin") {
+    // A COOKIE-authenticated handshake needs a PRESENT exact Origin (checked above). There is no Sec-Fetch-Site fallback
+    // here (that is /api's, ruled for /api only): a browser always sends Origin on a WebSocket handshake. Bearer and
+    // ?auth= handshakes are exempt: a page cannot hold the secret.
+    if (authRes.channel === "cookie" && wsOrigin === undefined) {
       log.info(`[dashboard-ws] upgrade rejected (origin): a cookie handshake without an Origin`);
-      const body = JSON.stringify({ error: "Origin required", reason: "a cookie-authenticated dashboard socket must come from the dashboard's own page" });
-      socket.write("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body);
-      socket.destroy();
+      refuseUpgrade(socket, "403 Forbidden", { error: "Origin required", reason: "a cookie-authenticated dashboard socket must come from the dashboard's own page" });
       return;
     }
 
