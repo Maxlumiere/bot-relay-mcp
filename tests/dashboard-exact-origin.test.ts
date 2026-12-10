@@ -23,6 +23,7 @@ import { describe, it, expect, afterAll, beforeAll } from "vitest";
 import crypto from "crypto";
 import fs from "fs";
 import http from "http";
+import net from "net";
 import os from "os";
 import path from "path";
 import WebSocket from "ws";
@@ -307,6 +308,80 @@ describe("the framing headers are on EVERY response, early refusals included", (
       if (peek) await new Promise<void>((r) => peek!.close(() => r()));
       await new Promise<void>((r) => server.close(() => r()));
     }
+  });
+});
+
+describe("the framing headers survive the default handlers and every WebSocket refusal (review round 2)", () => {
+  let server: HttpServer;
+  let port = 0;
+  beforeAll(async () => {
+    _resetDashboardWsForTests();
+    const { startHttpServer } = await import("../src/transport/http.js");
+    server = startHttpServer(0, "127.0.0.1");
+    if (!server.listening) await new Promise<void>((r) => server.once("listening", () => r()));
+    port = (server.address() as { port: number }).port;
+  });
+  afterAll(async () => {
+    _resetDashboardWsForTests();
+    await new Promise<void>((r) => server.close(() => r()));
+  });
+  const framed = (h: http.IncomingHttpHeaders | Record<string, string>, label: string) => {
+    expect(h["x-frame-options"], label).toBe("DENY");
+    expect(String(h["content-security-policy"]), label).toMatch(/frame-ancestors 'none'/);
+  };
+
+  it("an unknown route (404) and a malformed body (400) keep both headers (no default-src-only CSP)", async () => {
+    const nf = await req(port, "GET", "/no-such-route");
+    expect(nf.status).toBe(404);
+    framed(nf.headers, "404");
+    const bad = await req(port, "POST", "/mcp", { "Content-Type": "application/json", Accept: "application/json, text/event-stream" }, "{not json");
+    expect(bad.status).toBe(400);
+    framed(bad.headers, "malformed body");
+    expect(bad.body).not.toMatch(/\n\s+at |&nbsp;at /);
+  });
+
+  /** A raw upgrade request; the refusal is read in full until the server closes the socket. */
+  function rawUpgrade(headers: Record<string, string>): Promise<{ status: number; headers: Record<string, string>; body: string }> {
+    return new Promise((resolve) => {
+      const sock = net.connect(port, "127.0.0.1");
+      let b = "";
+      sock.setEncoding("utf-8");
+      sock.on("data", (c) => (b += c));
+      sock.on("error", () => {});
+      sock.on("close", () => {
+        const [head, ...rest] = b.split("\r\n\r\n");
+        const lines = head.split("\r\n");
+        const hdrs: Record<string, string> = {};
+        for (const l of lines.slice(1)) {
+          const i = l.indexOf(":");
+          if (i > 0) hdrs[l.slice(0, i).trim().toLowerCase()] = l.slice(i + 1).trim();
+        }
+        resolve({ status: Number(/^HTTP\/1\.1 (\d{3})/.exec(lines[0])?.[1] ?? 0), headers: hdrs, body: rest.join("\r\n\r\n") });
+      });
+      const all = { Host: `127.0.0.1:${port}`, Connection: "Upgrade", Upgrade: "websocket", ...headers };
+      sock.write(`GET /dashboard/ws HTTP/1.1\r\n${Object.entries(all).map(([k, v]) => `${k}: ${v}`).join("\r\n")}\r\n\r\n`);
+      setTimeout(() => sock.destroy(), 3000);
+    });
+  }
+
+  it("an invalid Sec-WebSocket-Key, or an unsupported version, is refused 400 with both headers (not the library's bare 400)", async () => {
+    for (const [label, extra] of [
+      ["a bad key", { "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "not-a-key" }],
+      ["no key", { "Sec-WebSocket-Version": "13" }],
+      ["version 8", { "Sec-WebSocket-Version": "8", "Sec-WebSocket-Key": crypto.randomBytes(16).toString("base64") }],
+    ] as Array<[string, Record<string, string>]>) {
+      const r = await rawUpgrade(extra);
+      expect(r.status, label).toBe(400);
+      framed(r.headers, label);
+    }
+  });
+
+  it("a refusal reaches the client COMPLETE: Connection: close, and the whole body (its Content-Length)", async () => {
+    const r = await rawUpgrade({ Origin: "http://localhost:8080", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": crypto.randomBytes(16).toString("base64") });
+    expect(r.status).toBe(403);
+    expect(r.headers["connection"]).toBe("close");
+    expect(Buffer.byteLength(r.body)).toBe(Number(r.headers["content-length"]));
+    expect(JSON.parse(r.body).error).toBe("Origin not allowed");
   });
 });
 
