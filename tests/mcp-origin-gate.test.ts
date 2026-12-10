@@ -108,7 +108,7 @@ describe("a malformed allowed_mcp_origins is refused at startup, loudly, naming 
   it("each entry must be an EXACT origin (no wildcards); every reject case names the entry", () => {
     const base = loadConfig();
     const label64 = "a".repeat(64);
-    for (const bad of ["http://127.0.0.1:*", "http://localhost:*", "http://*.example", "garbage", "*", "http://x/path", "http://x/", "http://exämple.com", "http://user@x.example", "http://x.example?q=1", "ftp://x.example", "", "http://x.example:99999x", 42, "http://[:::]:80", "http://[.]:80", "http://x:99999", "http://x.example:0", `http://${label64}.example`, "http://-x.example", "http://x-.example", "http://999.1.1.1", "http://x..example"]) {
+    for (const bad of ["http://[fe80::1%en0]", "http://[fe80::1%25en0]:8080", "http://127.0.0.1:*", "http://localhost:*", "http://*.example", "garbage", "*", "http://x/path", "http://x/", "http://exämple.com", "http://user@x.example", "http://x.example?q=1", "ftp://x.example", "", "http://x.example:99999x", 42, "http://[:::]:80", "http://[.]:80", "http://x:99999", "http://x.example:0", `http://${label64}.example`, "http://-x.example", "http://x-.example", "http://999.1.1.1", "http://x..example"]) {
       let message = "";
       try {
         validateConfigAndEnv({ ...base, allowed_mcp_origins: [bad as unknown as string] });
@@ -185,6 +185,55 @@ describe("present-but-empty, joined and oversized Origins", () => {
       const echo = (await r.json()).origin as string;
       expect(echo.length).toBeLessThanOrEqual(256);
       expect(echo.endsWith("...(truncated)")).toBe(true);
+    });
+  });
+});
+
+describe("IPv6 origins are canonicalised (a browser sends the compressed form)", () => {
+  it("an EXPANDED entry matches a COMPRESSED Origin, and the reverse; the default port folds too", async () => {
+    await withServer("http://[0:0:0:0:0:0:0:1]:8080,http://[::2]", async (port) => {
+      expect((await call(port, "POST", "http://[::1]:8080")).status).toBe(200);
+      expect((await call(port, "POST", "http://[0:0:0:0:0:0:0:2]")).status).toBe(200);
+      expect((await call(port, "POST", "http://[0:0:0:0:0:0:0:2]:80")).status).toBe(200);
+      // TWINS: another address or port is another origin.
+      expect((await call(port, "POST", "http://[::1]:8081")).status).toBe(403);
+      expect((await call(port, "POST", "http://[::3]")).status).toBe(403);
+    });
+  });
+  it("an Origin with a zone id never matches (it is not an HTTP origin)", async () => {
+    await withServer("http://[::1]:8080", async (port) => {
+      expect((await call(port, "POST", "http://[::1%25lo0]:8080")).status).toBe(403);
+    });
+  });
+});
+
+describe("the /mcp Origin gate runs BEFORE the body is parsed", () => {
+  const post = (port: number, origin: string | undefined, body: string) =>
+    fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(origin ? { Origin: origin } : {}) },
+      body,
+    }).then(async (r) => ({ status: r.status, text: await r.text() }));
+  it("a foreign Origin with a MALFORMED body is refused 403 (not the parser's 400); the allowed twin gets 400", async () => {
+    await withServer("http://allowed.example", async (port) => {
+      const evil = await post(port, "http://evil.example", "{not json");
+      expect(evil.status).toBe(403);
+      expect(JSON.parse(evil.text).setting).toBe("allowed_mcp_origins");
+      expect((await post(port, "http://allowed.example", "{not json")).status).toBe(400);
+    });
+  });
+  it("a foreign Origin with an OVERSIZED body is refused 403 (not 413); the allowed twin gets 413", async () => {
+    await withServer("http://allowed.example", async (port) => {
+      const big = JSON.stringify({ pad: "x".repeat(1_100_000) });
+      expect((await post(port, "http://evil.example", big)).status).toBe(403);
+      expect((await post(port, "http://allowed.example", big)).status).toBe(413);
+    });
+  });
+  it("a foreign Origin with a body past the structural bound is refused 403 (not the SEC-24 400)", async () => {
+    await withServer("http://allowed.example", async (port) => {
+      const deep = "[".repeat(65) + "]".repeat(65);
+      expect((await post(port, "http://evil.example", deep)).status).toBe(403);
+      expect((await post(port, "http://allowed.example", deep)).status).toBe(400);
     });
   });
 });
