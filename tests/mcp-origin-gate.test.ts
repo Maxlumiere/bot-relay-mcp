@@ -105,10 +105,10 @@ describe("a malformed allowed_mcp_origins is refused at startup, loudly, naming 
     const base = loadConfig();
     expect(() => validateConfigAndEnv({ ...base, allowed_mcp_origins: "http://x" as unknown as string[] })).toThrow(/allowed_mcp_origins must be an array of origin strings/);
   });
-  it("each entry must be an exact origin or host:*; every reject case names the entry", () => {
+  it("each entry must be an EXACT origin (no wildcards); every reject case names the entry", () => {
     const base = loadConfig();
     const label64 = "a".repeat(64);
-    for (const bad of ["garbage", "*", "http://x/path", "http://x/", "http://exämple.com", "http://user@x.example", "http://x.example?q=1", "ftp://x.example", "", "http://x.example:99999x", 42, "http://[:::]:80", "http://[.]:80", "http://x:99999", "http://x.example:0", `http://${label64}.example`, "http://-x.example", "http://x-.example", "http://999.1.1.1", "http://x..example"]) {
+    for (const bad of ["http://127.0.0.1:*", "http://localhost:*", "http://*.example", "garbage", "*", "http://x/path", "http://x/", "http://exämple.com", "http://user@x.example", "http://x.example?q=1", "ftp://x.example", "", "http://x.example:99999x", 42, "http://[:::]:80", "http://[.]:80", "http://x:99999", "http://x.example:0", `http://${label64}.example`, "http://-x.example", "http://x-.example", "http://999.1.1.1", "http://x..example"]) {
       let message = "";
       try {
         validateConfigAndEnv({ ...base, allowed_mcp_origins: [bad as unknown as string] });
@@ -117,7 +117,7 @@ describe("a malformed allowed_mcp_origins is refused at startup, loudly, naming 
       }
       expect(message, JSON.stringify(bad)).toContain(`allowed_mcp_origins entry ${JSON.stringify(bad)} is not an exact origin`);
     }
-    expect(() => validateConfigAndEnv({ ...base, allowed_mcp_origins: ["http://allowed.example", "https://a.example:8443", "http://127.0.0.1:*", "http://[::1]:3000", "http://xn--exmple-cua.com", "http://localhost", "https://x.example:65535", `http://${"a".repeat(63)}.example`] })).not.toThrow();
+    expect(() => validateConfigAndEnv({ ...base, allowed_mcp_origins: ["http://allowed.example", "https://a.example:8443", "HTTP://Allowed.Example:8080", "http://[::1]:3000", "http://xn--exmple-cua.com", "http://localhost", "https://x.example:65535", `http://${"a".repeat(63)}.example`] })).not.toThrow();
   });
   it("EMPTY entries from RELAY_MCP_ALLOWED_ORIGINS (\"a,,b\", a trailing comma) are refused, not silently dropped", () => {
     for (const env of ["http://a.example,,http://b.example", "http://a.example,"]) {
@@ -162,13 +162,14 @@ describe("present-but-empty, joined and oversized Origins", () => {
       expect((await rawPost(port, null)).status).toBe(200);
     });
   });
-  it("the :* port pattern takes digits only: a joined value with a path tail is refused, on /mcp and on the dashboard", async () => {
+  it("the dashboard's :* port pattern takes digits only; on /mcp a :* entry matches NOTHING (no wildcards)", async () => {
     const joined = "http://127.0.0.1:1/, http://evil.example";
     expect(matchesOrigin(joined, "http://127.0.0.1:*")).toBe(false);
     expect(matchesOrigin("http://127.0.0.1:5173", "http://127.0.0.1:*")).toBe(true);
+    // validateConfigAndEnv refuses a ":*" entry at start; even if it were bypassed, the /mcp gate never globs.
     await withServer("http://127.0.0.1:*", async (port) => {
       expect((await call(port, "POST", joined)).status).toBe(403);
-      expect((await call(port, "POST", "http://127.0.0.1:5173")).status).toBe(200);
+      expect((await call(port, "POST", "http://127.0.0.1:5173")).status).toBe(403);
       // The dashboard shares the matcher: a normal allowed dashboard origin still passes; the joined value does not.
       const dash = (origin: string) => fetch(`http://127.0.0.1:${port}/api/snapshot`, { headers: { Origin: origin } }).then((r) => r.status);
       expect(await dash("http://localhost:5173")).toBe(200);
@@ -184,6 +185,84 @@ describe("present-but-empty, joined and oversized Origins", () => {
       const echo = (await r.json()).origin as string;
       expect(echo.length).toBeLessThanOrEqual(256);
       expect(echo.endsWith("...(truncated)")).toBe(true);
+    });
+  });
+});
+
+describe("exact origins, compared normalised (scheme and host case-insensitive, the default port folded)", () => {
+  it("a case-variant Origin matches its entry; so does an uppercase entry; the default port is folded both ways", async () => {
+    await withServer("http://allowed.example:8080,HTTPS://Upper.Example,http://plain.example", async (port) => {
+      expect((await call(port, "POST", "HTTP://ALLOWED.EXAMPLE:8080")).status).toBe(200);
+      expect((await call(port, "POST", "https://upper.example")).status).toBe(200);
+      expect((await call(port, "POST", "https://upper.example:443")).status).toBe(200);
+      expect((await call(port, "POST", "http://plain.example:80")).status).toBe(200);
+      // TWINS: a different port, scheme or host is a different origin.
+      expect((await call(port, "POST", "http://allowed.example:8081")).status).toBe(403);
+      expect((await call(port, "POST", "https://allowed.example:8080")).status).toBe(403);
+      expect((await call(port, "POST", "http://plain.example:8080")).status).toBe(403);
+      expect((await call(port, "POST", "http://allowed.example.evil:8080")).status).toBe(403);
+    });
+  });
+  it("localhost on ANOTHER port is refused: with the empty default, and with one localhost port listed", async () => {
+    await withServer(undefined, async (port) => {
+      expect((await call(port, "POST", "http://localhost:8080")).status).toBe(403);
+      expect((await call(port, "POST", `http://127.0.0.1:${port}`)).status).toBe(403);
+    });
+    await withServer("http://localhost:3777", async (port) => {
+      expect((await call(port, "POST", "http://localhost:3777")).status).toBe(200);
+      expect((await call(port, "POST", "http://localhost:8080")).status).toBe(403);
+      expect((await call(port, "POST", "http://localhost")).status).toBe(403);
+      expect((await call(port, "POST", "http://127.0.0.1:3777")).status).toBe(403);
+    });
+  });
+});
+
+/**
+ * The SDK-415 PIN. With no http_secret on a loopback bind, the relay's CSRF safety for /mcp also rests on the MCP SDK
+ * refusing every body a browser can send WITHOUT a CORS preflight (text/plain, form-urlencoded, multipart, or no
+ * Content-Type) before any tool runs. A future SDK that relaxed its parsing must turn this red. The positive control
+ * proves the same request with application/json DOES run the tool. Legacy door (SDK 1.32's StreamableHTTP transport);
+ * the modern door gets the same rows when it lands.
+ */
+describe("the SDK-415 pin: a browser simple-request body never runs a tool (legacy door)", () => {
+  const raw = (port: number, headers: Record<string, string>, body: string) =>
+    fetch(`http://127.0.0.1:${port}/mcp`, { method: "POST", headers, body }).then(async (r) => ({ status: r.status, text: await r.text() }));
+  const CALL = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "health_check", arguments: {} } });
+  const SAFE_ACCEPT = "application/json, text/event-stream"; // a CORS-safelisted Accept value
+  it("control: application/json runs the tool", async () => {
+    await withServer(undefined, async (port) => {
+      const r = await raw(port, { "Content-Type": "application/json", Accept: SAFE_ACCEPT }, CALL);
+      expect(r.status).toBe(200);
+      expect(r.text).toContain('"result"');
+    });
+  });
+  it("every simple Content-Type, and none at all, is refused 415 before any tool runs", async () => {
+    await withServer(undefined, async (port) => {
+      const cases: Array<[string, string | null, string]> = [
+        ["text/plain", "text/plain", CALL],
+        ["text/plain;charset=UTF-8 (fetch's default for a string body)", "text/plain;charset=UTF-8", CALL],
+        ["text/plain with an application/json parameter", "text/plain; a=application/json", CALL],
+        ["application/x-www-form-urlencoded", "application/x-www-form-urlencoded", CALL],
+        ["form-urlencoded, the JSON as a key", "application/x-www-form-urlencoded", CALL + "="],
+        ["multipart/form-data", "multipart/form-data; boundary=x", `--x\r\nContent-Disposition: form-data; name="a"\r\n\r\n${CALL}\r\n--x--\r\n`],
+        ["no Content-Type (a typeless Blob)", null, CALL],
+      ];
+      for (const [label, ct, body] of cases) {
+        // fetch adds text/plain to a string body by default: a Blob with no type sends no Content-Type at all.
+        const r =
+          ct === null
+            ? await fetch(`http://127.0.0.1:${port}/mcp`, { method: "POST", headers: { Accept: SAFE_ACCEPT }, body: new Blob([body]) }).then(async (x) => ({ status: x.status, text: await x.text() }))
+            : await raw(port, { "Content-Type": ct, Accept: SAFE_ACCEPT }, body);
+        expect(r.status, `${label}: ${r.text.slice(0, 200)}`).toBe(415);
+        expect(r.text, label).not.toContain('"result"');
+      }
+    });
+  });
+  it("fetch's default Accept (*/*) is refused 406 before the Content-Type is even read", async () => {
+    await withServer(undefined, async (port) => {
+      const r = await raw(port, { "Content-Type": "text/plain", Accept: "*/*" }, CALL);
+      expect(r.status).toBe(406);
+      expect(r.text).not.toContain('"result"');
     });
   });
 });
