@@ -430,10 +430,25 @@ describe("busy_timeout exhausted on a keyed send: nothing stored, the retryable 
       h.done();
     }
     expect(r.status).toBe(503);
+    expect(r.headers["retry-after"]).toBe("1");
     expect(r.json.error_code).toBe("CONCURRENT_UPDATE");
     await settle();
     expect(messageRows(p.from)).toHaveLength(0);
     expect(keyRows(p.from)).toHaveLength(0);
+  });
+});
+
+describe("a REST 503 CONCURRENT_UPDATE always means nothing was committed", () => {
+  it("the ONLY REST emitter of CONCURRENT_UPDATE is /api/send-message's IdempotencyBusyError branch (a syntax pin)", () => {
+    // A 503 invites automatic retries, so every route that can send one must mean "nothing committed". Today that is one
+    // branch: the keyed send whose write lock never came. A new emitter fails this pin until it is reviewed and listed.
+    const src = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "transport", "http.ts"), "utf-8");
+    const lines = src.split("\n");
+    const sites = lines.map((l, i) => ({ l, i })).filter((x) => /CONCURRENT_UPDATE/.test(x.l) && !/^\s*\/\//.test(x.l));
+    expect(sites, sites.map((s) => s.l.trim()).join("\n")).toHaveLength(1);
+    const before = lines.slice(Math.max(0, sites[0].i - 6), sites[0].i).join("\n");
+    expect(before).toMatch(/if \(err instanceof IdempotencyBusyError\) \{/);
+    expect(before).toMatch(/res\.setHeader\("Retry-After", "1"\);/);
   });
 });
 

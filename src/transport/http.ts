@@ -1791,7 +1791,9 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       });
     } catch (err) {
       if (err instanceof IdempotencyBusyError) {
-        // Nothing stored: the retryable CONCURRENT_UPDATE, as a 503 (retry the same key).
+        // Nothing stored: the retryable CONCURRENT_UPDATE, as a 503 with Retry-After (retry the same key). This is the
+        // ONLY REST route that emits CONCURRENT_UPDATE (a row pins it), and here it always means "nothing committed".
+        res.setHeader("Retry-After", "1");
         res.status(503).json({ success: false, error: err.message, error_code: "CONCURRENT_UPDATE" });
         return;
       }

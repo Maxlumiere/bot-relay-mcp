@@ -27,6 +27,7 @@ export interface RawResponse {
   json: any;
   body: string;
   setCookie: string[];
+  headers: import("http").IncomingHttpHeaders;
 }
 
 function raw(
@@ -45,7 +46,7 @@ function raw(
         const sc = res.headers["set-cookie"] || [];
         let json: any = null;
         try { json = b ? JSON.parse(b) : null; } catch { json = null; }
-        resolve({ status: res.statusCode ?? 0, json, body: b, setCookie: Array.isArray(sc) ? sc : [sc] });
+        resolve({ status: res.statusCode ?? 0, json, body: b, setCookie: Array.isArray(sc) ? sc : [sc], headers: res.headers });
       });
     });
     req.on("error", reject);
