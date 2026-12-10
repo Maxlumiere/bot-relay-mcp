@@ -142,18 +142,21 @@ export function matchesOrigin(origin: string, pattern: string): boolean {
  * normalise to a listed entry.)
  */
 export function normalizeExactOrigin(raw: string): string | null {
-  const m = /^([A-Za-z]+):\/\/(\[[^\]\s]+\]|[^:/?#@\[\]\s]+)(?::(\d{1,5}))?$/.exec(raw);
+  // A strict shape first (no userinfo, path, query, fragment, glob or IPv6 zone id), then the WHATWG URL serialisation a
+  // browser itself sends in Origin: scheme and host lowercased, IPv6 compressed ("[0:0:0:0:0:0:0:1]" is "[::1]"), the
+  // scheme's default port dropped.
+  const m = /^https?:\/\/(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::(\d{1,5}))?$/i.exec(raw);
   if (!m) return null;
-  const scheme = m[1].toLowerCase();
-  if (scheme !== "http" && scheme !== "https") return null;
-  const host = m[2].toLowerCase();
-  let port = "";
-  if (m[3] !== undefined) {
-    const n = Number(m[3]);
+  if (m[2] !== undefined) {
+    const n = Number(m[2]);
     if (n < 1 || n > 65535) return null;
-    if (!((scheme === "http" && n === 80) || (scheme === "https" && n === 443))) port = `:${n}`;
   }
-  return `${scheme}://${host}${port}`;
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.origin : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Whether a request's Origin is on the /mcp allowlist: an exact match of normal forms, never a pattern. */

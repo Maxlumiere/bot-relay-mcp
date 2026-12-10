@@ -342,7 +342,8 @@ export function isValidMcpOriginEntry(entry: unknown): boolean {
     const close = rest.indexOf("]");
     if (close < 0) return false;
     host = rest.slice(1, close);
-    if (!net.isIPv6(host)) return false;
+    // net.isIPv6 accepts a zone id ("fe80::1%en0"); an HTTP origin never carries one.
+    if (host.includes("%") || !net.isIPv6(host)) return false;
     rest = rest.slice(close + 1);
   } else {
     const colon = rest.lastIndexOf(":");

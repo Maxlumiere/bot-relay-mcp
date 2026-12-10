@@ -867,6 +867,34 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // other body encoding is refused HERE, before the app's JSON parser below could parse it: otherwise a JSON sign-in
   // (up to 1 MB) reached the route already parsed, past the 1 KB limit and the encoding rule. A body-less sign-out passes.
   app.use(signInBodyGate);
+
+  // The /mcp Origin gate: every method on /mcp, right after the rate limiter and BEFORE the body is parsed (a refused
+  // Origin is 403 whatever its body: never the parser's 400/413 or the structural bound's 400), and before any MCP
+  // handling. It also runs before the Host check: a request with a foreign Origin AND a foreign Host gets this 403. No Origin header =
+  // served (no MCP client the relay runs sends one: the hooks' curl, the relay CLI, the MCP SDK client, Tether,
+  // Claude Code; Codex uses stdio). An Origin that is not EXACTLY on allowed_mcp_origins (default EMPTY, so any Origin,
+  // "null" included) = 403, naming the setting. This is not CORS: an allowed origin gets no Access-Control-* headers
+  // and no preflight answer.
+  app.use("/mcp", (req: Request, res: Response, next: NextFunction) => {
+    const origin = req.headers.origin;
+    // ABSENT (header not sent) is served. A PRESENT value, empty or whitespace included, must be on the allowlist:
+    // checkOrigin alone treats "" as absent, so presence is decided here.
+    if (origin === undefined) return next();
+    // Exact, normalised comparison (src/transport/boundary-checks.ts mcpOriginAllowed): no ":*" or any other glob.
+    if (origin.trim() !== "" && mcpOriginAllowed(origin, configEarly.allowed_mcp_origins)) return next();
+    // A bounded echo (a long Origin is cut, marked as such) and no MIME sniffing on the refusal.
+    const MAX = 256;
+    const MARK = "...(truncated)";
+    const echo = origin.length > MAX ? origin.slice(0, MAX - MARK.length) + MARK : origin;
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.status(403).json({
+      error: "Origin not allowed on /mcp",
+      origin: echo,
+      setting: "allowed_mcp_origins",
+      fix: "Add this origin to allowed_mcp_origins in the relay config (or RELAY_MCP_ALLOWED_ORIGINS, comma-separated). A client that sends no Origin header is never refused.",
+    });
+  });
+
   app.use(express.json({ limit: process.env.RELAY_HTTP_BODY_LIMIT || "1mb" }));
   // ADR-0052 PR2a-1: /api is JSON-only BY ITS CONTENT TYPE. A state-changing /api request that carries a body in any
   // other encoding (a form, multipart, text) is refused here, before any route reads it, so no parser elsewhere (the
@@ -987,30 +1015,6 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // regardless of HTTP secret state — 421 is distinct from 401/403 so
   // browsers/curl do not retry an auth handshake against a wrong Host.
   app.use(httpHostCheck);
-  // The /mcp Origin gate: every method on /mcp, after the Host check and before any MCP handling. No Origin header =
-  // served (no MCP client the relay runs sends one: the hooks' curl, the relay CLI, the MCP SDK client, Tether,
-  // Claude Code; Codex uses stdio). An Origin that is not EXACTLY on allowed_mcp_origins (default EMPTY, so any Origin,
-  // "null" included) = 403, naming the setting. This is not CORS: an allowed origin gets no Access-Control-* headers
-  // and no preflight answer.
-  app.use("/mcp", (req: Request, res: Response, next: NextFunction) => {
-    const origin = req.headers.origin;
-    // ABSENT (header not sent) is served. A PRESENT value, empty or whitespace included, must be on the allowlist:
-    // checkOrigin alone treats "" as absent, so presence is decided here.
-    if (origin === undefined) return next();
-    // Exact, normalised comparison (src/transport/boundary-checks.ts mcpOriginAllowed): no ":*" or any other glob.
-    if (origin.trim() !== "" && mcpOriginAllowed(origin, config.allowed_mcp_origins)) return next();
-    // A bounded echo (a long Origin is cut, marked as such) and no MIME sniffing on the refusal.
-    const MAX = 256;
-    const MARK = "...(truncated)";
-    const echo = origin.length > MAX ? origin.slice(0, MAX - MARK.length) + MARK : origin;
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.status(403).json({
-      error: "Origin not allowed on /mcp",
-      origin: echo,
-      setting: "allowed_mcp_origins",
-      fix: "Add this origin to allowed_mcp_origins in the relay config (or RELAY_MCP_ALLOWED_ORIGINS, comma-separated). A client that sends no Origin header is never refused.",
-    });
-  });
   // Hook PR 1 (as ruled after Codex #418 R1): THE OWNER DOOR. No bearer credential: the request and the reply are
   // MAC'd with this owner's key (src/owner-endpoint.ts verifyDoorRequest / signDoorResponse), so a process on the port
   // without the key learns nothing it can reuse and cannot forge a reply. Only a wasm OWNER answers (else 404). AFTER
