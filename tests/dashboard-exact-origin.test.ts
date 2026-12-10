@@ -137,6 +137,21 @@ describe("with a dashboard secret (cookie sessions exist)", () => {
     });
   });
 
+  it("C1: the dashboard HTML cannot be framed: X-Frame-Options DENY and CSP frame-ancestors 'none' on / and /dashboard", async () => {
+    for (const p of ["/", "/dashboard"]) {
+      const r = await req(port, "GET", p, { Cookie: cookies });
+      expect(r.status, p).toBe(200);
+      expect(String(r.headers["content-type"]), p).toMatch(/text\/html/);
+      expect(r.headers["x-frame-options"], p).toBe("DENY");
+      expect(String(r.headers["content-security-policy"]), p).toMatch(/frame-ancestors 'none'/);
+    }
+  });
+
+  it("N1: GET /api/operator-identity from ANOTHER localhost port with the cookie → 403; the exact origin → served", async () => {
+    expect((await req(port, "GET", "/api/operator-identity", { Origin: other, Cookie: cookies })).status).toBe(403);
+    expect((await req(port, "GET", "/api/operator-identity", { Origin: self(), Cookie: cookies })).status).toBe(200);
+  });
+
   it("GET /api/snapshot from ANOTHER localhost port with the cookie → 403", async () => {
     const r = await req(port, "GET", "/api/snapshot", { Origin: other, Cookie: cookies });
     expect(r.status, r.body).toBe(403);
@@ -206,6 +221,37 @@ describe("with NO dashboard secret (the loopback no-secret posture)", () => {
       expect((await wsOpen(port, { Origin: `http://127.0.0.1:${port}` })).result).toBe("OPEN");
       expect((await wsOpen(port, {})).result).toBe("OPEN");
     } finally {
+      _resetDashboardWsForTests();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+});
+
+describe("N2: a host:port Host-allowlist entry yields ITS OWN exact origin (that port; a bare hostname uses the bound port)", () => {
+  it("RELAY_HTTP_ALLOWED_HOSTS=localhost:9000,127.0.0.1: Origin http://localhost:9000 is the relay's own; http://localhost:<bound> is not", async () => {
+    process.env.RELAY_DASHBOARD_SECRET = SECRET;
+    process.env.RELAY_HTTP_ALLOWED_HOSTS = "localhost:9000,127.0.0.1";
+    _resetDashboardWsForTests();
+    const { startHttpServer } = await import("../src/transport/http.js");
+    const server: HttpServer = startHttpServer(0, "127.0.0.1");
+    if (!server.listening) await new Promise<void>((r) => server.once("listening", () => r()));
+    const port = (server.address() as { port: number }).port;
+    try {
+      const login = await req(port, "GET", "/dashboard", { Authorization: `Bearer ${SECRET}` });
+      const cookies = ((login.headers["set-cookie"] ?? []) as string[]).map((c) => c.split(";")[0]).join("; ");
+      const csrf = decodeURIComponent(/relay_csrf=([^;]+)/.exec(cookies)?.[1] ?? "");
+      const post = (origin: string, host: string) =>
+        req(port, "POST", "/api/set-status", { Host: host, "Content-Type": "application/json", Origin: origin, Cookie: cookies, "X-Relay-CSRF": csrf }, JSON.stringify({ agent_name: "dash-target", agent_status: "idle" }));
+      // Reached through a proxy or tunnel addressed as localhost:9000: the browser's Origin carries port 9000.
+      expect((await post("http://localhost:9000", "localhost:9000")).status).toBe(200);
+      // A bare hostname entry keeps the bound port.
+      expect((await post(`http://127.0.0.1:${port}`, `127.0.0.1:${port}`)).status).toBe(200);
+      // localhost at the bound port is NOT allowed by "localhost:9000" (the Host check refuses it first: 421).
+      expect((await post(`http://localhost:${port}`, `localhost:${port}`)).status).not.toBe(200);
+      expect((await wsOpen(port, { Host: "localhost:9000", Origin: "http://localhost:9000", Cookie: cookies })).result).toBe("OPEN");
+    } finally {
+      delete process.env.RELAY_HTTP_ALLOWED_HOSTS;
+      delete process.env.RELAY_DASHBOARD_SECRET;
       _resetDashboardWsForTests();
       await new Promise<void>((r) => server.close(() => r()));
     }
