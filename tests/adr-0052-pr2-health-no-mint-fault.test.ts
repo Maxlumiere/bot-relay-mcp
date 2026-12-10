@@ -1,0 +1,107 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * ADR-0052 PR2 (§3.1, as amended): unauthenticated `/health` carries no path, count, name or local identity, from
+ * ANY peer. `mint_fault` (the registration secret's path, and the uid, mode or SID of a non-private link in its
+ * chain) left `/health`; the same cause is reported by `relay doctor` ("registration secret"), which runs as the
+ * same user on the same machine. The loopback peer is the case under test: before this change it was the one peer
+ * that received `mint_fault`.
+ *
+ * The key set is pinned EXACTLY, so any new `/health` field is a deliberate change made here.
+ */
+import { describe, it, expect, beforeEach, afterAll } from "vitest";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import type { Server as HttpServer } from "http";
+
+const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "adr52-pr2-")));
+process.env.RELAY_DB_PATH = path.join(ROOT, "relay.db");
+delete process.env.RELAY_AGENT_TOKEN;
+delete process.env.RELAY_HTTP_SECRET;
+
+const db = await import("../src/db.js");
+
+afterAll(() => {
+  db.closeDb();
+  fs.rmSync(ROOT, { recursive: true, force: true });
+});
+
+const SECRETS = path.join(ROOT, "secrets");
+beforeEach(() => {
+  db.closeDb();
+  for (const f of ["relay.db", "relay.db-wal", "relay.db-shm", "token-lookup.key"]) fs.rmSync(path.join(ROOT, f), { force: true });
+  fs.rmSync(SECRETS, { recursive: true, force: true });
+  db.getDb();
+}, 60_000);
+
+/** The ONLY keys unauthenticated /health may carry (status, identity of the build, and booleans/enums). */
+const HEALTH_KEYS = [
+  "auth_required",
+  "build",
+  "filesystem_markers",
+  "mint",
+  "protocol_version",
+  "resolver_revision",
+  "status",
+  "transport",
+  "uptime_seconds",
+  "version",
+].sort();
+
+async function withDaemon(fn: (port: number) => Promise<void>): Promise<void> {
+  const { startHttpServer } = await import("../src/transport/http.js");
+  const server: HttpServer = startHttpServer(0, "127.0.0.1");
+  await new Promise((r) => setTimeout(r, 80));
+  const port = (server.address() as { port: number }).port;
+  try {
+    await fn(port);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+}
+
+async function health(port: number): Promise<{ body: Record<string, unknown>; text: string }> {
+  const text = await (await fetch(`http://127.0.0.1:${port}/health`)).text();
+  return { body: JSON.parse(text), text };
+}
+
+describe("ADR-0052 PR2: /health carries no path, name or local identity (exact key set)", () => {
+  it("mint: secret, a loopback peer: exactly the pinned keys", async () => {
+    await withDaemon(async (port) => {
+      const h = await health(port);
+      expect(h.body.mint).toBe("secret");
+      expect(Object.keys(h.body).sort()).toEqual(HEALTH_KEYS);
+    });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "mint: unavailable (the secrets dir opened to the group), a LOOPBACK peer: the same keys, no mint_fault, no path",
+    async () => {
+      await withDaemon(async (port) => {
+        fs.chmodSync(SECRETS, 0o770);
+        try {
+          const h = await health(port);
+          expect(h.body.mint).toBe("unavailable");
+          expect(Object.keys(h.body).sort()).toEqual(HEALTH_KEYS);
+          expect(h.text).not.toContain(ROOT);
+        } finally {
+          fs.chmodSync(SECRETS, 0o700);
+        }
+      });
+    },
+  );
+
+  it("mint: unavailable (the secret deleted after start), a LOOPBACK peer: the same keys, no mint_fault, no path", async () => {
+    await withDaemon(async (port) => {
+      fs.rmSync(SECRETS, { recursive: true, force: true });
+      const h = await health(port);
+      expect(h.body.mint).toBe("unavailable");
+      expect(Object.keys(h.body).sort()).toEqual(HEALTH_KEYS);
+      expect(h.text).not.toContain(ROOT);
+    });
+  });
+});
