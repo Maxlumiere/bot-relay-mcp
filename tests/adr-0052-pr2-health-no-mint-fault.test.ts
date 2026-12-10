@@ -105,3 +105,27 @@ describe("ADR-0052 PR2: /health carries no path, name or local identity (exact k
     });
   });
 });
+
+describe("ADR-0052 PR2: `relay doctor` is where the cause is named (same user, same machine)", () => {
+  it.skipIf(process.platform === "win32")("the secrets dir opened to the group: FAIL, naming the dir and its mode", async () => {
+    const { prepareMintSecret } = await import("../src/mint-gate.js");
+    prepareMintSecret(true, null, { info: () => {}, warn: () => {}, error: () => {} });
+    const { checkMintSecret } = await import("../src/cli/doctor.js");
+    fs.chmodSync(SECRETS, 0o770);
+    try {
+      const r = await checkMintSecret(path.join(ROOT, "relay.db"));
+      expect(r.name).toBe("registration secret");
+      expect(r.status).toBe("FAIL");
+      expect(r.detail).toContain(`${SECRETS} has mode 0770`);
+    } finally {
+      fs.chmodSync(SECRETS, 0o700);
+    }
+  });
+
+  it("the secret absent: WARN, naming where it belongs", async () => {
+    const { checkMintSecret } = await import("../src/cli/doctor.js");
+    const r = await checkMintSecret(path.join(ROOT, "relay.db"));
+    expect(r.status).toBe("WARN");
+    expect(r.detail).toContain(`not present at ${path.join(SECRETS, "mint.secret")}`);
+  });
+});

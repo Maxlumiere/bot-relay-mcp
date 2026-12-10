@@ -310,7 +310,11 @@ export async function checkBlindWatches(dbPath: string): Promise<CheckResult> {
   return { name: "watches", status: "WARN", detail: `${found.length} dormant watch(es) cannot observe their window (its start time stayed unreadable for the whole bound), so the agent gets no wake: ${found.join("; ")}. Re-arm from the agent's session.` };
 }
 
-async function checkMintSecret(dbPath: string): Promise<CheckResult> {
+/**
+ * ADR-0052 PR2: this is the ONE place that names WHY the registration secret is unusable (its path, and the uid, mode
+ * or SID of a link that is not private). Unauthenticated /health reports only `mint: unavailable`, from any peer.
+ */
+export async function checkMintSecret(dbPath: string): Promise<CheckResult> {
   const { openMintAllowed, OPEN_MINT_ENV } = await import("../mint-gate.js");
   const { readMintSecret, mintSecretPath } = await import("../mint-secret.js");
   const home = path.dirname(dbPath);

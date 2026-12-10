@@ -23,6 +23,11 @@
 - **Changed:** a wasm database handle that dies now ends the relay process: exactly one `[db-wasm] FATAL` line on stderr, then exit code 70. A handle dies when its write-back failed after sql.js closed the database, or when its pragmas could not be restored. Before, the process kept running and every request failed, and the outbox tail retried every 100 ms forever. A failure that repeats on every open becomes launchd's throttled restart loop, visible in the logs. That is intended.
 - **Fixed:** on the wasm driver, a `pragma()` or a `close()` inside a transaction no longer writes the database back mid-transaction, which ended the transaction and kept only part of it. A write-back requested inside a transaction is refused by name, a `close()` there is refused loudly, and a wasm connection whose pragmas cannot be restored after a write-back is closed to further use.
 
+### `/health` no longer names the registration secret's path
+
+- **Security:** `/health` needs no credential, and it no longer carries `mint_fault`, from any caller. When the registration secret is unusable, `/health` still says `mint: unavailable`. The cause (the secret's path, and the account or mode of a folder that is not private) is now reported only by `relay doctor`, which runs as the same user on the same machine. Before, a caller on the same machine got it from `/health`.
+- **Changed:** `/health` returns exactly `status`, `version`, `protocol_version`, `resolver_revision`, `build`, `transport`, `auth_required`, `mint`, `uptime_seconds` and `filesystem_markers`.
+
 ### Node 24.23 in the fleet classifier's option table
 
 - **Fixed:** `relay fleet` knows the options node 24.23 adds (3 that take a value, 9 flags, and `--config-file`, a flag), and reads `--experimental-config-file` both ways because it takes the next argument on some node versions and not on others (readings that disagree make the process UNKNOWN).

@@ -67,7 +67,7 @@ import { checkHostHeader, parseHostAllowlist, DEFAULT_LOOPBACK_HOSTNAMES } from 
 import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { loadConfig, resolveDashboardSecret, getConfigPath } from "../config.js";
 import { log } from "../logger.js";
-import { mintFault, mintMode, prepareMintSecret } from "../mint-gate.js";
+import { mintMode, prepareMintSecret } from "../mint-gate.js";
 import { pushKanbanSnapshotOnce } from "../dashboard-push.js";
 import { hasForwardingHeader, isPureLoopback, remotePrivilegeOptIn, REMOTE_PRIVILEGE_OPT_IN } from "../remote-privilege.js";
 import { requestContext } from "../request-context.js";
@@ -681,10 +681,9 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       auth_required: !!config.http_secret,
       // PR-D (Q1, Q5): whether creating a NEW agent name over HTTP needs the registration secret. Anything
       // but "secret" is a deploy-check FAIL; "open-dev" is RELAY_ALLOW_OPEN_MINT=1 (loopback only).
+      // ADR-0052 PR2: WHY it is unusable (a path, and a uid, mode or SID) is never here, from any peer: /health
+      // carries no path, count, name or local identity (an exact key-set row pins it). `relay doctor` names it.
       mint,
-      // Codex R1 #2: WHY the secret is unusable (the offending path, and the uid, mode or SID), only to a LOOPBACK
-      // caller: /health is auth-free and may face a network on a hub bind, and the reason names local paths.
-      ...(mint === "unavailable" && isLoopbackPeer(req.socket.remoteAddress) ? { mint_fault: mintFault() } : {}),
       // v2.15.2 — MONOTONIC process uptime (process.uptime(), NOT Date.now
       // wall-clock, which can jump on clock adjustments). A follow-on Tether
       // health-poll uses this as a silent-death detector: a decrease across

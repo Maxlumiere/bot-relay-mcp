@@ -35,13 +35,14 @@ function prependPath(sb: Sandbox, dir: string): void {
 
 /**
  * Start the installed daemon in `sb`; assert its owner-only checks passed (/health `mint` is "secret": "unavailable"
- * is what a null or forged SID gives, with its `mint_fault`); then register a NEW name over HTTP with its own secret.
+ * is what a null or forged SID gives; its cause is in the daemon's start log and `relay doctor`, never /health);
+ * then register a NEW name over HTTP with its own secret.
  */
 async function startAndRegister(sb: Sandbox, name: string): Promise<{ r: Record<string, unknown>; d: HttpDaemon }> {
   const d = await startHttpDaemon(sb);
   daemons.push(d);
-  const health = (await (await fetch(`${d.baseUrl}/health`)).json()) as { mint?: string; mint_fault?: unknown };
-  expect(health.mint, `/health mint (fault: ${JSON.stringify(health.mint_fault)}); daemon stderr: ${d.stderr().slice(-1500)}`).toBe("secret");
+  const health = (await (await fetch(`${d.baseUrl}/health`)).json()) as { mint?: string };
+  expect(health.mint, `/health mint; daemon stderr: ${d.stderr().slice(-1500)}`).toBe("secret");
   const r = await d.rpc("register_agent", { name, role: "worker", capabilities: [] }, d.mintHeaders());
   return { r, d };
 }
