@@ -102,6 +102,7 @@ const INVENTORY: Record<string, Entry> = {
   "src/cli/config-merge.ts::atomicWriteJson::writeFileSync": { n: 1, source: "a temp file beside that client config" },
   "src/cli/config-merge.ts::readJsonSafe::readFileSync": { n: 1, source: "a client config JSON" },
   "src/cli/doctor.ts::checkConfig::readFileSync": { n: 1, source: "config.json" },
+  "src/cli/doctor.ts::checkDashboardSecret::readFileSync": { n: 1, source: "config.json (the path run() resolved once)" },
   "src/cli/doctor.ts::checkHooks::readFileSync": { n: 1, source: "a client settings/hook file" },
   "src/cli/doctor.ts::checkMcpServerPath::readFileSync": { n: 1, source: "~/.claude.json" },
   "src/cli/doctor.ts::checkDiskSpace::rejected": { n: 1, source: "`fs as any` for statfsSync (no descriptor on any file): reviewed, no opener reached through it" },
