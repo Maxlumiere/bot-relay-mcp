@@ -51,6 +51,34 @@ function walkFiles(dir: string, out: string[] = []): string[] {
   return out;
 }
 
+/**
+ * Every import(), require() or createRequire(...)() in src whose module specifier is NOT a string literal: such a load
+ * could reach an engine without naming it, so the module boundary above could not see it. Keyed by file and enclosing
+ * declaration. (A string inside a worker's source text is not a call here: it is not code until that worker runs it.)
+ */
+export function scanComputedImports(srcRoot: string): string[] {
+  const out: string[] = [];
+  for (const f of walkFiles(srcRoot)) {
+    const rel = path.relative(srcRoot, f);
+    const sf = ts.createSourceFile(f, fs.readFileSync(f, "utf-8"), ts.ScriptTarget.Latest, true);
+    const visit = (n: ts.Node) => {
+      if (ts.isCallExpression(n)) {
+        const callee = n.expression;
+        const loader =
+          callee.kind === ts.SyntaxKind.ImportKeyword ||
+          (ts.isIdentifier(callee) && callee.text === "require") ||
+          (ts.isCallExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "createRequire");
+        const arg = n.arguments[0];
+        const literal = arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg));
+        if (loader && !literal) out.push(`${rel} | ${enclosing(n)} | ${n.getText().replace(/\s+/g, " ").slice(0, 80)}`);
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+  }
+  return out.sort();
+}
+
 export function scanEngineSites(srcRoot: string): { importers: string[]; sites: Site[] } {
   const importers = new Set<string>();
   const sites: Site[] = [];

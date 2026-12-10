@@ -11,7 +11,7 @@ import { it, expect } from "vitest";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { scanEngineSites } from "./db-open-sites.js";
+import { scanComputedImports, scanEngineSites } from "./db-open-sites.js";
 
 type Mods = { driver: "native" | "wasm"; dbm: any; compat: any; reinit: () => Promise<void>; rawOpen?: (p: string, o: { readonly: boolean }) => Promise<any>; freshNative?: () => any };
 
@@ -127,6 +127,53 @@ export function pragmaRows(m: Mods): void {
     expect(dbm.getChannelMessages("cp-same", "cp-a", 50)).toHaveLength(0);
   });
 
+  it("the audit is NOT part of opening a database (it runs once, after the listener: see the scheduling rows)", async () => {
+    agents();
+    const writes: string[] = [];
+    const orig = process.stderr.write.bind(process.stderr);
+    (process.stderr as any).write = (chunk: any, ...rest: any[]) => {
+      writes.push(String(chunk));
+      return orig(chunk, ...rest);
+    };
+    try {
+      await m.reinit();
+    } finally {
+      (process.stderr as any).write = orig;
+    }
+    expect(writes.join("")).not.toMatch(/foreign key check/);
+    const at = (dbm.getDb().prepare("SELECT fk_audit_completed_at AS at FROM schema_info WHERE id = 1").get() as { at: string | null }).at;
+    expect(at, "no marker without a run").toBeNull();
+  });
+
+  it("a COMPLETE audit writes the marker; the next run is skipped; doctor's forced run audits again", () => {
+    agents();
+    const db = dbm.getDb();
+    const first = dbm.runForeignKeyAuditOnce(db);
+    expect(first).toMatchObject({ ran: true, complete: true });
+    const at = (db.prepare("SELECT fk_audit_completed_at AS at FROM schema_info WHERE id = 1").get() as { at: string | null }).at;
+    expect(at, "marker after a complete run").toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(dbm.runForeignKeyAuditOnce(db)).toMatchObject({ ran: false });
+    expect(dbm.runForeignKeyAuditOnce(db, { force: true })).toMatchObject({ ran: true, complete: true });
+  });
+
+  it("an INCOMPLETE audit (the check fails) writes NO marker, so the next start audits again", () => {
+    agents();
+    const db = dbm.getDb();
+    const origPrepare = db.prepare.bind(db);
+    (db as any).prepare = (sql: string) => {
+      if (/pragma_foreign_key_check/.test(sql)) throw new Error("injected check failure");
+      return origPrepare(sql);
+    };
+    try {
+      expect(dbm.runForeignKeyAuditOnce(db)).toMatchObject({ ran: true, complete: false });
+    } finally {
+      (db as any).prepare = origPrepare;
+    }
+    const at = (db.prepare("SELECT fk_audit_completed_at AS at FROM schema_info WHERE id = 1").get() as { at: string | null }).at;
+    expect(at, "no marker after an incomplete run").toBeNull();
+    expect(dbm.runForeignKeyAuditOnce(db)).toMatchObject({ ran: true, complete: true });
+  });
+
   it("at start, orphaned rows are reported LOUDLY with a count, and nothing is deleted", async () => {
     agents();
     const db = dbm.getDb();
@@ -150,7 +197,7 @@ export function pragmaRows(m: Mods): void {
       return orig(chunk, ...rest);
     };
     try {
-      await m.reinit();
+      dbm.runForeignKeyAuditOnce(dbm.getDb());
     } finally {
       (process.stderr as any).write = orig;
     }
@@ -191,14 +238,14 @@ export function pragmaRows(m: Mods): void {
     };
     const t0 = Date.now();
     try {
-      await m.reinit();
+      dbm.runForeignKeyAuditOnce(dbm.getDb());
     } finally {
       (process.stderr as any).write = orig;
     }
     const startMs = Date.now() - t0;
     const text = writes.join("");
-    expect(text).toMatch(/foreign key check: ≥10000 orphaned row\(s\) \(channel_members ≥10001\)/);
-    expect(text).toMatch(/The count stopped at 10000\. They are left in place: nothing is deleted\./);
+    expect(text).toMatch(/foreign key check: more than 10000 orphaned row\(s\) \(channel_members ≥10001\)/);
+    expect(text).toMatch(/Counting stopped there\. They are left in place: nothing is deleted\./);
     expect(startMs, "a start with 25,000 orphans").toBeLessThan(30_000);
     const left = Number(Object.values(dbm.getDb().prepare("SELECT COUNT(*) AS n FROM channel_members WHERE channel_id LIKE 'gone-%'").get() as object)[0]);
     expect(left).toBe(PLANT);
@@ -346,6 +393,11 @@ export function pragmaRows(m: Mods): void {
         "sqlite-compat.ts | better-sqlite3", // openNativeDb and two :memory: availability probes
         "sqlite-compat.ts | sql.js", // the wasm adapter, its constructions and the two throwaway exports
       ]);
+    });
+
+    it("TRIPWIRE (ADR-0046, structural): src loads no module by a COMPUTED name (none today: a ban, not a list)", () => {
+      // `const engine = "sql.js"; await import(engine)` would reach an engine the module-boundary row cannot see.
+      expect(scanComputedImports(SRC)).toEqual([]);
     });
 
     it("TRIPWIRE (ADR-0046, structural): every engine construction and every sql.js export is one of the named sites", () => {

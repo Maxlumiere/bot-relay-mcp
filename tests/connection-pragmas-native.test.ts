@@ -43,6 +43,26 @@ describe("connection pragmas on the NATIVE driver (control)", () => {
   pragmaRows({ driver: "native", dbm, compat, rawOpen: openRawRelayDb, freshNative: () => new Database(":memory:"), reinit: async () => { dbm.closeDb(); await dbm.initializeDb(); } });
 });
 
+it("the one-time audit starts only AFTER the HTTP listener is up (readiness is never delayed by it)", async () => {
+  const { startHttpServer } = await import("../src/transport/http.js");
+  dbm._resetForeignKeyAuditScheduleForTests();
+  let listeningAtStart: boolean | null = null;
+  const server = startHttpServer(0, "127.0.0.1");
+  dbm._setForeignKeyAuditObserverForTests((phase: string) => {
+    if (phase === "start") listeningAtStart = server.listening;
+  });
+  try {
+    const deadline = Date.now() + 5000;
+    while (listeningAtStart === null && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+    expect(listeningAtStart, "the audit ran, and the listener was already up when it started").toBe(true);
+    const at = (dbm.getDb().prepare("SELECT fk_audit_completed_at AS at FROM schema_info WHERE id = 1").get() as { at: string | null }).at;
+    expect(at).not.toBeNull();
+  } finally {
+    dbm._setForeignKeyAuditObserverForTests(null);
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
 it("the native file really ran on native", () => {
   expect(compat.getActiveDriver()).toBe("native");
 });
