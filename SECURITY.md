@@ -273,6 +273,26 @@ Binding to a non-loopback interface (`0.0.0.0`, `::`) without `RELAY_HTTP_SECRET
 
 ---
 
+## Local-only capabilities over HTTP
+
+A capability that gates a tool is usable by a remote HTTP client only if it is one of `tasks`, `broadcast` or `channels`. Every other gating capability (today `spawn`, `manage_schemas`, `admin`, `rotate_others`, `webhooks` and `manage_others`) is **local-only**: over HTTP it is refused at `register_agent`, at `expand_capabilities` and when a tool that needs it is called, unless the request is **pure loopback**:
+
+- the HTTP listener is bound to a loopback address (`127.0.0.1`, `::1`, `localhost`), and
+- no `trusted_proxies` are configured, and
+- the request carries no forwarding header: `Forwarded`, `Forwarded-For`, `X-Real-IP`, `X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`, `X-Original-Forwarded-For`, `Via`, or any `X-Forwarded-*` or `Tailscale-*` header.
+
+The refusal is `CAP_DENIED`. The local-only set is derived from the tool-capability map, so a capability that gates a new tool is local-only unless it is added to the remote list. A free-form capability that gates no tool (a routing label such as `review`) is not affected: `post_to_capability` and `post_task_auto` route to remote agents as before. An agent that already holds a local-only capability keeps it, but cannot use it from a request that is not pure loopback. stdio is not affected, and neither is the owner door (each request is sealed with a key only a same-user process can read).
+
+`webhooks` is local-only because a webhook has no owner: a `*` subscription receives every agent's message content and task titles and results. On a loopback hub today, any local agent holding `webhooks` can register a global webhook and read all of it; that is inside the same-user boundary (new names need the registration secret, a 0600 file; `RELAY_ALLOW_OPEN_MINT=1` removes that), and webhooks become per-owner before any remote device may hold them (except under `RELAY_ALLOW_REMOTE_PRIVILEGED=1`).
+
+`RELAY_ALLOW_REMOTE_PRIVILEGED=1` lifts the rule; the relay logs a DANGER line at every start while it is set.
+
+**Named limit:** a reverse proxy or tunnel on the same machine that strips every forwarding header and forwards to a loopback-bound relay cannot be told apart from a local client. Do not put such a proxy in front of a relay whose agents hold local-only capabilities.
+
+See `src/remote-privilege.ts`, `tests/remote-privilege.test.ts`.
+
+---
+
 ## Trusted-proxy XFF handling (v1.6)
 
 X-Forwarded-For headers are **ignored by default**. Only requests from CIDRs listed in `RELAY_TRUSTED_PROXIES` have their XFF parsed for the source IP. This prevents IP-spoofing by external clients that wrap requests in crafted headers.
@@ -291,6 +311,7 @@ Trust-model consequences you must accept before deploying a centralized hub:
 
 - **The hub operator can read plaintext messages in RAM.** Even with `RELAY_ENCRYPTION_KEY` set, decryption happens server-side for routing decisions. On-disk encryption protects the DB file, backup tarballs, and raw `sqlite3` access — NOT the hub operator. End-to-end encryption where the hub only sees ciphertext is a v3+ scope item.
 - **The hub is a single point of failure for cross-machine coordination.** If the hub drops, agents on different machines cannot `send_message`, post tasks, or broadcast to each other until it comes back. Agents on the SAME machine still work via local stdio if that machine's MCP config includes a stdio entry.
+- **Remote clients cannot hold or use local-only capabilities.** On a hub that is not pure loopback, `spawn`, `manage_schemas`, `webhooks` and the admin capabilities are refused to every HTTP client (see "Local-only capabilities over HTTP"); run those operations on the hub machine, over stdio.
 - **Per-agent tokens are issued by the hub, not the client.** If the hub is compromised, every client's token is compromised. Rotation is via `relay recover <name>` on the hub + re-run `relay pair` on each client.
 - **Recommended deployments:** families and small trusted teams (shared ownership of the hub), personal multi-machine setups (you own the hub + every client), CI + dev coordination within one team.
 - **NOT recommended:** mutually distrustful parties sharing a single hub, compliance-bound workloads where in-RAM access by the operator is a policy violation, or adversarial environments (the hub operator is in the trust boundary by design). Wait for v2.3 hub federation + v3 E2E.

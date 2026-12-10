@@ -195,52 +195,55 @@ describe("v2.4.4 — tool description quality", () => {
     //   3. Run this test; copy the actual hash from the failure message
     //      into the EXPECTED_HASHES map below.
     //   4. Commit the description edit + the hash bump in the same PR.
+    //
+    // Each value carries a "sha256:" prefix because the CI secrets scan
+    // (gitleaks generic-api-key) reads a 64-hex value under a token-named
+    // key (revoke_token, rotate_token, ...) as a credential.
     const EXPECTED_HASHES: Record<string, string> = {
-      abandon_registration: "662bb7435196f3e0fffc02505fd9bc43cba39474fdf789cffd797494b0d0fac9",
-      broadcast: "0745f040a35264b317b13c72a24f2cc57f12d741c67b100f978b377806fc49e0",
-      create_channel: "fe2f8015af0266fb60327c65619542a0be390fbde2f283bb19b7073fc7caef90",
-      delete_webhook: "1077b27565205f2d900437db5afafc37889d7424b45dad55f8999e56c50436d7",
-      discover_agents: "1cc22950fa7478fee94c7549a0b8c46d76c59165b0f128aa07b0461b4c8d18a4",
-      expand_capabilities: "f68e3c05bc1779d8bef11669895c21e14a2f1844c3e01ae1f57e39f48ebb8d09",
-      get_channel_messages: "06592f4a9f58da0d111640ff64829ae49f3e388c00c9ffa9c9c7230b81f1c522",
-      get_messages: "80e10a2c96bb95d2e3f724cb6c6e22b0aabbb66a23bfe03baa7d5da0f417f74e",
-      get_messages_summary: "d0d49432edb393e790e95985e6fc0e46d07ac7a174b2d4b17312af882bc4f599",
-      get_outstanding: "c8afb6aef443fd40b79a4d077b410023ff61f435192d8c3da3862e32b49a0dd5", // #inbox-read-at: state enum unread->undrained / read-unresolved->drained-unresolved (delivery-path, not read/seen)
-      get_standup: "50fc69fcf51b6d21632b5e9be632f570c7cee8b1cbc18999a82d0a34dc2b1519",
-      get_task: "de353b956b82f757829007fd6b9d7b7c7b89500dbf6b60681cf7080b574fce9b",
-      get_tasks: "1e1416a86554d1e17346d3cc661453a4536768dfad4ef492ce60beb9aa597e7e",
-      health_check: "562ce788c99cce3e518a65e92a65c450dd4b81f3f024a2c5c117b00925cc8d30", // #tools-list-visibility: breadcrumb pointing at the `surface` field (profile + hidden tools) — the pointer lives in tools/list even though the data cannot
-      join_channel: "46b2b3247d5a1115e1f72635bdfae99b63e88b344bbf3482fce93410321de45f",
-      leave_channel: "654ef16a3e05b55712b155643cc92b8536b9795fa68037f203f1fb5cb7b3f9d0",
-      list_webhooks: "8c0a676339308cdf9591e789636ec49ab681eed8ff662815c2bf2a9de5f87449",
-      peek_inbox_version: "416eb2b0a87d599ecb68973f30909c924dc6d675401ccd0b36fca558ddc2d52c",
-      post_task: "76309d5c555329f7df772e65230ec243c544b82a0c519f1b5cdb0351edd69e24",
-      post_task_auto: "f227175138d36cc2117dc77bbadafc2d151a33d0533996a2beb572192091a535",
-      post_to_capability: "add2c4bcf0d20624269cde691d2c84fafb5e493caaa446192e86fde41d421247",
-      post_to_channel: "593b795f55ccd34c8d3cc668f91bc64c6a4be27f79827b09b3895ccea37e59b2",
-      register_agent: "43f3d8cb5b37ffcf8f089e23727ee2110cc792938699f04ea6cc0623e74b7128",
-      register_task_schema: "e033e4e0ea0dadb8b391291ec65103a28e175eec029adc8935baa25bbda795d4",
-      register_webhook: "7a1fd9852ec77d5ee5e23e081a5f1d82ab8d1fa0591d84893b1e1a55253ec006",
-      report_liveness: "c61b8f3e87295bd0b76070a180b3b7fbdb5f4a19fdc7efbf07d52c67b70421ba",
-      resolve_messages: "dd236cef693dbbd6beedda2c9c19ec9dff8a5c25641c879155c88a928efb0e4b",
-      revoke_token: "dbe9e38b84537ca2a4857e7b450f2cfa750698053713180047975cb152ef7884",
-      rotate_token: "d3a9ed36a83157f59c01335df8b25978b5af23666c1b61d8ed5ad897680bfc25",
-      rotate_token_admin: "c49dd62b8cab404d4df138ade5916a08a1527796b6126fd52dec7555499aa171",
-      send_message: "b29d2537a0e3226b08965410b461e1fe7011f0eaecd7762f71cc6fb1beaa3849",
-      set_dashboard_theme: "bc6b17d24b74b289c25f6f327046298d25c035f28a3830449848283631034ed8",
-      set_status: "62feb957849a1b52dfa7d1b4f6619c49554e59161b8bddbc3db1d1221e73d4d1",
-      spawn_agent: "d95b055dd708080cf5f4468fb26c9fe28257e947c85d34427991f247fe84a68a",
-      task_schema_get: "4ec18861f288b8e7122e43834d86715da037eecd623bd98eec4ce368460b699f",
-      unregister_agent: "dcd94807ba629527459cb0df2b5d73427d0b09bea7f756a47700e000685736ee",
-      update_task: "05aacb80e85bf615a033a7611bb58d673dbb7bd86e5e33f846243f323cd02931",
-      whoami: "586985150ecf63e7e63ad761dec914e7c63cff46ff1e2d61466577f4b4f89c5c",
+      abandon_registration: "sha256:662bb7435196f3e0fffc02505fd9bc43cba39474fdf789cffd797494b0d0fac9",
+      broadcast: "sha256:0745f040a35264b317b13c72a24f2cc57f12d741c67b100f978b377806fc49e0",
+      create_channel: "sha256:fe2f8015af0266fb60327c65619542a0be390fbde2f283bb19b7073fc7caef90",
+      delete_webhook: "sha256:1077b27565205f2d900437db5afafc37889d7424b45dad55f8999e56c50436d7",
+      discover_agents: "sha256:1cc22950fa7478fee94c7549a0b8c46d76c59165b0f128aa07b0461b4c8d18a4",
+      expand_capabilities: "sha256:f68e3c05bc1779d8bef11669895c21e14a2f1844c3e01ae1f57e39f48ebb8d09",
+      get_channel_messages: "sha256:06592f4a9f58da0d111640ff64829ae49f3e388c00c9ffa9c9c7230b81f1c522",
+      get_messages: "sha256:80e10a2c96bb95d2e3f724cb6c6e22b0aabbb66a23bfe03baa7d5da0f417f74e",
+      get_messages_summary: "sha256:d0d49432edb393e790e95985e6fc0e46d07ac7a174b2d4b17312af882bc4f599",
+      get_outstanding: "sha256:c8afb6aef443fd40b79a4d077b410023ff61f435192d8c3da3862e32b49a0dd5", // #inbox-read-at: state enum unread->undrained / read-unresolved->drained-unresolved (delivery-path, not read/seen)
+      get_standup: "sha256:50fc69fcf51b6d21632b5e9be632f570c7cee8b1cbc18999a82d0a34dc2b1519",
+      get_task: "sha256:de353b956b82f757829007fd6b9d7b7c7b89500dbf6b60681cf7080b574fce9b",
+      get_tasks: "sha256:1e1416a86554d1e17346d3cc661453a4536768dfad4ef492ce60beb9aa597e7e",
+      health_check: "sha256:562ce788c99cce3e518a65e92a65c450dd4b81f3f024a2c5c117b00925cc8d30", // #tools-list-visibility: breadcrumb pointing at the `surface` field (profile + hidden tools) — the pointer lives in tools/list even though the data cannot
+      join_channel: "sha256:46b2b3247d5a1115e1f72635bdfae99b63e88b344bbf3482fce93410321de45f",
+      leave_channel: "sha256:654ef16a3e05b55712b155643cc92b8536b9795fa68037f203f1fb5cb7b3f9d0",
+      list_webhooks: "sha256:8c0a676339308cdf9591e789636ec49ab681eed8ff662815c2bf2a9de5f87449",
+      peek_inbox_version: "sha256:416eb2b0a87d599ecb68973f30909c924dc6d675401ccd0b36fca558ddc2d52c",
+      post_task: "sha256:76309d5c555329f7df772e65230ec243c544b82a0c519f1b5cdb0351edd69e24",
+      post_task_auto: "sha256:f227175138d36cc2117dc77bbadafc2d151a33d0533996a2beb572192091a535",
+      post_to_capability: "sha256:add2c4bcf0d20624269cde691d2c84fafb5e493caaa446192e86fde41d421247",
+      post_to_channel: "sha256:593b795f55ccd34c8d3cc668f91bc64c6a4be27f79827b09b3895ccea37e59b2",
+      register_agent: "sha256:43f3d8cb5b37ffcf8f089e23727ee2110cc792938699f04ea6cc0623e74b7128",
+      register_task_schema: "sha256:e033e4e0ea0dadb8b391291ec65103a28e175eec029adc8935baa25bbda795d4",
+      register_webhook: "sha256:7a1fd9852ec77d5ee5e23e081a5f1d82ab8d1fa0591d84893b1e1a55253ec006",
+      report_liveness: "sha256:c61b8f3e87295bd0b76070a180b3b7fbdb5f4a19fdc7efbf07d52c67b70421ba",
+      resolve_messages: "sha256:dd236cef693dbbd6beedda2c9c19ec9dff8a5c25641c879155c88a928efb0e4b",
+      revoke_token: "sha256:18664cd6e01e0f0bdd7cdaeffd5259e560a31006e4454afa894146b40289f5e2",
+      rotate_token: "sha256:d3a9ed36a83157f59c01335df8b25978b5af23666c1b61d8ed5ad897680bfc25",
+      rotate_token_admin: "sha256:c49dd62b8cab404d4df138ade5916a08a1527796b6126fd52dec7555499aa171",
+      send_message: "sha256:b29d2537a0e3226b08965410b461e1fe7011f0eaecd7762f71cc6fb1beaa3849",
+      set_dashboard_theme: "sha256:bc6b17d24b74b289c25f6f327046298d25c035f28a3830449848283631034ed8",
+      set_status: "sha256:62feb957849a1b52dfa7d1b4f6619c49554e59161b8bddbc3db1d1221e73d4d1",
+      spawn_agent: "sha256:d95b055dd708080cf5f4468fb26c9fe28257e947c85d34427991f247fe84a68a",
+      task_schema_get: "sha256:4ec18861f288b8e7122e43834d86715da037eecd623bd98eec4ce368460b699f",
+      unregister_agent: "sha256:dcd94807ba629527459cb0df2b5d73427d0b09bea7f756a47700e000685736ee",
+      update_task: "sha256:05aacb80e85bf615a033a7611bb58d673dbb7bd86e5e33f846243f323cd02931",
+      whoami: "sha256:586985150ecf63e7e63ad761dec914e7c63cff46ff1e2d61466577f4b4f89c5c",
     };
 
     const actualHashes: Record<string, string> = {};
     for (const tool of [...tools].sort((a, b) => a.name.localeCompare(b.name))) {
-      actualHashes[tool.name] = createHash("sha256")
-        .update(tool.description ?? "")
-        .digest("hex");
+      actualHashes[tool.name] =
+        "sha256:" + createHash("sha256").update(tool.description ?? "").digest("hex");
     }
 
     // Lock the tool surface (catches add/remove/rename).

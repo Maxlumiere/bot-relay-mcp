@@ -77,6 +77,7 @@ import { revalidate, type AuthVerdict } from "./auth-verdict.js";
 import { ERROR_CODES, type ErrorCode } from "./error-codes.js";
 import { ZodError } from "zod/v3";
 import { authenticateAgent, TOOL_CAPABILITY, TOOLS_NO_AUTH, isLegacyGraceActive, type AuthResult } from "./auth.js";
+import { capabilityNeedsLocal, firstLocalOnlyCapability, privilegedAllowed, REMOTE_PRIVILEGE_REFUSAL } from "./remote-privilege.js";
 import { verifySecretHash, authSource } from "./token-verify.js";
 import { checkMintGate } from "./mint-gate.js";
 import { mintRefusalTake } from "./auth-throttle.js";
@@ -236,7 +237,12 @@ function schemaCallerKeys(schema: unknown): Set<string> {
   return new Set(shape ? Object.keys(shape) : []);
 }
 
-export function createServer(): Server {
+/**
+ * `transport`: which transport this server instance serves. The HTTP transport passes "http", so a call that ever
+ * arrives OUTSIDE requestContext.run gets an HTTP context with no pureLoopback and local-only capabilities fail
+ * CLOSED (src/remote-privilege.ts). Default "stdio" (the stdio transport and in-process clients).
+ */
+export function createServer(opts: { transport?: "stdio" | "http" } = {}): Server {
   const server = new Server(
     {
       name: "bot-relay",
@@ -688,9 +694,9 @@ export function createServer(): Server {
         description:
           "Invalidate another agent's token (v2.1 Phase 4b.1 v2).\n\n" +
           "When to use: confirmed compromise, lost device, or graceful retirement of an agent name. For routine key-hygiene rotation prefer `rotate_token` / `rotate_token_admin` (those keep identity). For removing the agent entirely use `unregister_agent`.\n\n" +
-          "Behavior: transitions the target row to `auth_state='recovery_pending'` (when `issue_recovery=true`, also returns a one-time `recovery_token` the operator hands off out-of-band; the agent re-registers via `register_agent` with that token to mint a fresh agent_token) or `auth_state='revoked'` (terminal, only `unregister_agent` + `register_agent` can reuse the name). Original `token_hash` is preserved for forensic correlation; the state column, not the hash, enforces rejection. v2.6.2 R1: the per-instance vault file at `<instanceDir>/agents/<name>.token` is also scrubbed on every successful revoke (best-effort, ENOENT-safe) — the security boundary already held via the state check, but the scrub aligns the mental model so revoke_token leaves no credential on disk. Requires `revoke_others` capability.\n\n" +
+          "Behavior: transitions the target row to `auth_state='recovery_pending'` (when `issue_recovery=true`, also returns a one-time `recovery_token` the operator hands off out-of-band; the agent re-registers via `register_agent` with that token to mint a fresh agent_token) or `auth_state='revoked'` (terminal, only `unregister_agent` + `register_agent` can reuse the name). Original `token_hash` is preserved for forensic correlation; the state column, not the hash, enforces rejection. v2.6.2 R1: the per-instance vault file at `<instanceDir>/agents/<name>.token` is also scrubbed on every successful revoke (best-effort, ENOENT-safe) — the security boundary already held via the state check, but the scrub aligns the mental model so revoke_token leaves no credential on disk. Requires the `admin` capability.\n\n" +
           "Returns: `{ success: true, revoked: target_agent_name, revoked_by, revoked_at: ISO, changed: boolean, auth_state_before, auth_state_after, note }`. When `issue_recovery=true` and the call actually changed state, also includes `recovery_token` (shown ONCE), `recovery_note`, and `recovery_reissued: boolean`. `changed=false` is an idempotent no-op (target was already revoked).\n\n" +
-          "Errors: `AUTH_FAILED` (caller missing `revoke_others`), `NOT_FOUND`, `RATE_LIMITED`.",
+          "Errors: `CAP_DENIED` (caller missing the `admin` capability), `AUTH_FAILED` (caller not authenticated), `NOT_FOUND`, `RATE_LIMITED`.",
         inputSchema: zodToJsonSchema(RevokeTokenSchema),
       },
       // v2.1.4 — observation + lifecycle
@@ -1084,6 +1090,13 @@ export function createServer(): Server {
     //   recovery_pending   → require a valid recovery_token in args
     //   active             → standard re-register, valid token required
     if (toolName === "register_agent") {
+      // Remote-privilege gate, REGISTER side (src/remote-privilege.ts): over HTTP, a request for a privileged
+      // capability is refused unless the deployment is pure loopback (or the operator opted in). Before every
+      // other register branch, so a bootstrap AND a re-register are both covered.
+      const privilegedAsked = firstLocalOnlyCapability(args?.capabilities);
+      if (privilegedAsked !== undefined && !privilegedAllowed(currentContext())) {
+        return authError(`Capability "${privilegedAsked}" ${REMOTE_PRIVILEGE_REFUSAL}`, ERROR_CODES.CAP_DENIED, "remote_privilege");
+      }
       const claimedName = typeof args?.name === "string" ? args.name : null;
       if (!claimedName) return allow({ kind: "none", why: "validation" }); // let zod produce the validation error
       const genAtRegister = getAuthGeneration(); // read WITH the row, before any awaited verify
@@ -1229,6 +1242,22 @@ export function createServer(): Server {
     }
 
     if (TOOLS_NO_AUTH.has(toolName)) return allow({ kind: "none", why: "no-auth-tool" });
+
+    // Remote-privilege gate, CALL side (src/remote-privilege.ts): a tool that needs a privileged capability is
+    // refused over a non-pure-loopback HTTP request, BEFORE any token check, so an agent that already holds the
+    // capability (no migration) cannot use it remotely either.
+    const privilegedCap = TOOL_CAPABILITY[toolName];
+    if (privilegedCap !== undefined && capabilityNeedsLocal(privilegedCap) && !privilegedAllowed(currentContext())) {
+      return authError(`Tool "${toolName}" needs capability "${privilegedCap}", which ${REMOTE_PRIVILEGE_REFUSAL}`, ERROR_CODES.CAP_DENIED, "remote_privilege");
+    }
+    // ...and a capability GRANT is held to the same rule as a register request (defense in depth: expand_capabilities
+    // is itself admin-gated above, so this fires only if that mapping ever changes).
+    if (toolName === "expand_capabilities") {
+      const granted = firstLocalOnlyCapability(args?.new_capabilities);
+      if (granted !== undefined && !privilegedAllowed(currentContext())) {
+        return authError(`Capability "${granted}" ${REMOTE_PRIVILEGE_REFUSAL}`, ERROR_CODES.CAP_DENIED, "remote_privilege");
+      }
+    }
 
     const explicitCaller = agentFromArgs(toolName, args);
     const token = resolveToken(args);
@@ -1395,7 +1424,7 @@ export function createServer(): Server {
     // request in requestContext.run(...); stdio does not — this makes both
     // paths equivalent for handler-layer consumers.
     const existingStore = requestContext.getStore();
-    const callStore = existingStore ?? { transport: "stdio" as const };
+    const callStore = existingStore ?? { transport: opts.transport ?? ("stdio" as const) };
     return requestContext.run(callStore, () => runCall(request));
   });
 

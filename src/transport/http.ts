@@ -70,6 +70,7 @@ import { loadConfig, resolveDashboardSecret, getConfigPath } from "../config.js"
 import { log } from "../logger.js";
 import { mintFault, mintMode, prepareMintSecret } from "../mint-gate.js";
 import { pushKanbanSnapshotOnce } from "../dashboard-push.js";
+import { hasForwardingHeader, isPureLoopback, remotePrivilegeOptIn, REMOTE_PRIVILEGE_OPT_IN } from "../remote-privilege.js";
 import { requestContext } from "../request-context.js";
 import { canonicalCidr, canonicalIp, cidrContains, formatIp, isLoopbackPeer, type CanonicalCidr } from "../cidr.js";
 import { VERSION } from "../version.js";
@@ -430,7 +431,8 @@ export function assertBindSafety(host: string, httpSecret: string | null): void 
   if (LOOPBACK_HOSTS.has(normalized)) return;
   if (httpSecret && httpSecret.length > 0) return;
   if (process.env.RELAY_ALLOW_OPEN_PUBLIC === "1") {
-    log.warn(
+    // log.danger: printed whatever RELAY_LOG_LEVEL says.
+    log.danger(
       `[http] DANGER: binding to "${host}" with NO RELAY_HTTP_SECRET set. Anonymous callers can register agents, create webhooks, and enumerate channels. Continuing only because RELAY_ALLOW_OPEN_PUBLIC=1 is explicitly set. Set RELAY_HTTP_SECRET=<strong-random-string> for production.`
     );
     return;
@@ -522,6 +524,15 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // PR-D: the registration secret exists before the first request (or the daemon refuses an open mint on a
   // public bind). Never fatal otherwise: an unusable secret fails closed at the gate, loudly.
   if (!ownerPeek) prepareMintSecret(LOOPBACK_HOSTS.has(host.trim().toLowerCase()), preflightConfig.http_secret ?? null, log);
+  // Remote-privilege rule (src/remote-privilege.ts): local-only capabilities (every gating capability except tasks,
+  // broadcast, channels) need a PURE-LOOPBACK request. The bind half is fixed for the process; the header half is per request.
+  const bindIsLoopback = LOOPBACK_HOSTS.has(host.trim().toLowerCase());
+  if (!ownerPeek && remotePrivilegeOptIn()) {
+    // log.danger: printed whatever RELAY_LOG_LEVEL says (an operator who set the opt-in must always see it).
+    log.danger(
+      `[http] DANGER: ${REMOTE_PRIVILEGE_OPT_IN}=1 is set. Local-only capabilities (every capability that gates a tool except tasks, broadcast and channels: today spawn, manage_schemas, admin, rotate_others, webhooks, manage_others) are granted and usable over HTTP from ANY client that reaches this relay, including through a proxy or a non-loopback bind ("${host}"). spawn_agent launches processes on this machine. Unset it unless every HTTP client is trusted.`
+    );
+  }
 
   const app = express();
   let boundPort = port; // the port actually bound (set once listening: port 0 is the kernel's pick)
@@ -639,6 +650,9 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   app.use(structuralBoundMiddleware);
 
   const config = loadConfig();
+  /** Remote-privilege rule: loopback bind AND no trusted_proxies AND no forwarding header on THIS request. */
+  const pureLoopbackOf = (req: Request): boolean =>
+    isPureLoopback({ bindIsLoopback, trustedProxies: config.trusted_proxies, forwardingHeader: hasForwardingHeader(req.headers) });
   // P2a — capture the config PATH at boot, next to the config the daemon actually
   // loaded. The recovery hint must name THIS file, not a live getConfigPath():
   // after a `use-instance` switch the daemon keeps enforcing the booted config
@@ -774,11 +788,14 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       sourceIp: extractSourceIp(req, config.trusted_proxies),
       authenticated: !!config.http_secret,
       transport: "http" as const,
+      // The owner door is same-user by construction (every request is sealed with a key only this user can read), so
+      // the remote-privilege rule treats it as local whatever the bind or headers (src/remote-privilege.ts).
+      pureLoopback: true,
       headerAgentToken: agentToken,
       presentedSecret: mintSecret,
     };
     return requestContext.run(ctx, async () => {
-      const server = createServer();
+      const server = createServer({ transport: "http" });
       const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
       await server.connect(serverSide);
       const client = new McpClient({ name: "relay-owner-door", version: "1" });
@@ -1927,7 +1944,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
 
   /** Stateless one-shot path — pre-v2.5 behaviour, preserved verbatim. */
   async function handleStatelessOneShot(req: Request, res: Response): Promise<void> {
-    const server = createServer();
+    const server = createServer({ transport: "http" });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       // v2.22.0 (#3): non-streaming one-shot POSTs return plain
@@ -1965,7 +1982,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       });
       return;
     }
-    const server = createServer();
+    const server = createServer({ transport: "http" });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
     });
@@ -2041,7 +2058,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     const headerAgentToken = (req.headers["x-agent-token"] as string | undefined) || undefined;
     const presentedSecret = presentedSecretOf(req);
     await requestContext.run(
-      { sourceIp, authenticated, transport: "http", headerAgentToken, presentedSecret },
+      { sourceIp, authenticated, transport: "http", headerAgentToken, presentedSecret, pureLoopback: pureLoopbackOf(req) },
       async () => {
         try {
           const headerSession = req.headers["mcp-session-id"];
@@ -2076,7 +2093,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     const headerAgentToken = (req.headers["x-agent-token"] as string | undefined) || undefined;
     const presentedSecret = presentedSecretOf(req);
     await requestContext.run(
-      { sourceIp, authenticated, transport: "http", headerAgentToken, presentedSecret },
+      { sourceIp, authenticated, transport: "http", headerAgentToken, presentedSecret, pureLoopback: pureLoopbackOf(req) },
       async () => {
         try {
           const headerSession = req.headers["mcp-session-id"];
