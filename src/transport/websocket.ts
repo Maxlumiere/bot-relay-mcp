@@ -37,6 +37,7 @@
 import { WebSocketServer, WebSocket } from "ws";
 import { timingSafeEqual } from "crypto";
 import type { IncomingMessage, Server as HttpServer } from "http";
+import type { Duplex } from "stream";
 import { loadConfig, resolveDashboardSecret } from "../config.js";
 import { isLoopbackPeer } from "../cidr.js";
 import { log } from "../logger.js";
@@ -225,18 +226,35 @@ export function dashboardWsAuthOk(req: IncomingMessage): { ok: boolean; reason?:
  * Refuse a dashboard WebSocket upgrade: a JSON body, the same framing headers every HTTP response carries
  * (X-Frame-Options DENY, CSP frame-ancestors 'none'), then close. No upgrade happens.
  */
-function refuseUpgrade(socket: { write: (s: string) => unknown; destroy: () => unknown }, status: string, bodyObj: Record<string, unknown>): void {
+function refuseUpgrade(socket: Duplex, status: string, bodyObj: Record<string, unknown>): void {
   const body = JSON.stringify(bodyObj);
-  socket.write(
+  // Connection: close, and end() (not destroy()): the response flushes before the socket closes, so the client reads
+  // the whole refusal. Destroyed after the flush (end() alone half-closes).
+  socket.end(
     `HTTP/1.1 ${status}\r\n` +
       "Content-Type: application/json\r\n" +
       "X-Frame-Options: DENY\r\n" +
       "Content-Security-Policy: frame-ancestors 'none'\r\n" +
+      "Connection: close\r\n" +
       `Content-Length: ${Buffer.byteLength(body)}\r\n` +
       "\r\n" +
       body,
+    () => socket.destroy(),
   );
-  socket.destroy();
+}
+
+/** A WebSocket handshake's own headers: Upgrade: websocket, version 13 and a 16-byte base64 key (RFC 6455 §4.2.1). */
+function upgradeHeadersValid(req: IncomingMessage): boolean {
+  const upgrade = req.headers.upgrade;
+  const key = req.headers["sec-websocket-key"];
+  const version = req.headers["sec-websocket-version"];
+  return (
+    typeof upgrade === "string" &&
+    upgrade.toLowerCase() === "websocket" &&
+    version === "13" &&
+    typeof key === "string" &&
+    /^[+/0-9A-Za-z]{22}==$/.test(key.trim())
+  );
 }
 
 /**
@@ -332,6 +350,13 @@ export function attachDashboardWs(server: HttpServer): void {
     if (authRes.channel === "cookie" && wsOrigin === undefined) {
       log.info(`[dashboard-ws] upgrade rejected (origin): a cookie handshake without an Origin`);
       refuseUpgrade(socket, "403 Forbidden", { error: "Origin required", reason: "a cookie-authenticated dashboard socket must come from the dashboard's own page" });
+      return;
+    }
+
+    // The handshake's own headers, checked HERE so a malformed upgrade gets our refusal (with the framing headers), not
+    // the ws library's bare 400.
+    if (!upgradeHeadersValid(req)) {
+      refuseUpgrade(socket, "400 Bad Request", { error: "Bad Request", reason: "not a valid WebSocket handshake (Upgrade: websocket, Sec-WebSocket-Version: 13, Sec-WebSocket-Key)" });
       return;
     }
 

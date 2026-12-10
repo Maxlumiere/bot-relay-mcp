@@ -2213,6 +2213,26 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     res.status(204).end();
   });
 
+  // The LAST middlewares. Express's default 404 and error handlers set their own CSP (default-src 'none'), which drops
+  // frame-ancestors, and the error page prints the stack whenever NODE_ENV is not "production". These answer JSON and
+  // leave the framing headers the first middleware set. (ADR-0052 PR2's JSON error handler is the same handler: whichever
+  // of the two lands second merges them into one.)
+  app.use((_req: Request, res: Response) => {
+    res.status(404).json({ error: "not found" });
+  });
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) return next(err);
+    const e = err as { status?: unknown; statusCode?: unknown; message?: unknown };
+    const raw = typeof e.status === "number" ? e.status : typeof e.statusCode === "number" ? e.statusCode : 500;
+    const status = raw >= 400 && raw <= 599 ? raw : 500;
+    const message =
+      status === 400 ? "malformed request body" : status === 413 ? "request body too large" : status === 415 ? "unsupported request body encoding" : status < 500 ? "request refused" : "internal error";
+    const detail = `${req.method} ${req.path} -> ${status}: ${typeof e.message === "string" ? e.message : String(err)}`;
+    if (status >= 500) log.warn(`[http] ${detail}`);
+    else log.debug(`[http] ${detail}`);
+    res.status(status).json({ error: message });
+  });
+
   const server = app.listen(port, host, (listenErr?: Error) => {
     // #423 R1 P3-4: Express calls this on a FAILED listen too (with the error, and address() null). Nothing below may
     // run then: above all, no owner record (it would name the requested port, which another process holds). The

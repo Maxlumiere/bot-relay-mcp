@@ -8,6 +8,7 @@
 - **Security:** a cookie-authenticated, state-changing `/api` request needs a present exact Origin, or `Sec-Fetch-Site: same-origin`. A cookie-authenticated dashboard WebSocket handshake needs a present exact Origin (browsers always send one). Bearer, `?auth=` and `Sec-WebSocket-Protocol: bearer.<secret>` requests are exempt.
 - **Changed (breaking for a custom list):** `allowed_dashboard_origins` defaults to empty (the relay's own origins) and accepts exact origins only. A `:*` or `*.` entry refuses startup and names the entry. Reaching the dashboard through a tunnel or proxy on another port needs that exact origin listed.
 - **Security:** every response carries `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`, so no page can frame the dashboard (clickjacking).
+- **Fixed:** an unknown route and an unparseable body get a JSON reply (`{"error":"not found"}`, or the error's status and a generic message) that keeps the framing headers; Express's default pages replaced the CSP. A malformed WebSocket handshake is refused with the same headers, and every WebSocket refusal is sent in full, with `Connection: close`.
 - **Fixed:** `GET /api/operator-identity` now checks Origin like the other dashboard routes. A `host:port` entry in `RELAY_HTTP_ALLOWED_HOSTS` is trusted as an origin at that port.
 - **Tested:** no CORS grant is ever sent (no `Access-Control-Allow-Credentials`, no preflight grant), and every dashboard WebSocket frame has exactly its metadata keys.
 
