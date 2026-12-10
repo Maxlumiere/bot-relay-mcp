@@ -11,6 +11,7 @@ import { it, expect } from "vitest";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import { scanEngineSites } from "./db-open-sites.js";
 
 type Mods = { driver: "native" | "wasm"; dbm: any; compat: any; reinit: () => Promise<void>; rawOpen?: (p: string, o: { readonly: boolean }) => Promise<any>; freshNative?: () => any };
 
@@ -162,6 +163,47 @@ export function pragmaRows(m: Mods): void {
     expect(channelCounts(db2, "gone-ch")).toEqual({ members: 1, messages: 1 });
   });
 
+  it("the orphan count is BOUNDED: past FK_ORPHAN_COUNT_CAP it reports \"≥cap\", counts no further, and deletes nothing", async () => {
+    agents();
+    const db = dbm.getDb();
+    const PLANT = 25_000;
+    const plant = `INSERT INTO channel_members (channel_id, agent_name, joined_at)
+      SELECT 'gone-' || x, 'cp-a', 'x' FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ${PLANT}) SELECT x FROM c)`;
+    if (m.driver === "wasm") {
+      const raw = (db as any).db;
+      raw.exec("PRAGMA foreign_keys = OFF");
+      raw.exec(plant);
+      dbm.registerAgent("cp-flush-many", "r", []); // the write-back that persists them
+    } else {
+      db.pragma("foreign_keys = OFF");
+      db.exec(plant);
+      db.pragma("foreign_keys = ON");
+    }
+    expect(dbm.FK_ORPHAN_COUNT_CAP).toBe(10_000);
+    // Direct: the count stops at cap + 1 (SQLite steps the pragma incrementally; one row per table comes back).
+    const counted = dbm.reportForeignKeyOrphans(dbm.getDb()) as Record<string, number>;
+    expect(Object.values(counted).reduce((a, b) => a + b, 0)).toBe(dbm.FK_ORPHAN_COUNT_CAP + 1);
+    const writes: string[] = [];
+    const orig = process.stderr.write.bind(process.stderr);
+    (process.stderr as any).write = (chunk: any, ...rest: any[]) => {
+      writes.push(String(chunk));
+      return orig(chunk, ...rest);
+    };
+    const t0 = Date.now();
+    try {
+      await m.reinit();
+    } finally {
+      (process.stderr as any).write = orig;
+    }
+    const startMs = Date.now() - t0;
+    const text = writes.join("");
+    expect(text).toMatch(/foreign key check: ≥10000 orphaned row\(s\) \(channel_members ≥10001\)/);
+    expect(text).toMatch(/The count stopped at 10000\. They are left in place: nothing is deleted\./);
+    expect(startMs, "a start with 25,000 orphans").toBeLessThan(30_000);
+    const left = Number(Object.values(dbm.getDb().prepare("SELECT COUNT(*) AS n FROM channel_members WHERE channel_id LIKE 'gone-%'").get() as object)[0]);
+    expect(left).toBe(PLANT);
+  }, 120_000);
+
   if (m.driver === "native" && m.freshNative) {
     it("LIBRARY FACT: better-sqlite3 opens with foreign_keys = 1 (built with SQLITE_DEFAULT_FOREIGN_KEYS=1), sql.js with 0", () => {
       // Why a native mutant that drops INVARIANT_PRAGMAS from openNativeDb is behaviourally EQUIVALENT today: the
@@ -175,92 +217,173 @@ export function pragmaRows(m: Mods): void {
       }
     });
 
-    it("TRIPWIRE (ADR-0046, a syntax check): openNativeDb applies INVARIANT_PRAGMAS before the handle is used", () => {
-      const src = fs.readFileSync(path.join(SRC, "sqlite-compat.ts"), "utf-8");
-      const start = src.indexOf("export function openNativeDb(");
-      expect(start, "openNativeDb exists").toBeGreaterThan(-1);
-      const body = src.slice(start, src.indexOf("noteNativeHandleOpened(", start));
-      expect(body).toMatch(/new \(loadNative\(\)\)\(dbPath, options\);/);
-      expect(body).toMatch(/for \(const p of INVARIANT_PRAGMAS\) db\.pragma\(p\);/);
+    it("TRIPWIRE (ADR-0046, a syntax check): both native constructions apply INVARIANT_PRAGMAS before the handle is used", () => {
+      const pin = (file: string, fn: string, ctor: RegExp, stop: string) => {
+        const src = fs.readFileSync(path.join(SRC, file), "utf-8");
+        const start = src.indexOf(`function ${fn}(`);
+        expect(start, `${file} ${fn} exists`).toBeGreaterThan(-1);
+        const body = src.slice(start, src.indexOf(stop, start));
+        expect(body, `${fn}: the construction`).toMatch(ctor);
+        expect(body, `${fn}: the invariant list right after it`).toMatch(/for \(const p of INVARIANT_PRAGMAS\) db\.pragma\(p\);/);
+      };
+      pin("sqlite-compat.ts", "openNativeDb", /new \(loadNative\(\)\)\(dbPath, options\);/, "noteNativeHandleOpened(");
+      pin("convert-journal.ts", "openForConversion", /new D\(file, \{ readonly, fileMustExist: true, timeout: 0 \}\);/, "assertStillContained(");
     });
   }
 
   if (m.driver === "wasm") {
-    it("TRIPWIRE (ADR-0046, a syntax check): no database open outside openNativeDb or the wasm adapter", () => {
-      const files: string[] = [];
-      const walk = (d: string) => {
-        for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-          const p = path.join(d, e.name);
-          if (e.isDirectory()) walk(p);
-          else if (p.endsWith(".ts")) files.push(p);
-        }
-      };
-      walk(SRC);
-      const sites: string[] = [];
-      for (const f of files) {
-        fs.readFileSync(f, "utf-8")
-          .split("\n")
-          .forEach((line) => {
-            if (/^\s*\*/.test(line)) return;
-            const code = line.replace(/\/\/.*$/, "").trim();
-            if (/new\s+(\(loadNative\(\)\)|Database|SQL\.Database|WasmDatabase)\s*\(/.test(code)) sites.push(`${path.relative(SRC, f)}: ${code}`);
-          });
+    // A counting seam on the ONE export primitive's sql.js call (restored after every row that installs it).
+    const countExports = () => {
+      const calls = { n: 0 };
+      compat._setWasmExportForTests((raw: any) => {
+        calls.n++;
+        return raw.export();
+      });
+      return calls;
+    };
+
+    it("one write outside a transaction is exactly ONE export (the pragma restore does not recurse through pragma())", () => {
+      const db = dbm.getDb();
+      const calls = countExports();
+      try {
+        db.prepare("INSERT INTO channels (id, name, description, created_by, created_at) VALUES ('one', 'one', NULL, 'x', 'x')").run();
+        expect(calls.n).toBe(1);
+      } finally {
+        compat._setWasmExportForTests(null);
       }
-      // Each allowed site, with why it needs no INVARIANT_PRAGMAS of its own:
-      expect(sites.sort()).toEqual(
-        [
-          // openNativeDb, THE native construction: it applies INVARIANT_PRAGMAS itself.
-          "sqlite-compat.ts: const db = new (loadNative())(dbPath, options);",
-          // the native driver's availability probes: an in-memory handle, closed in the same statement.
-          'sqlite-compat.ts: new (loadNative())(":memory:").close();',
-          'sqlite-compat.ts: new (loadNative())(":memory:").close();',
-          // the wasm header stamp and a fresh owner image: throwaway handles, exported and closed (exportThenClose).
-          "sqlite-compat.ts: const db = new SQL.Database(Uint8Array.from(bytes));",
-          "sqlite-compat.ts: const fresh = new SQL.Database();",
-          // the wasm adapter's constructions: its constructor applies INVARIANT_PRAGMAS.
-          "sqlite-compat.ts: const w = new WasmDatabase(new SQL.Database(Uint8Array.from(bytes)), dbPath);",
-          "sqlite-compat.ts: return new WasmDatabase(new SQL.Database(Uint8Array.from(bytes)), dbPath);",
-          // the journal converter's in-memory image of a database being converted: integrity and counts, then written;
-          // never a relay connection, and nothing on it deletes a parent row.
-          "convert-journal.ts: return new SQL.Database(Uint8Array.from(bytes));",
-          // the doorbell's lock file: not a relay database (no tables with foreign keys).
-          "doorbell-lock.ts: return new Database(lockPath, { timeout: 0, fileMustExist: true });",
-        ].sort(),
-      );
     });
 
-    it("TRIPWIRE (ADR-0046, a syntax check): sql.js export() is called only by the adapter's export primitive", () => {
-      const files: string[] = [];
-      const walk = (d: string) => {
-        for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-          const p = path.join(d, e.name);
-          if (e.isDirectory()) walk(p);
-          else if (p.endsWith(".ts")) files.push(p);
-        }
-      };
-      walk(SRC);
-      const sites: string[] = [];
-      for (const f of files) {
-        fs.readFileSync(f, "utf-8")
-          .split("\n")
-          .forEach((line, i) => {
-            const code = line.replace(/\/\/.*$/, "");
-            if (/^\s*\*/.test(line)) return; // a doc-comment line
-            if (/\.export\(\)/.test(code)) sites.push(`${path.relative(SRC, f)}:${i + 1}: ${code.trim()}`);
-          });
+    it("a pragma() inside transaction() causes NO export, and the commit holds every write (no partial write)", () => {
+      agents();
+      const db = dbm.getDb();
+      const calls = countExports();
+      let insideAfterPragma = -1;
+      try {
+        db.transaction(() => {
+          db.prepare("INSERT INTO channels (id, name, description, created_by, created_at) VALUES ('tx-1', 'tx-1', NULL, 'cp-a', 'x')").run();
+          db.pragma("user_version = 7");
+          // A read pragma inside the transaction returns its value: no write-back is attempted there, so nothing is
+          // refused and swallowed on the way (pragma()'s own depth guard; the export primitive's refusal is the backstop).
+          expect(Number(db.pragma("user_version", { simple: true }))).toBe(7);
+          insideAfterPragma = calls.n;
+          db.prepare("INSERT INTO channels (id, name, description, created_by, created_at) VALUES ('tx-2', 'tx-2', NULL, 'cp-a', 'x')").run();
+        })();
+        expect(insideAfterPragma, "no export inside the transaction").toBe(0);
+        expect(calls.n, "one write-back, at the commit").toBe(1);
+      } finally {
+        compat._setWasmExportForTests(null);
       }
-      // The ONE primitive (wasmExport, the test seam's default) and the one-shot export of a throwaway handle that is
-      // closed in the same statement (exportThenClose): no other code exports a live connection.
-      const plain = sites.map((s) => s.replace(/:\d+:/, ":"));
-      expect(plain, plain.join("\n")).toHaveLength(3);
-      expect(plain).toContain("sqlite-compat.ts: let wasmExport: (rawDb: any) => Uint8Array = (rawDb) => rawDb.export();");
-      expect(plain).toContain("sqlite-compat.ts: wasmExport = fn ?? ((rawDb) => rawDb.export());");
-      expect(plain.filter((s) => /^sqlite-compat\.ts: .*exportThenClose.*\.export\(\)/.test(s)), plain.join("\n")).toHaveLength(1);
-      const calls = files.flatMap((f) =>
-        fs.readFileSync(f, "utf-8").split("\n").map((l, i) => ({ f, i, l })).filter((x) => /\bwasmExport\(/.test(x.l.replace(/\/\/.*$/, ""))),
+      const ids = (db.prepare("SELECT id FROM channels WHERE id IN ('tx-1', 'tx-2') ORDER BY id").all() as Array<{ id: string }>).map((r) => r.id);
+      expect(ids).toEqual(["tx-1", "tx-2"]);
+      expect(Number(db.pragma("user_version", { simple: true }))).toBe(7);
+    });
+
+    it("an export requested INSIDE a transaction (serialize) is refused by name, and the transaction still commits whole", () => {
+      agents();
+      const db = dbm.getDb();
+      let refusal = "";
+      db.transaction(() => {
+        db.prepare("INSERT INTO channels (id, name, description, created_by, created_at) VALUES ('tx-s', 'tx-s', NULL, 'cp-a', 'x')").run();
+        try {
+          db.serialize();
+        } catch (e) {
+          refusal = (e as Error).message;
+        }
+        db.prepare("INSERT INTO channels (id, name, description, created_by, created_at) VALUES ('tx-s2', 'tx-s2', NULL, 'cp-a', 'x')").run();
+      })();
+      expect(refusal).toMatch(/wasm write-back refused: a transaction is open \(depth 1\)/);
+      const ids = (db.prepare("SELECT id FROM channels WHERE id IN ('tx-s', 'tx-s2') ORDER BY id").all() as Array<{ id: string }>).map((r) => r.id);
+      expect(ids).toEqual(["tx-s", "tx-s2"]);
+    });
+
+    it("close() inside a transaction is refused loudly; the connection stays open and the transaction commits whole", () => {
+      agents();
+      const db = dbm.getDb();
+      let refusal = "";
+      db.transaction(() => {
+        db.prepare("INSERT INTO channels (id, name, description, created_by, created_at) VALUES ('tx-c', 'tx-c', NULL, 'cp-a', 'x')").run();
+        try {
+          db.close();
+        } catch (e) {
+          refusal = (e as Error).message;
+        }
+        db.prepare("INSERT INTO channels (id, name, description, created_by, created_at) VALUES ('tx-c2', 'tx-c2', NULL, 'cp-a', 'x')").run();
+      })();
+      expect(refusal).toMatch(/wasm close refused: a transaction is open \(depth 1\)/);
+      const ids = (db.prepare("SELECT id FROM channels WHERE id IN ('tx-c', 'tx-c2') ORDER BY id").all() as Array<{ id: string }>).map((r) => r.id);
+      expect(ids).toEqual(["tx-c", "tx-c2"]);
+    });
+
+    it("a pragma restore that FAILS after a write-back marks the handle dead (fail closed); the committed write is kept", async () => {
+      agents();
+      const db = dbm.getDb();
+      const raw = (db as any).db;
+      const origExec = raw.exec.bind(raw);
+      raw.exec = (sql: string, ...rest: any[]) => {
+        if (/^PRAGMA foreign_keys/i.test(String(sql).trim())) throw new Error("injected pragma failure");
+        return origExec(sql, ...rest);
+      };
+      // ONE write: its write-back exports, then the restore fails.
+      db.prepare("INSERT INTO channels (id, name, description, created_by, created_at) VALUES ('kept', 'kept', NULL, 'x', 'x')").run();
+      expect(() => db.prepare("SELECT 1").get()).toThrow(/its connection pragmas \(foreign_keys = ON, busy_timeout = 5000\) could not be restored after a write-back \(injected pragma failure\)/);
+      raw.exec = origExec;
+      try {
+        dbm.closeDb();
+      } catch {
+        /* a dead handle's close reports itself; the reopen below is the check */
+      }
+      await dbm.initializeDb();
+      const kept = dbm.getDb().prepare("SELECT id FROM channels WHERE id = 'kept'").get() as { id: string } | undefined;
+      expect(kept?.id, "the write committed before the failed restore was written back").toBe("kept");
+    });
+
+    it("TRIPWIRE (ADR-0046, structural): only sqlite-compat, convert-journal and doorbell-lock reach a SQLite engine", () => {
+      const { importers } = scanEngineSites(SRC);
+      expect(importers).toEqual([
+        "convert-journal.ts | better-sqlite3", // openForConversion: applies INVARIANT_PRAGMAS (pinned above)
+        "convert-journal.ts | loadSqlJs()", // loadImage: an image being converted, never a relay connection
+        "doorbell-lock.ts | better-sqlite3", // the doorbell's lock file: not a relay database
+        "sqlite-compat.ts | better-sqlite3", // openNativeDb and two :memory: availability probes
+        "sqlite-compat.ts | sql.js", // the wasm adapter, its constructions and the two throwaway exports
+      ]);
+    });
+
+    it("TRIPWIRE (ADR-0046, structural): every engine construction and every sql.js export is one of the named sites", () => {
+      const { sites } = scanEngineSites(SRC);
+      expect(sites).toEqual(
+        [
+          // the journal converter: an image of the database being converted (integrity, counts), and its native open
+          "convert-journal.ts | loadImage | .Database",
+          "convert-journal.ts | loadImage | new SQL.Database",
+          "convert-journal.ts | openForConversion.db | new D",
+          // the doorbell's lock file
+          "doorbell-lock.ts | openLockFile | new Database",
+          // the ONE export primitive: wasmExport (the seam's default and its setter), called only by exportTallied
+          "sqlite-compat.ts | WasmDatabase.exportTallied | call wasmExport",
+          "sqlite-compat.ts | _setWasmExportForTests | .export",
+          "sqlite-compat.ts | wasmExport | .export",
+          // the native availability probes: a :memory: handle closed in the same statement
+          "sqlite-compat.ts | checkpointBeforeRestoreSwap | new (loadNative())",
+          "sqlite-compat.ts | nativeLoadsHere | new (loadNative())",
+          // openNativeDb: THE native construction (applies INVARIANT_PRAGMAS)
+          "sqlite-compat.ts | openNativeDb.db | new (loadNative())",
+          // the wasm adapter's constructions (its constructor applies INVARIANT_PRAGMAS)
+          "sqlite-compat.ts | createOwnedWasmDb.w | .Database",
+          "sqlite-compat.ts | createOwnedWasmDb.w | new SQL.Database",
+          "sqlite-compat.ts | createOwnedWasmDb.w | new WasmDatabase",
+          "sqlite-compat.ts | openWasmFromBytes | .Database",
+          "sqlite-compat.ts | openWasmFromBytes | new SQL.Database",
+          "sqlite-compat.ts | openWasmFromBytes | new WasmDatabase",
+          // throwaway handles: a fresh owner image and a header restamp, exported and closed by exportThenClose
+          "sqlite-compat.ts | createOwnedWasmDb | call exportThenClose",
+          "sqlite-compat.ts | createOwnedWasmDb.fresh | .Database",
+          "sqlite-compat.ts | createOwnedWasmDb.fresh | new SQL.Database",
+          "sqlite-compat.ts | exportThenClose | .export",
+          "sqlite-compat.ts | restampStagedCopy.db | .Database",
+          "sqlite-compat.ts | restampStagedCopy.db | new SQL.Database",
+          "sqlite-compat.ts | restampStagedCopy.image | call exportThenClose",
+        ].sort(),
       );
-      expect(calls.map((c) => `${path.relative(SRC, c.f)}`)).toEqual(["sqlite-compat.ts"]);
-      expect(calls).toHaveLength(1);
     });
   }
 }
