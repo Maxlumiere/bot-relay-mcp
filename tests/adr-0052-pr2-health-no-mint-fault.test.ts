@@ -12,7 +12,7 @@
  *
  * The key set is pinned EXACTLY, so any new `/health` field is a deliberate change made here.
  */
-import { describe, it, expect, beforeEach, afterAll } from "vitest";
+import { describe, it, expect, beforeEach, afterAll, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -70,11 +70,15 @@ async function health(port: number): Promise<{ body: Record<string, unknown>; te
 }
 
 describe("ADR-0052 PR2: /health carries no path, name or local identity (exact key set)", () => {
-  it("mint: secret, a loopback peer: exactly the pinned keys", async () => {
+  it("mint: secret, a loopback peer: exactly the pinned keys, and the nested `build` object's keys too", async () => {
     await withDaemon(async (port) => {
       const h = await health(port);
       expect(h.body.mint).toBe("secret");
       expect(Object.keys(h.body).sort()).toEqual(HEALTH_KEYS);
+      // src/loaded-build.ts: BuildInfo's four, plus deps_id, deps_state and node. Any new nested field is deliberate.
+      expect(Object.keys(h.body.build as object).sort()).toEqual(
+        ["build_id", "built_at", "commit", "deps_id", "deps_state", "dirty", "node"].sort(),
+      );
     });
   });
 
@@ -127,5 +131,70 @@ describe("ADR-0052 PR2: `relay doctor` is where the cause is named (same user, s
     const r = await checkMintSecret(path.join(ROOT, "relay.db"));
     expect(r.status).toBe("WARN");
     expect(r.detail).toContain(`not present at ${path.join(SECRETS, "mint.secret")}`);
+  });
+});
+
+/** One register_agent call over HTTP with extra request headers (no credential unless the caller adds one). */
+async function register(port: number, args: Record<string, unknown>, headers: Record<string, string> = {}): Promise<{ text: string; body: any }> {
+  const r = await fetch(`http://127.0.0.1:${port}/mcp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...headers },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "register_agent", arguments: { role: "worker", capabilities: [], ...args } } }),
+  });
+  const raw = await r.text();
+  const json = JSON.parse(raw.startsWith("event:") ? raw.split("\n").find((l) => l.startsWith("data:"))!.slice(5) : raw);
+  const text = json.result.content[0].text as string;
+  return { text, body: JSON.parse(text) };
+}
+
+/** What a refusal must never carry: the instance path, a mode, a uid or an SID. */
+function expectNoLocalIdentity(text: string): void {
+  expect(text).not.toContain(ROOT);
+  expect(text).not.toMatch(/\b0?770\b|\bmode\b|\buid\b|S-1-5-/);
+}
+
+describe("ADR-0052 PR2 (C1): a register refusal names no path, uid or mode, for ANY HTTP caller", () => {
+  const PEERS: Array<[string, Record<string, string>]> = [
+    ["a loopback peer, no headers", {}],
+    ["a forwarded request (X-Forwarded-For)", { "X-Forwarded-For": "203.0.113.7" }],
+  ];
+
+  for (const [label, headers] of PEERS) {
+    it.skipIf(process.platform === "win32")(`a NEW name, no credential, the secrets dir at 0770: ${label}`, async () => {
+      await withDaemon(async (port) => {
+        const { log } = await import("../src/logger.js");
+        const warn = vi.spyOn(log, "warn");
+        fs.chmodSync(SECRETS, 0o770);
+        try {
+          const r = await register(port, { name: `c1-new-${Object.keys(headers).length}` }, headers);
+          expect(r.body.error_code).toBe("MINT_SECRET_REQUIRED");
+          expectNoLocalIdentity(r.text);
+          expect(r.body.error).toMatch(/relay doctor/);
+          // The full cause stays in the daemon's own log (the operator's view), never in the reply.
+          expect(warn.mock.calls.map((c) => String(c[0])).join("\n")).toContain(`${SECRETS} has mode 0770`);
+        } finally {
+          fs.chmodSync(SECRETS, 0o700);
+          warn.mockRestore();
+        }
+      });
+    });
+  }
+
+  it.skipIf(process.platform === "win32")("the suffix path (on_name_collision: suffix), no credential, the secrets dir at 0770", async () => {
+    await withDaemon(async (port) => {
+      const { mintHeaders } = await import("./_helpers/mint.js");
+      const first = await register(port, { name: "c1-taken" }, mintHeaders());
+      expect(first.body.success).toBe(true);
+      fs.chmodSync(SECRETS, 0o770);
+      try {
+        const token = first.body.agent_token as string;
+        const r = await register(port, { name: "c1-taken", on_name_collision: "suffix" }, { "X-Agent-Token": token, "X-Forwarded-For": "203.0.113.7" });
+        expect(r.body.error_code).toBe("MINT_SECRET_REQUIRED");
+        expectNoLocalIdentity(r.text);
+        expect(r.body.error).toMatch(/relay doctor/);
+      } finally {
+        fs.chmodSync(SECRETS, 0o700);
+      }
+    });
   });
 });
