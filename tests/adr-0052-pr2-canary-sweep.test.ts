@@ -4,32 +4,31 @@
 // See LICENSE for full terms.
 
 /**
- * ADR-0052 PR2: no reply to an UNAUTHENTICATED caller carries the instance path or the HOME path, by a CANARY sweep.
+ * ADR-0052 PR2: no reply to an UNAUTHENTICATED caller carries the instance path, the HOME path, the install path or a
+ * stack frame. A CANARY sweep, one row PER RESPONSE.
  *
- * The relay boots with HOME and the instance root each containing a unique canary token. Every route and refusal an
- * unauthenticated caller can reach is hit with no credential (or a wrong one), and the canary must appear in NO body
- * and NO header. A path-string check would only catch the paths it lists; a canary catches any path that embeds the
- * HOME or instance directory, whatever the route spells it as.
+ * The relay boots with HOME and the instance root each containing a unique canary token; the install root (this
+ * checkout, lexical AND realpath'd) is a third. Every route and refusal branch an unauthenticated caller can reach is
+ * its own row: the row asserts the branch's status (and its envelope where the branch has a fixed one), then that no
+ * header and no body carries a canary or a stack frame. JSON bodies (and SSE `data:` lines) are DECODED before the
+ * scan, so a JSON-escaped frame ("\\n    at handler (...)") is seen, whatever path it names.
  *
- * The install root (this checkout) is a third canary, and a stack frame is refused outright: Express's default error
- * page prints the error's stack, with the install path, whenever NODE_ENV is not "production" (the daemon's default).
- *
- * Three boots, because some refusals need a different start-time setting:
- *   A: a dashboard secret set, default limits (the dashboard 401s, the mint refusals and their throttle, the Host and
- *      Origin refusals, the owner door, a malformed body, an unknown route, the dashboard WebSocket refusal, /health);
+ * Boots (some refusals need a start-time setting):
+ *   A: a dashboard secret set, default limits;
  *   B: an http_secret set (the /mcp 401s);
- *   C: a per-IP request limit of 2 (the 429).
- * The sweep also asserts it REACHED each refusal (its status or error_code), so a route that stops refusing does not
- * make the row vacuous. Not here: /v1/meta (added by a later PR, which adds its row); 409 (no unauthenticated route
- * returns it: the REST idempotency conflict needs a sender token).
+ *   C: a per-IP limit of 2 requests a minute (the rate 429);
+ *   D: a per-IP cap of 1 concurrent request (the concurrent 429).
+ * Not here: /v1/meta (a later PR adds it and its row); 409 (no unauthenticated route returns it: the REST idempotency
+ * conflict needs a sender token).
  */
-import { describe, it, expect, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import crypto from "crypto";
 import fs from "fs";
 import http from "http";
 import net from "net";
 import os from "os";
 import path from "path";
+import zlib from "zlib";
 import { fileURLToPath } from "url";
 import type { Server as HttpServer } from "http";
 
@@ -37,8 +36,8 @@ const CANARY_HOME = `cnyhome${crypto.randomBytes(6).toString("hex")}`;
 const CANARY_INST = `cnyinst${crypto.randomBytes(6).toString("hex")}`;
 const BASE = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "adr52-sweep-")));
 const HOME_DIR = path.join(BASE, CANARY_HOME);
-const INSTALL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INST_DIR = path.join(BASE, CANARY_INST);
+const INSTALL_LEXICAL = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 fs.mkdirSync(HOME_DIR, { recursive: true, mode: 0o700 });
 fs.mkdirSync(INST_DIR, { recursive: true, mode: 0o700 });
 process.env.HOME = HOME_DIR;
@@ -58,20 +57,62 @@ afterAll(() => {
 });
 
 interface Seen {
-  label: string;
   status: number;
-  headers: http.IncomingHttpHeaders;
+  headers: Record<string, unknown>;
   body: string;
 }
 
-/** One raw HTTP request (any method, any headers, a raw body); never throws on a refusal. */
-function raw(port: number, label: string, method: string, p: string, headers: Record<string, string> = {}, body?: string): Promise<Seen> {
+// ---------------------------------------------------------------------------------------------------------------
+// The detector.
+// ---------------------------------------------------------------------------------------------------------------
+
+/** Every spelling of the install root: lexical and realpath'd (macOS /var vs /private/var), and with forward slashes. */
+const INSTALL_FORMS = [...new Set([INSTALL_LEXICAL, fs.realpathSync(INSTALL_LEXICAL)].flatMap((p) => [p, p.replace(/\\/g, "/")]))];
+/** A stack frame: "at fn (file:line:col)" or "at file:line:col", in plain text, after an escaped newline, or in HTML. */
+const FRAME = /(^|\n|&nbsp;|<br>)\s*at\s+(?:[^\s(]+\s+)?\(?[^()\s]+:\d+:\d+\)?/m;
+
+/** All the strings a reply carries: the raw headers and body, plus every string value of a JSON body or SSE data line. */
+function texts(s: Seen): string[] {
+  const out = [JSON.stringify(s.headers), s.body];
+  const walk = (v: unknown): void => {
+    if (typeof v === "string") out.push(v);
+    else if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === "object") Object.values(v).forEach(walk);
+  };
+  const candidates = [s.body, ...s.body.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5))];
+  for (const c of candidates) {
+    try {
+      walk(JSON.parse(c));
+    } catch {
+      /* not JSON */
+    }
+  }
+  return out;
+}
+
+/** The first leak in a reply (what was found), or null. */
+function leakIn(s: Seen): string | null {
+  for (const t of texts(s)) {
+    if (t.includes(CANARY_HOME)) return "the HOME canary";
+    if (t.includes(CANARY_INST)) return "the instance canary";
+    for (const f of INSTALL_FORMS) if (t.includes(f)) return `the install root (${f})`;
+    if (FRAME.test(t)) return `a stack frame: ${JSON.stringify(t.slice(0, 160))}`;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The client.
+// ---------------------------------------------------------------------------------------------------------------
+
+/** One raw HTTP request; never throws on a refusal. A Buffer body is sent as is. */
+function raw(port: number, method: string, p: string, headers: Record<string, string> = {}, body?: string | Buffer): Promise<Seen> {
   return new Promise((resolve, reject) => {
     const req = http.request({ host: "127.0.0.1", port, method, path: p, headers: { Host: `127.0.0.1:${port}`, ...headers } }, (res) => {
       let b = "";
       res.setEncoding("utf-8");
       res.on("data", (c) => (b += c));
-      res.on("end", () => resolve({ label, status: res.statusCode ?? 0, headers: res.headers, body: b }));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: b }));
     });
     req.on("error", reject);
     if (body !== undefined) req.write(body);
@@ -80,123 +121,237 @@ function raw(port: number, label: string, method: string, p: string, headers: Re
 }
 
 /**
- * A dashboard WebSocket upgrade with no credential, over a RAW socket: the refusal is written straight onto the socket,
- * which is destroyed at once, so an HTTP client may see a hang-up instead. Whatever bytes arrive before the close are
- * the reply (status line, headers and body).
+ * A request written on a RAW socket, read until the server closes it (or 3 s): the dashboard WebSocket's refusals are
+ * written straight onto the socket, which is destroyed at once, so an HTTP client may see a hang-up instead.
  */
-function wsUpgrade(port: number, label: string): Promise<Seen> {
+function rawSocket(port: number, request: string): Promise<Seen> {
   return new Promise((resolve) => {
     const sock = net.connect(port, "127.0.0.1");
     let b = "";
     const done = () => {
       const [head, ...rest] = b.split("\r\n\r\n");
-      const status = Number(/^HTTP\/1\.1 (\d{3})/.exec(head)?.[1] ?? 0);
-      resolve({ label, status, headers: { raw: head }, body: rest.join("\r\n\r\n") });
+      resolve({ status: Number(/^HTTP\/1\.1 (\d{3})/.exec(head)?.[1] ?? 0), headers: { raw: head }, body: rest.join("\r\n\r\n") });
     };
     sock.setEncoding("utf-8");
     sock.on("data", (c) => (b += c));
     sock.on("close", done);
     sock.on("error", () => {});
-    sock.write(
-      `GET /dashboard/ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n` +
-        `Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${crypto.randomBytes(16).toString("base64")}\r\n\r\n`,
-    );
+    sock.write(request);
     setTimeout(() => sock.destroy(), 3000);
   });
 }
-
-const MCP_HEADERS = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
-function registerBody(name: string): string {
-  return JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "register_agent", arguments: { name, role: "worker", capabilities: [] } } });
+function wsUpgrade(port: number, extra: Record<string, string> = {}): Promise<Seen> {
+  const headers: Record<string, string> = {
+    Host: `127.0.0.1:${port}`,
+    Connection: "Upgrade",
+    Upgrade: "websocket",
+    "Sec-WebSocket-Version": "13",
+    "Sec-WebSocket-Key": crypto.randomBytes(16).toString("base64"),
+    ...extra,
+  };
+  return rawSocket(port, `GET /dashboard/ws HTTP/1.1\r\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join("\r\n")}\r\n\r\n`);
 }
 
-async function withDaemon(env: Record<string, string>, fn: (port: number) => Promise<void>): Promise<void> {
+const MCP = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
+const JSON_CT = { "Content-Type": "application/json" };
+const registerBody = (name: string) =>
+  JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "register_agent", arguments: { name, role: "worker", capabilities: [] } } });
+const toolText = (s: Seen) => {
+  const line = s.body.startsWith("event:") ? s.body.split("\n").find((l) => l.startsWith("data:"))!.slice(5) : s.body;
+  return JSON.parse(JSON.parse(line).result.content[0].text);
+};
+const nested = (depth: number) => "[".repeat(depth) + "]".repeat(depth);
+
+/** Boot a relay with `env` for the rows of one describe; returns a getter for its port. */
+function boot(env: Record<string, string>): () => number {
+  let server: HttpServer;
+  let port = 0;
   const saved: Record<string, string | undefined> = {};
-  for (const [k, v] of Object.entries(env)) {
-    saved[k] = process.env[k];
-    process.env[k] = v;
-  }
-  const { startHttpServer } = await import("../src/transport/http.js");
-  const server: HttpServer = startHttpServer(0, "127.0.0.1");
-  await new Promise((r) => setTimeout(r, 80));
-  const port = (server.address() as { port: number }).port;
-  try {
-    await fn(port);
-  } finally {
+  beforeAll(async () => {
+    for (const [k, v] of Object.entries(env)) {
+      saved[k] = process.env[k];
+      process.env[k] = v;
+    }
+    const { startHttpServer } = await import("../src/transport/http.js");
+    server = startHttpServer(0, "127.0.0.1");
+    await new Promise((r) => setTimeout(r, 80));
+    port = (server.address() as { port: number }).port;
+  });
+  afterAll(async () => {
     await new Promise<void>((r) => server.close(() => r()));
     for (const [k, v] of Object.entries(saved)) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-  }
+  });
+  return () => port;
 }
 
-const seen: Seen[] = [];
+/** One row: send, assert the branch's status and envelope, then that the reply is canary- and frame-free. */
+function row(label: string, send: () => Promise<Seen>, status: number | number[], envelope?: (s: Seen) => void, opts: { skip?: boolean } = {}): void {
+  const allowed = Array.isArray(status) ? status : [status];
+  it.skipIf(!!opts.skip)(`${label} -> ${allowed.join(" or ")}, no path, no frame`, async () => {
+    const s = await send();
+    expect(allowed, `${label}: HTTP ${s.status}: ${s.body.slice(0, 300)}`).toContain(s.status);
+    envelope?.(s);
+    expect(leakIn(s), `${label}: ${s.body.slice(0, 400)}`).toBeNull();
+  });
+}
+const errorIs = (msg: string | RegExp) => (s: Seen) => {
+  const e = JSON.parse(s.body).error;
+  if (typeof msg === "string") expect(e).toBe(msg);
+  else expect(e).toMatch(msg);
+};
 
-describe("ADR-0052 PR2: the canary sweep (no HOME or instance path in any unauthenticated reply)", () => {
-  it("boot A: dashboard secret set: every unauthenticated refusal", async () => {
-    await withDaemon({ RELAY_DASHBOARD_SECRET: crypto.randomBytes(24).toString("hex") }, async (port) => {
-      seen.push(await raw(port, "GET /health", "GET", "/health"));
-      seen.push(await raw(port, "GET /dashboard, no credential", "GET", "/dashboard"));
-      seen.push(await raw(port, "GET /api/snapshot, no credential", "GET", "/api/snapshot"));
-      seen.push(await raw(port, "GET /api/snapshot, wrong bearer", "GET", "/api/snapshot", { Authorization: "Bearer wrong" }));
-      seen.push(await raw(port, "POST /api/send-message, no credential", "POST", "/api/send-message", { "Content-Type": "application/json" }, JSON.stringify({ from: "a", to: "b", content: "x" })));
-      seen.push(await wsUpgrade(port, "WS /dashboard/ws, no credential"));
-      seen.push(await raw(port, "register_agent, NEW name, no registration secret", "POST", "/mcp", MCP_HEADERS, registerBody("sweep-new")));
-      seen.push(await raw(port, "register_agent, NEW name, wrong registration secret", "POST", "/mcp", { ...MCP_HEADERS, "X-Relay-Secret": "wrong" }, registerBody("sweep-new")));
-      if (process.platform !== "win32") {
-        const secrets = path.join(INST_DIR, "secrets");
-        fs.chmodSync(secrets, 0o770);
-        try {
-          seen.push(await raw(port, "register_agent, NEW name, secret unusable (0770)", "POST", "/mcp", MCP_HEADERS, registerBody("sweep-unusable")));
-        } finally {
-          fs.chmodSync(secrets, 0o700);
-        }
+// ---------------------------------------------------------------------------------------------------------------
+// The rows.
+// ---------------------------------------------------------------------------------------------------------------
+
+describe("the detector itself", () => {
+  const ok = (body: string): Seen => ({ status: 500, headers: {}, body });
+  it("catches a JSON-ESCAPED stack frame whose path is not the install root", () => {
+    const body = JSON.stringify({ error: "boom\n    at handler (/elsewhere/lib/x.js:12:7)" });
+    expect(body).not.toMatch(/\n\s+at /); // the raw text has only the escaped form
+    expect(leakIn(ok(body))).toMatch(/a stack frame/);
+  });
+  it("catches a frame in an SSE data line, and an HTML frame", () => {
+    expect(leakIn(ok(`event: message\ndata: ${JSON.stringify({ e: "x\n  at /other/y.js:1:1" })}\n\n`))).toMatch(/a stack frame/);
+    expect(leakIn(ok("<pre>Error: x<br> &nbsp; &nbsp;at parse (/z/q.js:3:4)</pre>"))).toMatch(/a stack frame/);
+  });
+  it("catches the install root by its realpath'd and its lexical spelling", () => {
+    expect(leakIn(ok(JSON.stringify({ p: fs.realpathSync(INSTALL_LEXICAL) })))).toMatch(/install root/);
+    expect(leakIn(ok(JSON.stringify({ p: INSTALL_LEXICAL })))).toMatch(/install root/);
+  });
+  it("does not flag a clean refusal", () => {
+    expect(leakIn(ok(JSON.stringify({ error: "Dashboard secret required", hint: "at most 5 tries; see relay doctor" })))).toBeNull();
+  });
+});
+
+describe("boot A: a dashboard secret set, default limits", () => {
+  const port = boot({ RELAY_DASHBOARD_SECRET: crypto.randomBytes(24).toString("hex") });
+
+  row("GET /health", () => raw(port(), "GET", "/health"), 200);
+  row("HEAD /health", () => raw(port(), "HEAD", "/health"), 200);
+  // Express's automatic OPTIONS answer: the route's methods, as text (MEASURED).
+  row("OPTIONS /mcp", () => raw(port(), "OPTIONS", "/mcp"), 200, (s) => expect(s.body).toBe("DELETE, GET, HEAD, POST"));
+  row("GET /dashboard, no credential", () => raw(port(), "GET", "/dashboard"), 401, errorIs("Dashboard secret required"));
+  row("GET /api/snapshot, no credential", () => raw(port(), "GET", "/api/snapshot"), 401, errorIs("Dashboard secret required"));
+  row("GET /api/snapshot, a wrong bearer", () => raw(port(), "GET", "/api/snapshot", { Authorization: "Bearer wrong" }), 401, errorIs("Dashboard secret required"));
+  // A state-changing dashboard route: csrfCheck refuses before the credential is checked (MEASURED: 403, not 401).
+  row("POST /api/send-message, no credential", () => raw(port(), "POST", "/api/send-message", JSON_CT, JSON.stringify({ from: "a", to: "b", content: "x" })), 403, errorIs("CSRF token missing or mismatched"));
+  row("WS /dashboard/ws, no credential", () => wsUpgrade(port()), 401, errorIs("Unauthorized"));
+  row("WS /dashboard/ws, a Host this relay does not serve", () => wsUpgrade(port(), { Host: "evil.example" }), 421, errorIs("Misdirected Request"));
+  row("WS /dashboard/ws, an Origin not allowed", () => wsUpgrade(port(), { Origin: "https://evil.example" }), 403, errorIs("Origin not allowed"));
+  row("GET /mcp, no session", () => raw(port(), "GET", "/mcp", { Accept: "text/event-stream" }), 400);
+  row("GET /mcp, an unknown session", () => raw(port(), "GET", "/mcp", { Accept: "text/event-stream", "mcp-session-id": "no-such-session" }), 404);
+  row("DELETE /mcp, no session", () => raw(port(), "DELETE", "/mcp"), 400, errorIs(/requires the mcp-session-id header/));
+  row("DELETE /mcp, an unknown session", () => raw(port(), "DELETE", "/mcp", { "mcp-session-id": "no-such-session" }), 404);
+  row("register_agent, a NEW name, no registration secret", () => raw(port(), "POST", "/mcp", MCP, registerBody("sweep-new")), 200, (s) =>
+    expect(toolText(s).error_code).toBe("MINT_SECRET_REQUIRED"),
+  );
+  row("register_agent, a NEW name, a wrong registration secret", () => raw(port(), "POST", "/mcp", { ...MCP, "X-Relay-Secret": "wrong" }, registerBody("sweep-new")), 200, (s) =>
+    expect(toolText(s).error_code).toBe("MINT_SECRET_REQUIRED"),
+  );
+  row(
+    "register_agent, a NEW name, the secret unusable (0770)",
+    async () => {
+      const secrets = path.join(INST_DIR, "secrets");
+      fs.chmodSync(secrets, 0o770);
+      try {
+        return await raw(port(), "POST", "/mcp", MCP, registerBody("sweep-unusable"));
+      } finally {
+        fs.chmodSync(secrets, 0o700);
       }
+    },
+    200,
+    (s) => expect(toolText(s).error_code).toBe("MINT_SECRET_REQUIRED"),
+    { skip: process.platform === "win32" },
+  );
+  row(
+    "register_agent, the per-source refusal throttle",
+    async () => {
+      let last: Seen | null = null;
       for (let i = 0; i < 12; i++) {
-        const r = await raw(port, `register_agent, NEW name, refusal #${i + 2} (the per-source throttle)`, "POST", "/mcp", MCP_HEADERS, registerBody("sweep-throttle"));
-        seen.push(r);
-        if (/RATE_LIMITED/.test(r.body)) break;
+        last = await raw(port(), "POST", "/mcp", MCP, registerBody("sweep-throttle"));
+        if (/RATE_LIMITED/.test(last.body)) break;
       }
-      seen.push(await raw(port, "POST /mcp, a Host this relay does not serve", "POST", "/mcp", { ...MCP_HEADERS, Host: "evil.example" }, registerBody("sweep-host")));
-      seen.push(await raw(port, "POST /mcp, an Origin not allowed", "POST", "/mcp", { ...MCP_HEADERS, Origin: "https://evil.example" }, registerBody("sweep-origin")));
-      seen.push(await raw(port, "POST /mcp, a malformed JSON body", "POST", "/mcp", MCP_HEADERS, "{not json"));
-      seen.push(await raw(port, "POST /owner/v1/peek, no owner MAC", "POST", "/owner/v1/peek", { "Content-Type": "application/json" }, "{}"));
-      seen.push(await raw(port, "POST /owner/v1/register, garbage", "POST", "/owner/v1/register", { "Content-Type": "application/json" }, JSON.stringify({ x: 1 })));
-      seen.push(await raw(port, "GET an unknown route", "GET", "/no-such-route"));
-    });
-  });
+      return last!;
+    },
+    200,
+    (s) => expect(toolText(s).error_code).toBe("RATE_LIMITED"),
+  );
+  row("POST /mcp, a Host this relay does not serve", () => raw(port(), "POST", "/mcp", { ...MCP, Host: "evil.example" }, registerBody("h")), 421, errorIs("Misdirected Request"));
+  // MEASURED at this base: /mcp has no Origin check (the dashboard routes check Origin only AFTER the dashboard
+  // credential, so an unauthenticated caller never reaches that 403; the WebSocket's pre-auth Origin 403 is a row
+  // above). A foreign Origin therefore reaches the tool (200, here the refusal throttle); 403 once /mcp checks Origin.
+  row("POST /mcp, a foreign Origin", () => raw(port(), "POST", "/mcp", { ...MCP, Origin: "https://evil.example" }, registerBody("o")), [200, 403]);
+  row("POST /mcp, a malformed JSON body", () => raw(port(), "POST", "/mcp", MCP, "{not json"), 400, (s) => expect(JSON.parse(s.body)).toEqual({ error: "malformed request body" }));
+  row("POST /mcp, a body over the 1 MB limit", () => raw(port(), "POST", "/mcp", MCP, JSON.stringify({ pad: "x".repeat(1_100_000) })), 413, (s) =>
+    expect(JSON.parse(s.body)).toEqual({ error: "request body too large" }),
+  );
+  row("POST /mcp, an unsupported charset", () => raw(port(), "POST", "/mcp", { ...MCP, "Content-Type": "application/json; charset=x-unknown" }, "{}"), 415, (s) =>
+    expect(JSON.parse(s.body)).toEqual({ error: "unsupported request body encoding" }),
+  );
+  row("POST /mcp, an unsupported Content-Encoding", () => raw(port(), "POST", "/mcp", { ...MCP, "Content-Encoding": "x-unknown" }, "{}"), 415, (s) =>
+    expect(JSON.parse(s.body)).toEqual({ error: "unsupported request body encoding" }),
+  );
+  row("POST /mcp, a gzip body that is not gzip", () => raw(port(), "POST", "/mcp", { ...MCP, "Content-Encoding": "gzip" }, "not gzip"), 400, (s) =>
+    expect(JSON.parse(s.body)).toEqual({ error: "malformed request body" }),
+  );
+  row("POST /mcp, a gzip body inflating past the limit", () => raw(port(), "POST", "/mcp", { ...MCP, "Content-Encoding": "gzip" }, zlib.gzipSync(JSON.stringify({ pad: "x".repeat(1_100_000) }))), 413);
+  row("POST /mcp, a text/plain Content-Type", () => raw(port(), "POST", "/mcp", { ...MCP, "Content-Type": "text/plain" }, registerBody("ct")), 415);
+  row("POST /mcp, Accept: text/html only", () => raw(port(), "POST", "/mcp", { ...MCP, Accept: "text/html" }, registerBody("acc")), 406);
+  row("POST /mcp, nesting deeper than the structural bound", () => raw(port(), "POST", "/mcp", MCP, nested(65)), 400, errorIs(/structural bound \(SEC-24\): nesting deeper/));
+  row("POST /mcp, an array longer than the structural bound", () => raw(port(), "POST", "/mcp", MCP, JSON.stringify(new Array(1001).fill(0))), 400, errorIs(/structural bound \(SEC-24\): an array of 1001/));
+  for (const sub of ["peek", "liveness", "register", "health", "session", "tool"]) {
+    row(`POST /owner/v1/${sub}, no owner MAC`, () => raw(port(), "POST", `/owner/v1/${sub}`, JSON_CT, "{}"), 400);
+  }
+  row("GET an unknown route", () => raw(port(), "GET", "/no-such-route"), 404);
+});
 
-  it("boot B: http_secret set: /mcp with no bearer and with a wrong one", async () => {
-    await withDaemon({ RELAY_HTTP_SECRET: crypto.randomBytes(24).toString("hex") }, async (port) => {
-      seen.push(await raw(port, "POST /mcp, http_secret set, no bearer", "POST", "/mcp", MCP_HEADERS, registerBody("sweep-b")));
-      seen.push(await raw(port, "POST /mcp, http_secret set, wrong bearer", "POST", "/mcp", { ...MCP_HEADERS, Authorization: "Bearer wrong" }, registerBody("sweep-b")));
-    });
-  });
+describe("boot B: an http_secret set", () => {
+  const port = boot({ RELAY_HTTP_SECRET: crypto.randomBytes(24).toString("hex") });
+  row("POST /mcp, no bearer", () => raw(port(), "POST", "/mcp", MCP, registerBody("b")), 401);
+  row("POST /mcp, a wrong bearer", () => raw(port(), "POST", "/mcp", { ...MCP, Authorization: "Bearer wrong" }, registerBody("b")), 401);
+});
 
-  it("boot C: a per-IP limit of 2 requests a minute: the 429", async () => {
-    await withDaemon({ RELAY_HTTP_RATE_LIMIT_PER_MINUTE: "2" }, async (port) => {
-      for (let i = 0; i < 4; i++) seen.push(await raw(port, `GET /api/snapshot #${i + 1} (limit 2/min)`, "GET", "/api/snapshot"));
-    });
-  });
+describe("boot C: a per-IP limit of 2 requests a minute", () => {
+  const port = boot({ RELAY_HTTP_RATE_LIMIT_PER_MINUTE: "2" });
+  row(
+    "the third request in a minute",
+    async () => {
+      await raw(port(), "GET", "/api/snapshot");
+      await raw(port(), "GET", "/api/snapshot");
+      return raw(port(), "GET", "/api/snapshot");
+    },
+    429,
+    errorIs("Too Many Requests"),
+  );
+});
 
-  it("the sweep reached every refusal it names", () => {
-    const statuses = new Set(seen.map((s) => s.status));
-    for (const st of [200, 400, 401, 403, 404, 421, 429]) expect(statuses, `a ${st} was observed`).toContain(st);
-    const all = seen.map((s) => s.body).join("\n");
-    expect(all).toContain("MINT_SECRET_REQUIRED");
-    expect(all).toContain("RATE_LIMITED");
-    const ws = seen.find((s) => s.label.startsWith("WS "))!;
-    expect(ws.status, `the dashboard WebSocket refused a no-credential upgrade: ${ws.headers.raw}`).toBe(401);
-  });
+describe("boot D: a per-IP cap of 1 concurrent request", () => {
+  const port = boot({ RELAY_HTTP_MAX_CONCURRENT_PER_IP: "1" });
+  row(
+    "a second request while the first is still sending its body",
+    async () => {
+      // The first request holds the IP's only slot: its body is still arriving (express.json waits for it).
+      const held = net.connect(port(), "127.0.0.1");
+      await new Promise<void>((r) => held.on("connect", () => r()));
+      held.write(`POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:${port()}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"jsonrpc":`);
+      await new Promise((r) => setTimeout(r, 150));
+      try {
+        return await raw(port(), "GET", "/api/snapshot");
+      } finally {
+        held.destroy();
+      }
+    },
+    429,
+    errorIs("Too Many Concurrent Requests"),
+  );
+});
 
-  it("the malformed body is answered as JSON with its status (400), not an error page", () => {
-    const r = seen.find((s) => s.label.includes("malformed"))!;
-    expect(r.status).toBe(400);
-    expect(JSON.parse(r.body)).toEqual({ error: "malformed request body" });
-  });
-
-  it("relay doctor names the dashboard secret's file locally (the 401's pointer is true)", async () => {
+describe("relay doctor names the dashboard secret's file locally (the 401's pointer is true)", () => {
+  it("names the file, the env override, a missing secret, and defers on a path fault", async () => {
     const { checkDashboardSecret } = await import("../src/cli/doctor.js");
     const { getConfigPath } = await import("../src/config.js");
     const at = { path: getConfigPath() };
@@ -223,23 +378,5 @@ describe("ADR-0052 PR2: the canary sweep (no HOME or instance path in any unauth
     const fault = await checkDashboardSecret({ fault: "the marker is unreadable" });
     expect(fault.status).toBe("WARN");
     expect(fault.detail).toMatch(/could not be resolved/);
-  });
-
-  it("no body and no header carries the HOME canary, the instance canary, the install root or a stack frame", () => {
-    // The install root is a third canary: on a real install it sits under HOME (so it names the account), and a
-    // default error page prints it inside a stack trace. Matched with forward slashes too (a Windows path in JSON).
-    const leaks = seen
-      .filter((s) => {
-        const text = JSON.stringify(s.headers) + "\n" + s.body;
-        return (
-          text.includes(CANARY_HOME) ||
-          text.includes(CANARY_INST) ||
-          text.includes(INSTALL_ROOT) ||
-          text.includes(INSTALL_ROOT.replace(/\\/g, "/")) ||
-          /\n\s+at |&nbsp;at /.test(text)
-        );
-      })
-      .map((s) => `${s.label} (HTTP ${s.status}): ${s.body.slice(0, 300)}`);
-    expect(leaks, leaks.join("\n")).toEqual([]);
   });
 });
