@@ -26,7 +26,7 @@ import crypto from "crypto";
 import { createRequire } from "module";
 import type BetterSqlite3 from "better-sqlite3";
 import { readDriverHeader, nativeDriverLoads, RELAY_APP_ID_NATIVE, RELAY_APP_ID_WASM, JOURNAL_BYTES_DELETE, JOURNAL_BYTES_WAL } from "./db-header.js";
-import { holdOwnerForMaintenance, checkpointBeforeRestoreSwap, loadSqlJs } from "./sqlite-compat.js";
+import { holdOwnerForMaintenance, checkpointBeforeRestoreSwap, loadSqlJs, INVARIANT_PRAGMAS } from "./sqlite-compat.js";
 import { lockKey, type OwnerLock } from "./db-owner-lock.js";
 import { readSqliteDriverAt, configPathOverride, getConfigPath } from "./config.js";
 import { colocatedConfigPathFor } from "./instance.js";
@@ -79,6 +79,7 @@ function openForConversion(file: string, readonly: boolean): BetterSqlite3.Datab
   const D = createRequire(import.meta.url)("better-sqlite3") as typeof BetterSqlite3;
   const db = new D(file, { readonly, fileMustExist: true, timeout: 0 }); // never wait: a busy DB is refused by name
   try {
+    for (const p of INVARIANT_PRAGMAS) db.pragma(p); // every native open carries them (sqlite-compat.ts)
     assertStillContained(file);
   } catch (err) {
     db.close();

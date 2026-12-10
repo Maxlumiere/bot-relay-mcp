@@ -19,7 +19,8 @@
 ### The wasm driver enforces foreign keys again
 
 - **Fixed:** on the sql.js (wasm) driver, every write-back reopened the database and reset its connection pragmas, so `foreign_keys` was off and no `ON DELETE CASCADE` fired: deleting a channel left its members and messages behind. The connection pragmas (`foreign_keys = ON`, `busy_timeout = 5000`) are now one list, applied when a relay connection is set up and re-applied after every wasm write-back. The native driver was not affected.
-- **Added:** at start, the relay runs a foreign key check and reports any orphaned rows on stderr, with a count per table. It deletes nothing.
+- **Added:** at start, the relay runs a foreign key check and reports any orphaned rows on stderr, with a count per table. The count stops at 10,000 (reported as `≥10000`), so a large database cannot stall the start. It deletes nothing.
+- **Fixed:** on the wasm driver, a `pragma()` or a `close()` inside a transaction no longer writes the database back mid-transaction, which ended the transaction and kept only part of it. A write-back requested inside a transaction is refused by name, a `close()` there is refused loudly, and a wasm connection whose pragmas cannot be restored after a write-back is closed to further use.
 
 ### Node 24.23 in the fleet classifier's option table
 

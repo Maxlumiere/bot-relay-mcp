@@ -201,11 +201,13 @@ describe("the wasm write-back loses no committed write silently", () => {
     const { h, ins } = await openWithTable();
     ins.run("kept");
     refuseWrite();
-    // pragma() writes back (an export closes and reopens sql.js's database, ending the transaction), so the insert after
-    // it commits on its own and the ROLLBACK then fails.
+    // The transaction is ended underneath the adapter (a raw COMMIT on its sql.js handle), so the insert after it commits
+    // on its own and the ROLLBACK then fails. (This used to be a pragma() inside the transaction: its write-back exported
+    // and ended the transaction. pragma() no longer writes back inside a transaction, and an export there is refused,
+    // so that partial write cannot happen through the adapter any more; the failed-ROLLBACK accounting is still pinned.)
     expect(() =>
       h.transaction(() => {
-        h.pragma("user_version = 1");
+        (h as any).db.run("COMMIT");
         ins.run("committed-after-pragma");
         throw new Error("abort the transaction");
       })()

@@ -530,24 +530,35 @@ function applySchemaSetup(db: CompatDatabase): void {
  * a deleted channel could leave its members and messages behind. They are reported, never removed: what to do with
  * them is the operator's call. Returns the count per child table (empty when the database is clean).
  */
-export function reportForeignKeyOrphans(db: CompatDatabase): Record<string, number> {
-  let rows: Array<{ table: string }> = [];
+export const FK_ORPHAN_COUNT_CAP = 10_000;
+export function reportForeignKeyOrphans(db: CompatDatabase, cap: number = FK_ORPHAN_COUNT_CAP): Record<string, number> {
+  // Bounded by construction: SQLite stops producing violations after cap + 1 (the table-valued pragma steps
+  // incrementally), and the GROUP BY returns one row per table. Memory never grows with the orphan count; a database
+  // with more orphans than the cap is reported as "at least" the cap.
+  let rows: Array<{ t: string; n: number }> = [];
   try {
-    rows = db.prepare("PRAGMA foreign_key_check").all() as Array<{ table: string }>;
+    rows = db
+      .prepare(`SELECT "table" AS t, COUNT(*) AS n FROM (SELECT "table" FROM pragma_foreign_key_check LIMIT ?) GROUP BY "table"`)
+      .all(cap + 1) as Array<{ t: string; n: number }>;
   } catch (err) {
     log.warn(`[db] foreign key check could not run (${(err as Error).message}); orphaned rows, if any, are not reported.`);
     return {};
   }
   const byTable: Record<string, number> = {};
-  for (const r of rows) byTable[r.table] = (byTable[r.table] ?? 0) + 1;
-  if (rows.length > 0) {
+  let total = 0;
+  for (const r of rows) {
+    byTable[r.t] = Number(r.n);
+    total += Number(r.n);
+  }
+  if (total > 0) {
+    const capped = total > cap;
     const parts = Object.keys(byTable)
       .sort()
-      .map((k) => `${k} ${byTable[k]}`)
+      .map((k) => `${k} ${capped ? "≥" : ""}${byTable[k]}`)
       .join(", ");
     log.warn(
-      `[db] foreign key check: ${rows.length} orphaned row(s) (${parts}): each points at a parent row that no longer ` +
-        `exists. They are left in place: nothing is deleted.`
+      `[db] foreign key check: ${capped ? `≥${cap}` : total} orphaned row(s) (${parts}): each points at a parent row ` +
+        `that no longer exists.${capped ? ` The count stopped at ${cap}.` : ""} They are left in place: nothing is deleted.`
     );
   }
   return byTable;

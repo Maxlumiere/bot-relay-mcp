@@ -860,7 +860,8 @@ class WasmDatabase implements CompatDatabase {
     }
     try {
       const result = this.db.exec(`PRAGMA ${source}`);
-      this.flush();
+      // Like exec(): never an export inside a transaction (it would end it). The outermost commit writes it back.
+      if (this.txDepth === 0) this.flush();
       if (result.length > 0 && result[0].values.length > 0) {
         return result[0].values[0][0];
       }
@@ -941,6 +942,13 @@ class WasmDatabase implements CompatDatabase {
 
   close(): void {
     if (this.closed) return;
+    if (this.txDepth > 0) {
+      const msg =
+        `wasm close refused: a transaction is open (depth ${this.txDepth}); closing now would write back part of it. ` +
+        `The connection stays open; close it after the transaction ends.`;
+      log.error(`[db-wasm] ${msg}`);
+      throw new Error(msg);
+    }
     let first: Error | null = null;
     try {
       this.flush("close");
@@ -1014,13 +1022,19 @@ class WasmDatabase implements CompatDatabase {
    */
   private exportTallied(): Uint8Array {
     this.assertAlive();
+    if (this.txDepth > 0) {
+      // sql.js's export() closes and reopens the database: inside a transaction it would end it, rolling back the
+      // statements before it, and the COMMIT after would fail. A partial write, so it is refused by name.
+      throw new Error(
+        `wasm write-back refused: a transaction is open (depth ${this.txDepth}); an export now would end it and keep ` +
+          `only part of it. The write-back runs when the outermost transaction commits.`
+      );
+    }
     const sinceExport = Math.max(0, this.totalChanges() - this.rolledBackSinceExport);
     this.exportEpoch++;
     let data: Uint8Array;
     try {
       data = wasmExport(this.db);
-      // export() closed and reopened the database: the connection pragmas are back to their defaults until this runs.
-      this.reapplyConnectionPragmas();
     } catch (err) {
       // An export that throws may not have reset the counter: its changes join the count only here, on failure.
       this.unwrittenAtFailure = this.unwrittenChanges + sinceExport;
@@ -1031,12 +1045,9 @@ class WasmDatabase implements CompatDatabase {
         alive = false;
       }
       if (alive) {
-        // A failed export may still have reopened the database: put the connection pragmas back before any next use.
-        try {
-          this.reapplyConnectionPragmas();
-        } catch {
-          /* the export's own failure is what is reported below */
-        }
+        // A failed export may still have reopened the database: put the connection pragmas back before any next use, or
+        // mark the handle dead (the export's own failure is still the error thrown below).
+        this.restorePragmasOrMarkDead("after a failed export");
       }
       if (!alive) {
         this.dead = new Error(
@@ -1055,7 +1066,26 @@ class WasmDatabase implements CompatDatabase {
     }
     this.unwrittenChanges += sinceExport;
     this.rolledBackSinceExport = 0;
+    // export() closed and reopened the database: the connection pragmas are back to their defaults until this runs.
+    // A restore that fails marks the handle dead: the image just exported is still written (its changes committed
+    // before the export), but nothing more runs on a connection without its invariants.
+    this.restorePragmasOrMarkDead("after a write-back");
     return data;
+  }
+
+  /** Re-apply the connection pragmas; if that fails, the handle is DEAD (fail closed): never usable without them. */
+  private restorePragmasOrMarkDead(when: string): void {
+    try {
+      this.reapplyConnectionPragmas();
+    } catch (err) {
+      this.dead = new Error(
+        `wasm DB handle is unusable: its connection pragmas (${[...INVARIANT_PRAGMAS, ...this.sessionPragmas].join(", ")}) ` +
+          `could not be restored ${when} (${(err as Error).message}). Nothing more runs on this connection; reopen the ` +
+          `database (restart the relay).`
+      );
+      (this.db as any).__dead = this.dead;
+      log.error(`[db-wasm] ${this.dead.message}`);
+    }
   }
 
   // flush propagates every failure (fail-closed): a disk write (ENOSPC, permissions) and an export alike. An export
