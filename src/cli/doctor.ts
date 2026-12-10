@@ -315,13 +315,23 @@ export async function checkBlindWatches(dbPath: string): Promise<CheckResult> {
  * relay's config.json; this check names WHICH file (and whether the environment overrides it), locally. Never the
  * secret itself.
  */
-export async function checkDashboardSecret(): Promise<CheckResult> {
-  const { loadConfig, getConfigPath } = await import("../config.js");
+export async function checkDashboardSecret(configPath: { path: string } | { fault: string }): Promise<CheckResult> {
   if (process.env.RELAY_DASHBOARD_SECRET) {
     return { name: "dashboard secret", status: "PASS", detail: "set by RELAY_DASHBOARD_SECRET (the environment overrides the config file)" };
   }
-  const file = getConfigPath();
-  return loadConfig().dashboard_secret
+  // ADR-0048: the path run() resolved ONCE; never re-resolved here. A fault is already the config.json FAIL above.
+  if ("fault" in configPath) {
+    return { name: "dashboard secret", status: "WARN", detail: "cannot tell: the config path could not be resolved (see config.json)" };
+  }
+  const file = configPath.path;
+  let set = false;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as { dashboard_secret?: unknown };
+    set = typeof parsed.dashboard_secret === "string" && parsed.dashboard_secret.length > 0;
+  } catch {
+    set = false; // absent or unparseable: config.json above names which
+  }
+  return set
     ? { name: "dashboard secret", status: "PASS", detail: `\`dashboard_secret\` in ${file}` }
     : { name: "dashboard secret", status: "WARN", detail: `not set (neither RELAY_DASHBOARD_SECRET nor \`dashboard_secret\` in ${file}): run \`relay init\`` };
 }
@@ -707,7 +717,7 @@ export async function run(argv: string[]): Promise<number> {
       results.push(...(await checkDb(resolution.dbPath)));
       results.push(...checkPerms(resolution.dbPath));
       results.push(await checkMintSecret(resolution.dbPath));
-      results.push(await checkDashboardSecret());
+      results.push(await checkDashboardSecret(configPath));
       results.push(await checkBlindWatches(resolution.dbPath));
       results.push(await checkDiskSpace(resolution.dbPath));
     } finally {

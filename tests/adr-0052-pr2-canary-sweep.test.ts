@@ -199,25 +199,30 @@ describe("ADR-0052 PR2: the canary sweep (no HOME or instance path in any unauth
   it("relay doctor names the dashboard secret's file locally (the 401's pointer is true)", async () => {
     const { checkDashboardSecret } = await import("../src/cli/doctor.js");
     const { getConfigPath } = await import("../src/config.js");
-    const none = await checkDashboardSecret();
+    const at = { path: getConfigPath() };
+    const none = await checkDashboardSecret(at);
     expect(none.status).toBe("WARN");
     expect(none.detail).toContain(getConfigPath());
     process.env.RELAY_DASHBOARD_SECRET = "x".repeat(32);
     try {
-      expect((await checkDashboardSecret()).detail).toMatch(/RELAY_DASHBOARD_SECRET/);
+      expect((await checkDashboardSecret(at)).detail).toMatch(/RELAY_DASHBOARD_SECRET/);
     } finally {
       delete process.env.RELAY_DASHBOARD_SECRET;
     }
     fs.mkdirSync(path.dirname(getConfigPath()), { recursive: true, mode: 0o700 });
     fs.writeFileSync(getConfigPath(), JSON.stringify({ dashboard_secret: "y".repeat(32) }), { mode: 0o600 });
     try {
-      const set = await checkDashboardSecret();
+      const set = await checkDashboardSecret(at);
       expect(set.status).toBe("PASS");
       expect(set.detail).toContain(getConfigPath());
       expect(set.detail).not.toContain("y".repeat(32));
     } finally {
       fs.rmSync(getConfigPath(), { force: true });
     }
+    // The path run() could not resolve: a WARN that defers to the config.json FAIL, never a throw or a re-resolve.
+    const fault = await checkDashboardSecret({ fault: "the marker is unreadable" });
+    expect(fault.status).toBe("WARN");
+    expect(fault.detail).toMatch(/could not be resolved/);
   });
 
   it("no body and no header carries the HOME canary, the instance canary, the install root or a stack frame", () => {
