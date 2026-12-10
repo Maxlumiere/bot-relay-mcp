@@ -27,6 +27,9 @@
 
 - **Security:** `/health` needs no credential, and it no longer carries `mint_fault`, from any caller. When the registration secret is unusable, `/health` still says `mint: unavailable`.
 - **Security:** when the registration secret is unusable, a `register_agent` that needs it is refused with a generic message that points to `relay doctor`. Before, the refusal named the secret's path and the account or mode of a folder that is not private, to any HTTP caller, with or without a credential.
+- **Security:** the dashboard's 401 (from the page, `/api/snapshot` and the other dashboard routes, when a dashboard secret is set and the caller presents none or a wrong one) no longer names the config file's path. It says the secret is `dashboard_secret` in the relay's config.json, and that `relay doctor` names the file. The daemon's start log names the file it booted with.
+- **Security:** a request whose body cannot be parsed (for example malformed JSON) gets a JSON error with its status, such as `{"error":"malformed request body"}` with 400. Before, it got Express's default error page, whose stack trace named the install path whenever `NODE_ENV` was not `production`, which is the default.
+- **Added:** `relay doctor` reports a "dashboard secret" check: which file holds it, or that the environment sets it, or WARN when none is set.
 - **Changed:** the cause (the secret's path, and the account or mode of a folder that is not private) is reported only by `relay doctor`, which runs as the same user on the same machine, and in the daemon's own log. Before, a caller on the same machine got it from `/health`.
 - **Changed:** `/health` returns exactly `status`, `version`, `protocol_version`, `resolver_revision`, `build`, `transport`, `auth_required`, `mint`, `uptime_seconds` and `filesystem_markers`.
 

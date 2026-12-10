@@ -659,12 +659,14 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   /** Remote-privilege rule: loopback bind AND no trusted_proxies AND no forwarding header on THIS request. */
   const pureLoopbackOf = (req: Request): boolean =>
     isPureLoopback({ bindIsLoopback, trustedProxies: config.trusted_proxies, forwardingHeader: hasForwardingHeader(req.headers) });
-  // P2a — capture the config PATH at boot, next to the config the daemon actually
-  // loaded. The recovery hint must name THIS file, not a live getConfigPath():
-  // after a `use-instance` switch the daemon keeps enforcing the booted config
-  // while getConfigPath() re-resolves the now-active instance, so a live call would
-  // point a locked-out operator at a file the daemon is not reading.
+  // P2a — the config PATH at boot, next to the config the daemon actually loaded. After a `use-instance` switch the
+  // daemon keeps enforcing the booted config while getConfigPath() re-resolves the now-active instance. ADR-0052 PR2:
+  // it is never in a reply to an unauthenticated caller; the daemon's own log names it once, here, for an operator
+  // locked out of the dashboard, and `relay doctor` names the active instance's file.
   const bootConfigPath = getConfigPath();
+  if (!ownerPeek && resolveDashboardSecret(config)) {
+    log.info(`[http] the dashboard secret is RELAY_DASHBOARD_SECRET, or else \`dashboard_secret\` in ${bootConfigPath}`);
+  }
 
   // Health check (auth-free)
   app.get("/health", (req: Request, res: Response) => {
@@ -960,13 +962,14 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     if (!presented || !timingSafeStringEq(presented, dashboardSecret)) {
       res.status(401).json({
         error: "Dashboard secret required",
-        // P2b — this is the REACHABLE 401 when a secret IS configured (this branch
-        // only runs when one exists). Name WHERE it lives so an operator who missed
-        // the install-time print can recover it: there is no CLI to read the secret
-        // back, so the config file is the recovery path. Boot-captured path (P2a).
+        // P2b — this is the REACHABLE 401 when a secret IS configured (this branch only runs when one exists). It
+        // says WHERE the secret lives in general terms; ADR-0052 PR2: never the file's path (it names the account and
+        // the instance, to any caller). On the relay's machine `relay doctor` names the file; the daemon's start log
+        // names the booted one (P2a).
         hint:
           "Present via `Authorization: Bearer <secret>`, `?auth=<secret>`, or cookie `relay_dashboard_auth=<secret>`. " +
-          `The configured secret is stored under \`dashboard_secret\` in ${bootConfigPath} (printed once at \`relay init\`).`,
+          "The configured secret is `dashboard_secret` in the relay's config.json (printed once at `relay init`); on the " +
+          "relay's machine, `relay doctor` names that file.",
       });
       return;
     }
@@ -2207,8 +2210,8 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
 
   // The LAST middlewares. Express's default 404 and error handlers set their own CSP (default-src 'none'), which drops
   // frame-ancestors, and the error page prints the stack whenever NODE_ENV is not "production". These answer JSON and
-  // leave the framing headers the first middleware set. (ADR-0052 PR2's JSON error handler is the same handler: whichever
-  // of the two lands second merges them into one.)
+  // leave the framing headers the first middleware set. ONE handler: ADR-0052 PR2 needed the same (a malformed JSON body
+  // reached Express's stack page from any caller), and uses this one.
   app.use((_req: Request, res: Response) => {
     res.status(404).json({ error: "not found" });
   });

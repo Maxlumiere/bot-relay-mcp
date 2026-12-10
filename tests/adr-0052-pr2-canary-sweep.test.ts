@@ -190,6 +190,36 @@ describe("ADR-0052 PR2: the canary sweep (no HOME or instance path in any unauth
     expect(ws.status, `the dashboard WebSocket refused a no-credential upgrade: ${ws.headers.raw}`).toBe(401);
   });
 
+  it("the malformed body is answered as JSON with its status (400), not an error page", () => {
+    const r = seen.find((s) => s.label.includes("malformed"))!;
+    expect(r.status).toBe(400);
+    expect(JSON.parse(r.body)).toEqual({ error: "malformed request body" });
+  });
+
+  it("relay doctor names the dashboard secret's file locally (the 401's pointer is true)", async () => {
+    const { checkDashboardSecret } = await import("../src/cli/doctor.js");
+    const { getConfigPath } = await import("../src/config.js");
+    const none = await checkDashboardSecret();
+    expect(none.status).toBe("WARN");
+    expect(none.detail).toContain(getConfigPath());
+    process.env.RELAY_DASHBOARD_SECRET = "x".repeat(32);
+    try {
+      expect((await checkDashboardSecret()).detail).toMatch(/RELAY_DASHBOARD_SECRET/);
+    } finally {
+      delete process.env.RELAY_DASHBOARD_SECRET;
+    }
+    fs.mkdirSync(path.dirname(getConfigPath()), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(getConfigPath(), JSON.stringify({ dashboard_secret: "y".repeat(32) }), { mode: 0o600 });
+    try {
+      const set = await checkDashboardSecret();
+      expect(set.status).toBe("PASS");
+      expect(set.detail).toContain(getConfigPath());
+      expect(set.detail).not.toContain("y".repeat(32));
+    } finally {
+      fs.rmSync(getConfigPath(), { force: true });
+    }
+  });
+
   it("no body and no header carries the HOME canary, the instance canary, the install root or a stack frame", () => {
     // The install root is a third canary: on a real install it sits under HOME (so it names the account), and a
     // default error page prints it inside a stack trace. Matched with forward slashes too (a Windows path in JSON).

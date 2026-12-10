@@ -311,6 +311,22 @@ export async function checkBlindWatches(dbPath: string): Promise<CheckResult> {
 }
 
 /**
+ * ADR-0052 PR2: the dashboard's 401 tells an unauthenticated caller only that the secret is `dashboard_secret` in the
+ * relay's config.json; this check names WHICH file (and whether the environment overrides it), locally. Never the
+ * secret itself.
+ */
+export async function checkDashboardSecret(): Promise<CheckResult> {
+  const { loadConfig, getConfigPath } = await import("../config.js");
+  if (process.env.RELAY_DASHBOARD_SECRET) {
+    return { name: "dashboard secret", status: "PASS", detail: "set by RELAY_DASHBOARD_SECRET (the environment overrides the config file)" };
+  }
+  const file = getConfigPath();
+  return loadConfig().dashboard_secret
+    ? { name: "dashboard secret", status: "PASS", detail: `\`dashboard_secret\` in ${file}` }
+    : { name: "dashboard secret", status: "WARN", detail: `not set (neither RELAY_DASHBOARD_SECRET nor \`dashboard_secret\` in ${file}): run \`relay init\`` };
+}
+
+/**
  * ADR-0052 PR2: this is the ONE place that names WHY the registration secret is unusable (its path, and the uid, mode
  * or SID of a link that is not private). Unauthenticated /health reports only `mint: unavailable`, from any peer.
  */
@@ -691,6 +707,7 @@ export async function run(argv: string[]): Promise<number> {
       results.push(...(await checkDb(resolution.dbPath)));
       results.push(...checkPerms(resolution.dbPath));
       results.push(await checkMintSecret(resolution.dbPath));
+      results.push(await checkDashboardSecret());
       results.push(await checkBlindWatches(resolution.dbPath));
       results.push(await checkDiskSpace(resolution.dbPath));
     } finally {
