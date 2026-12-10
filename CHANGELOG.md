@@ -16,6 +16,11 @@
 
 - **Changed (docs):** `SECURITY.md` names a limit: behind a reverse proxy or tunnel that forwards to the relay over loopback (127.0.0.0/8 or ::1), every proxied client reaches it from a loopback address, so with no dashboard secret it gets what a local browser gets (the restricted snapshot; every `POST /api/*` route still refuses it), it receives `/health`'s `mint_fault` detail whether or not a dashboard secret is set, and, when the proxy adds no forwarding header, it can use the local-only capabilities with the registration secret or an agent token.
 
+### The wasm driver enforces foreign keys again
+
+- **Fixed:** on the sql.js (wasm) driver, every write-back reopened the database and reset its connection pragmas, so `foreign_keys` was off and no `ON DELETE CASCADE` fired: deleting a channel left its members and messages behind. The connection pragmas (`foreign_keys = ON`, `busy_timeout = 5000`) are now one list, applied when a relay connection is set up and re-applied after every wasm write-back. The native driver was not affected.
+- **Added:** at start, the relay runs a foreign key check and reports any orphaned rows on stderr, with a count per table. It deletes nothing.
+
 ### Node 24.23 in the fleet classifier's option table
 
 - **Fixed:** `relay fleet` knows the options node 24.23 adds (3 that take a value, 9 flags, and `--config-file`, a flag), and reads `--experimental-config-file` both ways because it takes the next argument on some node versions and not on others (readings that disagree make the process UNKNOWN).

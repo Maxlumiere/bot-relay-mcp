@@ -64,6 +64,7 @@ import {
   isOpenNative,
   assertNativeByPathAllowed,
   _installContainmentCheck,
+  applyConnectionPragmas,
 } from "./sqlite-compat.js";
 import { stampNativeHeader } from "./db-header.js";
 import { log } from "./logger.js";
@@ -486,8 +487,8 @@ export function getDb(): CompatDatabase {
  */
 function applySchemaSetup(db: CompatDatabase): void {
   db.pragma("journal_mode = WAL");
-  db.pragma("foreign_keys = ON");
-  db.pragma("busy_timeout = 5000");
+  // INVARIANT_PRAGMAS (already applied by the open) + SESSION_PRAGMAS, kept across every wasm reopen (sqlite-compat.ts).
+  applyConnectionPragmas(db);
 
   initSchema(db);
   migrateSchemaToV1_7(db);
@@ -520,6 +521,36 @@ function applySchemaSetup(db: CompatDatabase): void {
   seedBuiltinTaskSchemas(db);
   finalizeSchemaVersion(db);
   purgeOldRecords(db);
+  reportForeignKeyOrphans(db);
+}
+
+/**
+ * At start, name every row whose foreign key points at a parent that no longer exists, LOUDLY and with a count, and
+ * delete nothing. Before connection pragmas were kept across wasm reopens, the wasm driver enforced no foreign key, so
+ * a deleted channel could leave its members and messages behind. They are reported, never removed: what to do with
+ * them is the operator's call. Returns the count per child table (empty when the database is clean).
+ */
+export function reportForeignKeyOrphans(db: CompatDatabase): Record<string, number> {
+  let rows: Array<{ table: string }> = [];
+  try {
+    rows = db.prepare("PRAGMA foreign_key_check").all() as Array<{ table: string }>;
+  } catch (err) {
+    log.warn(`[db] foreign key check could not run (${(err as Error).message}); orphaned rows, if any, are not reported.`);
+    return {};
+  }
+  const byTable: Record<string, number> = {};
+  for (const r of rows) byTable[r.table] = (byTable[r.table] ?? 0) + 1;
+  if (rows.length > 0) {
+    const parts = Object.keys(byTable)
+      .sort()
+      .map((k) => `${k} ${byTable[k]}`)
+      .join(", ");
+    log.warn(
+      `[db] foreign key check: ${rows.length} orphaned row(s) (${parts}): each points at a parent row that no longer ` +
+        `exists. They are left in place: nothing is deleted.`
+    );
+  }
+  return byTable;
 }
 
 /**

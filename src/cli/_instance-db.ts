@@ -45,8 +45,9 @@ export function pinnedResolution(): ResolvedInstance | null {
  * re-check db.ts applies to its own handle (db.ts assertStillContained: the
  * containment + shared-root ownership rule). A file created or swapped between
  * resolution and open (for example by another user under /tmp) is refused
- * before the handle is used; nothing has been written through it yet (no pragma
- * or statement runs before the check), and it is closed.
+ * before the handle is used; nothing has been written through it yet (no statement
+ * runs before the check; openNativeDb's INVARIANT_PRAGMAS are a connection setting
+ * that reads and writes nothing in the file), and it is closed.
  */
 export async function openRawRelayDb(
   dbPath: string,
