@@ -328,7 +328,21 @@ export async function run(argv: string[]): Promise<number> {
     const attemptTimeoutMs = Math.max(50, Math.floor(left / (SEND_ATTEMPTS - attempt + 1)));
     try {
       ({ status, text } = await attemptOnce(attemptTimeoutMs));
-      answered = true;
+      // A keyed send the relay could not store because its database stayed busy (CONCURRENT_UPDATE: nothing was
+      // stored) is retried exactly like "no answer": with the same key, inside the same deadline.
+      let busy = false;
+      try {
+        busy = JSON.parse(text)?.error_code === "CONCURRENT_UPDATE";
+      } catch {
+        busy = false;
+      }
+      if (!busy) {
+        answered = true;
+      } else {
+        lastWhy = "the relay's database was busy (CONCURRENT_UPDATE): nothing was stored";
+        const backoff = Math.min(200 * attempt, Math.max(0, deadline - Date.now()));
+        if (attempt < SEND_ATTEMPTS && backoff > 0) await new Promise((r) => setTimeout(r, backoff));
+      }
     } catch (err) {
       const why = err instanceof RelayClientError || err instanceof Error ? err.message : String(err);
       if (!writtenUnanswered(why)) {

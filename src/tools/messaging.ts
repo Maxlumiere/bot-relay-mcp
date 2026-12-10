@@ -8,6 +8,7 @@ import {
   sendMessageIdempotent,
   IdempotencyConflictError,
   IdempotencyUnverifiableError,
+  IdempotencyBusyError,
   getMessagesWithEffect,
   countMatchingMessages,
   pendingWindowReport,
@@ -115,6 +116,17 @@ export function handleSendMessage(input: SendMessageInput) {
       ],
     };
   } catch (err: any) {
+    if (err instanceof IdempotencyBusyError) {
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({ success: false, error: err.message, error_code: ERROR_CODES.CONCURRENT_UPDATE }, null, 2),
+          },
+        ],
+        isError: true,
+      };
+    }
     if (err instanceof IdempotencyConflictError || err instanceof IdempotencyUnverifiableError) {
       // No stored field is echoed: the error says what happened, never what was stored.
       return {

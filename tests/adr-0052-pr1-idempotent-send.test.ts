@@ -29,6 +29,7 @@ import http from "http";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 import type { Server as HttpServer } from "http";
+import BetterSqlite3 from "better-sqlite3";
 import { mintHeaders } from "./_helpers/mint.js";
 import { OPERATOR_SECRET, operatorPost, rawRequest } from "./_helpers/operator-auth.js";
 
@@ -357,6 +358,82 @@ describe("the lookup and the insert are one locked step (BEGIN IMMEDIATE)", () =
     expect(intruder, "the send held the write lock across its lookup").toMatch(/^refused: SQLITE_BUSY/);
     expect(r.success, JSON.stringify(r)).toBe(true);
     expect(keyRows(p.from)).toHaveLength(1);
+  });
+});
+
+describe("busy_timeout exhausted on a keyed send: nothing stored, the retryable CONCURRENT_UPDATE", () => {
+  /**
+   * Another writer takes the write lock at the start of the keyed send (the seam runs after the caller's own auth and
+   * audit writes), and this connection gives up after 150 ms instead of 5000. The holder lets go after 600 ms.
+   */
+  function holdLockAtSend(): { done: () => void } {
+    let holder: any = null;
+    dbm._setIdempotencyBeforeWriteHookForTests(() => {
+      dbm._setIdempotencyBeforeWriteHookForTests(null);
+      holder = new BetterSqlite3(TEST_DB_PATH);
+      holder.exec("BEGIN IMMEDIATE");
+      getDb().pragma("busy_timeout = 150");
+      setTimeout(() => {
+        holder.exec("ROLLBACK");
+        holder.close();
+        holder = null;
+      }, 600);
+    });
+    return {
+      done: () => {
+        dbm._setIdempotencyBeforeWriteHookForTests(null);
+        getDb().pragma("busy_timeout = 5000");
+      },
+    };
+  }
+  const settle = () => new Promise((r) => setTimeout(r, 700));
+
+  it("db layer: IdempotencyBusyError, and nothing stored", async () => {
+    const p = await pair();
+    const h = holdLockAtSend();
+    try {
+      expect(() => dbm.sendMessageIdempotent(p.from, p.to, "busy db", "normal", "log", null, "k-busy-db")).toThrow(dbm.IdempotencyBusyError);
+    } finally {
+      h.done();
+    }
+    await settle();
+    expect(messageRows(p.from)).toHaveLength(0);
+    expect(keyRows(p.from)).toHaveLength(0);
+  });
+
+  it("the send_message tool: CONCURRENT_UPDATE; the same key then stores normally", async () => {
+    const p = await pair();
+    const { handleSendMessage } = await import("../src/tools/messaging.js");
+    const h = holdLockAtSend();
+    let r: any;
+    try {
+      r = JSON.parse((handleSendMessage({ from: p.from, to: p.to, content: "busy tool", priority: "normal", disposition: "log", idempotency_key: "k-busy" } as any) as any).content[0].text);
+    } finally {
+      h.done();
+    }
+    expect(r.success).toBe(false);
+    expect(r.error_code).toBe("CONCURRENT_UPDATE");
+    await settle();
+    expect(messageRows(p.from)).toHaveLength(0);
+    const again = await send(p, { idempotency_key: "k-busy", content: "busy tool" });
+    expect(again.success).toBe(true);
+    expect(again.duplicate).toBeUndefined();
+  });
+
+  it("REST: 503 with CONCURRENT_UPDATE, nothing stored", async () => {
+    const p = await pair();
+    const h = holdLockAtSend();
+    let r: any;
+    try {
+      r = await operatorPost(port, "/api/send-message", { from: p.from, to: p.to, content: "busy rest", from_agent_token: p.tok, idempotency_key: "k-busy-rest" });
+    } finally {
+      h.done();
+    }
+    expect(r.status).toBe(503);
+    expect(r.json.error_code).toBe("CONCURRENT_UPDATE");
+    await settle();
+    expect(messageRows(p.from)).toHaveLength(0);
+    expect(keyRows(p.from)).toHaveLength(0);
   });
 });
 

@@ -19,7 +19,7 @@ import {
   payloadMaxBytes,
 } from "../types.js";
 import { touchMarker, markerPath, markersEnabled } from "../filesystem-marker.js";
-import { getDb, scheduleForeignKeyAudit, sendMessage, sendMessageIdempotent, IdempotencyConflictError, IdempotencyUnverifiableError, unregisterAgent, setAgentStatus, SenderNotRegisteredError, logAudit, getAgentAuthData, getAuthGeneration, setDashboardPrefs, getDashboardAgentSnapshots, markAgentAuthenticated, purgeDeadConnectors, pendingMetadata, getDbPath } from "../db.js";
+import { getDb, scheduleForeignKeyAudit, sendMessage, sendMessageIdempotent, IdempotencyConflictError, IdempotencyUnverifiableError, IdempotencyBusyError, unregisterAgent, setAgentStatus, SenderNotRegisteredError, logAudit, getAgentAuthData, getAuthGeneration, setDashboardPrefs, getDashboardAgentSnapshots, markAgentAuthenticated, purgeDeadConnectors, pendingMetadata, getDbPath } from "../db.js";
 import { ownedDbPath } from "../sqlite-compat.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
@@ -1790,6 +1790,11 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         ...(sent.duplicate ? { duplicate: true } : {}),
       });
     } catch (err) {
+      if (err instanceof IdempotencyBusyError) {
+        // Nothing stored: the retryable CONCURRENT_UPDATE, as a 503 (retry the same key).
+        res.status(503).json({ success: false, error: err.message, error_code: "CONCURRENT_UPDATE" });
+        return;
+      }
       if (err instanceof IdempotencyConflictError || err instanceof IdempotencyUnverifiableError) {
         const conflict = err instanceof IdempotencyConflictError;
         logDashboardAudit(req, "send_message", parsed.data.from, `from=${parsed.data.from} to=${parsed.data.to}`, false, err.message, {

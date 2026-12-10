@@ -1472,6 +1472,24 @@ describe.skipIf(!REMOTE_IP)("ADR-0052 PR1: relay send, REMOTE path (/api/send-me
     expect(r.stderr).not.toMatch(/\bunknown\b/);
   }, 60_000);
 
+  it("a 503 CONCURRENT_UPDATE (nothing stored) is retried like no answer, with the SAME key; a later success is exit 0", async () => {
+    const f = await fakeRemote((n, res) => {
+      if (n === 1) {
+        res.writeHead(503, { "Content-Type": "application/json" });
+        return void res.end(JSON.stringify({ success: false, error: "busy", error_code: "CONCURRENT_UPDATE" }));
+      }
+      ok("pr1-remote-id-busy")(n, res);
+    });
+    const c = remoteCase("pr1-remote-busy", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--timeout-ms", "5000"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("pr1-remote-id-busy");
+    const keys = f.keys();
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).toBe(keys[0]);
+    await f.close();
+  }, 60_000);
+
   it("an answered refusal (409 IDEMPOTENCY_CONFLICT) is final: exit 1, ONE attempt, no retry", async () => {
     const f = await fakeRemote("refuse-409");
     const c = remoteCase("pr1-remote-409", f.port);

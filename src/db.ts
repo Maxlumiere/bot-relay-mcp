@@ -6580,6 +6580,11 @@ export function getOutstanding(
 
 // --- Message operations ---
 
+let idempotencyBeforeWriteHook: (() => void) | null = null;
+/** Test-only: runs at the start of the keyed send, before its first write (after the caller's own auth and audit). */
+export function _setIdempotencyBeforeWriteHookForTests(fn: (() => void) | null): void {
+  idempotencyBeforeWriteHook = fn;
+}
 let idempotencyAfterLookupHook: (() => void) | null = null;
 /** Test-only: runs inside the idempotent send's transaction, between the key lookup and the insert. */
 export function _setIdempotencyAfterLookupHookForTests(fn: (() => void) | null): void {
@@ -6599,6 +6604,17 @@ export class IdempotencyConflictError extends Error {
   constructor() {
     super("idempotency_key was already used by this sender with a different message; nothing was sent");
     this.name = "IdempotencyConflictError";
+  }
+}
+
+/**
+ * ADR-0052: the write lock could not be taken within busy_timeout (another writer held it). The transaction never
+ * began, so NOTHING was stored: a retry with the same key is safe. Reported as the retryable CONCURRENT_UPDATE.
+ */
+export class IdempotencyBusyError extends Error {
+  constructor() {
+    super("the database stayed busy for the whole wait, so nothing was stored; retry with the same idempotency_key");
+    this.name = "IdempotencyBusyError";
   }
 }
 
@@ -6640,7 +6656,14 @@ export function sendMessageIdempotent(
 ): { message: MessageRecord; duplicate: boolean } {
   const db = getDb();
   if (!db.prepare("SELECT 1 FROM agents WHERE name = ?").get(from)) throw new SenderNotRegisteredError(from);
-  touchAgent(from);
+  idempotencyBeforeWriteHook?.();
+  const isBusy = (err: unknown) => (err as { code?: string }).code === "SQLITE_BUSY" || /database is locked/i.test((err as Error).message);
+  try {
+    touchAgent(from); // an autocommit write: it can wait out busy_timeout too, with nothing stored
+  } catch (err) {
+    if (isBusy(err)) throw new IdempotencyBusyError();
+    throw err;
+  }
 
   type KeyRow = { message_id: string; expired: number };
   type MsgRow = { id: string; from_agent: string; to_agent: string; content: string; priority: string; status: string; created_at: string; disposition: string; deadline: string | null; read_at: string | null };
@@ -6703,6 +6726,8 @@ export function sendMessageIdempotent(
     if (typeof immediate === "function") immediate();
     else tx();
   } catch (err) {
+    // The write lock never came (busy_timeout exhausted): nothing was stored. Retryable, with the same key.
+    if (isBusy(err)) throw new IdempotencyBusyError();
     if (/UNIQUE constraint failed: send_idempotency/.test((err as Error).message)) {
       // Lost a race to a concurrent send with the same key: the winner is committed; judge it, fire nothing.
       const k = readKey();
