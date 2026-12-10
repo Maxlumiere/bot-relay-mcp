@@ -33,6 +33,14 @@ afterAll(() => {
 });
 
 const V = await import("../src/fleet-verdicts.js");
+/**
+ * Options `node --help` prints with `=...` whose SPACE form consumes no argument (MEASURED arity: 0). node 24.23
+ * prints `--experimental-config-file, --experimental-default-config-file, --config-file=...` on one line; the last
+ * two are flags on every node that has them (22.24, 24.13, 24.23, 25.9, 26.15). --experimental-config-file is NOT
+ * here: it takes a value on 22.24, 24.13 and 25.9 (src/node-options.ts NODE_OPTIONS_ARITY_VARIES). Each entry has
+ * a behavioural row below.
+ */
+const HELP_ARITY_OVERRIDES: Readonly<Record<string, 0>> = { "--config-file": 0, "--experimental-default-config-file": 0 };
 const { realSystemDeps } = await import("../src/fleet-system.js");
 type ProcessView = import("../src/fleet-verdicts.js").ProcessView;
 type FleetSnapshot = import("../src/fleet-verdicts.js").FleetSnapshot;
@@ -215,9 +223,51 @@ describe("classifyProcess (D3 + D9)", () => {
         }
       }
       expect(value.size + flag.size).toBeGreaterThan(150); // non-vacuous: the parse read the real table
-      expect([...value].filter((o) => !V.NODE_OPTIONS_WITH_VALUE.has(o))).toEqual([]);
-      expect([...flag].filter((o) => !V.NODE_FLAGS.has(o) && !V.NODE_NO_SCRIPT.has(o))).toEqual([]);
+      const VARIES = V.NODE_OPTIONS_ARITY_VARIES;
+      const overriddenFlag = (o: string) => HELP_ARITY_OVERRIDES[o] === 0;
+      expect([...value].filter((o) => !V.NODE_OPTIONS_WITH_VALUE.has(o) && !VARIES.has(o) && !overriddenFlag(o))).toEqual([]);
+      expect([...flag].filter((o) => !V.NODE_FLAGS.has(o) && !V.NODE_NO_SCRIPT.has(o) && !VARIES.has(o))).toEqual([]);
       expect([...flag].filter((o) => V.NODE_OPTIONS_WITH_VALUE.has(o))).toEqual([]);
+    });
+    it("the arity-varies set is disjoint from both tables, and every arity-0 override is a flag in the table", () => {
+      expect([...V.NODE_OPTIONS_ARITY_VARIES].filter((o) => V.NODE_OPTIONS_WITH_VALUE.has(o) || V.NODE_FLAGS.has(o))).toEqual([]);
+      expect(V.NODE_OPTIONS_ARITY_VARIES.has("--experimental-config-file")).toBe(true);
+      const zero = Object.entries(HELP_ARITY_OVERRIDES).filter(([, n]) => n === 0).map(([o]) => o);
+      expect(zero.length).toBeGreaterThan(0);
+      expect(zero.filter((o) => !V.NODE_FLAGS.has(o) || V.NODE_OPTIONS_WITH_VALUE.has(o))).toEqual([]);
+    });
+    // Each override, pinned by what the RUNNING node does: `node <opt> marker.js` runs the marker (the space form
+    // consumed nothing), in a directory whose node.config.json is valid, so the option's default read succeeds. On a
+    // node whose --help does not list the option, node must refuse it ("bad option"), never take an argument.
+    for (const opt of ["--config-file", "--experimental-default-config-file"]) {
+      it(`HELP_ARITY_OVERRIDES: ${opt}'s space form consumes nothing on this node (behavioural)`, () => {
+        expect(HELP_ARITY_OVERRIDES[opt]).toBe(0);
+        const listed = new RegExp(`(^|[ ,])${opt}([=, ]|$)`, "m").test(spawnSync(process.execPath, ["--help"], { encoding: "utf-8" }).stdout);
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-node-arity-"));
+        try {
+          fs.writeFileSync(path.join(dir, "node.config.json"), "{}\n");
+          fs.writeFileSync(path.join(dir, "marker.js"), 'console.log("MARKER-RAN")\n');
+          const r = spawnSync(process.execPath, [opt, "marker.js"], { cwd: dir, encoding: "utf-8", timeout: 20_000, env: { PATH: process.env.PATH ?? "", HOME: dir } });
+          if (listed) expect([opt, r.status, r.stdout.trim()]).toEqual([opt, 0, "MARKER-RAN"]);
+          else expect([opt, r.status === 0, /bad option/.test(r.stderr)]).toEqual([opt, false, true]);
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      });
+    }
+    it("--config-file before a relay entrypoint → CONNECTOR with certainty (a flag on every node that has it)", () => {
+      expect(V.classifyProcess(proc({ command: "x", argv: ["node", "--config-file", `${SPACED}/dist/index.js`] }), new Set(), optFs)).toMatchObject({
+        kind: "connector",
+        installDir: SPACED,
+      });
+    });
+    it("--experimental-config-file before a relay entrypoint → UNKNOWN (a value on some nodes): never a guessed connector", () => {
+      const c = V.classifyProcess(proc({ command: "x", argv: ["node", "--experimental-config-file", `${SPACED}/dist/index.js`] }), new Set(), optFs);
+      expect(c).toMatchObject({ kind: "unknown", reason: expect.stringMatching(/--experimental-config-file takes a value on some node versions/) });
+    });
+    it("--experimental-config-file x before a relay entrypoint → UNKNOWN, never not-relay", () => {
+      const c = V.classifyProcess(proc({ command: "x", argv: ["node", "--experimental-config-file", "/tmp/config.env", `${SPACED}/dist/index.js`] }), new Set(), optFs);
+      expect(c).toMatchObject({ kind: "unknown", reason: expect.stringMatching(/--experimental-config-file/) });
     });
   });
   describe("#297 #4 (architect b2a9ef30): POSITIVE EVIDENCE first; grammar only refines CONNECTOR vs UNKNOWN", () => {
