@@ -315,16 +315,15 @@ describe("boot A: a dashboard secret set, default limits", () => {
   row(
     "tools/call health_check, the handler throws an error naming the instance path",
     async () => {
-      const srv = await import("../src/server.js");
       const { log } = await import("../src/logger.js");
       const spy = vi.spyOn(log, "error").mockImplementation((...a: unknown[]) => void logged.push(a.map(String).join(" ")));
-      srv._setDispatchThrowForTests((name) => {
-        if (name === "health_check") throw new Error(`ENOENT: no such file or directory, open '${path.join(INST_DIR, "relay.db")}'`);
+      db._setHealthSnapshotThrowForTests(() => {
+        throw new Error(`ENOENT: no such file or directory, open '${path.join(INST_DIR, "relay.db")}'`);
       });
       try {
         return await raw(port(), "POST", "/mcp", MCP, JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "health_check", arguments: {} } }));
       } finally {
-        srv._setDispatchThrowForTests(null);
+        db._setHealthSnapshotThrowForTests(null);
         spy.mockRestore();
       }
     },

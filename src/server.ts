@@ -119,12 +119,6 @@ function piggybackTick(): void {
   }
 }
 
-/** Test-only (ADR-0052 PR2): runs at the start of every tool dispatch, so a row can make a handler throw. */
-let dispatchThrowForTests: ((name: string) => void) | null = null;
-export function _setDispatchThrowForTests(fn: ((name: string) => void) | null): void {
-  dispatchThrowForTests = fn;
-}
-
 /** Testing-only: reset the piggyback counter between test runs. */
 export function _resetPiggybackCounterForTests(): void {
   webhookRetryCallCounter = 0;
@@ -851,7 +845,6 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
   }
 
   async function dispatch(name: string, args: any): Promise<any> {
-    dispatchThrowForTests?.(name);
     switch (name) {
       case "register_agent":
         return handleRegisterAgent(RegisterAgentSchema.parse(args));
