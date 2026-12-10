@@ -435,7 +435,8 @@ describe("v2.1.7 Item 2 — SameSite cookie + CSRF double-submit", () => {
       method: "POST",
       path: "/api/fake",
       body: "{}",
-      extraHeaders: { Cookie: authCookie },
+      // Sec-Fetch-Site: same-origin = from the dashboard's own page, so the CSRF check (not the Origin rule) decides.
+      extraHeaders: { Cookie: authCookie, "Sec-Fetch-Site": "same-origin" },
     });
     expect(cookieOnly.status).toBe(403);
     expect(cookieOnly.body).toMatch(/CSRF/i);
@@ -461,7 +462,7 @@ describe("v2.1.7 Item 2 — SameSite cookie + CSRF double-submit", () => {
       method: "POST",
       path: "/api/fake",
       body: "{}",
-      extraHeaders: { Authorization: "Basic Zm9vOmJhcg==", Cookie: authCookie },
+      extraHeaders: { Authorization: "Basic Zm9vOmJhcg==", Cookie: authCookie, "Sec-Fetch-Site": "same-origin" },
     });
     expect(nonBearerPlusCookie.status).toBe(403);
     expect(nonBearerPlusCookie.body).toMatch(/CSRF/i);
@@ -489,6 +490,7 @@ describe("v2.1.7 Item 2 — SameSite cookie + CSRF double-submit", () => {
       extraHeaders: {
         Cookie: `${authCookieShort}; ${csrfCookieShort}`,
         "X-Relay-CSRF": csrfValue,
+        "Sec-Fetch-Site": "same-origin", // from the dashboard's own page (tests/dashboard-exact-origin.test.ts: the Origin rule)
       },
     });
     // Middleware passes → Express has no POST /api/fake route → 404 (not 403).
