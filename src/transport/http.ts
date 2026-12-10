@@ -19,7 +19,7 @@ import {
   payloadMaxBytes,
 } from "../types.js";
 import { touchMarker, markerPath, markersEnabled } from "../filesystem-marker.js";
-import { getDb, sendMessage, unregisterAgent, setAgentStatus, SenderNotRegisteredError, logAudit, getAgentAuthData, getAuthGeneration, setDashboardPrefs, getDashboardAgentSnapshots, markAgentAuthenticated, purgeDeadConnectors, pendingMetadata, getDbPath } from "../db.js";
+import { getDb, scheduleForeignKeyAudit, sendMessage, unregisterAgent, setAgentStatus, SenderNotRegisteredError, logAudit, getAgentAuthData, getAuthGeneration, setDashboardPrefs, getDashboardAgentSnapshots, markAgentAuthenticated, purgeDeadConnectors, pendingMetadata, getDbPath } from "../db.js";
 import { ownedDbPath } from "../sqlite-compat.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
@@ -2234,6 +2234,8 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   });
 
   const server = app.listen(port, host, (listenErr?: Error) => {
+    // The one-time foreign key audit runs AFTER the listener is up, never delaying readiness (owner-peek: never).
+    if (!listenErr && !ownerPeek) setImmediate(() => scheduleForeignKeyAudit());
     // #423 R1 P3-4: Express calls this on a FAILED listen too (with the error, and address() null). Nothing below may
     // run then: above all, no owner record (it would name the requested port, which another process holds). The
     // failure is named here; the server's 'error' handler keeps its own behaviour.

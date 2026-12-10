@@ -17,6 +17,7 @@
  * sharing the same DB file will overwrite each other's changes. Use native
  * for multi-terminal stdio setups. See docs/sqlite-wasm-driver.md.
  */
+import { reportDeadHandle } from "./dead-handle.js";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
@@ -784,6 +785,11 @@ class WasmDatabase implements CompatDatabase {
   private closed = false;
   /** The session pragmas adopted by applyConnectionPragmas: re-applied, with INVARIANT_PRAGMAS, after every export. */
   private sessionPragmas: readonly string[] = [];
+  /**
+   * A handle killed by a failed pragma restore AFTER a successful export: its report (which, in a relay process, exits)
+   * waits until the exported image has been persisted, so the committed changes in it are never lost to the exit.
+   */
+  private pendingDeadReport: Error | null = null;
 
   constructor(rawDb: any, dbPath: string) {
     this.db = rawDb;
@@ -1011,7 +1017,25 @@ class WasmDatabase implements CompatDatabase {
    */
   serialize(): Uint8Array {
     this.assertAlive();
-    return this.exportTallied();
+    let data: Uint8Array;
+    try {
+      data = this.exportTallied();
+    } catch (err) {
+      // The export failed, and a restore after it may have killed the handle: report it NOW (nothing was exported, so
+      // nothing waits to be persisted), naming both failures. Never left pending for a next use that may not come.
+      const dead = this.takePendingDeadReport();
+      if (dead) reportDeadHandle(new Error(`${dead.message} The export failed too (${(err as Error).message}).`));
+      throw err;
+    }
+    const dead = this.takePendingDeadReport();
+    if (dead) setImmediate(() => reportDeadHandle(dead)); // after the caller has the bytes
+    return data;
+  }
+
+  private takePendingDeadReport(): Error | null {
+    const dead = this.pendingDeadReport;
+    this.pendingDeadReport = null;
+    return dead;
   }
 
   /**
@@ -1056,7 +1080,7 @@ class WasmDatabase implements CompatDatabase {
             `(restart the relay) to continue from its file.`
         );
         (this.db as any).__dead = this.dead;
-        log.error(`[db-wasm] ${this.dead.message}`);
+        reportDeadHandle(this.dead);
         throw this.dead;
       }
       throw new Error(
@@ -1067,8 +1091,9 @@ class WasmDatabase implements CompatDatabase {
     this.unwrittenChanges += sinceExport;
     this.rolledBackSinceExport = 0;
     // export() closed and reopened the database: the connection pragmas are back to their defaults until this runs.
-    // A restore that fails marks the handle dead: the image just exported is still written (its changes committed
-    // before the export), but nothing more runs on a connection without its invariants.
+    // A restore that fails marks the handle dead at once (nothing more runs without its invariants) but DEFERS the
+    // report: flush() persists the image just exported first (its changes committed before the export) and reports in
+    // its `finally`; serialize() reports after it returns. The report is what exits a relay process.
     this.restorePragmasOrMarkDead("after a write-back");
     return data;
   }
@@ -1084,7 +1109,7 @@ class WasmDatabase implements CompatDatabase {
           `database (restart the relay).`
       );
       (this.db as any).__dead = this.dead;
-      log.error(`[db-wasm] ${this.dead.message}`);
+      this.pendingDeadReport = this.dead; // reported by flush()/serialize() once the exported image is persisted
     }
   }
 
@@ -1092,6 +1117,31 @@ class WasmDatabase implements CompatDatabase {
   // error used to be swallowed as "data safe in memory", but sql.js's export() closes SQLite before reading its
   // in-memory file, so a failed export can leave the handle closed: nothing about it was safe.
   private flush(cause: "write" | "close" = "write"): void {
+    let failure: Error | null = null;
+    try {
+      this.flushInner(cause);
+    } catch (err) {
+      failure = err as Error;
+      throw err;
+    } finally {
+      // A handle that died during this write-back is reported only NOW, after the image was persisted (or the attempt
+      // failed): in a relay process the report exits, so nothing committed is lost to it. If the write-back failed too,
+      // the one line names both.
+      const dead = this.takePendingDeadReport();
+      if (dead) {
+        reportDeadHandle(
+          failure
+            ? new Error(
+                `${dead.message} The write-back failed too: ${this.unwrittenChanges} row change(s) since the last successful ` +
+                  `write-back were NOT written (${failure.message}).`
+              )
+            : dead
+        );
+      }
+    }
+  }
+
+  private flushInner(cause: "write" | "close"): void {
     void cause;
     const data = this.exportTallied();
     this.unwrittenAtFailure = this.unwrittenChanges;

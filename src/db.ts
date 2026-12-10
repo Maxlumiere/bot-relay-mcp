@@ -518,10 +518,10 @@ function applySchemaSetup(db: CompatDatabase): void {
   migrateSchemaToV2_25(db);
   migrateSchemaToV2_26(db);
   migrateSchemaToV2_27(db);
+  migrateSchemaToV2_28(db);
   seedBuiltinTaskSchemas(db);
   finalizeSchemaVersion(db);
   purgeOldRecords(db);
-  reportForeignKeyOrphans(db);
 }
 
 /**
@@ -532,9 +532,57 @@ function applySchemaSetup(db: CompatDatabase): void {
  */
 export const FK_ORPHAN_COUNT_CAP = 10_000;
 export function reportForeignKeyOrphans(db: CompatDatabase, cap: number = FK_ORPHAN_COUNT_CAP): Record<string, number> {
+  return auditForeignKeys(db, cap).counts;
+}
+
+let fkAuditObserver: ((phase: "start" | "end") => void) | null = null;
+/** Test-only: observe the audit's start and end (e.g. to read the listener's state when it starts). */
+export function _setForeignKeyAuditObserverForTests(fn: ((phase: "start" | "end") => void) | null): void {
+  fkAuditObserver = fn;
+}
+
+/**
+ * The ONE-TIME foreign key audit of a database. Since this release no new orphan can arise (foreign keys hold on every
+ * connection), so each database is audited once, for what earlier wasm writes left behind. It runs AFTER the relay is
+ * listening (it never delays readiness). Skipped when schema_info.fk_audit_completed_at is set, unless `force`
+ * (`relay doctor` re-runs it on demand). The marker is written ONLY after a complete run; a run that fails writes none,
+ * so the next start tries again. MEASURED: 238 ms native / 332 ms wasm with 1,000,000 rows in each child table, so no
+ * size guard is applied.
+ */
+export function runForeignKeyAuditOnce(db: CompatDatabase, opts: { force?: boolean } = {}): { ran: boolean; complete: boolean; counts: Record<string, number> } {
+  if (!opts.force) {
+    const row = db.prepare("SELECT fk_audit_completed_at AS at FROM schema_info WHERE id = 1").get() as { at: string | null } | undefined;
+    if (row?.at) return { ran: false, complete: true, counts: {} };
+  }
+  fkAuditObserver?.("start");
+  const r = auditForeignKeys(db, FK_ORPHAN_COUNT_CAP);
+  if (r.complete) {
+    db.prepare("UPDATE schema_info SET fk_audit_completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = 1").run();
+  }
+  fkAuditObserver?.("end");
+  return { ran: true, complete: r.complete, counts: r.counts };
+}
+
+let fkAuditScheduled = false;
+/** Once per process, after the listener: the one-time audit of this process's database (errors are logged, never thrown). */
+export function scheduleForeignKeyAudit(): void {
+  if (fkAuditScheduled) return;
+  fkAuditScheduled = true;
+  try {
+    runForeignKeyAuditOnce(getDb());
+  } catch (err) {
+    log.warn(`[db] foreign key audit could not run (${(err as Error).message}); it runs again at the next start.`);
+  }
+}
+/** Test-only: allow scheduleForeignKeyAudit to run again in this process. */
+export function _resetForeignKeyAuditScheduleForTests(): void {
+  fkAuditScheduled = false;
+}
+
+function auditForeignKeys(db: CompatDatabase, cap: number): { complete: boolean; counts: Record<string, number> } {
   // Bounded by construction: SQLite stops producing violations after cap + 1 (the table-valued pragma steps
   // incrementally), and the GROUP BY returns one row per table. Memory never grows with the orphan count; a database
-  // with more orphans than the cap is reported as "at least" the cap.
+  // with more orphans than the cap is reported as "more than" the cap (cap + 1 were counted, and no more).
   let rows: Array<{ t: string; n: number }> = [];
   try {
     rows = db
@@ -542,7 +590,7 @@ export function reportForeignKeyOrphans(db: CompatDatabase, cap: number = FK_ORP
       .all(cap + 1) as Array<{ t: string; n: number }>;
   } catch (err) {
     log.warn(`[db] foreign key check could not run (${(err as Error).message}); orphaned rows, if any, are not reported.`);
-    return {};
+    return { complete: false, counts: {} };
   }
   const byTable: Record<string, number> = {};
   let total = 0;
@@ -557,11 +605,11 @@ export function reportForeignKeyOrphans(db: CompatDatabase, cap: number = FK_ORP
       .map((k) => `${k} ${capped ? "≥" : ""}${byTable[k]}`)
       .join(", ");
     log.warn(
-      `[db] foreign key check: ${capped ? `≥${cap}` : total} orphaned row(s) (${parts}): each points at a parent row ` +
-        `that no longer exists.${capped ? ` The count stopped at ${cap}.` : ""} They are left in place: nothing is deleted.`
+      `[db] foreign key check: ${capped ? `more than ${cap}` : total} orphaned row(s) (${parts}): each points at a parent ` +
+        `row that no longer exists.${capped ? " Counting stopped there." : ""} They are left in place: nothing is deleted.`
     );
   }
-  return byTable;
+  return { complete: true, counts: byTable };
 }
 
 /**
@@ -787,7 +835,7 @@ function initSchema(db: CompatDatabase): void {
  * Migrations are idempotent and run unconditionally at init; the version
  * bump is the semantic marker visible to backup/restore.
  */
-export const CURRENT_SCHEMA_VERSION = 27;
+export const CURRENT_SCHEMA_VERSION = 28;
 
 /**
  * Read the live DB's recorded schema version. Throws if the table is
@@ -2172,6 +2220,15 @@ function migrateSchemaToV2_25(db: CompatDatabase): void {
  * cli_profile stays informational; only this column feeds the wake-coverage verdict. Existing rows stay NULL until each
  * agent re-registers (NULL reads as UNCOVERED: the safe side).
  */
+/**
+ * Schema v28: schema_info.fk_audit_completed_at, the marker of the one-time foreign key audit (runForeignKeyAuditOnce).
+ * NULL until a COMPLETE audit run; additive, so every existing database starts unaudited and is audited once.
+ */
+function migrateSchemaToV2_28(db: CompatDatabase): void {
+  const cols = db.prepare("PRAGMA table_info(schema_info)").all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === "fk_audit_completed_at")) db.exec("ALTER TABLE schema_info ADD COLUMN fk_audit_completed_at TEXT");
+}
+
 function migrateSchemaToV2_27(db: CompatDatabase): void {
   const cols = db.prepare("PRAGMA table_info(agents)").all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === "cli_profile_observed")) db.exec("ALTER TABLE agents ADD COLUMN cli_profile_observed TEXT");

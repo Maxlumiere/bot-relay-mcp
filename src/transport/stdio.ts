@@ -8,7 +8,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import type { Readable, Writable } from "node:stream";
 import { createServer } from "../server.js";
-import { endAgentSessionOnSignal, getAgentSessionId, logAudit, recordOwnConnector, setAgentLivenessAnchor } from "../db.js";
+import { endAgentSessionOnSignal, getAgentSessionId, logAudit, recordOwnConnector, setAgentLivenessAnchor, scheduleForeignKeyAudit } from "../db.js";
 import { detectAgentProcess, setOwnDetectedAgent, type AgentProcess } from "../liveness.js";
 import { LOADED_BUILD } from "../loaded-build.js";
 import { log } from "../logger.js";
@@ -310,6 +310,8 @@ export async function startStdioServer(
   }
   installAutoUnregister();
   await server.connect(transport);
+  // The one-time foreign key audit runs after the server is connected, never delaying it (src/db.ts).
+  setImmediate(() => scheduleForeignKeyAudit());
   trackInFlight(transport);
 }
 
