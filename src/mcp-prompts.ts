@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE for full terms.
 
+import { ErrorCode as McpErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 /**
  * v2.4.0 Part F.1 — MCP prompts.
  *
@@ -223,7 +224,8 @@ export function getPrompt(
 ): { description: string; messages: Array<{ role: "user"; content: { type: "text"; text: string } }> } {
   const prompt = ALL_PROMPTS.find((p) => p.name === name);
   if (!prompt) {
-    throw new Error(
+    throw new McpError(
+      McpErrorCode.InvalidParams,
       `MCP prompt "${name}" not found. Available: ${ALL_PROMPTS.map((p) => p.name).join(", ")}`,
     );
   }
@@ -231,7 +233,8 @@ export function getPrompt(
   for (const arg of prompt.arguments) {
     const value = provided[arg.name];
     if (arg.required && (value === undefined || value === "")) {
-      throw new Error(
+      throw new McpError(
+        McpErrorCode.InvalidParams,
         `MCP prompt "${name}" requires argument "${arg.name}" (${arg.description}).`,
       );
     }
@@ -239,7 +242,8 @@ export function getPrompt(
     // regex. Prevents prompt-injection via raw interpolation into
     // markdown + JSON blocks.
     if (arg.validate && typeof value === "string" && value.length > 0 && !arg.validate.test(value)) {
-      throw new Error(
+      throw new McpError(
+        McpErrorCode.InvalidParams,
         `MCP prompt "${name}" argument "${arg.name}" has an invalid value. ` +
         `Must match ${arg.validate.toString()}.`,
       );

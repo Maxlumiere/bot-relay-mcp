@@ -15,6 +15,7 @@ import {
   SubscribeRequestSchema,
   UnsubscribeRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import { guarded } from "./public-error.js";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import {
   RegisterAgentSchema,
@@ -321,24 +322,24 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
       tools: all.filter((t) => isToolVisible(t.name, bundles, hidden)),
     };
   };
-  server.setRequestHandler(ListToolsRequestSchema, () => listTools());
+  server.setRequestHandler(ListToolsRequestSchema, guarded("tools/list", () => listTools()));
 
   // v2.4.0 Part F.1 — MCP prompts. Pre-baked instruction templates
   // the client surfaces in a prompts menu. See src/mcp-prompts.ts.
-  server.setRequestHandler(ListPromptsRequestSchema, async () => {
+  server.setRequestHandler(ListPromptsRequestSchema, guarded("prompts/list", async () => {
     return { prompts: listPrompts() };
-  });
-  server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+  }));
+  server.setRequestHandler(GetPromptRequestSchema, guarded("prompts/get", async (request) => {
     const { name, arguments: args } = request.params;
     return getPrompt(name, args as Record<string, string> | undefined);
-  });
+  }));
 
   // v2.4.0 Part F.2 — MCP resources. Read-only JSON data endpoints
   // the client can fetch via resources/read. See src/mcp-resources.ts.
-  server.setRequestHandler(ListResourcesRequestSchema, async () => {
+  server.setRequestHandler(ListResourcesRequestSchema, guarded("resources/list", async () => {
     return { resources: listResources() };
-  });
-  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+  }));
+  server.setRequestHandler(ReadResourceRequestSchema, guarded("resources/read", async (request) => {
     const { uri } = request.params;
     const content = readResource(uri);
     return {
@@ -350,14 +351,14 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
         },
       ],
     };
-  });
+  }));
 
   // v2.5.0 Tether Phase 1 — Part S — MCP resource subscription handlers.
   // Per spec, subscribe binds the calling session to receive
   // notifications/resources/updated for the given URI; unsubscribe drops
   // the binding. Server-instance is the unit of subscription because the
   // SDK scopes sendResourceUpdated to the transport bound to the Server.
-  server.setRequestHandler(SubscribeRequestSchema, async (request) => {
+  server.setRequestHandler(SubscribeRequestSchema, guarded("resources/subscribe", async (request) => {
     const { uri } = request.params;
     // v2.7.0 — debug-level RPC-arrival trace. The semantic "subscriber
     // now registered" event surfaces at info via
@@ -366,13 +367,13 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     log.debug(`[broadcast-trace] resources/subscribe RPC arrived uri=${uri}`);
     subscribeResource(uri, server);
     return {};
-  });
-  server.setRequestHandler(UnsubscribeRequestSchema, async (request) => {
+  }));
+  server.setRequestHandler(UnsubscribeRequestSchema, guarded("resources/unsubscribe", async (request) => {
     const { uri } = request.params;
     log.debug(`[broadcast-trace] resources/unsubscribe RPC arrived uri=${uri}`);
     unsubscribeResource(uri, server);
     return {};
-  });
+  }));
 
   // v2.3.0 Part B.2 — frozen tool definition list. Pulled out of the
   // setRequestHandler closure so isToolVisible can filter it; same data
@@ -1462,7 +1463,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     const callStore = existingStore ?? { transport: opts.transport ?? ("stdio" as const) };
     return requestContext.run(callStore, () => runCall(request));
   };
-  server.setRequestHandler(CallToolRequestSchema, (request) => callTool(request));
+  server.setRequestHandler(CallToolRequestSchema, guarded("tools/call", (request) => callTool(request)));
 
   /**
    * PR-B (architect b11ef8ad, 6f35008c #5/#6): revalidate and the handler as ONE contiguous synchronous block.

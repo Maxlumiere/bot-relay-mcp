@@ -25,6 +25,7 @@
  *   Subscribable; emits notifications/resources/updated on every
  *   inbox write (send_message / broadcast / get_messages drain).
  */
+import { ErrorCode as McpErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { getDb, getAgents, pendingForSessionClause, PENDING_FOR_AGENT_ROW_SQL } from "./db.js";
 import { decryptContent } from "./encryption.js";
 import { truncatedPreview } from "./preview.js";
@@ -128,7 +129,9 @@ export function readResource(uri: string): {
       text: JSON.stringify(buildInboxSnapshot(agentName), null, 2),
     };
   }
-  throw new Error(
+  // Client-facing (ADR-0052 PR2 G2): InvalidParams passes guarded() unchanged; it names no local path.
+  throw new McpError(
+    McpErrorCode.InvalidParams,
     `MCP resource "${uri}" not found. Available static: ${RESOURCE_DESCRIPTORS.map((r) => r.uri).join(", ")}; per-agent inbox URIs: relay://inbox/<agent_name>.`,
   );
 }
