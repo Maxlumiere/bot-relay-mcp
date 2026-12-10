@@ -39,7 +39,18 @@ export function mintSecretHome(): string {
 
 export type MintGateVerdict =
   | { ok: true; mode: "stdio" | "secret" | "open-dev" }
-  | { ok: false; reason: "missing" | "wrong" | "unavailable"; detail: string };
+  | { ok: false; reason: "missing" | "wrong"; detail: string }
+  /**
+   * `detail` goes to the caller and is GENERIC; `cause` is the full reason (a path, and a uid, mode or SID) for the
+   * daemon's own log only (ADR-0052 PR2: no reply to an HTTP caller names a path or a local identity). `relay doctor`
+   * names the same cause to the operator.
+   */
+  | { ok: false; reason: "unavailable"; detail: string; cause: string };
+
+/** The reply text for an unusable registration secret: no path, uid, mode or SID, whoever asks. */
+export const MINT_UNAVAILABLE_DETAIL =
+  "registration is unavailable on this relay: its registration secret is missing or unusable (the operator can run " +
+  "`relay doctor` for the cause, or `relay init` to create the secret)";
 
 export function checkMintGate(transport: "stdio" | "http", presented: string | undefined): MintGateVerdict {
   if (transport === "stdio") return { ok: true, mode: "stdio" };
@@ -48,10 +59,12 @@ export function checkMintGate(transport: "stdio" | "http", presented: string | u
   try {
     secret = readMintSecret(mintSecretHome());
   } catch (err) {
-    const detail = err instanceof MintSecretError ? err.message : `the registration secret could not be read (${(err as Error).message})`;
-    return { ok: false, reason: "unavailable", detail };
+    const cause = err instanceof MintSecretError ? err.message : `the registration secret could not be read (${(err as Error).message})`;
+    return { ok: false, reason: "unavailable", detail: MINT_UNAVAILABLE_DETAIL, cause };
   }
-  if (secret === null) return { ok: false, reason: "unavailable", detail: "this relay has no registration secret (restart the daemon, or run `relay init`)" };
+  if (secret === null) {
+    return { ok: false, reason: "unavailable", detail: MINT_UNAVAILABLE_DETAIL, cause: `no registration secret at ${mintSecretHome()} (restart the daemon, or run \`relay init\`)` };
+  }
   if (presented === undefined) return { ok: false, reason: "missing", detail: "no registration secret was presented" };
   if (!mintSecretMatches(presented, secret)) return { ok: false, reason: "wrong", detail: "the presented registration secret does not match" };
   return { ok: true, mode: "secret" };

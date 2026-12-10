@@ -1078,6 +1078,9 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     const gate = checkMintGate(ctx.transport, ctx.presentedSecret);
     if (gate.ok) return null;
     if (!mintRefusalTake(authSource())) return undecidedAuthError({ refused: "throttled" });
+    // The full cause (a path, a uid, mode or SID) goes to the daemon's own log, bounded by the refusal budget above;
+    // the reply carries only the generic detail (ADR-0052 PR2).
+    if (gate.reason === "unavailable") log.warn(`[mint] refused a new-name register: ${gate.cause}`);
     const what = kind === "create" ? `Registering a NEW agent name ("${claimedName}")` : `Re-registering the pre-v1.7 agent "${claimedName}" (it has no token yet)`;
     return authError(
       `${what} over HTTP requires this relay's registration secret: ${gate.detail}. Clients send it as the ` +

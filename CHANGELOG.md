@@ -25,7 +25,9 @@
 
 ### `/health` no longer names the registration secret's path
 
-- **Security:** `/health` needs no credential, and it no longer carries `mint_fault`, from any caller. When the registration secret is unusable, `/health` still says `mint: unavailable`. The cause (the secret's path, and the account or mode of a folder that is not private) is now reported only by `relay doctor`, which runs as the same user on the same machine. Before, a caller on the same machine got it from `/health`.
+- **Security:** `/health` needs no credential, and it no longer carries `mint_fault`, from any caller. When the registration secret is unusable, `/health` still says `mint: unavailable`.
+- **Security:** when the registration secret is unusable, a `register_agent` that needs it is refused with a generic message that points to `relay doctor`. Before, the refusal named the secret's path and the account or mode of a folder that is not private, to any HTTP caller, with or without a credential.
+- **Changed:** the cause (the secret's path, and the account or mode of a folder that is not private) is reported only by `relay doctor`, which runs as the same user on the same machine, and in the daemon's own log. Before, a caller on the same machine got it from `/health`.
 - **Changed:** `/health` returns exactly `status`, `version`, `protocol_version`, `resolver_revision`, `build`, `transport`, `auth_required`, `mint`, `uptime_seconds` and `filesystem_markers`.
 
 ### Node 24.23 in the fleet classifier's option table

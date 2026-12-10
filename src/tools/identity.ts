@@ -80,6 +80,8 @@ function suffixMintRefusal(requestedName: string) {
   const gate = checkMintGate(ctx.transport, ctx.presentedSecret);
   if (gate.ok) return null;
   const throttled = !mintRefusalTake(authSource());
+  // ADR-0052 PR2: the full cause to the daemon's own log only (bounded by the refusal budget); the reply stays generic.
+  if (!throttled && gate.reason === "unavailable") log.warn(`[mint] refused a suffix register: ${gate.cause}`);
   return {
     content: [
       {
