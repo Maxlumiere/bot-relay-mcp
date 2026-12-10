@@ -34,6 +34,11 @@
 
 - **Changed (docs):** `SECURITY.md` names a limit: behind a reverse proxy or tunnel that forwards to the relay over loopback (127.0.0.0/8 or ::1), every proxied client reaches it from a loopback address, so with no dashboard secret it gets what a local browser gets (the restricted snapshot; every `POST /api/*` route still refuses it), it receives `/health`'s `mint_fault` detail whether or not a dashboard secret is set, and, when the proxy adds no forwarding header, it can use the local-only capabilities with the registration secret or an agent token.
 
+### The wasm driver no longer rewrites the whole database ten times a second while idle
+
+- **Fixed:** on the wasm driver, the HTTP daemon's outbox tail checked `data_version` every 100 ms, and every check wrote the whole database to disk (about 22 MB a second for a 2 MB database, MEASURED). It could detect nothing, since a wasm database has one connection. On wasm the tail no longer polls. A commit in the daemon still wakes it as before. The native driver is unchanged.
+- **Fixed:** on the wasm driver, `pragma()` now behaves like the native driver's. A malformed pragma throws instead of returning `undefined`. A pragma that only reads writes nothing back. A write-back that fails after a writing pragma is reported instead of swallowed.
+
 ### The wasm driver enforces foreign keys again
 
 - **Fixed:** on the sql.js (wasm) driver, every write-back reopened the database and reset its connection pragmas, so `foreign_keys` was off and no `ON DELETE CASCADE` fired: deleting a channel left its members and messages behind. The connection pragmas (`foreign_keys = ON`, `busy_timeout = 5000`) are now one list, applied when a relay connection is set up and re-applied after every wasm write-back. The native driver was not affected.

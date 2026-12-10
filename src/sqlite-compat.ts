@@ -736,6 +736,15 @@ let wasmExport: (rawDb: any) => Uint8Array = (rawDb) => rawDb.export();
 const exportThenClose = (raw: any): Uint8Array => { try { return raw.export(); } finally { raw.close(); } };
 
 /**
+ * Whether a pragma can change the database image (so the wasm adapter writes it back): an assignment
+ * (`user_version = 7`), or a maintenance pragma that rewrites pages (wal_checkpoint, optimize, incremental_vacuum).
+ * Everything else is a read and writes nothing back.
+ */
+export function pragmaWrites(source: string): boolean {
+  return /=/.test(source) || /^\s*(wal_checkpoint|optimize|incremental_vacuum)\b/i.test(source);
+}
+
+/**
  * The schema setup's connection pragmas: INVARIANT_PRAGMAS (already applied by the open) plus SESSION_PRAGMAS. On wasm
  * the adapter adopts the session list and re-applies both lists after every export.
  */
@@ -864,17 +873,17 @@ class WasmDatabase implements CompatDatabase {
     if (/busy_timeout/i.test(source)) {
       return;
     }
-    try {
-      const result = this.db.exec(`PRAGMA ${source}`);
-      // Like exec(): never an export inside a transaction (it would end it). The outermost commit writes it back.
-      if (this.txDepth === 0) this.flush();
-      if (result.length > 0 && result[0].values.length > 0) {
-        return result[0].values[0][0];
-      }
-      return undefined;
-    } catch {
-      return undefined;
+    // Errors propagate, as on native better-sqlite3: a malformed pragma throws (it used to be caught and turned into
+    // undefined). An unknown pragma still returns undefined: SQLite ignores it on both engines (MEASURED).
+    const result = this.db.exec(`PRAGMA ${source}`);
+    // A READ pragma (data_version, application_id, user_version, integrity_check, ...) writes nothing back. A writing
+    // one does, never inside a transaction (an export would end it; the outermost commit writes it back), and a
+    // write-back failure is thrown, never swallowed (flush's fail-closed rule).
+    if (this.txDepth === 0 && pragmaWrites(source)) this.flush();
+    if (result.length > 0 && result[0].values.length > 0) {
+      return result[0].values[0][0];
     }
+    return undefined;
   }
 
   // v1.11.1: nested transaction support via SAVEPOINT/RELEASE. The outermost
