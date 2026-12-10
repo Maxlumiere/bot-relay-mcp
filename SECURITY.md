@@ -57,11 +57,12 @@ v2.2.0 shipped the first state-changing `/api/*` endpoint (`/api/focus-terminal`
 - **Why:** cookies are not isolated by port, and SameSite compares sites (scheme + host), never ports (RFC 6265 §8.5; RFC 6265bis). So a page served from `localhost` on ANOTHER port is same-site with the relay. Its browser attaches the operator's dashboard cookies, and its script can read the `relay_csrf` cookie, which the dashboard page itself must be able to read. The double-submit check alone cannot tell that page apart from the dashboard.
 - **Before this change (MEASURED):** with the old "any localhost port" defaults, such a page could open the dashboard WebSocket with the operator's cookie and watch the relay's activity metadata. WebSockets have no CORS. The frames carry event names, agent and channel names, message and task ids and timestamps, never message content. The server also accepted a cross-port POST that carried the cookie and the CSRF header; only the browser's CORS preflight, which the relay never grants, stopped it.
 - **The rule now:**
-  - The dashboard trusts its own origins: each hostname the Host check accepts, at the port the relay is bound to.
+  - The dashboard trusts its own origins: each hostname the Host check accepts, at the port the relay is bound to. A `host:port` entry in `RELAY_HTTP_ALLOWED_HOSTS` (a proxy or tunnel address) is trusted at that port.
   - `allowed_dashboard_origins` adds EXACT origins only (`http(s)://host[:port]`, no wildcard). A `:*` or `*.` entry refuses startup and names the entry.
   - A present Origin that is not trusted gets 403 on every dashboard route and on the dashboard WebSocket.
   - A cookie-authenticated, state-changing `/api` request, and a cookie-authenticated WebSocket handshake, also need a present trusted Origin, or `Sec-Fetch-Site: same-origin` when the browser omits Origin.
   - `Authorization: Bearer` (and `?auth=`, `Sec-WebSocket-Protocol: bearer.<secret>`) requests are exempt: a web page cannot hold the secret.
+- **No framing:** every response carries `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`. A framed dashboard on another port's page would otherwise carry both the cookie and the relay's own Origin on every click (clickjacking).
 - **Pinned:** the relay sends no `Access-Control-Allow-Credentials` and answers no CORS preflight with a grant. Every dashboard WebSocket frame is `{event, ts}` (hello) or exactly `{entity_id, event, kind, ts}`.
 - **Reaching the dashboard through a tunnel or proxy on another port** (for example `ssh -L 9000:localhost:3777`): add that exact origin (`http://localhost:9000`) to `allowed_dashboard_origins`.
 

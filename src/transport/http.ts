@@ -640,6 +640,14 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     next();
   };
   app.use(rateLimitCheck);
+  // No page may frame the relay (clickjacking): a page on another localhost port is same-site, so a framed dashboard
+  // would carry the operator's cookie AND the relay's own Origin on every click. Set on every response (no route frames
+  // itself, and a CSP with only frame-ancestors restricts nothing else).
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+    next();
+  });
 
   app.use(express.json({ limit: process.env.RELAY_HTTP_BODY_LIMIT || "1mb" }));
   // SEC-24: the parsed body's structural bound (arrays <= 1000, nesting <= 64), right after parsing and BEFORE auth and
@@ -1232,7 +1240,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // The cookie beats RELAY_DASHBOARD_OPERATOR in the audit-log operator
   // marker so a shared deployment (one daemon, multiple humans) can still
   // attribute every mutation to the individual who ran it.
-  app.get("/api/operator-identity", dashboardAuthCheck, operatorAuthCheck, (req: Request, res: Response) => {
+  app.get("/api/operator-identity", dashboardAuthCheck, operatorAuthCheck, originCheck, (req: Request, res: Response) => {
     const env = process.env.RELAY_DASHBOARD_OPERATOR || null;
     const cookieHeader = req.headers.cookie;
     let cookieVal: string | null = null;

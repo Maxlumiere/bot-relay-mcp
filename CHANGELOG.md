@@ -7,6 +7,8 @@
 - **Security:** cookies are port-blind on localhost (SameSite compares sites, not ports), so a page on another localhost port is same-site with the relay and its browser sends the dashboard cookies. Before, the dashboard trusted any localhost port, and such a page could open the dashboard WebSocket with the operator's cookie and watch activity metadata (event names, agent and channel names, message and task ids; never message content). The dashboard now trusts only its own exact origins: each hostname the Host check accepts, at the bound port.
 - **Security:** a cookie-authenticated, state-changing `/api` request and a cookie-authenticated dashboard WebSocket handshake need a present exact Origin, or `Sec-Fetch-Site: same-origin`. Bearer, `?auth=` and `Sec-WebSocket-Protocol: bearer.<secret>` requests are exempt.
 - **Changed (breaking for a custom list):** `allowed_dashboard_origins` defaults to empty (the relay's own origins) and accepts exact origins only. A `:*` or `*.` entry refuses startup and names the entry. Reaching the dashboard through a tunnel or proxy on another port needs that exact origin listed.
+- **Security:** every response carries `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`, so no page can frame the dashboard (clickjacking).
+- **Fixed:** `GET /api/operator-identity` now checks Origin like the other dashboard routes. A `host:port` entry in `RELAY_HTTP_ALLOWED_HOSTS` is trusted as an origin at that port.
 - **Tested:** no CORS grant is ever sent (no `Access-Control-Allow-Credentials`, no preflight grant), and every dashboard WebSocket frame has exactly its metadata keys.
 
 ### Node 24.23 in the fleet classifier's option table

@@ -44,15 +44,24 @@ export function isValidExactOriginEntry(entry: unknown): boolean {
 }
 
 /**
- * The relay's OWN origins: each hostname the Host check accepts, at the port the listener bound (http; and https too
- * when RELAY_TLS_ENABLED says a terminator serves it). A bare IPv6 hostname is bracketed.
+ * The relay's OWN origins: each entry the Host check accepts (http; and https too when RELAY_TLS_ENABLED says a
+ * terminator serves it).
+ *   - A bare hostname or IP ("localhost", "127.0.0.1", "::1", "[::1]"): at the port the listener bound.
+ *   - A host:port entry ("localhost:9000", "[::1]:9000"): at THAT port. The Host check matches such an entry exactly, so
+ *     a browser can only reach the relay through it as host:that-port (a proxy or tunnel), and its Origin carries that
+ *     port.
+ * A bare IPv6 hostname is bracketed.
  */
 export function relaySelfOrigins(port: number, hostnames: Iterable<string>, tls: boolean): Set<string> {
   const out = new Set<string>();
   for (const name of hostnames) {
-    const host = name.includes(":") && !name.startsWith("[") ? `[${name}]` : name;
+    let hostPort: string;
+    const withPort = /^(\[[^\]]+\]|[^:[\]]+):(\d{1,5})$/.exec(name);
+    if (withPort) hostPort = `${withPort[1]}:${withPort[2]}`;
+    else if (name.includes(":") && !name.startsWith("[")) hostPort = `[${name}]:${port}`;
+    else hostPort = `${name}:${port}`;
     for (const scheme of tls ? ["http", "https"] : ["http"]) {
-      const c = canonicalOrigin(`${scheme}://${host}:${port}`);
+      const c = canonicalOrigin(`${scheme}://${hostPort}`);
       if (c !== null) out.add(c);
     }
   }
