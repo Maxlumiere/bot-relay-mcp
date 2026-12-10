@@ -160,7 +160,9 @@ const ASYNC_HANDLERS: Record<string, { writesAfterAwait: string[]; bodySha256: s
   },
   "src/tools/status.ts:handleHealthCheck": {
     writesAfterAwait: [],
-    bodySha256: "17d14b83091e08c9145a55c7def62e538d1a13cc7e4b01b2671c2cb6503e3166",
+    // Re-reviewed for ADR-0052 PR2 (G1): the new early return after `await checkToken` (HTTP, no valid token) only READS
+    // (publicHealthFields: the mint secret file, an env flag; loadConfig): no write after the await.
+    bodySha256: "21231e52b62fabbe0167c110c3ba16c7358537ebc49dbb55bdf229d3ecfb4ca6",
     why: "a no-auth tool: its optional token diagnostic goes through authorizeAgentToken + revalidate (status.ts checkToken)",
   },
 };

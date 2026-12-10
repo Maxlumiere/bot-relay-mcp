@@ -67,15 +67,12 @@ import { checkHostHeader, parseHostAllowlist, DEFAULT_LOOPBACK_HOSTNAMES } from 
 import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { loadConfig, resolveDashboardSecret, getConfigPath } from "../config.js";
 import { log } from "../logger.js";
-import { mintMode, prepareMintSecret } from "../mint-gate.js";
+import { prepareMintSecret } from "../mint-gate.js";
+import { publicHealthFields } from "../public-health.js";
 import { pushKanbanSnapshotOnce } from "../dashboard-push.js";
 import { hasForwardingHeader, isPureLoopback, remotePrivilegeOptIn, REMOTE_PRIVILEGE_OPT_IN } from "../remote-privilege.js";
 import { requestContext } from "../request-context.js";
 import { canonicalCidr, canonicalIp, cidrContains, formatIp, isLoopbackPeer, type CanonicalCidr } from "../cidr.js";
-import { VERSION } from "../version.js";
-import { RESOLVER_REVISION } from "../resolve-instance.js";
-import { LOADED_BUILD } from "../loaded-build.js";
-import { PROTOCOL_VERSION } from "../protocol.js";
 import type { Server } from "http";
 import { structuralBoundMiddleware } from "../structural-bound.js";
 import { shutdown } from "../shutdown.js";
@@ -669,40 +666,9 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   }
 
   // Health check (auth-free)
-  app.get("/health", (req: Request, res: Response) => {
-    const mint = mintMode();
-    res.json({
-      status: "ok",
-      version: VERSION,
-      protocol_version: PROTOCOL_VERSION,
-      // ADR-0048 PR D: Tether bundles this resolver and compares this value to its own.
-      resolver_revision: RESOLVER_REVISION,
-      // ADR-0047: the build the daemon LOADED (fixed at load, never re-read from disk).
-      build: LOADED_BUILD,
-      transport: "http",
-      auth_required: !!config.http_secret,
-      // PR-D (Q1, Q5): whether creating a NEW agent name over HTTP needs the registration secret. Anything
-      // but "secret" is a deploy-check FAIL; "open-dev" is RELAY_ALLOW_OPEN_MINT=1 (loopback only).
-      // ADR-0052 PR2: WHY it is unusable (a path, and a uid, mode or SID) is never here, from any peer: /health
-      // carries no path, count, name or local identity (an exact key-set row pins it). `relay doctor` names it.
-      mint,
-      // v2.15.2 — MONOTONIC process uptime (process.uptime(), NOT Date.now
-      // wall-clock, which can jump on clock adjustments). A follow-on Tether
-      // health-poll uses this as a silent-death detector: a decrease across
-      // polls means the daemon restarted under a still-open connection. The
-      // detector MUST compare with a STRICT `<` (uptime went backwards), never
-      // `<=` — uptime is non-decreasing within one process, so `<=` would
-      // false-trigger on two equal readings.
-      uptime_seconds: Math.floor(process.uptime()),
-      // The daemon's outbox tail is the SOLE writer of wake markers, so this
-      // process is the only thing that can answer "will markers actually be
-      // written?". Exposed so `relay watch` can assert the wake path END TO END
-      // instead of echoing its own env — a watcher that merely reads its own
-      // RELAY_FILESYSTEM_MARKERS can print "event-driven" while nothing on the
-      // producer side ever touches the marker. Reachability alone is not proof;
-      // this field is what makes the assertion honest.
-      filesystem_markers: markersEnabled(),
-    });
+  app.get("/health", (_req: Request, res: Response) => {
+    // ADR-0052 PR2: the one public builder (src/public-health.ts), shared with the health_check tool's no-token reply.
+    res.json(publicHealthFields({ transport: "http", authRequired: !!config.http_secret }));
   });
 
   // v1.7 + v2.2.0 Codex H3: Origin check delegates to the shared helper

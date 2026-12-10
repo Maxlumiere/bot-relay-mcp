@@ -14,6 +14,8 @@ import { ERROR_CODES } from "../error-codes.js";
 import { authenticateAgent } from "../auth.js";
 import type { AuthStateInput } from "../auth.js";
 import { currentContext } from "../request-context.js";
+import { publicHealthFields } from "../public-health.js";
+import { loadConfig } from "../config.js";
 import { authorizeAgentToken } from "../authorize-token.js";
 import { revalidate } from "../auth-verdict.js";
 import { broadcastDashboardEvent } from "../transport/websocket.js";
@@ -265,6 +267,30 @@ export async function handleHealthCheck(input: HealthCheckInput) {
 
   const presentedToken = resolveTokenForHealthCheck(input);
   const tokenCheck: TokenCheckResult | null = presentedToken ? await checkToken(presentedToken) : null;
+  const tokenFields = tokenCheck
+    ? {
+        token_validated: true,
+        auth_error: tokenCheck.auth_error,
+        ...(tokenCheck.auth_error_reason ? { auth_error_reason: tokenCheck.auth_error_reason } : {}),
+        ...(tokenCheck.agent_name ? { agent_name: tokenCheck.agent_name } : {}),
+        ...(tokenCheck.auth_state ? { auth_state: tokenCheck.auth_state } : {}),
+      }
+    : {};
+
+  // ADR-0052 PR2 (G1): over HTTP, the counts, edge_id, legacy_grace_active and the surface (which names the tools
+  // hidden by the profile) go only to a caller holding a VALID agent token. Anyone else gets exactly /health's fields
+  // (the one public builder), plus the check of the token it presented, if any: the SessionStart hook reads auth_error
+  // to find a stale token. stdio is unchanged (a local process that can spawn the server can already open the DB).
+  if (currentContext().transport === "http" && !(tokenCheck && !tokenCheck.auth_error)) {
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text: JSON.stringify({ ...publicHealthFields({ transport: "http", authRequired: !!loadConfig().http_secret }), ...tokenFields }, null, 2),
+        },
+      ],
+    };
+  }
 
   return {
     content: [
@@ -293,15 +319,7 @@ export async function handleHealthCheck(input: HealthCheckInput) {
             // absent from the inventory) from "not connected" (no health_check response at all). Always
             // reachable — health_check is visible in every profile.
             surface: resolveSurfaceSummary(),
-            ...(tokenCheck
-              ? {
-                  token_validated: true,
-                  auth_error: tokenCheck.auth_error,
-                  ...(tokenCheck.auth_error_reason ? { auth_error_reason: tokenCheck.auth_error_reason } : {}),
-                  ...(tokenCheck.agent_name ? { agent_name: tokenCheck.agent_name } : {}),
-                  ...(tokenCheck.auth_state ? { auth_state: tokenCheck.auth_state } : {}),
-                }
-              : {}),
+            ...tokenFields,
           },
           null,
           2
