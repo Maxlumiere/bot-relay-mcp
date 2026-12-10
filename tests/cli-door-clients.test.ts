@@ -1295,3 +1295,189 @@ describe.skipIf(!REMOTE_IP)("#444 R1, black box against a FAKE REMOTE relay (sec
   }, 60_000);
 });
 
+
+// ADR-0052 PR1 (the ruling's Q6): `relay send` carries an idempotency key on BOTH paths and retries only with it.
+// A fresh UUIDv4 per invocation unless --idempotency-key K is given. A retry happens ONLY after the request was
+// written (a timeout, a reset), at most 2 more attempts, inside the command's overall --timeout-ms. No answer at
+// all: `unknown` with the key on stderr, exit 3 (0 sent, 1 refused, 2 local / unreachable). A refused connection
+// BEFORE the write is a plain failure (exit 2), never `unknown`.
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+describe("ADR-0052 PR1: relay send, LOCAL path (the owner door) carries the key", () => {
+  it("--idempotency-key K twice: one message; the second reply is the duplicate with the same id", async () => {
+    const c = newCase("pr1-local-key");
+    const token = seedNativeDb(c);
+    registerExtra(c, "pr1-peer");
+    const d = await startDaemon(c);
+    const spy = await recorder();
+    const env = { RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(spy.port), RELAY_AGENT_TOKEN: token };
+    const a = await relayAsync(c, ["send", "pr1-peer", "pr1 local", "--from", AGENT, "--idempotency-key", "pr1-local-k", "--json"], env);
+    expect(a.status, a.stderr).toBe(0);
+    const b = await relayAsync(c, ["send", "pr1-peer", "pr1 local", "--from", AGENT, "--idempotency-key", "pr1-local-k", "--json"], env);
+    expect(b.status, b.stderr).toBe(0);
+    const ja = JSON.parse(a.stdout.trim());
+    const jb = JSON.parse(b.stdout.trim());
+    expect(jb.duplicate).toBe(true);
+    expect(jb.message_id).toBe(ja.message_id);
+    await stopDaemon(d.child);
+    const dump = await dbDump(c);
+    const msgs = dump.messages.slice(1).filter((r) => r.includes(AGENT));
+    expect(msgs).toHaveLength(1);
+  }, 120_000);
+
+  it("without the flag, each invocation stores a fresh UUIDv4 key for the sender", async () => {
+    const c = newCase("pr1-local-auto");
+    const token = seedNativeDb(c);
+    registerExtra(c, "pr1-peer");
+    const d = await startDaemon(c);
+    const spy = await recorder();
+    const env = { RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(spy.port), RELAY_AGENT_TOKEN: token };
+    for (let i = 0; i < 2; i++) {
+      const s = await relayAsync(c, ["send", "pr1-peer", "same text", "--from", AGENT, "--json"], env);
+      expect(s.status, s.stderr).toBe(0);
+    }
+    await stopDaemon(d.child);
+    const dump = await dbDump(c);
+    const [cols, ...rows] = dump.send_idempotency ?? [[]];
+    const ki = (cols as string[]).indexOf("idempotency_key");
+    const fi = (cols as string[]).indexOf("from_agent");
+    const keys = rows.filter((r) => r[fi] === AGENT).map((r) => String(r[ki]));
+    expect(keys).toHaveLength(2);
+    for (const k of keys) expect(k).toMatch(UUID_V4);
+    expect(keys[0]).not.toBe(keys[1]);
+  }, 120_000);
+});
+
+describe.skipIf(!REMOTE_IP)("ADR-0052 PR1: relay send, REMOTE path (/api/send-message) carries the key and retries only with it", () => {
+  const LOCAL_TOKEN = "pr1-remote-launcher-token-aaaaaaaa";
+  type Sock = import("node:net").Socket;
+  type Mode = "hang" | "reset" | "refuse-409" | ((n: number, res: http.ServerResponse, sock: Sock) => void);
+  async function fakeRemote(mode: Mode) {
+    const reqs: Array<{ url?: string; body: string; at: number }> = [];
+    const socks = new Set<Sock>();
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (d) => (body += d));
+      req.on("end", () => {
+        reqs.push({ url: req.url, body, at: Date.now() });
+        const n = reqs.length;
+        if (mode === "hang") return; // written, never answered
+        if (mode === "reset") return void req.socket.destroy();
+        if (mode === "refuse-409") {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          return void res.end(JSON.stringify({ success: false, error: "idempotency key reused with a different payload", error_code: "IDEMPOTENCY_CONFLICT" }));
+        }
+        mode(n, res, req.socket);
+      });
+    });
+    server.on("connection", (s) => {
+      socks.add(s);
+      s.on("close", () => socks.delete(s));
+    });
+    const port = await new Promise<number>((resolve) => server.listen(0, "0.0.0.0", () => resolve((server.address() as AddressInfo).port)));
+    const keys = () =>
+      reqs
+        .filter((q) => q.url === "/api/send-message")
+        .map((q) => {
+          try {
+            return JSON.parse(q.body).idempotency_key as string;
+          } catch {
+            return "unparseable";
+          }
+        });
+    return {
+      port,
+      reqs,
+      keys,
+      close: () =>
+        new Promise<void>((r) => {
+          for (const s of socks) s.destroy();
+          server.close(() => r());
+        }),
+    };
+  }
+  function remoteCase(tag: string, port: number): Case {
+    const c = newCase(tag);
+    seedNativeDb(c);
+    fs.writeFileSync(c.cfg, JSON.stringify({ http_host: REMOTE_IP, http_port: port }), { mode: 0o600 });
+    return c;
+  }
+  const remoteEnv = (c: Case, port: number) => baseEnv(c, { RELAY_HTTP_PORT: String(port), RELAY_AGENT_TOKEN: LOCAL_TOKEN, RELAY_HTTP_HOST: REMOTE_IP! });
+  const ok = (id: string) => (_n: number, res: http.ServerResponse) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ success: true, message_id: id, status: "stored" }));
+  };
+
+  it("the body carries a fresh UUIDv4 key by default, and K with --idempotency-key K", async () => {
+    const f = await fakeRemote(ok("pr1-remote-id-1"));
+    const c = remoteCase("pr1-remote-key", f.port);
+    const a = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT]);
+    expect(a.status, a.stderr).toBe(0);
+    const b = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-given"]);
+    expect(b.status, b.stderr).toBe(0);
+    const keys = f.keys();
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toMatch(UUID_V4);
+    expect(keys[1]).toBe("pr1-k-given");
+    await f.close();
+  }, 60_000);
+
+  it("a remote that takes the request and never answers: 3 attempts, ONE key, then `unknown` with the key, exit 3, inside --timeout-ms", async () => {
+    const f = await fakeRemote("hang");
+    const c = remoteCase("pr1-remote-hang", f.port);
+    const t0 = Date.now();
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-hang", "--timeout-ms", "3000"]);
+    const took = Date.now() - t0;
+    expect(r.status, r.stderr).toBe(3);
+    expect(f.keys()).toEqual(["pr1-k-hang", "pr1-k-hang", "pr1-k-hang"]);
+    expect(r.stderr).toMatch(/unknown/);
+    expect(r.stderr).toContain("pr1-k-hang");
+    expect(r.stdout.trim()).toBe("");
+    expect(took, "bounded by the overall timeout (plus process start)").toBeLessThan(3000 + 5000);
+    expect(r.stdout + r.stderr).not.toContain(LOCAL_TOKEN);
+    await f.close();
+  }, 60_000);
+
+  it("a reset after the write is retried with the SAME key; a later success is a plain success (exit 0, the id)", async () => {
+    const f = await fakeRemote((n, res, sock) => {
+      if (n === 1) return void sock.destroy();
+      ok("pr1-remote-id-2")(n, res);
+    });
+    const c = remoteCase("pr1-remote-reset", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--timeout-ms", "5000"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("pr1-remote-id-2");
+    const keys = f.keys();
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toMatch(UUID_V4);
+    expect(keys[1]).toBe(keys[0]);
+    await f.close();
+  }, 60_000);
+
+  it("every attempt reset: `unknown`, exit 3, three attempts with one key", async () => {
+    const f = await fakeRemote("reset");
+    const c = remoteCase("pr1-remote-reset-all", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-reset", "--timeout-ms", "5000"]);
+    expect(r.status, r.stderr).toBe(3);
+    expect(f.keys()).toEqual(["pr1-k-reset", "pr1-k-reset", "pr1-k-reset"]);
+    expect(r.stderr).toContain("pr1-k-reset");
+    await f.close();
+  }, 60_000);
+
+  it("a refused connection BEFORE the write is a plain failure: exit 2, never `unknown`", async () => {
+    const port = await getFreePort();
+    const c = remoteCase("pr1-remote-refused", port);
+    const r = await relayWithEnv(remoteEnv(c, port), ["send", "pr1-peer", "hi", "--from", AGENT, "--timeout-ms", "3000"]);
+    expect(r.status, r.stderr).toBe(2);
+    expect(r.stderr).not.toMatch(/\bunknown\b/);
+  }, 60_000);
+
+  it("an answered refusal (409 IDEMPOTENCY_CONFLICT) is final: exit 1, ONE attempt, no retry", async () => {
+    const f = await fakeRemote("refuse-409");
+    const c = remoteCase("pr1-remote-409", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-409"]);
+    expect(r.status, r.stderr).toBe(1);
+    expect(f.keys()).toEqual(["pr1-k-409"]);
+    await f.close();
+  }, 60_000);
+});

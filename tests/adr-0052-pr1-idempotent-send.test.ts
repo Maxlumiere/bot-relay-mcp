@@ -1,0 +1,573 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * ADR-0052 PR1: the idempotent send and GET /v1/meta.
+ *
+ * Every row drives a shipped surface: the MCP `send_message` tool through the HTTP dispatcher (token-bound), REST
+ * `/api/send-message` through the full operator gate, and `GET /v1/meta`. Effects are counted where they land:
+ * message rows, `inbox_events` rows (the wake), and POSTs received by a real webhook endpoint.
+ *
+ * The rows, from the ADR's section 9 and the PR1 ruling:
+ *   - a retry with the same key and the same EFFECTIVE payload returns the original message_id with
+ *     `duplicate: true`, and creates no row, no wake and no webhook;
+ *   - the same key with a different payload is IDEMPOTENCY_CONFLICT (REST 409), echoing nothing stored;
+ *   - the key and the message commit or roll back together (fault injection by trigger, both directions);
+ *   - a key STRICTLY older than 72 h (the DB's own clock) counts as new: rows at 72 h - 1 s and + 1 s;
+ *   - deleting the agent row clears its keys; a token rotation keeps them; deleting the message cascades its key;
+ *   - the key is scoped to the token-bound agent (A1); a key value is never logged (A2);
+ *   - a stored row that cannot be decrypted fails closed: an error, no echo, no second message;
+ *   - /v1/meta returns exactly { protocol_version, capabilities: ["idempotent-send"] }, behind the Host check.
+ */
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import fs from "fs";
+import path from "path";
+import os from "os";
+import http from "http";
+import crypto from "crypto";
+import { fileURLToPath } from "url";
+import type { Server as HttpServer } from "http";
+import { mintHeaders } from "./_helpers/mint.js";
+import { OPERATOR_SECRET, operatorPost, rawRequest } from "./_helpers/operator-auth.js";
+
+const TEST_DB_DIR = path.join(os.tmpdir(), "bot-relay-adr0052-pr1-" + process.pid);
+const TEST_DB_PATH = path.join(TEST_DB_DIR, "relay.db");
+process.env.RELAY_DB_PATH = TEST_DB_PATH;
+delete process.env.RELAY_AGENT_TOKEN;
+delete process.env.RELAY_AGENT_NAME;
+delete process.env.RELAY_AGENT_ROLE;
+delete process.env.RELAY_AGENT_CAPABILITIES;
+delete process.env.RELAY_ALLOW_LEGACY;
+// Content is encrypted at rest in this file, so the comparison must decrypt, and a tampered row must fail closed.
+process.env.RELAY_ENCRYPTION_KEY = crypto.randomBytes(32).toString("base64");
+process.env.RELAY_ALLOW_PRIVATE_WEBHOOKS = "1";
+process.env.RELAY_DASHBOARD_SECRET = OPERATOR_SECRET;
+
+const { startHttpServer } = await import("../src/transport/http.js");
+const { closeDb, getDb, purgeOldRecords, CURRENT_SCHEMA_VERSION } = await import("../src/db.js");
+const { PROTOCOL_VERSION } = await import("../src/protocol.js");
+const { ownerPeekRouteAllowed } = await import("../src/owner-endpoint.js");
+
+let server: HttpServer;
+let port = 0;
+let baseUrl = "";
+
+// --- A real webhook endpoint: counts every message.sent POST it receives ----------------------------------------
+let hookServer: HttpServer;
+let hookUrl = "";
+const hookHits: Array<{ event: string; message_id?: string; content?: string }> = [];
+
+async function mcpCall(method: string, params: any, headers: Record<string, string> = {}): Promise<any> {
+  const res = await fetch(`${baseUrl}/mcp`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      ...(params?.name === "register_agent" ? mintHeaders() : {}),
+      ...headers,
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  const text = await res.text();
+  const dataLine = text.split("\n").find((l) => l.startsWith("data:"));
+  return dataLine ? JSON.parse(dataLine.slice(5).trim()) : JSON.parse(text);
+}
+
+async function tool(name: string, args: Record<string, unknown>): Promise<any> {
+  const resp = await mcpCall("tools/call", { name, arguments: args });
+  // A handler that THROWS (an injected SQL fault, an internal error) surfaces as a JSON-RPC error with no result:
+  // that is a failed send, reported as such, never a crash of the row.
+  if (!resp.result) return { success: false, rpc_error: resp.error ?? null };
+  const text = resp.result.content?.[0]?.text ?? "";
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { success: false, non_json: text, is_error: resp.result.isError === true };
+  }
+}
+
+async function register(name: string, caps: string[] = []): Promise<string> {
+  const body = await tool("register_agent", { name, role: "r", capabilities: caps });
+  expect(typeof body.agent_token).toBe("string");
+  return body.agent_token as string;
+}
+
+let seq = 0;
+/** A fresh sender/recipient pair (names are unique per row, so rows never share keys or counts). */
+async function pair(): Promise<{ from: string; to: string; tok: string; toTok: string }> {
+  seq += 1;
+  const from = `idem-from-${seq}`;
+  const to = `idem-to-${seq}`;
+  const tok = await register(from);
+  const toTok = await register(to);
+  return { from, to, tok, toTok };
+}
+
+function send(p: { from: string; to: string; tok: string }, extra: Record<string, unknown>): Promise<any> {
+  return tool("send_message", { from: p.from, to: p.to, content: "hello", priority: "normal", agent_token: p.tok, ...extra });
+}
+
+function messageRows(from: string): Array<{ id: string; to_agent: string }> {
+  return getDb().prepare("SELECT id, to_agent FROM messages WHERE from_agent = ?").all(from) as Array<{ id: string; to_agent: string }>;
+}
+function wakeRows(to: string): number {
+  return (getDb().prepare("SELECT COUNT(*) AS n FROM inbox_events WHERE agent_name = ? AND reason = 'message_received'").get(to) as { n: number }).n;
+}
+function keyRows(from: string): Array<{ idempotency_key: string; message_id: string; created_at: string }> {
+  return getDb()
+    .prepare("SELECT idempotency_key, message_id, created_at FROM send_idempotency WHERE from_agent = ?")
+    .all(from) as Array<{ idempotency_key: string; message_id: string; created_at: string }>;
+}
+async function settleHooks(): Promise<void> {
+  await new Promise((r) => setTimeout(r, 300));
+}
+function hooksFor(messageIds: string[]): number {
+  return hookHits.filter((h) => h.event === "message.sent" && h.message_id && messageIds.includes(h.message_id)).length;
+}
+function hooksForContent(content: string): number {
+  return hookHits.filter((h) => h.event === "message.sent" && h.content === content).length;
+}
+
+beforeAll(async () => {
+  if (fs.existsSync(TEST_DB_DIR)) fs.rmSync(TEST_DB_DIR, { recursive: true, force: true });
+  fs.mkdirSync(TEST_DB_DIR, { recursive: true });
+  hookServer = http.createServer((req, res) => {
+    let b = "";
+    req.setEncoding("utf8");
+    req.on("data", (c) => (b += c));
+    req.on("end", () => {
+      try {
+        const j = JSON.parse(b);
+        hookHits.push({ event: j.event, message_id: j.message_id, content: j.content });
+      } catch {
+        hookHits.push({ event: "unparseable" });
+      }
+      res.writeHead(200).end("ok");
+    });
+  });
+  await new Promise<void>((r) => hookServer.listen(0, "127.0.0.1", () => r()));
+  const ha = hookServer.address();
+  hookUrl = `http://127.0.0.1:${typeof ha === "object" && ha ? ha.port : 0}/hook`;
+
+  server = startHttpServer(0, "127.0.0.1");
+  await new Promise((r) => setTimeout(r, 100));
+  const addr = server.address();
+  port = typeof addr === "object" && addr ? addr.port : 0;
+  baseUrl = `http://127.0.0.1:${port}`;
+
+  // One webhook for every message.sent (a loopback test daemon is pure loopback, so `webhooks` is usable here).
+  const hookOwnerTok = await register("idem-hook-owner", ["webhooks"]);
+  const wh = await tool("register_webhook", { url: hookUrl, event: "message.sent", agent_token: hookOwnerTok });
+  expect(wh.success).toBe(true);
+});
+
+afterAll(async () => {
+  server.close();
+  await new Promise<void>((r) => hookServer.close(() => r()));
+  closeDb();
+  if (fs.existsSync(TEST_DB_DIR)) fs.rmSync(TEST_DB_DIR, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  hookHits.length = 0;
+});
+
+describe("schema: send_idempotency (v28, additive)", () => {
+  it("the schema version is 28 and the table has UNIQUE(from_agent, idempotency_key) and a cascading FK to messages", () => {
+    expect(CURRENT_SCHEMA_VERSION).toBe(28);
+    const db = getDb();
+    const cols = (db.prepare("PRAGMA table_info(send_idempotency)").all() as Array<{ name: string }>).map((c) => c.name);
+    expect(cols).toEqual(expect.arrayContaining(["from_agent", "idempotency_key", "message_id", "created_at"]));
+    const fks = db.prepare("PRAGMA foreign_key_list(send_idempotency)").all() as Array<{ table: string; from: string; to: string; on_delete: string }>;
+    expect(fks).toEqual(expect.arrayContaining([expect.objectContaining({ table: "messages", from: "message_id", to: "id", on_delete: "CASCADE" })]));
+    const uniques = (db.prepare("PRAGMA index_list(send_idempotency)").all() as Array<{ name: string; unique: number }>).filter((i) => i.unique === 1);
+    const uniqueCols = uniques.map((u) =>
+      (db.prepare(`PRAGMA index_info(${JSON.stringify(u.name)})`).all() as Array<{ name: string }>).map((c) => c.name).join(","),
+    );
+    expect(uniqueCols).toContain("from_agent,idempotency_key");
+  });
+
+  it("foreign_keys is ON on this connection (the stdio and daemon paths share this opener; the wasm driver has its own row)", () => {
+    expect((getDb().prepare("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys).toBe(1);
+  });
+});
+
+describe("a retry with the same key and the same payload is a duplicate: same id, no row, no wake, no webhook", () => {
+  it("MCP: the first send is stored; the retry returns the original message_id with duplicate:true and changes nothing", async () => {
+    const p = await pair();
+    const first = await send(p, { idempotency_key: "k-dup-1" });
+    expect(first.success).toBe(true);
+    expect(first.status).toBe("stored");
+    expect(typeof first.created_at).toBe("string");
+    expect(first.duplicate).toBeUndefined();
+    expect(first).not.toHaveProperty("seq");
+    await settleHooks();
+    const wakesAfterFirst = wakeRows(p.to);
+    const hooksAfterFirst = hooksFor([first.message_id]);
+    expect(wakesAfterFirst).toBe(1);
+    expect(hooksAfterFirst).toBe(1);
+
+    const retry = await send(p, { idempotency_key: "k-dup-1" });
+    expect(retry.success).toBe(true);
+    expect(retry.duplicate).toBe(true);
+    expect(retry.message_id).toBe(first.message_id);
+    expect(retry.created_at).toBe(first.created_at);
+    expect(retry.status).toBe("stored");
+    await settleHooks();
+    expect(messageRows(p.from)).toHaveLength(1);
+    expect(wakeRows(p.to)).toBe(1);
+    expect(hooksFor([first.message_id])).toBe(1);
+  });
+
+  it("without a key, two identical sends are two messages (the key is opt-in; nothing dedupes by content)", async () => {
+    const p = await pair();
+    const a = await send(p, {});
+    const b = await send(p, {});
+    expect(a.success && b.success).toBe(true);
+    expect(a.message_id).not.toBe(b.message_id);
+    expect(messageRows(p.from)).toHaveLength(2);
+  });
+
+  it("EFFECTIVE values: an omitted disposition equals an explicit 'log'; the same deadline instant in another spelling is the same", async () => {
+    const p = await pair();
+    const a = await send(p, { idempotency_key: "k-eff-1" });
+    const b = await send(p, { idempotency_key: "k-eff-1", disposition: "log" });
+    expect(b.duplicate).toBe(true);
+    expect(b.message_id).toBe(a.message_id);
+
+    const c = await send(p, { idempotency_key: "k-eff-2", disposition: "obligation", deadline: "2027-01-02T03:04:05Z" });
+    const d = await send(p, { idempotency_key: "k-eff-2", disposition: "obligation", deadline: "2027-01-02T11:04:05+08:00" });
+    expect(d.duplicate).toBe(true);
+    expect(d.message_id).toBe(c.message_id);
+    expect(messageRows(p.from)).toHaveLength(2);
+  });
+
+  it("cross-surface: a tool send and a REST send with the same key and the same effective payload are one message", async () => {
+    const p = await pair();
+    const viaTool = await send(p, { idempotency_key: "k-cross-1", content: "same body" });
+    expect(viaTool.success).toBe(true);
+    const viaRest = await operatorPost(port, "/api/send-message", {
+      from: p.from,
+      to: p.to,
+      content: "same body",
+      from_agent_token: p.tok,
+      idempotency_key: "k-cross-1",
+    });
+    expect(viaRest.status).toBe(200);
+    expect(viaRest.json.duplicate).toBe(true);
+    expect(viaRest.json.message_id).toBe(viaTool.message_id);
+    expect(messageRows(p.from)).toHaveLength(1);
+  });
+
+  it("REST: a duplicate is 200 with the first-send shape plus duplicate:true", async () => {
+    const p = await pair();
+    const body = { from: p.from, to: p.to, content: "rest body", from_agent_token: p.tok, idempotency_key: "k-rest-1" };
+    const first = await operatorPost(port, "/api/send-message", body);
+    expect(first.status).toBe(200);
+    expect(first.json.success).toBe(true);
+    expect(first.json.status).toBe("stored");
+    expect(first.json.duplicate).toBeUndefined();
+    const again = await operatorPost(port, "/api/send-message", body);
+    expect(again.status).toBe(200);
+    expect(again.json.duplicate).toBe(true);
+    expect(again.json.message_id).toBe(first.json.message_id);
+    await settleHooks();
+    expect(messageRows(p.from)).toHaveLength(1);
+    expect(wakeRows(p.to)).toBe(1);
+    expect(hooksForContent("rest body")).toBe(1);
+  });
+});
+
+describe("the same key with a different payload is IDEMPOTENCY_CONFLICT, echoing nothing stored", () => {
+  const variants: Array<[string, Record<string, unknown>]> = [
+    ["content", { content: "a different body" }],
+    ["content (trailing space: exact bytes, no trimming)", { content: "hello " }],
+    ["priority", { priority: "high" }],
+    ["disposition", { disposition: "ask" }],
+    ["deadline", { disposition: "obligation", deadline: "2027-05-05T00:00:00Z" }],
+  ];
+  for (const [label, change] of variants) {
+    it(`MCP: a changed ${label} is a conflict; no second row; the error carries no stored field`, async () => {
+      const p = await pair();
+      const first = await send(p, { idempotency_key: "k-conf", content: "hello" });
+      expect(first.success).toBe(true);
+      const second = await send(p, { idempotency_key: "k-conf", ...change });
+      expect(second.success).toBe(false);
+      expect(second.error_code).toBe("IDEMPOTENCY_CONFLICT");
+      const text = JSON.stringify(second);
+      expect(text).not.toContain(first.message_id);
+      expect(text).not.toContain('"hello"');
+      expect(messageRows(p.from)).toHaveLength(1);
+    });
+  }
+
+  it("MCP: a changed recipient is a conflict and names neither recipient", async () => {
+    const p = await pair();
+    const other = await pair();
+    const first = await send(p, { idempotency_key: "k-conf-to" });
+    expect(first.success).toBe(true);
+    const second = await send(p, { idempotency_key: "k-conf-to", to: other.to });
+    expect(second.error_code).toBe("IDEMPOTENCY_CONFLICT");
+    expect(JSON.stringify(second)).not.toContain(p.to);
+    expect(messageRows(p.from)).toHaveLength(1);
+  });
+
+  it("REST: a conflict is 409 with no stored field echoed", async () => {
+    const p = await pair();
+    const base = { from: p.from, to: p.to, from_agent_token: p.tok, idempotency_key: "k-rest-conf" };
+    const first = await operatorPost(port, "/api/send-message", { ...base, content: "secret-looking stored body" });
+    expect(first.status).toBe(200);
+    const second = await operatorPost(port, "/api/send-message", { ...base, content: "another body" });
+    expect(second.status).toBe(409);
+    expect(second.json.error_code).toBe("IDEMPOTENCY_CONFLICT");
+    expect(second.body).not.toContain("secret-looking stored body");
+    expect(second.body).not.toContain(first.json.message_id);
+    expect(messageRows(p.from)).toHaveLength(1);
+  });
+});
+
+describe("A1: the key is scoped to the token-bound sender", () => {
+  it("two agents using the same key send two messages; neither sees the other's", async () => {
+    const a = await pair();
+    const b = await pair();
+    const ra = await send(a, { idempotency_key: "shared-key", content: "from a" });
+    const rb = await send(b, { idempotency_key: "shared-key", content: "from b" });
+    expect(ra.success && rb.success).toBe(true);
+    expect(rb.duplicate).toBeUndefined();
+    expect(rb.message_id).not.toBe(ra.message_id);
+    expect(keyRows(a.from)).toHaveLength(1);
+    expect(keyRows(b.from)).toHaveLength(1);
+  });
+
+  it("a send claiming another agent's name with one's own token is refused at auth, before any key lookup", async () => {
+    const a = await pair();
+    const b = await pair();
+    await send(a, { idempotency_key: "k-a1" });
+    const r = await tool("send_message", { from: a.from, to: a.to, content: "hello", priority: "normal", agent_token: b.tok, idempotency_key: "k-a1" });
+    expect(r.success).not.toBe(true);
+    expect(r.duplicate).toBeUndefined();
+    expect(JSON.stringify(r)).not.toContain(keyRows(a.from)[0].message_id);
+  });
+});
+
+describe("the key and the message commit or roll back together (fault injection)", () => {
+  it("a failing key insert rolls back the message: no message, no wake, no webhook", async () => {
+    const p = await pair();
+    const db = getDb();
+    db.exec(`CREATE TRIGGER t_idem_fail BEFORE INSERT ON send_idempotency WHEN NEW.from_agent = '${p.from}' BEGIN SELECT RAISE(ABORT, 'injected key-insert fault'); END`);
+    try {
+      const r = await send(p, { idempotency_key: "k-atomic-1", content: "atomic-1" });
+      expect(r.success).not.toBe(true);
+    } finally {
+      db.exec("DROP TRIGGER IF EXISTS t_idem_fail");
+    }
+    await settleHooks();
+    expect(messageRows(p.from)).toHaveLength(0);
+    expect(wakeRows(p.to)).toBe(0);
+    expect(hooksForContent("atomic-1")).toBe(0);
+  });
+
+  it("a failing message insert leaves no key behind, so the same key later sends normally", async () => {
+    const p = await pair();
+    const db = getDb();
+    db.exec(`CREATE TRIGGER t_msg_fail BEFORE INSERT ON messages WHEN NEW.from_agent = '${p.from}' BEGIN SELECT RAISE(ABORT, 'injected message-insert fault'); END`);
+    try {
+      const r = await send(p, { idempotency_key: "k-atomic-2" });
+      expect(r.success).not.toBe(true);
+    } finally {
+      db.exec("DROP TRIGGER IF EXISTS t_msg_fail");
+    }
+    expect(keyRows(p.from)).toHaveLength(0);
+    const ok = await send(p, { idempotency_key: "k-atomic-2" });
+    expect(ok.success).toBe(true);
+    expect(ok.duplicate).toBeUndefined();
+  });
+});
+
+describe("expiry: the DB's own clock, absent only when STRICTLY older than 72 h", () => {
+  function ageKey(from: string, key: string, secondsAgo: number): void {
+    getDb()
+      .prepare("UPDATE send_idempotency SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?) WHERE from_agent = ? AND idempotency_key = ?")
+      .run(`-${secondsAgo} seconds`, from, key);
+  }
+
+  it("72 h minus 1 s: still a duplicate", async () => {
+    const p = await pair();
+    const first = await send(p, { idempotency_key: "k-exp-1" });
+    ageKey(p.from, "k-exp-1", 72 * 3600 - 1);
+    const retry = await send(p, { idempotency_key: "k-exp-1" });
+    expect(retry.duplicate).toBe(true);
+    expect(retry.message_id).toBe(first.message_id);
+  });
+
+  it("72 h plus 1 s: a new message, and the key now points at it", async () => {
+    const p = await pair();
+    const first = await send(p, { idempotency_key: "k-exp-2" });
+    ageKey(p.from, "k-exp-2", 72 * 3600 + 1);
+    const again = await send(p, { idempotency_key: "k-exp-2" });
+    expect(again.success).toBe(true);
+    expect(again.duplicate).toBeUndefined();
+    expect(again.message_id).not.toBe(first.message_id);
+    expect(keyRows(p.from)).toEqual([expect.objectContaining({ idempotency_key: "k-exp-2", message_id: again.message_id })]);
+    expect(messageRows(p.from)).toHaveLength(2);
+  });
+
+  it("purgeOldRecords deletes expired keys and keeps live ones", async () => {
+    const p = await pair();
+    await send(p, { idempotency_key: "k-purge-old" });
+    await send(p, { idempotency_key: "k-purge-live", content: "live" });
+    ageKey(p.from, "k-purge-old", 72 * 3600 + 1);
+    purgeOldRecords(getDb());
+    expect(keyRows(p.from).map((k) => k.idempotency_key)).toEqual(["k-purge-live"]);
+  });
+});
+
+describe("key lifetime follows the agent row and the message row", () => {
+  it("unregister clears the agent's keys; after re-register the same key is a new message", async () => {
+    const p = await pair();
+    const first = await send(p, { idempotency_key: "k-unreg" });
+    const un = await tool("unregister_agent", { name: p.from, agent_token: p.tok });
+    expect(un.success).toBe(true);
+    expect(keyRows(p.from)).toHaveLength(0);
+    const tok2 = await register(p.from);
+    const again = await send({ ...p, tok: tok2 }, { idempotency_key: "k-unreg" });
+    expect(again.success).toBe(true);
+    expect(again.duplicate).toBeUndefined();
+    expect(again.message_id).not.toBe(first.message_id);
+  });
+
+  it("a token rotation keeps the row and so keeps the keys (same sender)", async () => {
+    const p = await pair();
+    const first = await send(p, { idempotency_key: "k-rot" });
+    const rot = await tool("rotate_token", { agent_name: p.from, agent_token: p.tok, grace_seconds: 0 });
+    expect(typeof rot.new_token).toBe("string");
+    const retry = await send({ ...p, tok: rot.new_token }, { idempotency_key: "k-rot" });
+    expect(retry.duplicate).toBe(true);
+    expect(retry.message_id).toBe(first.message_id);
+  });
+
+  it("deleting the message cascades its key away; the same key then sends a new message", async () => {
+    const p = await pair();
+    const first = await send(p, { idempotency_key: "k-cascade" });
+    getDb().prepare("DELETE FROM messages WHERE id = ?").run(first.message_id);
+    expect(keyRows(p.from)).toHaveLength(0);
+    const again = await send(p, { idempotency_key: "k-cascade" });
+    expect(again.success).toBe(true);
+    expect(again.duplicate).toBeUndefined();
+  });
+});
+
+describe("a stored row that cannot be decrypted fails closed", () => {
+  it("a retry against a tampered ciphertext is an error with no echo, and no second message is sent", async () => {
+    const p = await pair();
+    const first = await send(p, { idempotency_key: "k-tamper", content: "original plaintext" });
+    expect(first.success).toBe(true);
+    const db = getDb();
+    const stored = (db.prepare("SELECT content FROM messages WHERE id = ?").get(first.message_id) as { content: string }).content;
+    const parts = stored.split(":");
+    expect(parts.length).toBeGreaterThanOrEqual(3);
+    parts[parts.length - 1] = Buffer.from("tampered-ciphertext-bytes-0123456789").toString("base64");
+    db.prepare("UPDATE messages SET content = ? WHERE id = ?").run(parts.join(":"), first.message_id);
+    const retry = await send(p, { idempotency_key: "k-tamper", content: "original plaintext" });
+    expect(retry.success).not.toBe(true);
+    expect(retry.duplicate).toBeUndefined();
+    expect(JSON.stringify(retry)).not.toContain("original plaintext");
+    expect(JSON.stringify(retry)).not.toContain(first.message_id);
+    expect(messageRows(p.from)).toHaveLength(1);
+  });
+});
+
+describe("key validation: 1 to 128 characters, 0x21 to 0x7E", () => {
+  const bad: Array<[string, string]> = [
+    ["empty", ""],
+    ["129 characters", "k".repeat(129)],
+    ["a space", "has space"],
+    ["a tab", "has\ttab"],
+    ["DEL (0x7F)", "del\u007f"],
+    ["non-ASCII", "café"],
+  ];
+  for (const [label, key] of bad) {
+    it(`refuses ${label} with VALIDATION and sends nothing`, async () => {
+      const p = await pair();
+      const r = await send(p, { idempotency_key: key });
+      expect(r.success).not.toBe(true);
+      expect(r.error_code).toBe("VALIDATION");
+      expect(messageRows(p.from)).toHaveLength(0);
+    });
+  }
+  it("accepts exactly 128 characters and the edges of the range", async () => {
+    const p = await pair();
+    expect((await send(p, { idempotency_key: "k".repeat(128) })).success).toBe(true);
+    expect((await send(p, { idempotency_key: "!~", content: "edges" })).success).toBe(true);
+  });
+});
+
+describe("A2: a key value is never logged", () => {
+  it("neither stderr nor the audit log carries the key", async () => {
+    const p = await pair();
+    const key = "k-never-logged-" + crypto.randomBytes(6).toString("hex");
+    const writes: string[] = [];
+    const orig = process.stderr.write.bind(process.stderr);
+    (process.stderr as any).write = (chunk: any, ...rest: any[]) => {
+      writes.push(String(chunk));
+      return orig(chunk, ...rest);
+    };
+    try {
+      await send(p, { idempotency_key: key });
+      await send(p, { idempotency_key: key });
+      await send(p, { idempotency_key: key, content: "conflicting" });
+    } finally {
+      (process.stderr as any).write = orig;
+    }
+    expect(writes.join("")).not.toContain(key);
+    const auditCols = (getDb().prepare("PRAGMA table_info(audit_log)").all() as Array<{ name: string }>).map((c) => c.name);
+    const textCols = auditCols.filter((c) => c !== "id");
+    const hit = getDb()
+      .prepare(`SELECT COUNT(*) AS n FROM audit_log WHERE ${textCols.map((c) => `CAST(${c} AS TEXT) LIKE ?`).join(" OR ")}`)
+      .get(...textCols.map(() => `%${key}%`)) as { n: number };
+    expect(hit.n).toBe(0);
+  });
+});
+
+describe("the tool surface declares the key", () => {
+  it("send_message's schema has idempotency_key and its description says a key is not a secret", async () => {
+    const resp = await mcpCall("tools/list", {});
+    const t = resp.result.tools.find((x: any) => x.name === "send_message");
+    expect(t.inputSchema.properties).toHaveProperty("idempotency_key");
+    expect(String(t.description) + " " + String(t.inputSchema.properties.idempotency_key.description)).toMatch(/not a secret/i);
+  });
+});
+
+describe("TRIPWIRE (ADR-0046: a syntax check, not a behavioural proof): a hook that ever sends must use a key", () => {
+  it("every hook file that names send_message or /api/send-message also names idempotency_key (today: none sends)", () => {
+    const hooksDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "hooks");
+    const files = fs.readdirSync(hooksDir).filter((f) => f.endsWith(".sh"));
+    expect(files.length).toBeGreaterThan(0);
+    const offenders = files.filter((f) => {
+      const src = fs.readFileSync(path.join(hooksDir, f), "utf-8");
+      return /send_message|\/api\/send-message/.test(src) && !/idempotency_key/.test(src);
+    });
+    expect(offenders).toEqual([]);
+  });
+});
+
+describe("GET /v1/meta", () => {
+  it("returns exactly { protocol_version, capabilities: ['idempotent-send'] } and nothing else", async () => {
+    const r = await rawRequest(port, "GET", "/v1/meta", null, { Host: `127.0.0.1:${port}` });
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({ protocol_version: PROTOCOL_VERSION, capabilities: ["idempotent-send"] });
+  });
+
+  it("is behind the Host check (unlike /health): an unapproved Host is refused", async () => {
+    const r = await rawRequest(port, "GET", "/v1/meta", null, { Host: "evil.example" });
+    expect(r.status).toBe(421);
+    const h = await rawRequest(port, "GET", "/health", null, { Host: "evil.example" });
+    expect(h.status).toBe(200);
+  });
+
+  it("is not served on the owner-peek listener", () => {
+    expect(ownerPeekRouteAllowed("GET", "/v1/meta", false)).toBe(false);
+  });
+});
