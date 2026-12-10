@@ -174,9 +174,9 @@ beforeEach(() => {
   hookHits.length = 0;
 });
 
-describe("schema: send_idempotency (v28, additive)", () => {
-  it("the schema version is 28 and the table has UNIQUE(from_agent, idempotency_key) and a cascading FK to messages", () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(28);
+describe("schema: send_idempotency (v29, additive)", () => {
+  it("the schema version is 29 and the table has UNIQUE(from_agent, idempotency_key) and a cascading FK to messages", () => {
+    expect(CURRENT_SCHEMA_VERSION).toBe(29);
     const db = getDb();
     const cols = (db.prepare("PRAGMA table_info(send_idempotency)").all() as Array<{ name: string }>).map((c) => c.name);
     expect(cols).toEqual(expect.arrayContaining(["from_agent", "idempotency_key", "message_id", "created_at"]));
@@ -537,6 +537,30 @@ describe("the tool surface declares the key", () => {
     const t = resp.result.tools.find((x: any) => x.name === "send_message");
     expect(t.inputSchema.properties).toHaveProperty("idempotency_key");
     expect(String(t.description) + " " + String(t.inputSchema.properties.idempotency_key.description)).toMatch(/not a secret/i);
+  });
+});
+
+describe("relay send: the four exit codes are pinned, and listed in --help and the README", () => {
+  it("SEND_EXIT is exactly 0 stored / 1 refused / 2 local / 3 unknown, and both texts list all four", async () => {
+    const sendCli = await import("../src/cli/send.js");
+    expect(sendCli.SEND_EXIT).toEqual({ stored: 0, refused: 1, local: 2, unknown: 3 });
+    const out: string[] = [];
+    const orig = process.stdout.write.bind(process.stdout);
+    (process.stdout as any).write = (chunk: any) => {
+      out.push(String(chunk)); // captured, not printed
+      return true;
+    };
+    try {
+      expect(await sendCli.run(["--help"])).toBe(0);
+    } finally {
+      (process.stdout as any).write = orig;
+    }
+    const help = out.join("");
+    expect(help).toMatch(/Exit codes: 0 stored; 1 the relay refused/);
+    expect(help).toMatch(/2 a local refusal/);
+    expect(help).toMatch(/3 unknown/);
+    const readme = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "README.md"), "utf-8");
+    for (const row of ["| 0 | stored", "| 1 | the relay refused", "| 2 | a local refusal", "| 3 | unknown"]) expect(readme).toContain(row);
   });
 });
 

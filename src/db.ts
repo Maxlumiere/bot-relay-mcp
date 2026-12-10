@@ -519,6 +519,7 @@ function applySchemaSetup(db: CompatDatabase): void {
   migrateSchemaToV2_26(db);
   migrateSchemaToV2_27(db);
   migrateSchemaToV2_28(db);
+  migrateSchemaToV2_29(db);
   seedBuiltinTaskSchemas(db);
   finalizeSchemaVersion(db);
   purgeOldRecords(db);
@@ -835,7 +836,7 @@ function initSchema(db: CompatDatabase): void {
  * Migrations are idempotent and run unconditionally at init; the version
  * bump is the semantic marker visible to backup/restore.
  */
-export const CURRENT_SCHEMA_VERSION = 28;
+export const CURRENT_SCHEMA_VERSION = 29;
 
 /**
  * Read the live DB's recorded schema version. Throws if the table is
@@ -2221,6 +2222,23 @@ function migrateSchemaToV2_25(db: CompatDatabase): void {
  * agent re-registers (NULL reads as UNCOVERED: the safe side).
  */
 /**
+ * ADR-0052 PR1 (schema v29): the idempotent send. One row per (authenticated sender, key), pointing at the message it
+ * stored; a deleted message takes its key with it (ON DELETE CASCADE). created_at is the DB's own clock, and a key is
+ * absent once it is STRICTLY older than 72 h. Additive: existing databases gain an empty table.
+ */
+function migrateSchemaToV2_29(db: CompatDatabase): void {
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS send_idempotency (" +
+      "from_agent TEXT NOT NULL, " +
+      "idempotency_key TEXT NOT NULL, " +
+      "message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE, " +
+      "created_at TEXT NOT NULL, " +
+      "UNIQUE (from_agent, idempotency_key))"
+  );
+  db.exec("CREATE INDEX IF NOT EXISTS idx_send_idempotency_message ON send_idempotency(message_id)");
+}
+
+/**
  * Schema v28: schema_info.fk_audit_completed_at, the marker of the one-time foreign key audit (runForeignKeyAuditOnce).
  * NULL until a COMPLETE audit run; additive, so every existing database starts unaudited and is audited once.
  */
@@ -3043,6 +3061,7 @@ const REAPABLE_ORPHAN_WHERE = "established_at IS NULL AND session_id IS NULL";
  */
 function deleteReapableOrphan(db: CompatDatabase, name: string): boolean {
   const r = db.prepare(`DELETE FROM agents WHERE name = ? AND ${REAPABLE_ORPHAN_WHERE}`).run(name);
+  if (r.changes > 0) clearIdempotencyKeys(db, name);
   // v2.23.x #140 — an orphan-reap DELETE ends the name's liveness identity, so
   // evict both probe caches unconditionally: a stale entry must not outlive the
   // binding it described and mislabel a re-used name.
@@ -3305,6 +3324,8 @@ export async function explicitCallerCachePut(
 let undeliveredGraceWarned = false;
 
 export function purgeOldRecords(db: CompatDatabase): void {
+  // ADR-0052: idempotency keys STRICTLY older than 72 h, on the DB's own clock (the same rule as the lookup).
+  db.prepare(`DELETE FROM send_idempotency WHERE ${IDEMPOTENCY_EXPIRED_SQL}`).run();
   const now = Date.now();
   const sevenDaysAgo = new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString();
   const thirtyDaysAgo = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -3698,6 +3719,7 @@ export function teardownAgent(
   const tx = db.transaction(() => {
     db.prepare("DELETE FROM agents WHERE name = ?").run(name);
     db.prepare("DELETE FROM agent_capabilities WHERE agent_name = ?").run(name);
+    clearIdempotencyKeys(db, name);
   });
   tx();
   // v2.23.x #140 — a teardown DELETE ends the name's liveness identity, so evict
@@ -5910,14 +5932,18 @@ export function getDashboardAgentSnapshots(
 
 export function unregisterAgent(name: string, expectedSessionId?: string): boolean {
   const db = getDb();
-  let result: { changes: number };
-  if (expectedSessionId) {
-    result = db.prepare(
-      "DELETE FROM agents WHERE name = ? AND session_id = ?"
-    ).run(name, expectedSessionId);
-  } else {
-    result = db.prepare("DELETE FROM agents WHERE name = ?").run(name);
-  }
+  let result: { changes: number } = { changes: 0 };
+  // ADR-0052: the agent's idempotency keys go in the SAME transaction as its row.
+  db.transaction(() => {
+    if (expectedSessionId) {
+      result = db.prepare(
+        "DELETE FROM agents WHERE name = ? AND session_id = ?"
+      ).run(name, expectedSessionId);
+    } else {
+      result = db.prepare("DELETE FROM agents WHERE name = ?").run(name);
+    }
+    if (result.changes > 0) clearIdempotencyKeys(db, name);
+  })();
   // v2.23.x #140 — deleting a row ENDS the name's liveness identity, so evict
   // both probe caches unconditionally. This is not a false-`dead` source (a
   // re-registered name has no anchor yet → computeLivenessVerdict returns
@@ -6553,6 +6579,132 @@ export function getOutstanding(
 }
 
 // --- Message operations ---
+
+/** ADR-0052: a key older than this (strictly) on the DB's own clock is absent. 72 h = 3 days of julianday. */
+const IDEMPOTENCY_EXPIRED_SQL = "julianday('now') - julianday(created_at) > 3.0";
+
+/** ADR-0052: delete a sender's idempotency keys (every path that deletes the agent row calls this in its transaction). */
+function clearIdempotencyKeys(db: CompatDatabase, name: string): void {
+  db.prepare("DELETE FROM send_idempotency WHERE from_agent = ?").run(name);
+}
+
+/** ADR-0052: the key was already used by this sender with a different message. Carries no stored field. */
+export class IdempotencyConflictError extends Error {
+  constructor() {
+    super("idempotency_key was already used by this sender with a different message; nothing was sent");
+    this.name = "IdempotencyConflictError";
+  }
+}
+
+/** ADR-0052: the stored message a retry must be compared with cannot be read (e.g. its decryption failed): fail closed. */
+export class IdempotencyUnverifiableError extends Error {
+  constructor(why: string) {
+    super(`idempotency_key matches a stored message that cannot be read back to compare (${why}); nothing was sent`);
+    this.name = "IdempotencyUnverifiableError";
+  }
+}
+
+/** Two deadlines are the same when both are absent, or they parse to the same instant (else the same string). */
+function sameDeadline(a: string | null, b: string | null): boolean {
+  if (a === null || b === null) return a === b;
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (Number.isNaN(ta) || Number.isNaN(tb)) return a === b;
+  return ta === tb;
+}
+
+/**
+ * ADR-0052 PR1: send_message with an idempotency key. `from` MUST be the authenticated sender (the dispatcher and the
+ * REST gate bind it to the token). In ONE transaction: a live key (not strictly older than 72 h on the DB clock) with
+ * the same EFFECTIVE payload (to, exact decrypted content, priority, disposition, the deadline as an instant) returns
+ * the original message with duplicate:true and writes nothing; a different payload is IdempotencyConflictError; an
+ * expired key is replaced; otherwise the message, its key and its inbox event are inserted together. A UNIQUE
+ * violation means a concurrent send with the same key won: after the rollback the winner is re-read and judged the same
+ * way, and the loser fires NO side effect. Side effects (the in-process inbox signal, the dispatch stamp) run only for
+ * the one stored message; the caller fires the webhook only when duplicate is false.
+ */
+export function sendMessageIdempotent(
+  from: string,
+  to: string,
+  content: string,
+  priority: string,
+  disposition: string,
+  deadline: string | null,
+  key: string
+): { message: MessageRecord; duplicate: boolean } {
+  const db = getDb();
+  if (!db.prepare("SELECT 1 FROM agents WHERE name = ?").get(from)) throw new SenderNotRegisteredError(from);
+  touchAgent(from);
+
+  type KeyRow = { message_id: string; expired: number };
+  type MsgRow = { id: string; from_agent: string; to_agent: string; content: string; priority: string; status: string; created_at: string; disposition: string; deadline: string | null; read_at: string | null };
+  const readKey = (): KeyRow | undefined =>
+    db
+      .prepare(`SELECT message_id, (${IDEMPOTENCY_EXPIRED_SQL}) AS expired FROM send_idempotency WHERE from_agent = ? AND idempotency_key = ?`)
+      .get(from, key) as KeyRow | undefined;
+  /** The duplicate's record, or a throw (conflict / unverifiable); null when the key's message is gone. */
+  const judge = (k: KeyRow): MessageRecord | null => {
+    const m = db
+      .prepare("SELECT id, from_agent, to_agent, content, priority, status, created_at, disposition, deadline, read_at FROM messages WHERE id = ?")
+      .get(k.message_id) as MsgRow | undefined;
+    if (!m) return null;
+    let stored: string;
+    try {
+      stored = decryptContent(m.content) ?? "";
+    } catch (err) {
+      throw new IdempotencyUnverifiableError((err as Error).message);
+    }
+    const same =
+      m.to_agent === to && stored === content && m.priority === priority && m.disposition === disposition && sameDeadline(m.deadline, deadline);
+    if (!same) throw new IdempotencyConflictError();
+    return { ...m, content: stored } as unknown as MessageRecord;
+  };
+
+  const id = uuidv4();
+  const timestamp = now();
+  const encContent = encryptContent(content);
+  let duplicate: MessageRecord | null = null;
+  let outboxId = 0;
+  const tx = db.transaction(() => {
+    const k = readKey();
+    if (k && !k.expired) {
+      duplicate = judge(k);
+      if (duplicate) return;
+    }
+    if (k) db.prepare("DELETE FROM send_idempotency WHERE from_agent = ? AND idempotency_key = ?").run(from, key);
+    db.prepare(
+      "INSERT INTO messages (id, from_agent, to_agent, content, priority, status, created_at, disposition, deadline) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)"
+    ).run(id, from, to, encContent, priority, timestamp, disposition, deadline);
+    db.prepare(
+      "INSERT INTO send_idempotency (from_agent, idempotency_key, message_id, created_at) VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+    ).run(from, key, id);
+    const r = db.prepare("INSERT INTO inbox_events (agent_name, reason, created_at, source_pid) VALUES (?, ?, ?, ?)").run(
+      to,
+      "message_received",
+      timestamp,
+      process.pid
+    );
+    outboxId = Number(r.lastInsertRowid);
+  });
+  try {
+    tx();
+  } catch (err) {
+    if (/UNIQUE constraint failed: send_idempotency/.test((err as Error).message)) {
+      // Lost a race to a concurrent send with the same key: the winner is committed; judge it, fire nothing.
+      const k = readKey();
+      const winner = k && !k.expired ? judge(k) : null;
+      if (winner) return { message: winner, duplicate: true };
+    }
+    throw err;
+  }
+  if (duplicate) return { message: duplicate, duplicate: true };
+  emitInboxChanged({ agent_name: to, reason: "message_received", id: outboxId });
+  markRecipientDispatched(to, priority);
+  return {
+    message: { id, from_agent: from, to_agent: to, content, priority, status: "pending", created_at: timestamp, disposition, deadline, read_at: null } as MessageRecord,
+    duplicate: false,
+  };
+}
 
 export function sendMessage(
   from: string,

@@ -258,6 +258,13 @@ export const SendMessageSchema = z.object({
   deadline: z.string().min(1).optional().describe(
     "ADR-0011: optional ISO8601 deadline for an 'obligation'. Overdue is reported strictly past this instant; omit to use the tunable default bound (RELAY_OVERDUE_SECONDS). Ignored for log/ask."
   ),
+  idempotency_key: z
+    .string()
+    .regex(/^[\x21-\x7E]{1,128}$/, "idempotency_key must be 1 to 128 printable ASCII characters without spaces")
+    .optional()
+    .describe(
+      "ADR-0052: optional. Retrying with the same key and the same message returns the original message_id with duplicate:true and stores nothing new; the same key with a different message is IDEMPOTENCY_CONFLICT. Scoped to the authenticated sender, kept 72 h. A key is not a secret: put nothing secret in it."
+    ),
   agent_token: AgentTokenField,
 });
 
@@ -839,6 +846,13 @@ export const ApiSendMessageSchema = z
     content: payloadField("content").optional(),
     message: payloadField("message").optional().describe("Alias for `content` (parity with MCP send_message / SendMessage)"),
     priority: z.enum(["normal", "high"]).default("normal"),
+    idempotency_key: z
+      .string()
+      .regex(/^[\x21-\x7E]{1,128}$/, "idempotency_key must be 1 to 128 printable ASCII characters without spaces")
+      .optional()
+      .describe(
+        "ADR-0052: optional. Retrying with the same key and the same message returns the original message_id with duplicate:true and stores nothing new; the same key with a different message is IDEMPOTENCY_CONFLICT. Scoped to the authenticated sender, kept 72 h. A key is not a secret: put nothing secret in it."
+      ),
     /**
      * v2.2.2 A1 — Option (b) defense-in-depth. Optional: when present, the
      * server verifies against the from-agent's stored token_hash + the

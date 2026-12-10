@@ -5,6 +5,9 @@
 
 import {
   sendMessage,
+  sendMessageIdempotent,
+  IdempotencyConflictError,
+  IdempotencyUnverifiableError,
   getMessagesWithEffect,
   countMatchingMessages,
   pendingWindowReport,
@@ -74,18 +77,20 @@ export function handleSendMessage(input: SendMessageInput) {
   try {
     // ADR-0011: disposition defaults to 'log' (Zod). deadline is only meaningful
     // for an 'obligation'; it's stored verbatim and consulted by get_outstanding.
-    const message = sendMessage(
-      input.from,
-      input.to,
-      content,
-      input.priority,
-      input.disposition,
-      input.deadline ?? null,
-    );
-    fireWebhooks("message.sent", input.from, input.to, {
-      content,
-      message_id: message.id,
-    });
+    // ADR-0052: with a key, the idempotent path (`from` is the token-bound sender: the dispatcher refused any other).
+    const key = (input as { idempotency_key?: string }).idempotency_key;
+    const sent =
+      key !== undefined
+        ? sendMessageIdempotent(input.from, input.to, content, input.priority, input.disposition, input.deadline ?? null, key)
+        : { message: sendMessage(input.from, input.to, content, input.priority, input.disposition, input.deadline ?? null), duplicate: false };
+    const message = sent.message;
+    // A duplicate stored nothing: no webhook (the first send fired its own).
+    if (!sent.duplicate) {
+      fireWebhooks("message.sent", input.from, input.to, {
+        content,
+        message_id: message.id,
+      });
+    }
     return {
       content: [
         {
@@ -94,11 +99,14 @@ export function handleSendMessage(input: SendMessageInput) {
             {
               success: true,
               message_id: message.id,
+              status: "stored",
+              created_at: message.created_at,
               from: message.from_agent,
               to: message.to_agent,
               priority: message.priority,
               disposition: message.disposition,
-              note: `Message sent to "${message.to_agent}"`,
+              ...(sent.duplicate ? { duplicate: true } : {}),
+              note: sent.duplicate ? `Already stored for this idempotency_key (no new message)` : `Message sent to "${message.to_agent}"`,
             },
             null,
             2
@@ -107,6 +115,26 @@ export function handleSendMessage(input: SendMessageInput) {
       ],
     };
   } catch (err: any) {
+    if (err instanceof IdempotencyConflictError || err instanceof IdempotencyUnverifiableError) {
+      // No stored field is echoed: the error says what happened, never what was stored.
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                success: false,
+                error: err.message,
+                error_code: err instanceof IdempotencyConflictError ? ERROR_CODES.IDEMPOTENCY_CONFLICT : ERROR_CODES.INTERNAL,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+        isError: true,
+      };
+    }
     // v2.1.3 (I9 bonus): surface SENDER_NOT_REGISTERED so callers can
     // re-register + retry instead of silently succeeding with a frozen
     // last_seen on a ghost row.
