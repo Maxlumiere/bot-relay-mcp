@@ -61,11 +61,8 @@ import {
   isDisabledByEnv,
 } from "../dashboard-state-broadcaster.js";
 import { resolveThresholdsFromEnv } from "../agent-state-machine.js";
-import {
-  checkHostHeader,
-  checkOrigin,
-  parseHostAllowlist,
-} from "./boundary-checks.js";
+import { checkHostHeader, parseHostAllowlist, DEFAULT_LOOPBACK_HOSTNAMES } from "./boundary-checks.js";
+import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { loadConfig, resolveDashboardSecret, getConfigPath } from "../config.js";
 import { log } from "../logger.js";
 import { mintFault, mintMode, prepareMintSecret } from "../mint-gate.js";
@@ -702,16 +699,26 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // in boundary-checks.ts. Pure function returns {ok, origin?, reason?};
   // this middleware wraps the result into an Express response + echoes
   // Access-Control-Allow-Origin on allow.
+  // The dashboard trusts only EXACT origins: its own (each Host-allowlist hostname at the bound port) plus the
+  // operator's exact allowed_dashboard_origins (src/transport/origin-canon.ts). Cookies are port-blind on localhost, so
+  // "any localhost port" would admit any other local web page. Evaluated per request: the bound port is known once
+  // listening (port 0 = the kernel's pick).
+  const dashboardOriginOk = (origin: string): boolean =>
+    dashboardOriginAllowed(
+      origin,
+      relaySelfOrigins(boundPort, hostAllowlistOverride ?? DEFAULT_LOOPBACK_HOSTNAMES, process.env.RELAY_TLS_ENABLED === "1"),
+      config.allowed_dashboard_origins,
+    );
   const originCheck = (req: Request, res: Response, next: NextFunction) => {
-    const r = checkOrigin(req.headers.origin, config.allowed_dashboard_origins);
-    if (!r.ok) {
-      res.status(403).json({ error: "Origin not allowed", origin: r.origin });
+    const origin = req.headers.origin;
+    if (origin === undefined) return next(); // a non-browser caller (no Origin header)
+    if (!dashboardOriginOk(origin)) {
+      res.status(403).json({ error: "Origin not allowed", origin, setting: "allowed_dashboard_origins" });
       return;
     }
-    if (r.origin) {
-      res.setHeader("Access-Control-Allow-Origin", r.origin);
-      res.setHeader("Vary", "Origin");
-    }
+    // Same-origin only: no Access-Control-Allow-Credentials and no preflight grant anywhere (a row pins it).
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
     next();
   };
 
@@ -1033,6 +1040,21 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     // fallthrough), so CSRF is moot — exempt it (this is what lets the `relay send`
     // CLI work without a browser handshake). Cookie / none → enforce.
     if (isExplicitCredentialChannel(resolvePresentedCredential(req).channel)) return next();
+    // The ambient (cookie) path also needs the request to come FROM the dashboard's own page: a present EXACT Origin,
+    // or, when a browser omits Origin, Sec-Fetch-Site: same-origin. A page on another localhost port is same-site (the
+    // cookies ride, and it can read relay_csrf), so the double-submit alone does not tell it apart.
+    const reqOrigin = req.headers.origin;
+    const fromOwnPage = typeof reqOrigin === "string" ? dashboardOriginOk(reqOrigin) : req.headers["sec-fetch-site"] === "same-origin";
+    if (!fromOwnPage) {
+      res.status(403).json({
+        error: "Origin required",
+        hint:
+          "A cookie-authenticated, state-changing dashboard request must come from the dashboard's own page (an exact " +
+          "Origin, or Sec-Fetch-Site: same-origin). Scripts use Authorization: Bearer <secret> instead. Extra exact " +
+          "origins go in allowed_dashboard_origins.",
+      });
+      return;
+    }
     const cookieHeader = req.headers.cookie;
     let cookieToken: string | null = null;
     if (typeof cookieHeader === "string") {

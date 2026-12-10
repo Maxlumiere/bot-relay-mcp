@@ -125,8 +125,10 @@ describe("v2.2.0 Phase 2 — WebSocket handshake", () => {
     // ws package accepts Cookie header via options.headers on construction.
     // We reach into the helper by constructing manually — the cookie path
     // is the one browsers actually use so it's worth the extra setup.
+    // A browser always sends Origin on a WebSocket handshake; a cookie handshake must carry the dashboard's own exact
+    // origin (tests/dashboard-exact-origin.test.ts holds the refusals).
     const ws = new WebSocket(`ws://127.0.0.1:${port}/dashboard/ws`, {
-      headers: { Cookie: "relay_dashboard_auth=cookie-ws-secret" },
+      headers: { Cookie: "relay_dashboard_auth=cookie-ws-secret", Origin: `http://127.0.0.1:${port}` },
     });
     const queue: string[] = [];
     ws.on("message", (d: Buffer) => queue.push(d.toString("utf8")));

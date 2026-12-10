@@ -28,7 +28,7 @@
  * override is configured. Matches the shipping-default bind of the HTTP
  * transport (127.0.0.1) plus the common IPv6 + hostname variants.
  */
-const DEFAULT_LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set([
+export const DEFAULT_LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set([
   "127.0.0.1",
   "localhost",
   "::1",

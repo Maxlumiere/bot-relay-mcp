@@ -40,9 +40,10 @@ import type { IncomingMessage, Server as HttpServer } from "http";
 import { loadConfig, resolveDashboardSecret } from "../config.js";
 import { isLoopbackPeer } from "../cidr.js";
 import { log } from "../logger.js";
+import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import {
   checkHostHeader,
-  checkOrigin,
+  DEFAULT_LOOPBACK_HOSTNAMES,
   parseHostAllowlist,
 } from "./boundary-checks.js";
 
@@ -159,20 +160,21 @@ function timingSafeStringEq(a: string, b: string): boolean {
   return timingSafeEqual(ab, bb);
 }
 
-function extractSecretCandidate(req: IncomingMessage): string | null {
+type WsCredentialChannel = "query" | "cookie" | "bearer";
+function extractSecretCandidate(req: IncomingMessage): { value: string; channel: WsCredentialChannel } | null {
   // 1. Query string ?auth=<secret>
   const url = req.url ?? "";
   const qIdx = url.indexOf("?");
   if (qIdx >= 0) {
     const params = new URLSearchParams(url.slice(qIdx + 1));
     const q = params.get("auth");
-    if (q) return q;
+    if (q) return { value: q, channel: "query" };
   }
   // 2. Cookie relay_dashboard_auth=<secret>
   const cookie = req.headers.cookie;
   if (typeof cookie === "string") {
     const m = cookie.match(/(?:^|;\s*)relay_dashboard_auth=([^;]+)/);
-    if (m) return decodeURIComponent(m[1]);
+    if (m) return { value: decodeURIComponent(m[1]), channel: "cookie" };
   }
   // 3. Sec-WebSocket-Protocol: bearer.<secret> — programmatic clients that
   //    cannot set cookies (e.g. Node scripts).
@@ -180,7 +182,7 @@ function extractSecretCandidate(req: IncomingMessage): string | null {
   if (typeof proto === "string") {
     const parts = proto.split(",").map((s) => s.trim());
     for (const p of parts) {
-      if (p.startsWith("bearer.")) return p.slice("bearer.".length);
+      if (p.startsWith("bearer.")) return { value: p.slice("bearer.".length), channel: "bearer" };
     }
   }
   return null;
@@ -190,7 +192,7 @@ function extractSecretCandidate(req: IncomingMessage): string | null {
  * Gate: is this incoming upgrade allowed to open a dashboard WS session?
  * Exported for testability.
  */
-export function dashboardWsAuthOk(req: IncomingMessage): { ok: boolean; reason?: string } {
+export function dashboardWsAuthOk(req: IncomingMessage): { ok: boolean; reason?: string; channel?: WsCredentialChannel } {
   // ADR-0006: SAME resolver as the HTTP dashboard gate — `RELAY_DASHBOARD_SECRET`
   // || `dashboard_secret`, no http_secret fallback (a removed escalation path).
   // One predicate across the HTTP and WS surfaces (ADR-0015 L4).
@@ -205,7 +207,8 @@ export function dashboardWsAuthOk(req: IncomingMessage): { ok: boolean; reason?:
       reason: "dashboard requires a secret for non-loopback clients — set RELAY_DASHBOARD_SECRET (or run `relay init` to generate a dashboard_secret)",
     };
   }
-  const presented = extractSecretCandidate(req);
+  const candidate = extractSecretCandidate(req);
+  const presented = candidate?.value ?? null;
   if (!presented) {
     return {
       ok: false,
@@ -215,7 +218,7 @@ export function dashboardWsAuthOk(req: IncomingMessage): { ok: boolean; reason?:
   if (!timingSafeStringEq(presented, dashboardSecret)) {
     return { ok: false, reason: "invalid dashboard secret" };
   }
-  return { ok: true };
+  return { ok: true, channel: candidate!.channel };
 }
 
 /**
@@ -287,13 +290,22 @@ export function attachDashboardWs(server: HttpServer): void {
     // cross-origin fetches; non-browser callers (curl, server-to-server)
     // omit it and pass through. The allowlist comes from config, same
     // as the HTTP middleware.
-    const originRes = checkOrigin(
-      typeof req.headers.origin === "string" ? req.headers.origin : undefined,
-      config.allowed_dashboard_origins
-    );
-    if (!originRes.ok) {
-      log.info(`[dashboard-ws] upgrade rejected (origin): ${originRes.reason}`);
-      const body = JSON.stringify({ error: "Origin not allowed", origin: originRes.origin });
+    // EXACT origins only (src/transport/origin-canon.ts): the relay's own (each Host-allowlist hostname at the bound
+    // port) plus the operator's exact entries. WebSockets have no CORS, and cookies are port-blind on localhost, so a
+    // page on another localhost port would otherwise open this socket with the operator's cookie.
+    const wsOrigin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+    const addr = server.address();
+    const boundPort = addr !== null && typeof addr === "object" ? addr.port : 0;
+    const originOk =
+      wsOrigin === undefined ||
+      dashboardOriginAllowed(
+        wsOrigin,
+        relaySelfOrigins(boundPort, hostAllowlistOverride ?? DEFAULT_LOOPBACK_HOSTNAMES, process.env.RELAY_TLS_ENABLED === "1"),
+        config.allowed_dashboard_origins,
+      );
+    if (!originOk) {
+      log.info(`[dashboard-ws] upgrade rejected (origin): origin not allowed`);
+      const body = JSON.stringify({ error: "Origin not allowed", origin: wsOrigin });
       socket.write(
         "HTTP/1.1 403 Forbidden\r\n" +
           "Content-Type: application/json\r\n" +
@@ -318,6 +330,16 @@ export function attachDashboardWs(server: HttpServer): void {
           "\r\n\r\n" +
           JSON.stringify({ error: "Unauthorized", reason: authRes.reason })
       );
+      socket.destroy();
+      return;
+    }
+
+    // A COOKIE-authenticated handshake needs a present exact Origin (checked above), or Sec-Fetch-Site: same-origin when
+    // the browser omits it. Bearer and ?auth= handshakes are exempt: a page cannot hold the secret.
+    if (authRes.channel === "cookie" && wsOrigin === undefined && req.headers["sec-fetch-site"] !== "same-origin") {
+      log.info(`[dashboard-ws] upgrade rejected (origin): a cookie handshake without an Origin`);
+      const body = JSON.stringify({ error: "Origin required", reason: "a cookie-authenticated dashboard socket must come from the dashboard's own page" });
+      socket.write("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body);
       socket.destroy();
       return;
     }
