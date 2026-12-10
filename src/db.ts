@@ -6580,6 +6580,12 @@ export function getOutstanding(
 
 // --- Message operations ---
 
+let idempotencyAfterLookupHook: (() => void) | null = null;
+/** Test-only: runs inside the idempotent send's transaction, between the key lookup and the insert. */
+export function _setIdempotencyAfterLookupHookForTests(fn: (() => void) | null): void {
+  idempotencyAfterLookupHook = fn;
+}
+
 /** ADR-0052: a key older than this (strictly) on the DB's own clock is absent. 72 h = 3 days of julianday. */
 const IDEMPOTENCY_EXPIRED_SQL = "julianday('now') - julianday(created_at) > 3.0";
 
@@ -6671,6 +6677,7 @@ export function sendMessageIdempotent(
       duplicate = judge(k);
       if (duplicate) return;
     }
+    idempotencyAfterLookupHook?.();
     if (k) db.prepare("DELETE FROM send_idempotency WHERE from_agent = ? AND idempotency_key = ?").run(from, key);
     db.prepare(
       "INSERT INTO messages (id, from_agent, to_agent, content, priority, status, created_at, disposition, deadline) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)"
@@ -6687,7 +6694,14 @@ export function sendMessageIdempotent(
     outboxId = Number(r.lastInsertRowid);
   });
   try {
-    tx();
+    // IMMEDIATE (native): take the write lock BEFORE the key lookup. A deferred transaction that read first cannot
+    // upgrade once another connection has committed: it fails SQLITE_BUSY at once, busy_timeout never consulted
+    // (MEASURED, 16 Sep), so the loser of a race would get an error instead of the duplicate. With the lock taken
+    // first, the loser WAITS (busy_timeout) for the winner's commit and then reads its key. The wasm driver has one
+    // connection (no concurrent writer), and its transaction() is the plain one.
+    const immediate = (tx as unknown as { immediate?: () => void }).immediate;
+    if (typeof immediate === "function") immediate();
+    else tx();
   } catch (err) {
     if (/UNIQUE constraint failed: send_idempotency/.test((err as Error).message)) {
       // Lost a race to a concurrent send with the same key: the winner is committed; judge it, fire nothing.

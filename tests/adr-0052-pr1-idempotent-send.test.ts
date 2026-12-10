@@ -46,7 +46,8 @@ process.env.RELAY_ALLOW_PRIVATE_WEBHOOKS = "1";
 process.env.RELAY_DASHBOARD_SECRET = OPERATOR_SECRET;
 
 const { startHttpServer } = await import("../src/transport/http.js");
-const { closeDb, getDb, purgeOldRecords, CURRENT_SCHEMA_VERSION } = await import("../src/db.js");
+const dbm = await import("../src/db.js");
+const { closeDb, getDb, purgeOldRecords, CURRENT_SCHEMA_VERSION } = dbm;
 const { PROTOCOL_VERSION } = await import("../src/protocol.js");
 const { ownerPeekRouteAllowed } = await import("../src/owner-endpoint.js");
 
@@ -325,6 +326,37 @@ describe("the same key with a different payload is IDEMPOTENCY_CONFLICT, echoing
     expect(second.body).not.toContain("secret-looking stored body");
     expect(second.body).not.toContain(first.json.message_id);
     expect(messageRows(p.from)).toHaveLength(1);
+  });
+});
+
+describe("the lookup and the insert are one locked step (BEGIN IMMEDIATE)", () => {
+  it("another connection cannot commit between this send's key lookup and its insert, so the send cannot fail on a stale snapshot", async () => {
+    // A deferred transaction would read the key (none), let another connection commit, then fail SQLITE_BUSY at once on
+    // its insert (a stale snapshot cannot upgrade; busy_timeout is never consulted). The send's transaction must hold the
+    // write lock from its start: the intruder (timeout 0) is refused, and the send stores its message.
+    const p = await pair();
+    const Database = (await import("better-sqlite3")).default;
+    let intruder = "not run";
+    dbm._setIdempotencyAfterLookupHookForTests(() => {
+      const w = new Database(TEST_DB_PATH, { timeout: 0 });
+      try {
+        w.prepare("INSERT INTO inbox_events (agent_name, reason, created_at, source_pid) VALUES ('intruder', 'message_received', 'x', 1)").run();
+        intruder = "committed";
+      } catch (e) {
+        intruder = `refused: ${(e as { code?: string }).code}`;
+      } finally {
+        w.close();
+      }
+    });
+    let r: any;
+    try {
+      r = await send(p, { idempotency_key: "k-locked" });
+    } finally {
+      dbm._setIdempotencyAfterLookupHookForTests(null);
+    }
+    expect(intruder, "the send held the write lock across its lookup").toMatch(/^refused: SQLITE_BUSY/);
+    expect(r.success, JSON.stringify(r)).toBe(true);
+    expect(keyRows(p.from)).toHaveLength(1);
   });
 });
 

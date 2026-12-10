@@ -67,6 +67,7 @@ function child(goFile: string, key: string): Promise<{ code: number | null; out:
     const fs = await import("node:fs");
     const { handleSendMessage } = await import(${JSON.stringify(DIST_MSG)});
     while (!fs.existsSync(${JSON.stringify(goFile)})) { await new Promise((r) => setTimeout(r, 1)); }
+    fs.writeFileSync(${JSON.stringify(goFile + ".ready")}, "r"); // about to send (the deterministic row waits for this)
     const r = handleSendMessage({ from: "race-from", to: "race-to", content: "race body", priority: "normal", disposition: "log", idempotency_key: ${JSON.stringify(key)} });
     process.stdout.write(r.content[0].text);
     await new Promise((r) => setTimeout(r, 800)); // let a webhook POST (if any) leave before exit
@@ -82,6 +83,36 @@ function child(goFile: string, key: string): Promise<{ code: number | null; out:
     p.on("close", (code) => resolve({ code, out, err }));
   });
 }
+
+describe("ADR-0052 PR1: the loser of a race WAITS for the winner and returns the duplicate (deterministic)", () => {
+  it("a winner holds its write transaction (message + key) open; the loser's send waits, then returns duplicate:true with the winner's id", async () => {
+    // The parent plays the winner mid-commit: a raw native connection with BEGIN IMMEDIATE has inserted the message and
+    // its key and has not committed. The child sends with the same key now. A deferred lookup-then-write would read a
+    // snapshot without the key and then fail SQLITE_BUSY at once; the send must instead wait and see the winner's key.
+    const D = (await import("better-sqlite3")).default;
+    const w = new D(TEST_DB_PATH);
+    const winnerId = "race-winner-msg";
+    w.exec("BEGIN IMMEDIATE");
+    w.prepare("INSERT INTO messages (id, from_agent, to_agent, content, priority, status, created_at, disposition) VALUES (?, 'race-from', 'race-to', 'race body', 'normal', 'pending', ?, 'log')").run(winnerId, new Date().toISOString());
+    w.prepare("INSERT INTO send_idempotency (from_agent, idempotency_key, message_id, created_at) VALUES ('race-from', 'held-key', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))").run(winnerId);
+    const go = path.join(TEST_DB_DIR, "go-held");
+    const loser = child(go, "held-key");
+    fs.writeFileSync(go, "go");
+    // Wait until the loser is about to send, then give its send 300 ms to be in flight against the held lock.
+    const readyDeadline = Date.now() + 20_000;
+    while (!fs.existsSync(go + ".ready") && Date.now() < readyDeadline) await new Promise((r) => setTimeout(r, 5));
+    expect(fs.existsSync(go + ".ready"), "the loser reached its send").toBe(true);
+    await new Promise((r) => setTimeout(r, 300));
+    w.exec("COMMIT");
+    w.close();
+    const r = await loser;
+    expect(r.code, r.err).toBe(0);
+    const j = JSON.parse(r.out);
+    expect(j.success, r.out).toBe(true);
+    expect(j.duplicate).toBe(true);
+    expect(j.message_id).toBe(winnerId);
+  }, 60_000);
+});
 
 describe("ADR-0052 PR1: a two-process race on one key", () => {
   it("each round: one message, one wake, one webhook; one original reply and one duplicate with the same id", async () => {
@@ -105,7 +136,8 @@ describe("ADR-0052 PR1: a two-process race on one key", () => {
       const db = getDb();
       const rows = db.prepare("SELECT id FROM messages WHERE from_agent = 'race-from' AND id = ?").all(ja.message_id);
       expect(rows).toHaveLength(1);
-      const msgCount = (db.prepare("SELECT COUNT(*) AS n FROM messages WHERE from_agent = 'race-from'").get() as { n: number }).n;
+      // (the deterministic row's winner message is not one of these rounds' messages)
+      const msgCount = (db.prepare("SELECT COUNT(*) AS n FROM messages WHERE from_agent = 'race-from' AND id <> 'race-winner-msg'").get() as { n: number }).n;
       expect(msgCount, `round ${round}: one message per round so far`).toBe(round);
       const wakes = (db.prepare("SELECT COUNT(*) AS n FROM inbox_events WHERE agent_name = 'race-to' AND reason = 'message_received'").get() as { n: number }).n;
       expect(wakes, `round ${round}: one wake per round so far`).toBe(round);
