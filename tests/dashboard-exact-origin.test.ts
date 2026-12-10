@@ -152,6 +152,10 @@ describe("with a dashboard secret (cookie sessions exist)", () => {
     expect((await req(port, "GET", "/api/operator-identity", { Origin: self(), Cookie: cookies })).status).toBe(200);
   });
 
+  it("compatibility: a Bearer read with no Origin (the CLI, scripts) → served", async () => {
+    expect((await req(port, "GET", "/api/snapshot", { Authorization: `Bearer ${SECRET}` })).status).toBe(200);
+  });
+
   it("GET /api/snapshot from ANOTHER localhost port with the cookie → 403", async () => {
     const r = await req(port, "GET", "/api/snapshot", { Origin: other, Cookie: cookies });
     expect(r.status, r.body).toBe(403);
@@ -166,6 +170,22 @@ describe("with a dashboard secret (cookie sessions exist)", () => {
     });
     it("the EXACT origin + cookie → open", async () => {
       expect((await wsOpen(port, { Origin: self(), Cookie: cookies })).result).toBe("OPEN");
+    });
+    it("NO Origin + Sec-Fetch-Site: same-origin + cookie → 403 (the Sec-Fetch-Site fallback is for /api only; a browser always sends Origin on a WebSocket)", async () => {
+      expect((await wsOpen(port, { Cookie: cookies, "Sec-Fetch-Site": "same-origin" })).result).toBe("REFUSED 403");
+    });
+    it("a WebSocket REFUSAL carries the framing headers too", async () => {
+      const res = await new Promise<http.IncomingMessage>((resolve) => {
+        const sock = new WebSocket(`ws://127.0.0.1:${port}/dashboard/ws`, { headers: { Host: `127.0.0.1:${port}`, Origin: other, Cookie: cookies } });
+        sock.on("unexpected-response", (_r, r) => {
+          resolve(r);
+          sock.terminate();
+        });
+        sock.on("error", () => {});
+      });
+      expect(res.statusCode).toBe(403);
+      expect(res.headers["x-frame-options"]).toBe("DENY");
+      expect(String(res.headers["content-security-policy"])).toMatch(/frame-ancestors 'none'/);
     });
     it("a bearer handshake (Sec-WebSocket-Protocol) with no Origin → open", async () => {
       expect((await wsOpen(port, {}, { protocols: [`bearer.${SECRET}`] })).result).toBe("OPEN");
@@ -253,6 +273,38 @@ describe("N2: a host:port Host-allowlist entry yields ITS OWN exact origin (that
       delete process.env.RELAY_HTTP_ALLOWED_HOSTS;
       delete process.env.RELAY_DASHBOARD_SECRET;
       _resetDashboardWsForTests();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+});
+
+describe("the framing headers are on EVERY response, early refusals included", () => {
+  it("a 429 (the per-IP limit) and an owner-peek refusal carry X-Frame-Options DENY and frame-ancestors 'none'", async () => {
+    process.env.RELAY_HTTP_RATE_LIMIT_PER_MINUTE = "1";
+    _resetDashboardWsForTests();
+    const { startHttpServer } = await import("../src/transport/http.js");
+    const server: HttpServer = startHttpServer(0, "127.0.0.1");
+    if (!server.listening) await new Promise<void>((r) => server.once("listening", () => r()));
+    const port = (server.address() as { port: number }).port;
+    let peek: HttpServer | null = null;
+    try {
+      await req(port, "GET", "/api/snapshot");
+      const limited = await req(port, "GET", "/api/snapshot");
+      expect(limited.status).toBe(429);
+      expect(limited.headers["x-frame-options"]).toBe("DENY");
+      expect(String(limited.headers["content-security-policy"])).toMatch(/frame-ancestors 'none'/);
+      delete process.env.RELAY_HTTP_RATE_LIMIT_PER_MINUTE;
+      peek = startHttpServer(0, "127.0.0.1", { ownerPeek: true });
+      if (!peek.listening) await new Promise<void>((r) => peek!.once("listening", () => r()));
+      const pport = (peek.address() as { port: number }).port;
+      const refused = await req(pport, "GET", "/dashboard");
+      expect(refused.status).toBe(403);
+      expect(refused.headers["x-frame-options"]).toBe("DENY");
+      expect(String(refused.headers["content-security-policy"])).toMatch(/frame-ancestors 'none'/);
+    } finally {
+      delete process.env.RELAY_HTTP_RATE_LIMIT_PER_MINUTE;
+      _resetDashboardWsForTests();
+      if (peek) await new Promise<void>((r) => peek!.close(() => r()));
       await new Promise<void>((r) => server.close(() => r()));
     }
   });
