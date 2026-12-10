@@ -21,7 +21,7 @@
  * Not here: /v1/meta (a later PR adds it and its row); 409 (no unauthenticated route returns it: the REST idempotency
  * conflict needs a sender token).
  */
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import crypto from "crypto";
 import fs from "fs";
 import http from "http";
@@ -307,6 +307,59 @@ describe("boot A: a dashboard secret set, default limits", () => {
     row(`POST /owner/v1/${sub}, no owner MAC`, () => raw(port(), "POST", `/owner/v1/${sub}`, JSON_CT, "{}"), 400);
   }
   row("GET an unknown route", () => raw(port(), "GET", "/no-such-route"), 404);
+
+  // G2: a NON-validation exception inside a tool an unauthenticated caller can reach. The error's message names the
+  // instance path (as an fs error would). The reply carries a generic message and a correlation id; the daemon's own
+  // log carries the detail under the same id.
+  const logged: string[] = [];
+  row(
+    "tools/call health_check, the handler throws an error naming the instance path",
+    async () => {
+      const srv = await import("../src/server.js");
+      const { log } = await import("../src/logger.js");
+      const spy = vi.spyOn(log, "error").mockImplementation((...a: unknown[]) => void logged.push(a.map(String).join(" ")));
+      srv._setDispatchThrowForTests((name) => {
+        if (name === "health_check") throw new Error(`ENOENT: no such file or directory, open '${path.join(INST_DIR, "relay.db")}'`);
+      });
+      try {
+        return await raw(port(), "POST", "/mcp", MCP, JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "health_check", arguments: {} } }));
+      } finally {
+        srv._setDispatchThrowForTests(null);
+        spy.mockRestore();
+      }
+    },
+    200,
+    (s) => {
+      const err = JSON.parse(s.body).error;
+      expect(err.code).toBe(-32603);
+      const ref = /internal error \(ref ([0-9a-f]{8})\)/.exec(err.message)?.[1];
+      expect(ref, err.message).toBeTruthy();
+      const line = logged.find((l) => l.includes(`ref ${ref}`));
+      expect(line, logged.join("\n")).toBeTruthy();
+      expect(line).toContain(INST_DIR);
+    },
+  );
+  // A client-facing refusal keeps its text (InvalidParams, -32602): it names no path, and the caller needs it.
+  row("resources/read, an unknown URI", () => raw(port(), "POST", "/mcp", MCP, JSON.stringify({ jsonrpc: "2.0", id: 8, method: "resources/read", params: { uri: "relay://no-such" } })), 200, (s) => {
+    const err = JSON.parse(s.body).error;
+    expect(err.code).toBe(-32602);
+    expect(err.message).toMatch(/MCP resource "relay:\/\/no-such" not found/);
+  });
+  row("prompts/get, an unknown prompt", () => raw(port(), "POST", "/mcp", MCP, JSON.stringify({ jsonrpc: "2.0", id: 9, method: "prompts/get", params: { name: "no-such" } })), 200, (s) => {
+    const err = JSON.parse(s.body).error;
+    expect(err.code).toBe(-32602);
+    expect(err.message).toMatch(/MCP prompt "no-such" not found/);
+  });
+});
+
+describe("G2: every MCP request handler is guarded (a syntax pin)", () => {
+  it("each server.setRequestHandler(...) in src/server.ts passes guarded(...) as its handler", () => {
+    const src = fs.readFileSync(path.join(INSTALL_LEXICAL, "src", "server.ts"), "utf-8");
+    const all = src.match(/server\.setRequestHandler\(/g) ?? [];
+    const guardedOnes = src.match(/server\.setRequestHandler\(\s*\w+,\s*guarded\(/g) ?? [];
+    expect(all.length).toBeGreaterThanOrEqual(8);
+    expect(guardedOnes.length, "a new request handler must be wrapped in guarded(...)").toBe(all.length);
+  });
 });
 
 describe("boot B: an http_secret set", () => {
