@@ -327,14 +327,14 @@ function parseStrictInt(raw: string): { value: number } | { invalid: string } {
 }
 
 /**
- * One allowed_mcp_origins entry, validated SEMANTICALLY: an exact origin `http(s)://host[:port]`, or `:*` for any
- * port. The host is a bracketed IPv6 literal (net.isIPv6), a dotted-numeric IPv4 literal (net.isIPv4), or an ASCII
+ * One allowed_mcp_origins entry, validated SEMANTICALLY: an EXACT origin `http(s)://host[:port]`, with no wildcard of
+ * any kind (no `:*`, no `*.`). The scheme and host may be in any case (the gate compares normalised forms). The host is a bracketed IPv6 literal (net.isIPv6), a dotted-numeric IPv4 literal (net.isIPv4), or an ASCII
  * DNS name (labels 1-63 chars of letters, digits and inner hyphens; 253 chars at most; unicode must be punycode). The
  * port is an integer 1-65535. No path, query, fragment, trailing slash or userinfo.
  */
 export function isValidMcpOriginEntry(entry: unknown): boolean {
   if (typeof entry !== "string") return false;
-  const m = /^(https?):\/\/(.+)$/.exec(entry);
+  const m = /^(https?):\/\/(.+)$/i.exec(entry);
   if (!m) return false;
   let rest = m[2];
   let host: string;
@@ -357,7 +357,6 @@ export function isValidMcpOriginEntry(entry: unknown): boolean {
     }
   }
   if (rest === "") return true;
-  if (rest === ":*") return true;
   if (!/^:\d{1,5}$/.test(rest)) return false;
   const port = Number(rest.slice(1));
   return port >= 1 && port <= 65535;
@@ -518,7 +517,7 @@ export function validateConfigAndEnv(config: RelayConfig): void {
     for (const entry of config.allowed_mcp_origins as unknown[]) {
       if (!isValidMcpOriginEntry(entry)) {
         errors.push(
-          `allowed_mcp_origins entry ${JSON.stringify(entry)} is not an exact origin: use scheme://host[:port] (http or https, an ASCII host, punycode for unicode, no path, query, trailing slash or userinfo) or scheme://host:* for any port`,
+          `allowed_mcp_origins entry ${JSON.stringify(entry)} is not an exact origin: use scheme://host[:port] (http or https, an ASCII host, punycode for unicode, no path, query, trailing slash or userinfo), with no wildcard (no :* and no *.)`,
         );
       }
     }

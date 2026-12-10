@@ -135,6 +135,35 @@ export function matchesOrigin(origin: string, pattern: string): boolean {
 }
 
 /**
+ * The /mcp Origin rule (ADR-0052 follow-up, ruled 8 and 10 Dec): an origin's NORMAL form, or null when it is not an
+ * exact `http(s)://host[:port]`. The scheme and host are lowercased, and the scheme's default port (80, 443) is folded
+ * away, so "HTTP://Example:80" and "http://example" are one origin. No glob of any kind: "host:*" is not an origin.
+ * (Host validity is enforced for allowlist ENTRIES at start, by isValidMcpOriginEntry; a request's Origin only has to
+ * normalise to a listed entry.)
+ */
+export function normalizeExactOrigin(raw: string): string | null {
+  const m = /^([A-Za-z]+):\/\/(\[[^\]\s]+\]|[^:/?#@\[\]\s]+)(?::(\d{1,5}))?$/.exec(raw);
+  if (!m) return null;
+  const scheme = m[1].toLowerCase();
+  if (scheme !== "http" && scheme !== "https") return null;
+  const host = m[2].toLowerCase();
+  let port = "";
+  if (m[3] !== undefined) {
+    const n = Number(m[3]);
+    if (n < 1 || n > 65535) return null;
+    if (!((scheme === "http" && n === 80) || (scheme === "https" && n === 443))) port = `:${n}`;
+  }
+  return `${scheme}://${host}${port}`;
+}
+
+/** Whether a request's Origin is on the /mcp allowlist: an exact match of normal forms, never a pattern. */
+export function mcpOriginAllowed(origin: string, entries: readonly string[]): boolean {
+  const o = normalizeExactOrigin(origin);
+  if (o === null) return false;
+  return entries.some((e) => normalizeExactOrigin(e) === o);
+}
+
+/**
  * Pure Origin check. Requests with no Origin header (curl, server-to-
  * server, etc.) pass through unchanged — browsers always send Origin on
  * cross-origin fetches, so this is the distinguishing signal. Caller is

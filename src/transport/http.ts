@@ -64,7 +64,7 @@ import {
   isDisabledByEnv,
 } from "../dashboard-state-broadcaster.js";
 import { resolveThresholdsFromEnv } from "../agent-state-machine.js";
-import { checkHostHeader, parseHostAllowlist, DEFAULT_LOOPBACK_HOSTNAMES } from "./boundary-checks.js";
+import { checkHostHeader, parseHostAllowlist, DEFAULT_LOOPBACK_HOSTNAMES, mcpOriginAllowed } from "./boundary-checks.js";
 import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { loadConfig, resolveDashboardSecret, getConfigPath } from "../config.js";
 import { log } from "../logger.js";
@@ -989,7 +989,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   app.use(httpHostCheck);
   // The /mcp Origin gate: every method on /mcp, after the Host check and before any MCP handling. No Origin header =
   // served (no MCP client the relay runs sends one: the hooks' curl, the relay CLI, the MCP SDK client, Tether,
-  // Claude Code; Codex uses stdio). An Origin that is not on allowed_mcp_origins (default EMPTY, so any Origin,
+  // Claude Code; Codex uses stdio). An Origin that is not EXACTLY on allowed_mcp_origins (default EMPTY, so any Origin,
   // "null" included) = 403, naming the setting. This is not CORS: an allowed origin gets no Access-Control-* headers
   // and no preflight answer.
   app.use("/mcp", (req: Request, res: Response, next: NextFunction) => {
@@ -997,7 +997,8 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     // ABSENT (header not sent) is served. A PRESENT value, empty or whitespace included, must be on the allowlist:
     // checkOrigin alone treats "" as absent, so presence is decided here.
     if (origin === undefined) return next();
-    if (origin.trim() !== "" && checkOrigin(origin, config.allowed_mcp_origins).ok) return next();
+    // Exact, normalised comparison (src/transport/boundary-checks.ts mcpOriginAllowed): no ":*" or any other glob.
+    if (origin.trim() !== "" && mcpOriginAllowed(origin, config.allowed_mcp_origins)) return next();
     // A bounded echo (a long Origin is cut, marked as such) and no MIME sniffing on the refusal.
     const MAX = 256;
     const MARK = "...(truncated)";
