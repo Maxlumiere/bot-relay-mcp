@@ -12,6 +12,9 @@
  * - A write-back after a writing pragma that fails is thrown, by name: never swallowed (the write-back's fail-closed
  *   rule).
  * - A read pragma (data_version, application_id, user_version, integrity_check) writes nothing back: no export.
+ * - The classifier fails SAFE: a pragma writes back unless it is exactly a known read (an optional `main.`, a name from a
+ *   closed read set, an optional single `;`). A parenthesised setter, a schema-prefixed maintenance pragma, a comment or
+ *   a second statement all write back: a false "write" costs one export, a false "read" loses the change at exit.
  * - The outbox tail: on wasm a single connection never sees data_version change (SQLite changes it only for OTHER
  *   connections' commits), so every 100 ms poll was a full write-back that detected nothing (MEASURED: about 10 whole-
  *   database writes a second while idle). On wasm the tail no longer polls; a commit in this process still wakes it
@@ -21,6 +24,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
+import { fileURLToPath } from "url";
 
 const TEST_DB_DIR = path.join(os.tmpdir(), "bot-relay-wasm-pragma-parity-" + process.pid);
 const TEST_DB_PATH = path.join(TEST_DB_DIR, "relay.db");
@@ -108,6 +112,149 @@ describe("wasm pragma(): a read writes nothing back", () => {
     dbm.closeDb();
     await dbm.initializeDb();
     expect(Number(dbm.getDb().pragma("user_version", { simple: true }))).toBe(9);
+  });
+});
+
+describe("wasm pragma(): the write-back classifier fails safe", () => {
+  // Every string the review used: each changes the image (or may), so each must be written back.
+  const MUST_EXPORT: Array<[string, number | null]> = [
+    ["user_version(5)", 5],
+    [" UsEr_VeRsIoN (7) ;", 7],
+    ["/* hi */ user_version(8);", 8],
+    ["user_version; PRAGMA user_version(11);", 11],
+    ["main.user_version = 12", 12],
+    ["main.incremental_vacuum(1)", null],
+    ["MAIN.wal_checkpoint", null],
+    ["/* a comment */ data_version", null],
+    ["user_version;;", null],
+    ["no_such_pragma", null],
+  ];
+  for (const [src, expected] of MUST_EXPORT) {
+    it(`${JSON.stringify(src)} is written back (one export)${expected === null ? "" : ", and survives a reopen"}`, async () => {
+      const db = dbm.getDb();
+      const calls = countExports();
+      db.pragma(src);
+      expect(calls.n, `exports after pragma(${JSON.stringify(src)})`).toBe(1);
+      if (expected === null) return;
+      compat._setWasmExportForTests(null);
+      dbm.closeDb();
+      await dbm.initializeDb();
+      expect(Number(dbm.getDb().pragma("user_version", { simple: true }))).toBe(expected);
+    });
+  }
+
+  it("the review's multi-statement string (a read, then application_id(42)) is written back", () => {
+    const db = dbm.getDb();
+    const calls = countExports();
+    db.pragma("user_version; PRAGMA application_id(42);");
+    expect(calls.n).toBe(1);
+  });
+
+  it("main.incremental_vacuum(1) that frees a page is written back, and the freed page stays freed after a reopen", async () => {
+    // The relay's own image, switched to incremental auto-vacuum, then given free pages. The mode and the VACUUM that
+    // applies it go in ONE exec: a wasm exec writes back, and sql.js's export reopens the connection, which drops a
+    // pending auto_vacuum before a separate VACUUM runs (MEASURED: the mode stayed 0).
+    const db = dbm.getDb();
+    db.exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM");
+    expect(Number(db.pragma("auto_vacuum", { simple: true })), "incremental auto-vacuum").toBe(2);
+    db.exec("CREATE TABLE junk(x)");
+    for (let i = 0; i < 40; i++) db.exec("INSERT INTO junk VALUES (randomblob(3000))");
+    db.exec("DELETE FROM junk");
+    const before = Number(db.pragma("freelist_count", { simple: true }));
+    expect(before, "the fixture has free pages").toBeGreaterThan(1);
+    const calls = countExports();
+    db.pragma("main.incremental_vacuum(1)");
+    expect(Number(db.pragma("freelist_count", { simple: true })), "one page freed in memory").toBe(before - 1);
+    expect(calls.n, "exports after main.incremental_vacuum(1)").toBe(1);
+    compat._setWasmExportForTests(null);
+    dbm.closeDb();
+    await dbm.initializeDb();
+    expect(Number(dbm.getDb().pragma("freelist_count", { simple: true }))).toBe(before - 1);
+  });
+
+  // The closed read set, in the forms the classifier admits: zero exports.
+  const READS = [
+    "data_version",
+    "user_version",
+    "application_id",
+    "integrity_check",
+    "quick_check",
+    "foreign_keys",
+    "page_count",
+    "freelist_count",
+    "main.user_version",
+    "MAIN.data_version",
+    "  user_version  ",
+    "user_version;",
+    "user_version ;",
+  ];
+  for (const src of READS) {
+    it(`the read ${JSON.stringify(src)} causes zero exports`, () => {
+      const db = dbm.getDb();
+      const calls = countExports();
+      db.pragma(src);
+      expect(calls.n).toBe(0);
+    });
+  }
+});
+
+describe("every pragma() call site in src/: each read is in the closed read set", () => {
+  const SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src");
+  function tsFiles(dir: string): string[] {
+    return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+      const f = path.join(dir, e.name);
+      return e.isDirectory() ? tsFiles(f) : f.endsWith(".ts") ? [f] : [];
+    });
+  }
+  // The first argument of each `.pragma(` call in code (comment lines skipped): a string literal, a template, or a name.
+  const ARG = /\.pragma\(\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[A-Za-z_$][\w$.]*)/g;
+  const sites: Array<{ where: string; arg: string }> = [];
+  for (const f of tsFiles(SRC)) {
+    fs.readFileSync(f, "utf8").split("\n").forEach((line, i) => {
+      const t = line.trim();
+      if (t.startsWith("*") || t.startsWith("//") || t.startsWith("/*")) return;
+      for (const m of line.matchAll(ARG)) sites.push({ where: `${path.relative(SRC, f)}:${i + 1}`, arg: m[1] });
+    });
+  }
+  // The names a call site may pass: the connection lists (assignments, checked below).
+  const NAMED_ARGS = new Set(["p"]);
+
+  it("the scan is not vacuous: it finds the outbox tail's data_version read and at least 15 call sites", () => {
+    expect(sites.length).toBeGreaterThanOrEqual(15);
+    expect(sites.some((s) => s.where.startsWith("outbox-tail.ts") && s.arg === '"data_version"')).toBe(true);
+  });
+
+  it("each call site is a literal read in the set, a literal write, a template assignment, or a connection-list name", () => {
+    const db = dbm.getDb();
+    const unexplained: string[] = [];
+    for (const { where, arg } of sites) {
+      if (NAMED_ARGS.has(arg)) continue;
+      if (arg.startsWith("`") && arg.includes("${")) {
+        // A template: an assignment whose value is interpolated (`name = ${...}`): a write.
+        if (!/^`[^`$]*=/.test(arg)) unexplained.push(`${where}: template that is not an assignment: ${arg}`);
+        continue;
+      }
+      const value = arg.slice(1, -1);
+      const isRead = !/[=(]/.test(value);
+      // journal_mode and busy_timeout never reach SQLite on wasm (intercepted); every other read must be in the set.
+      if (isRead && !/journal_mode|busy_timeout/i.test(value) && compat.pragmaWrites(value)) {
+        unexplained.push(`${where}: the read ${arg} is not in the closed read set (it would export on every call)`);
+      }
+      if (!isRead && !compat.pragmaWrites(value)) unexplained.push(`${where}: the write ${arg} is classified as a read`);
+    }
+    expect(unexplained).toEqual([]);
+    // Each read literal, issued on wasm, causes zero exports.
+    const calls = countExports();
+    for (const { arg } of sites) {
+      if (arg.startsWith("`") || NAMED_ARGS.has(arg)) continue;
+      const value = arg.slice(1, -1);
+      if (!/[=(]/.test(value)) db.pragma(value, { simple: true });
+    }
+    expect(calls.n, "exports from the codebase's read literals").toBe(0);
+  });
+
+  it("the connection lists a named call site passes are all assignments (writes, never a read that would export)", () => {
+    for (const p of [...compat.INVARIANT_PRAGMAS, ...compat.SESSION_PRAGMAS]) expect(p, p).toMatch(/=/);
   });
 });
 
