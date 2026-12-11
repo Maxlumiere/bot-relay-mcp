@@ -21,6 +21,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import crypto from "crypto";
 import fs from "fs";
 import http from "http";
+import net from "net";
 import os from "os";
 import path from "path";
 import WebSocket from "ws";
@@ -145,6 +146,67 @@ describe("the upgrade listener's catch-all (defence in depth)", () => {
       _setUpgradeThrowForTests(null);
     }
     expect(result, "the socket is closed, not left hanging").toMatch(/^ERROR /);
+    expect(uncaught.length, String(uncaught[uncaught.length - 1])).toBe(before);
+    expect((await req("GET", "/health")).status).toBe(200);
+  });
+});
+
+/** A raw upgrade request on a plain TCP socket (so the test can reset it). Resolves once the bytes are written. */
+function rawUpgrade(p: string): Promise<{ sock: net.Socket; closedWithin: (ms: number) => Promise<boolean> }> {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(port, "127.0.0.1", () => {
+      sock.write(
+        `GET ${p} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+          `Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${crypto.randomBytes(16).toString("base64")}\r\nOrigin: http://127.0.0.1:${port}\r\n\r\n`,
+        () => resolve({ sock, closedWithin }),
+      );
+    });
+    let closed = false;
+    sock.on("close", () => (closed = true));
+    sock.on("error", () => {
+      /* the reset is ours */
+    });
+    sock.on("data", () => {
+      /* drain */
+    });
+    const closedWithin = (ms: number) =>
+      new Promise<boolean>((r) => {
+        if (closed) return r(true);
+        const t = setTimeout(() => r(closed), ms);
+        sock.once("close", () => {
+          clearTimeout(t);
+          r(true);
+        });
+      });
+    sock.on("connect", () => undefined);
+    setTimeout(() => reject(new Error("connect timeout")), 3000);
+  });
+}
+const settle = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+describe("an upgrade socket that is reset never reaches the process", () => {
+  it("an upgrade to another path is closed promptly (not left open)", async () => {
+    const { sock, closedWithin } = await rawUpgrade("/other");
+    const closed = await closedWithin(1000);
+    sock.destroy();
+    expect(closed, "the relay closed the /other upgrade socket").toBe(true);
+  });
+  it("a client RST after an upgrade to another path: no uncaught exception, and /health is still 200", async () => {
+    const before = uncaught.length;
+    const { sock } = await rawUpgrade("/other");
+    await settle(100);
+    sock.resetAndDestroy();
+    await settle(300);
+    expect(uncaught.length, String(uncaught[uncaught.length - 1])).toBe(before);
+    expect((await req("GET", "/health")).status).toBe(200);
+  });
+  it("a client RST mid-handshake on /dashboard/ws: no uncaught exception, and /health is still 200", async () => {
+    const before = uncaught.length;
+    for (let i = 0; i < 5; i++) {
+      const { sock } = await rawUpgrade("/dashboard/ws");
+      sock.resetAndDestroy();
+    }
+    await settle(300);
     expect(uncaught.length, String(uncaught[uncaught.length - 1])).toBe(before);
     expect((await req("GET", "/health")).status).toBe(200);
   });
