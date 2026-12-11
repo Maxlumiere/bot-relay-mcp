@@ -309,13 +309,17 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     if (typeof priorOnClose === "function") priorOnClose();
   };
 
-  const listTools = async () => {
+  // ADR-0052 PR2 (G2): the guard lives INSIDE listTools/callTool, because the dual-era door
+  // (src/transport/modern-door.ts) calls these two functions directly, not the registrations below. The registrations
+  // keep their own guarded(...) (the canary sweep's syntax pin); an McpError passes it unchanged, so one fault is still
+  // one ref and one log line.
+  const listTools = guarded("tools/list", async () => {
     const { bundles, hidden } = resolveSurfaceShape();
     const all = ALL_TOOLS_DEFINITION;
     return {
       tools: all.filter((t) => isToolVisible(t.name, bundles, hidden)),
     };
-  };
+  });
   server.setRequestHandler(ListToolsRequestSchema, guarded("tools/list", () => listTools()));
 
   // v2.4.0 Part F.1 — MCP prompts. Pre-baked instruction templates
@@ -1445,7 +1449,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const callTool = async (request: { params: { name: string; arguments?: any } }): Promise<any> => {
+  const callTool = guarded("tools/call", async (request: { params: { name: string; arguments?: any } }): Promise<any> => {
     // v2.1 Phase 4k: guarantee a per-call request-context store exists so
     // enforceAuth can record the resolved caller name and handlers that need
     // it for authz (e.g. handleGetTask's party-membership check) can read
@@ -1455,7 +1459,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     const existingStore = requestContext.getStore();
     const callStore = existingStore ?? { transport: opts.transport ?? ("stdio" as const) };
     return requestContext.run(callStore, () => runCall(request));
-  };
+  });
   server.setRequestHandler(CallToolRequestSchema, guarded("tools/call", (request) => callTool(request)));
 
   /**
