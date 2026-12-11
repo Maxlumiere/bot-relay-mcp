@@ -196,7 +196,9 @@ describe("v2.24.2 — relay send survives operator-auth (ADR-0006 P1)", () => {
         PORT,
         "POST",
         "/api/send-message",
-        { Cookie: authCookie }, // ambient cookie only — no Authorization, no CSRF header
+        // Ambient cookie only — no Authorization, no CSRF header. Sec-Fetch-Site: same-origin = from the dashboard's own
+        // page, so the CSRF check (not the exact-origin rule) is what refuses.
+        { Cookie: authCookie, "Sec-Fetch-Site": "same-origin" },
         JSON.stringify({ from: "sender", to: "receiver", content: "csrf attempt", from_agent_token: senderToken }),
       );
       expect(cookieOnlyPost.status, "cookie-only POST without CSRF must stay refused").toBe(403);
