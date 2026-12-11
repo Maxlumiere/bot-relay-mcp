@@ -38,7 +38,7 @@ vi.mock("../src/server.js", async (importOriginal) => {
   };
 });
 
-const { startHttpServer } = await import("../src/transport/http.js");
+const { startHttpServer, _setDoorSealThrowForTests } = await import("../src/transport/http.js");
 const { _resetDashboardWsForTests } = await import("../src/transport/websocket.js");
 const { log } = await import("../src/logger.js");
 const db = await import("../src/db.js");
@@ -117,6 +117,52 @@ async function doorHealth(): Promise<{ status: number; raw: string; reply: Recor
 }
 const faultLinesOf = (lines: string[]) => lines.filter((l) => /failed \(ref [0-9a-f]{8}\)/.test(l));
 
+/**
+ * One sealed request to `p` carrying `plain`, on its OWN socket, reported as it ended: "complete" (a whole reply),
+ * "cut" (the server closed the connection), or "hung" (neither within 2 s). `reply` is the opened sealed reply, or null.
+ */
+async function doorRaw(p: string, plain: unknown): Promise<{ status: number; outcome: "complete" | "cut" | "hung"; body: string; reply: Record<string, unknown> | null }> {
+  const rec = JSON.parse(fs.readFileSync(path.join(TEST_DIR, ".relay.db.relay-owner.json"), "utf-8")) as OwnerRecord;
+  const ts = Math.floor(Date.now() / 1000);
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const env = sealed(hkdf(rec.key, "req"), Buffer.from(`req\n${p}\n${ts}\n${nonce}\n${rec.instance_id}\n${rec.db_path}`), plain);
+  const body = JSON.stringify({ ts, client_nonce: nonce, ...env });
+  const r = await new Promise<{ status: number; outcome: "complete" | "cut" | "hung"; body: string }>((resolve) => {
+    let status = 0;
+    let b = "";
+    let done = false;
+    const finish = (outcome: "complete" | "cut" | "hung") => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve({ status, outcome, body: b });
+    };
+    const req = http.request({ host: "127.0.0.1", port, path: p, method: "POST", agent: false, headers: { Host: `127.0.0.1:${port}`, "Content-Type": "text/plain" } }, (res) => {
+      status = res.statusCode ?? 0;
+      res.setEncoding("utf8");
+      res.on("data", (c) => (b += c));
+      res.on("end", () => finish(res.complete ? "complete" : "cut"));
+      res.on("aborted", () => finish("cut"));
+      res.on("error", () => finish("cut"));
+    });
+    req.on("error", () => finish("cut"));
+    const timer = setTimeout(() => {
+      finish("hung");
+      req.destroy();
+    }, 2000);
+    req.write(body);
+    req.end();
+  });
+  let envR: { iv?: string; ct?: string; tag?: string } = {};
+  try {
+    envR = JSON.parse(r.body) as typeof envR;
+  } catch {
+    /* not JSON */
+  }
+  const reply = opened(hkdf(rec.key, "resp"), Buffer.from(`resp\n${p}\n${ts}\n${nonce}\n${rec.instance_id}\n${rec.db_path}\n${r.status}`), envR);
+  return { ...r, reply };
+}
+
 describe("the owner door's failure reply names no local detail", () => {
   it("the door's own setup throws (building the server) an error naming a path: sealed 500 'the owner could not answer: MCP error -32603: internal error (ref X)'; one log line has X and the detail", async () => {
     setupFault.on = true;
@@ -148,6 +194,28 @@ describe("the owner door's failure reply names no local detail", () => {
     const fault = faultLinesOf(lines);
     expect(fault, lines.join("\n")).toHaveLength(1);
     expect(fault[0]).toContain(`ref ${ref}`);
+  });
+
+  it("an AUTHENTICATED request rejected in validation (args not an object) whose sealing FAILS: the connection is cut; never a plaintext reply", async () => {
+    vi.spyOn(log, "error").mockImplementation(() => {});
+    vi.spyOn(log, "warn").mockImplementation(() => {});
+    _setDoorSealThrowForTests(() => new Error(`seal failed reading '${SECRET_PATH}'`));
+    let r: Awaited<ReturnType<typeof doorRaw>>;
+    try {
+      r = await doorRaw("/owner/v1/health", { agent_name: "od-agent", args: [] });
+    } finally {
+      _setDoorSealThrowForTests(null);
+    }
+    expect(r!.outcome, `a sealed door never answers in plaintext: ${JSON.stringify(r!)}`).toBe("cut");
+    expect(r!.body).not.toContain(TEST_DIR);
+  });
+
+  it("control: the same rejected request with sealing working → a SEALED 400 that opens and names the reason", async () => {
+    const r = await doorRaw("/owner/v1/health", { agent_name: "od-agent", args: [] });
+    expect(r.outcome).toBe("complete");
+    expect(r.status).toBe(400);
+    expect(r.reply, r.body).not.toBeNull();
+    expect(r.reply!.error).toBe("args must be an object");
   });
 
   it("control: a TOOL's failure (already generic) keeps its reply, with ONE log line (no second ref)", async () => {

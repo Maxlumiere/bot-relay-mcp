@@ -600,6 +600,17 @@ function setFramingHeaders(res: Response): void {
   res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
 }
 
+let doorSealThrowForTests: (() => unknown) | null = null;
+/** Test-only: when set, sealing any owner-door reply throws what `make` returns (a seal failure). Null = off. */
+export function _setDoorSealThrowForTests(make: (() => unknown) | null): void {
+  doorSealThrowForTests = make;
+}
+/** sealDoorResponse, through the test-only seal-failure seam. */
+function sealDoorReply(...a: Parameters<typeof sealDoorResponse>): string {
+  if (doorSealThrowForTests) throw doorSealThrowForTests();
+  return sealDoorResponse(...a);
+}
+
 let healthPartialReplyThrowForTests: (() => unknown) | null = null;
 /**
  * Test-only: when set, GET /health starts its reply (status line, headers, part of the body) and then throws what
@@ -1003,11 +1014,11 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     if (!v.ok) {
       // Before authentication (no ts/nonce to bind a reply to): unsealed. After it: sealed, like every reply.
       if (v.ts === undefined || v.nonce === undefined) res.status(v.status).type("text/plain").send(JSON.stringify({ ok: false, error: v.error }));
-      else res.status(v.status).type("text/plain").send(sealDoorResponse(doorPath, v.ts, v.nonce, v.status, { ok: false, error: v.error }));
+      else res.status(v.status).type("text/plain").send(sealDoorReply(doorPath, v.ts, v.nonce, v.status, { ok: false, error: v.error }));
       return;
     }
     const { agent_name, args, ts, nonce } = v.req;
-    const reply = (status: number, payload: unknown) => res.status(status).type("text/plain").send(sealDoorResponse(doorPath, ts, nonce, status, payload));
+    const reply = (status: number, payload: unknown) => res.status(status).type("text/plain").send(sealDoorReply(doorPath, ts, nonce, status, payload));
     try {
       if (doorPath === "/owner/v1/peek") {
         const n = args.with_content;
