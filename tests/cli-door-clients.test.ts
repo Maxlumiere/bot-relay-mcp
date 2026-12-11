@@ -154,6 +154,16 @@ function shapeOf(result: unknown): { outcome: "success" | "error" | "unparsed"; 
 async function dbDump(c: Case): Promise<Record<string, unknown[][]>> {
   const copy = path.join(c.home, `copy-${crypto.randomBytes(4).toString("hex")}.db`);
   fs.copyFileSync(c.db, copy);
+  // A daemon stopped without a graceful close (Windows: kill() is TerminateProcess) leaves its last writes in the -wal
+  // (MEASURED: the POSIX twin, SIGKILL, makes the PR1 LOCAL rows read nothing). Copy it too and fold it into the COPY
+  // (never the live database) before reading: sql.js reads only the main file.
+  if (fs.existsSync(`${c.db}-wal`)) {
+    fs.copyFileSync(`${c.db}-wal`, `${copy}-wal`);
+    const Native = (await import("better-sqlite3")).default;
+    const w = new Native(copy);
+    w.pragma("wal_checkpoint(TRUNCATE)");
+    w.close();
+  }
   const initSqlJs = (await import("sql.js")).default;
   const SQL = await initSqlJs();
   const db = new SQL.Database(fs.readFileSync(copy));
