@@ -258,10 +258,30 @@ describe("a loopback bind with a dashboard secret", () => {
       expect((await req(b.port, "GET", "/api/snapshot", { Cookie: jar })).status).toBe(200);
       expect(await wsOpen(b.port, { Origin: self(), Cookie: jar })).toBe("OPEN");
     });
-    it("expiry: 30 d minus 1 s → OK; 30 d plus 1 s → 401; 301 s in the future → 401", async () => {
-      expect((await withCookie(sessionValue(SECRET, nowSec() - 30 * 86400 + 1))).status).toBe(200);
-      expect((await withCookie(sessionValue(SECRET, nowSec() - 30 * 86400 - 1))).status).toBe(401);
-      expect((await withCookie(sessionValue(SECRET, nowSec() + 301))).status).toBe(401);
+    it("expiry on a frozen clock: 30 d minus 1 s → OK; EXACTLY 30 d → 401; 30 d plus 1 s → 401; 300 s ahead → OK; 301 s → 401", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-11T00:00:00Z"));
+      try {
+        const t = nowSec();
+        expect((await withCookie(sessionValue(SECRET, t - 30 * 86400 + 1))).status).toBe(200);
+        expect((await withCookie(sessionValue(SECRET, t - 30 * 86400))).status, "an age of exactly 30 d is refused").toBe(401);
+        expect((await withCookie(sessionValue(SECRET, t - 30 * 86400 - 1))).status).toBe(401);
+        expect((await withCookie(sessionValue(SECRET, t + 300))).status).toBe(200);
+        expect((await withCookie(sessionValue(SECRET, t + 301))).status).toBe(401);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+    it("iat must be canonical decimal: a leading 0, a '+', whitespace, or 13+ digits → 401 (the HMAC covers the exact text)", async () => {
+      const v = sessionValue(SECRET, nowSec());
+      const [iat, mac] = v.split(".");
+      const wrong = await withCookie(sessionValue("another-secret", nowSec()));
+      const thirteen = "1" + iat.padStart(12, "0");
+      for (const bad of [`0${v}`, `00${v}`, `+${v}`, ` ${v}`, `${iat} .${mac}`, `${thirteen}.${crypto.createHmac("sha256", SECRET).update(`relay-dashboard-session/v1|${thirteen}`, "utf8").digest("base64url")}`]) {
+        const r = await withCookie(bad);
+        expect(r.status, JSON.stringify(bad)).toBe(401);
+        expect(r.body).toBe(wrong.body);
+      }
     });
     it("a rotated secret, a raw-secret cookie, and malformed values (non-digit iat, bad base64) → 401, the same as wrong", async () => {
       const wrong = await withCookie(sessionValue("another-secret", nowSec()));
