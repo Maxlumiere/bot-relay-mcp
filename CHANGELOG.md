@@ -4,7 +4,7 @@
 
 ### One answer for a `tools/call` whose `arguments` is not an object
 
-- **Changed (both MCP doors and stdio):** a `tools/call` whose `params.arguments` is present but is not a JSON object (an array, a string, a number, `null`, `true`) is answered with JSON-RPC `-32602` `{"message": "invalid params", "data": {"fields": ["params.arguments"]}}` on every transport. Before, stdio and the legacy HTTP door answered `-32603`, with the validation library's raw issue list as the message, and the 2026-07-28 door answered `-32602` with `Invalid tools/call request:` and the same list. A client that matched on the old text, or on `-32603`, sees the new answer. Absent `arguments` is unchanged.
+- **Changed (both MCP doors and stdio):** a `tools/call` whose `params.arguments` is present but is not a JSON object (an array, a string, a number, `null`, `true`) is answered with JSON-RPC `-32602` `{"message": "invalid params", "data": {"fields": ["params.arguments"]}}` on every transport. Before, stdio and the legacy HTTP door answered `-32603`, with the validation library's raw issue list as the message, and the 2026-07-28 door answered `-32602` with `Invalid tools/call request:` and the same list. A request whose `id` is not a string or a number is answered with `id: null`. The same call sent as a notification (no `id`) never reaches a tool and gets no answer, including inside a batch on the 2026-07-28 door. A client that matched on the old text, or on `-32603`, sees the new answer. Absent `arguments` is unchanged.
 
 ### Dashboard sign-in (ADR-0052 PR2a-1)
 

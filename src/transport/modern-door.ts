@@ -26,7 +26,7 @@ import { toNodeHandler, toWebRequest } from "@modelcontextprotocol/node";
 import { createRelayServer } from "../server.js";
 import { VERSION } from "../version.js";
 import { log } from "../logger.js";
-import { toolArgumentsRefusal } from "./tool-args-intake.js";
+import { toolArgumentsIntake } from "./tool-args-intake.js";
 
 const modernHandler = createMcpHandler(
   () => {
@@ -86,6 +86,26 @@ const REFUSED_MODERN_METHODS: ReadonlySet<string> = new Set(["subscriptions/list
  * refused HERE, before the SDK handler: the SDK would open a long-lived stream for it without the relay's dispatch
  * (and so without the agent-token check). Answer: 404 with JSON-RPC -32601 (the spec's unknown-method answer).
  */
+/**
+ * The modern door's intake for a `tools/call` with a non-object `arguments` (toolArgumentsIntake, per message):
+ *   - one message: a REQUEST gets the refusal (200, its id); a NOTIFICATION is consumed (202, nothing answered);
+ *   - a batch: its notifications that would be consumed are dropped from it; a batch left empty is 202. The 2026-07-28
+ *     revision forbids requests in a batch, and the v2 SDK refuses any batch that holds one (400 -32600, MEASURED), so a
+ *     request element is left for that refusal.
+ * Otherwise the body goes to the handler unchanged.
+ */
+export function modernToolArgumentsIntake(body: unknown): { respond?: { status: number; json?: unknown }; body: unknown } {
+  if (Array.isArray(body)) {
+    const kept = body.filter((m) => toolArgumentsIntake(m).kind !== "consume");
+    if (kept.length === 0 && body.length > 0) return { respond: { status: 202 }, body };
+    return { body: kept.length === body.length ? body : kept };
+  }
+  const d = toolArgumentsIntake(body);
+  if (d.kind === "refuse") return { respond: { status: 200, json: d.reply }, body };
+  if (d.kind === "consume") return { respond: { status: 202 }, body };
+  return { body };
+}
+
 export async function serveModernMcp(req: Request, res: Response): Promise<void> {
   const body: unknown = req.method === "POST" ? req.body : undefined;
   const messages = Array.isArray(body) ? body : [body];
@@ -95,12 +115,13 @@ export async function serveModernMcp(req: Request, res: Response): Promise<void>
     res.status(404).json({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${(refused as { method: string }).method} is not served by this relay (modern scope: server/discover, tools/list, tools/call)` } });
     return;
   }
-  // The same refusal as every v1 transport (src/transport/tool-args-intake.ts): the v2 handler owns its transport, so the
-  // parsed body is checked here, at this door's intake, before the handler runs.
-  const argsRefusal = Array.isArray(body) ? null : toolArgumentsRefusal(body);
-  if (argsRefusal) {
-    res.status(200).json(argsRefusal);
+  // The same intake as every v1 transport (src/transport/tool-args-intake.ts): the v2 handler owns its transport, so the
+  // parsed body is checked here, before the handler runs.
+  const intake = modernToolArgumentsIntake(body);
+  if (intake.respond) {
+    if (intake.respond.json === undefined) res.status(intake.respond.status).end();
+    else res.status(intake.respond.status).json(intake.respond.json);
     return;
   }
-  await serveNode(req, res, body);
+  await serveNode(req, res, intake.body);
 }

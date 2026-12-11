@@ -27,27 +27,35 @@ function isPlainObject(v: unknown): boolean {
   return proto === Object.prototype || proto === null;
 }
 
+/** The refusal for a request (its id; null when the id is not a string or a number). */
+type Refusal = { jsonrpc: "2.0"; id: string | number | null; error: typeof INVALID_TOOL_ARGUMENTS_ERROR };
+
 /**
- * The JSON-RPC error response for `message`, when it is a `tools/call` REQUEST (it has an id) whose `params` is an object
- * carrying an `arguments` that is not a plain object; else null (the SDK handles it as before). Never throws.
+ * What the intake does with `message`:
+ *   - "pass": anything that is not a `tools/call` carrying a non-object `arguments` (the SDK handles it, as before);
+ *   - "refuse": such a call that is a REQUEST (it has an `id` key, even `id: null`): answer it with the refusal, its id
+ *     (null when the id is not a string or a number), and never hand it to the SDK;
+ *   - "consume": such a call that is a NOTIFICATION (no `id` key): never hand it to the SDK, and answer nothing.
+ * Never throws (a value it cannot read passes).
  */
-export function toolArgumentsRefusal(message: unknown): { jsonrpc: "2.0"; id: string | number; error: typeof INVALID_TOOL_ARGUMENTS_ERROR } | null {
+export function toolArgumentsIntake(message: unknown): { kind: "pass" } | { kind: "consume" } | { kind: "refuse"; reply: Refusal } {
   try {
-    if (!isPlainObject(message)) return null;
-    const m = message as { method?: unknown; id?: unknown; params?: unknown };
-    if (m.method !== "tools/call") return null;
-    if (typeof m.id !== "string" && typeof m.id !== "number") return null; // a notification: nothing to answer
-    if (!isPlainObject(m.params)) return null; // params itself malformed: the SDK's answer, unchanged
+    if (!isPlainObject(message)) return { kind: "pass" };
+    const m = message as Record<string, unknown>;
+    if (m.method !== "tools/call") return { kind: "pass" };
+    if (!isPlainObject(m.params)) return { kind: "pass" }; // params itself malformed: the SDK's answer, unchanged
     const p = m.params as Record<string, unknown>;
-    if (!Object.prototype.hasOwnProperty.call(p, "arguments") || p.arguments === undefined) return null;
-    if (isPlainObject(p.arguments)) return null;
-    return { jsonrpc: "2.0", id: m.id, error: INVALID_TOOL_ARGUMENTS_ERROR };
+    if (!Object.prototype.hasOwnProperty.call(p, "arguments") || p.arguments === undefined) return { kind: "pass" };
+    if (isPlainObject(p.arguments)) return { kind: "pass" };
+    if (!Object.prototype.hasOwnProperty.call(m, "id")) return { kind: "consume" };
+    const id = typeof m.id === "string" || typeof m.id === "number" ? m.id : null;
+    return { kind: "refuse", reply: { jsonrpc: "2.0", id, error: INVALID_TOOL_ARGUMENTS_ERROR } };
   } catch {
-    return null;
+    return { kind: "pass" };
   }
 }
 
-type MessageHandler = (message: unknown, extra?: unknown) => void;
+type MessageHandler = (this: unknown, message: unknown, ...rest: unknown[]) => void;
 interface IntakeTransport {
   onmessage?: MessageHandler;
   send(message: unknown, options?: unknown): Promise<void>;
@@ -55,7 +63,7 @@ interface IntakeTransport {
 
 /**
  * Wrap the transport's CURRENT `onmessage` (the server's, which the SDK sets during connect) so every incoming message
- * passes toolArgumentsRefusal first: a refused request is answered on the transport, with its own id, and never reaches
+ * passes toolArgumentsIntake first: a refused request is answered on the transport, with its own id, and never reaches
  * the server. Call right after the server connects (createRelayServer does): no message can arrive before then (stdin's
  * data events and an HTTP request's handling come later). A plain assignment, never an accessor: `onmessage` is a field
  * on the stdio transport and a forwarding accessor on the Node HTTP transport, and a later chain (stdio.ts's in-flight
@@ -65,15 +73,17 @@ interface IntakeTransport {
 export function guardToolArgumentsAtIntake<T>(transport: T): T {
   const t = transport as unknown as IntakeTransport;
   const inner = t.onmessage;
-  t.onmessage = (message, extra) => {
-    const refusal = toolArgumentsRefusal(message);
-    if (refusal) {
-      void t.send(refusal).catch(() => {
+  // A `function` (not an arrow): the caller's `this` and every argument reach the server's handler unchanged.
+  t.onmessage = function (this: unknown, message: unknown, ...rest: unknown[]): void {
+    const decision = toolArgumentsIntake(message);
+    if (decision.kind === "refuse") {
+      void t.send(decision.reply).catch(() => {
         /* the peer is gone: nothing to answer */
       });
       return;
     }
-    inner?.(message, extra);
+    if (decision.kind === "consume") return; // a notification: never reaches the server, and nothing is answered
+    inner?.apply(this, [message, ...rest]);
   };
   return transport;
 }
