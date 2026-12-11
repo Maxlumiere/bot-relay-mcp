@@ -32,18 +32,41 @@ const protosOf = (handle: Database.Database) => ({ databaseProto: Object.getProt
 
 /** A query that burns CPU inside SQLite (a recursive CTE), so a call really is slow. */
 const SLOW_SQL = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) SELECT count(*) AS n FROM c";
-function slowCount(handle: Database.Database, minMs: number): number {
+/**
+ * The slow query's size is calibrated on its FASTEST of 3 timed runs, which must take >= 3x the threshold. One timing
+ * is not enough: an accidental pause (GC, a descheduled worker) during a single run at a small size picked a size
+ * whose typical run fell under the threshold, so the recorder rightly recorded nothing and the row failed. A size is
+ * rejected at its first run under the bar (the fastest of 3 can then not clear it).
+ */
+const CALIBRATION_MS = THRESHOLD * 3;
+function timedRun(handle: Database.Database, n: number): number {
+  const t = now();
+  handle.prepare(SLOW_SQL).get(n);
+  return now() - t;
+}
+function slowCount(handle: Database.Database): { n: number; fastestMs: number } {
   for (let n = 200_000; ; n *= 2) {
-    const t = now();
-    handle.prepare(SLOW_SQL).get(n);
-    if (now() - t >= minMs) return n;
+    let fastestMs = Infinity;
+    for (let i = 0; i < 3 && fastestMs >= CALIBRATION_MS; i++) fastestMs = Math.min(fastestMs, timedRun(handle, n));
+    if (fastestMs >= CALIBRATION_MS) return { n, fastestMs };
   }
 }
 
 describe("sync-call-recorder (the RELAY_TIMING_DIAG instrument)", () => {
+  it("calibration: the slow query's chosen size clears 3x the threshold by its fastest of 3 runs, and re-timed it still clears the threshold", () => {
+    const handle = new Database(path.join(TMP, "cal.db"));
+    const { n, fastestMs } = slowCount(handle);
+    let recheckMs = Infinity;
+    for (let i = 0; i < 3; i++) recheckMs = Math.min(recheckMs, timedRun(handle, n));
+    const figures = `n=${n}: calibration fastest-of-3 ${fastestMs.toFixed(1)} ms (bar ${CALIBRATION_MS} ms); re-timed fastest-of-3 ${recheckMs.toFixed(1)} ms (threshold ${THRESHOLD} ms)`;
+    expect(fastestMs, figures).toBeGreaterThanOrEqual(CALIBRATION_MS);
+    expect(recheckMs, figures).toBeGreaterThanOrEqual(THRESHOLD);
+    handle.close();
+  });
+
   it("records a SLOW statement and a slow TRANSACTION on the caller's clock; a FAST statement INSIDE the same window is not recorded", () => {
     const handle = new Database(path.join(TMP, "a.db"));
-    const n = slowCount(handle, THRESHOLD * 2); // measured BEFORE the recorder: this size takes >= 2x the threshold here
+    const { n } = slowCount(handle); // calibrated BEFORE the recorder: its fastest of 3 runs takes >= 3x the threshold here
     rec = installSyncRecorder({ now, thresholdMs: THRESHOLD, ...protosOf(handle) });
     const from = now(); // the window opens BEFORE the fast call, so its absence below is a real check
     handle.prepare("SELECT 1").get();
@@ -66,7 +89,7 @@ describe("sync-call-recorder (the RELAY_TIMING_DIAG instrument)", () => {
 
   it("iterate(): the ROWS are timed (each next()), where a slow query consumed by iteration spends its time", () => {
     const handle = new Database(path.join(TMP, "it.db"));
-    const n = slowCount(handle, THRESHOLD * 2);
+    const { n } = slowCount(handle);
     rec = installSyncRecorder({ now, thresholdMs: THRESHOLD, ...protosOf(handle) });
     const from = now();
     const rows = [...(handle.prepare(SLOW_SQL).iterate(n) as Iterable<{ n: number }>)];
@@ -78,7 +101,7 @@ describe("sync-call-recorder (the RELAY_TIMING_DIAG instrument)", () => {
 
   it("a transaction keeps its WHOLE property graph (.database, .default/.deferred/.immediate/.exclusive), each variant is timed, and one RETAINED after uninstall stops recording but still works", () => {
     const handle = new Database(path.join(TMP, "tx.db"));
-    const n = slowCount(handle, THRESHOLD * 2);
+    const { n } = slowCount(handle);
     const plain = handle.transaction(() => 1) as unknown as Record<string, unknown>;
     rec = installSyncRecorder({ now, thresholdMs: THRESHOLD, ...protosOf(handle) });
     const tx = handle.transaction(() => (handle.prepare(SLOW_SQL).get(n) as { n: number }).n) as unknown as ((...a: unknown[]) => number) & Record<string, unknown>;
