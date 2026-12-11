@@ -198,6 +198,51 @@ describe("wasm pragma(): the write-back classifier fails safe", () => {
   }
 });
 
+describe("wasm pragma(): journal_mode and busy_timeout are intercepted ONLY in their exact form", () => {
+  // Contains an intercepted NAME, but is not that pragma: it must execute (and write back), never be swallowed.
+  const MUST_RUN: Array<[string, number]> = [
+    ["user_version(5) /* busy_timeout */", 5],
+    ["user_version = 6; -- journal_mode", 6],
+    ["/* journal_mode */ user_version(13)", 13],
+    ["user_version(14); PRAGMA busy_timeout = 1", 14],
+    // Starts with an exact form, then continues: not that pragma either.
+    ["busy_timeout = 1; PRAGMA user_version(15)", 15],
+    ["journal_mode; PRAGMA user_version(16);", 16],
+  ];
+  for (const [src, expected] of MUST_RUN) {
+    it(`${JSON.stringify(src)} executes (user_version = ${expected}), is written back once, and survives a reopen`, async () => {
+      const db = dbm.getDb();
+      const calls = countExports();
+      db.pragma(src);
+      expect(Number(db.pragma("user_version", { simple: true })), "executed, not swallowed").toBe(expected);
+      expect(calls.n, "exports").toBe(1);
+      compat._setWasmExportForTests(null);
+      dbm.closeDb();
+      await dbm.initializeDb();
+      expect(Number(dbm.getDb().pragma("user_version", { simple: true }))).toBe(expected);
+    });
+  }
+
+  // The exact forms: still intercepted (journal_mode answers "memory", busy_timeout nothing), with zero exports.
+  const INTERCEPTED: Array<[string, unknown]> = [
+    ["journal_mode", "memory"],
+    ["journal_mode = WAL", "memory"],
+    ["main.journal_mode=DELETE;", "memory"],
+    ["  JOURNAL_MODE ( wal ) ", "memory"],
+    ["busy_timeout = 5000", undefined],
+    ["busy_timeout(1000);", undefined],
+    ["MAIN.busy_timeout", undefined],
+  ];
+  for (const [src, answer] of INTERCEPTED) {
+    it(`${JSON.stringify(src)} is intercepted (${JSON.stringify(answer)}), with zero exports`, () => {
+      const db = dbm.getDb();
+      const calls = countExports();
+      expect(db.pragma(src)).toBe(answer);
+      expect(calls.n).toBe(0);
+    });
+  }
+});
+
 describe("every pragma() call site in src/: each read is in the closed read set", () => {
   const SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src");
   function tsFiles(dir: string): string[] {
