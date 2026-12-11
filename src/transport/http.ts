@@ -565,6 +565,18 @@ function sendSignInPage(res: Response, failed: boolean): void {
     );
 }
 
+/** Sign-in and sign-out: a body, when present, must be application/x-www-form-urlencoded (else 415, nothing parsed). */
+function signInBodyGate(req: Request, res: Response, next: NextFunction): void {
+  if (req.method !== "POST" || (req.path !== "/dashboard/login" && req.path !== "/dashboard/logout")) return next();
+  const len = req.headers["content-length"];
+  const hasBody = (len !== undefined && len !== "0") || req.headers["transfer-encoding"] !== undefined;
+  if (req.path === "/dashboard/login" ? !req.is("application/x-www-form-urlencoded") : hasBody && !req.is("application/x-www-form-urlencoded")) {
+    res.status(415).json({ error: "unsupported request body encoding", hint: "Sign in with the form at /dashboard (application/x-www-form-urlencoded)." });
+    return;
+  }
+  next();
+}
+
 function setFramingHeaders(res: Response): void {
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
@@ -717,6 +729,10 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   };
   app.use(rateLimitCheck);
 
+  // ADR-0052 PR2a-1: sign-in and sign-out take ONLY a urlencoded form body (sign-in's own parser caps it at 1 KB). Any
+  // other body encoding is refused HERE, before the app's JSON parser below could parse it: otherwise a JSON sign-in
+  // (up to 1 MB) reached the route already parsed, past the 1 KB limit and the encoding rule. A body-less sign-out passes.
+  app.use(signInBodyGate);
   app.use(express.json({ limit: process.env.RELAY_HTTP_BODY_LIMIT || "1mb" }));
   // ADR-0052 PR2a-1: /api is JSON-only BY ITS CONTENT TYPE. A state-changing /api request that carries a body in any
   // other encoding (a form, multipart, text) is refused here, before any route reads it, so no parser elsewhere (the
