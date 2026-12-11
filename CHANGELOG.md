@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Dashboard sign-in (ADR-0052 PR2a-1)
+
+- **Added:** `/dashboard` has a sign-in page. A browser enters the dashboard secret once (`POST /dashboard/login`, from
+  the dashboard's own page only) and gets a session cookie. `POST /dashboard/logout` signs that browser out.
+- **Security:** the `relay_dashboard_auth` cookie no longer holds the secret. It holds a session value (`iat.HMAC`),
+  valid for 30 days and refreshed on each request. A cookie holding the raw secret is refused, so a browser signed in
+  before this release signs in once more.
+- **Security:** `?auth=<secret>` is refused on a non-loopback bind. On loopback it still works, with one deprecation
+  line per process, and it will be refused in the next minor version. Scripts use `Authorization: Bearer <secret>`.
+- **Security:** each secret compare now hashes both values first, so it takes the same time whatever the lengths.
+- **Changed:** the dashboard's 401 hint, `relay init`'s printout and the WebSocket refusal say to open `/dashboard` and
+  sign in. A non-loopback bind with a dashboard secret and no TLS warns at start that the sign-in crosses in clear.
+
 ### The dashboard trusts only its exact origin
 
 - **Security:** cookies are port-blind on localhost (SameSite compares sites, not ports), so a page on another localhost port is same-site with the relay and its browser sends the dashboard cookies. Before, the dashboard trusted any localhost port, and such a page could open the dashboard WebSocket with the operator's cookie and watch activity metadata (event names, agent and channel names, message and task ids; never message content). The dashboard now trusts only its own exact origins: each hostname the Host check accepts, at the bound port.

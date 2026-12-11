@@ -120,15 +120,17 @@ describe("v2.2.0 Phase 2 — WebSocket handshake", () => {
     await expect(connectWs("/dashboard/ws?auth=wrong-secret")).rejects.toThrow(/HTTP 401/);
   });
 
-  it("(W4) secret configured + valid cookie: upgrade accepted", async () => {
+  it("(W4) secret configured + valid session cookie: upgrade accepted", async () => {
     await bootServer({ RELAY_DASHBOARD_SECRET: "cookie-ws-secret" });
+    // ADR-0052 PR2a-1: the cookie carries a SESSION value (what a sign-in sets), never the raw secret.
+    const { issueSessionValue } = await import("../src/transport/dashboard-session.js");
     // ws package accepts Cookie header via options.headers on construction.
     // We reach into the helper by constructing manually — the cookie path
     // is the one browsers actually use so it's worth the extra setup.
     // A browser always sends Origin on a WebSocket handshake; a cookie handshake must carry the dashboard's own exact
     // origin (tests/dashboard-exact-origin.test.ts holds the refusals).
     const ws = new WebSocket(`ws://127.0.0.1:${port}/dashboard/ws`, {
-      headers: { Cookie: "relay_dashboard_auth=cookie-ws-secret", Origin: `http://127.0.0.1:${port}` },
+      headers: { Cookie: `relay_dashboard_auth=${encodeURIComponent(issueSessionValue("cookie-ws-secret"))}`, Origin: `http://127.0.0.1:${port}` },
     });
     const queue: string[] = [];
     ws.on("message", (d: Buffer) => queue.push(d.toString("utf8")));

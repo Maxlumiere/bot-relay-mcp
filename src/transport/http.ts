@@ -57,6 +57,7 @@ import { broadcastDashboardEvent, dashboardBaselineGeneration } from "./websocke
 import { attachDashboardWs } from "./websocket.js";
 import { readRequestCookie } from "./request-cookies.js";
 import { isModernMcpRequest, serveModernMcp } from "./modern-door.js";
+import { issueSessionValue, noteQueryAuthDeprecated, readSessionCookie, secretMatches, SIGN_IN_HINT, verifySessionValue } from "./dashboard-session.js";
 import {
   DashboardStateBroadcaster,
   resolveTickIntervalMs,
@@ -300,6 +301,13 @@ export function extractSourceIp(req: Request, trustedProxies: string[]): string 
  * routes that should be HTTP-secret-gated don't silently inherit the bypass.
  * Add new dashboard-auth routes here when they land.
  */
+/** ADR-0052 PR2a-1: the sign-in and sign-out routes. ONE spelling, used by the route registrations, the body gate and the
+ * transport-secret bypass list. */
+const SIGN_IN_PATH = "/dashboard/login";
+const SIGN_OUT_PATH = "/dashboard/logout";
+/** The one refusal for a sign-in or sign-out body that is not a form (the body gate and the sign-in route send it). */
+const SIGN_IN_415_BODY = { error: "unsupported request body encoding", hint: "Sign in with the form at /dashboard (application/x-www-form-urlencoded)." };
+
 const DASHBOARD_ROUTES_BYPASSING_HTTP_SECRET: ReadonlySet<string> = new Set([
   "/",
   "/dashboard",
@@ -323,6 +331,11 @@ const DASHBOARD_ROUTES_BYPASSING_HTTP_SECRET: ReadonlySet<string> = new Set([
   // the MCP set_dashboard_theme tool directly (no agent_token needed —
   // dashboardAuthCheck + origin/CSRF cover it).
   "/api/dashboard-theme",
+  // ADR-0052 PR2a-1: sign-in and sign-out are reached by a browser, which cannot hold the transport secret. Each checks
+  // the dashboard's Origin rule itself; sign-in checks the dashboard secret. With http_secret set (required on every
+  // non-loopback bind) they were refused here, so remote sign-in was dead.
+  SIGN_IN_PATH,
+  SIGN_OUT_PATH,
 ]);
 
 /**
@@ -369,16 +382,14 @@ function authMiddleware(req: Request, res: Response, next: NextFunction): void {
   }
 
   // Check primary first, then previous (rotation grace).
-  // v1.7.1: use crypto.timingSafeEqual to prevent byte-by-byte side-channel
-  // leakage of the shared secret. Length mismatch short-circuits (secret-length
-  // is operational metadata, not a secret itself). Content comparison is
-  // constant-time.
+  // ADR-0052 PR2a-1: secretMatches hashes both values to 32 bytes first, so the compare is constant-time whatever the
+  // lengths (it used to return early on a length mismatch).
   let secretIdUsed: string | null = null;
-  if (timingSafeStringEq(presented, config.http_secret)) {
+  if (secretMatches(presented, config.http_secret)) {
     secretIdUsed = "primary";
   } else {
     for (let i = 0; i < config.http_secrets_previous.length; i++) {
-      if (timingSafeStringEq(presented, config.http_secrets_previous[i])) {
+      if (secretMatches(presented, config.http_secrets_previous[i])) {
         secretIdUsed = `previous[${i}]`;
         // Attach a rotation hint to response headers so clients see they should
         // upgrade — but do not fail the request.
@@ -465,9 +476,9 @@ function resolvePresentedCredential(req: Request): { value: string | null; chann
   if (typeof q === "string" && q.length > 0) {
     return { value: q, channel: "query" };
   }
-  // A cookie that does not decode reads as absent (request-cookies.ts): a 401, never a 500.
-  const cookieValue = readRequestCookie(req.headers.cookie, "relay_dashboard_auth");
-  if (cookieValue !== null) return { value: cookieValue, channel: "cookie" };
+  // The session cookie is read RAW, never decoded (dashboard-session.ts): a percent sign fails the session shape.
+  const sessionCookie = readSessionCookie(req.headers.cookie);
+  if (sessionCookie !== null) return { value: sessionCookie, channel: "cookie" };
   return { value: null, channel: "none" };
 }
 /**
@@ -512,6 +523,78 @@ export interface StartHttpOptions {
  * would carry the operator's cookie AND the relay's own Origin on every click. The ONE place these two headers are
  * written on an HTTP response (the first middleware and the last handlers; the WebSocket refusals write the same two).
  */
+/** Whether a GET wants a page (a browser navigation), not JSON. */
+function wantsHtml(req: Request): boolean {
+  const accept = req.headers.accept;
+  return typeof accept === "string" && /\btext\/html\b/i.test(accept);
+}
+
+const secureFlag = (): string => (process.env.RELAY_TLS_ENABLED === "1" ? "; Secure" : "");
+/** The dashboard session cookie (a session value, never the secret) and relay_csrf. */
+function sessionCookies(dashboardSecret: string): string[] {
+  return [
+    `relay_dashboard_auth=${encodeURIComponent(issueSessionValue(dashboardSecret))}; Path=/; HttpOnly; SameSite=Strict${secureFlag()}`,
+    `relay_csrf=${encodeURIComponent(computeCsrfToken(dashboardSecret))}; Path=/; SameSite=Strict${secureFlag()}`,
+  ];
+}
+/** Both cookies cleared, with the attributes they were set with. */
+function clearedCookies(): string[] {
+  return [
+    `relay_dashboard_auth=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secureFlag()}`,
+    `relay_csrf=; Path=/; SameSite=Strict; Max-Age=0${secureFlag()}`,
+  ];
+}
+/** res.setHeader overwrites: keep any Set-Cookie already on the response. */
+function appendSetCookies(res: Response, cookies: string[]): void {
+  const existing = res.getHeader("Set-Cookie");
+  if (existing === undefined) res.setHeader("Set-Cookie", cookies);
+  else if (Array.isArray(existing)) res.setHeader("Set-Cookie", [...existing, ...cookies]);
+  else res.setHeader("Set-Cookie", [String(existing), ...cookies]);
+}
+
+/**
+ * The sign-in page: one form, no script of any kind (no inline handler either), and nothing submitted echoed back.
+ * `failed` adds one generic line, the same for a wrong and a malformed submission.
+ */
+function sendSignInPage(res: Response, failed: boolean): void {
+  const notice = failed ? `<p role="alert">That secret was not accepted.</p>` : "";
+  res
+    .status(401)
+    .type("html")
+    .send(
+      `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">` +
+        `<title>Relay dashboard: sign in</title></head><body><main><h1>Sign in to the relay dashboard</h1>${notice}` +
+        `<form method="post" action="${SIGN_IN_PATH}"><label for="secret">Dashboard secret</label> ` +
+        `<input id="secret" type="password" name="secret" autocomplete="current-password" required> ` +
+        `<button type="submit">Sign in</button></form>` +
+        `<p>The secret is <code>dashboard_secret</code> in the relay's config.json, printed once at <code>relay init</code>. ` +
+        `On the relay's machine, <code>relay doctor</code> names that file.</p></main></body></html>`,
+    );
+}
+
+let signInBodyGateOffForTests = false;
+/** Test-only: switch signInBodyGate off, so a row can prove the sign-in route refuses a non-form body by itself. */
+export function _setSignInBodyGateOffForTests(off: boolean): void {
+  signInBodyGateOffForTests = off;
+}
+
+/** Sign-in and sign-out: a body, when present, must be application/x-www-form-urlencoded (else 415, nothing parsed). */
+function signInBodyGate(req: Request, res: Response, next: NextFunction): void {
+  if (signInBodyGateOffForTests) return next();
+  if (req.method !== "POST") return next();
+  // The path as Express ROUTES it: case-insensitive, one optional trailing slash (its defaults). An exact compare let
+  // /DASHBOARD/LOGIN or /dashboard/login/ reach the sign-in route past this gate.
+  const routed = req.path.toLowerCase().replace(/\/$/, "");
+  if (routed !== SIGN_IN_PATH && routed !== SIGN_OUT_PATH) return next();
+  const len = req.headers["content-length"];
+  const hasBody = (len !== undefined && len !== "0") || req.headers["transfer-encoding"] !== undefined;
+  if (routed === SIGN_IN_PATH ? !req.is("application/x-www-form-urlencoded") : hasBody && !req.is("application/x-www-form-urlencoded")) {
+    res.status(415).json(SIGN_IN_415_BODY);
+    return;
+  }
+  next();
+}
+
 function setFramingHeaders(res: Response): void {
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
@@ -532,6 +615,13 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // Remote-privilege rule (src/remote-privilege.ts): local-only capabilities (every gating capability except tasks,
   // broadcast, channels) need a PURE-LOOPBACK request. The bind half is fixed for the process; the header half is per request.
   const bindIsLoopback = LOOPBACK_HOSTS.has(host.trim().toLowerCase());
+  if (!ownerPeek && !bindIsLoopback && resolveDashboardSecret(preflightConfig) && process.env.RELAY_TLS_ENABLED !== "1") {
+    // ADR-0052 PR2a-1: until the relay serves TLS itself (PR2c), a sign-in on a non-loopback bind sends the dashboard
+    // secret, and every request its session cookie, across the network in clear.
+    log.warn(
+      `[http] WARNING: "${host}" is not a loopback bind and this relay serves no TLS: a dashboard sign-in sends the dashboard secret, and each request its session cookie, across the network IN CLEAR. Reach it only over an encrypted path (a TLS terminator or an encrypted tunnel).`
+    );
+  }
   if (!ownerPeek && remotePrivilegeOptIn()) {
     // log.danger: printed whatever RELAY_LOG_LEVEL says (an operator who set the opt-in must always see it).
     log.danger(
@@ -657,7 +747,24 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   };
   app.use(rateLimitCheck);
 
+  // ADR-0052 PR2a-1: sign-in and sign-out take ONLY a urlencoded form body (sign-in's own parser caps it at 1 KB). Any
+  // other body encoding is refused HERE, before the app's JSON parser below could parse it: otherwise a JSON sign-in
+  // (up to 1 MB) reached the route already parsed, past the 1 KB limit and the encoding rule. A body-less sign-out passes.
+  app.use(signInBodyGate);
   app.use(express.json({ limit: process.env.RELAY_HTTP_BODY_LIMIT || "1mb" }));
+  // ADR-0052 PR2a-1: /api is JSON-only BY ITS CONTENT TYPE. A state-changing /api request that carries a body in any
+  // other encoding (a form, multipart, text) is refused here, before any route reads it, so no parser elsewhere (the
+  // sign-in form's own urlencoded parser is route-scoped) can ever feed /api. Every in-repo client sends JSON.
+  app.use("/api", (req: Request, res: Response, next: NextFunction) => {
+    if (req.method !== "POST" && req.method !== "PUT" && req.method !== "PATCH" && req.method !== "DELETE") return next();
+    const len = req.headers["content-length"];
+    const hasBody = (len !== undefined && len !== "0") || req.headers["transfer-encoding"] !== undefined;
+    if (hasBody && !req.is("application/json")) {
+      res.status(415).json({ error: "unsupported request body encoding", hint: "/api accepts application/json only." });
+      return;
+    }
+    next();
+  });
   // SEC-24: the parsed body's structural bound (arrays <= 1000, nesting <= 64), right after parsing and BEFORE auth and
   // every route, so no schema (the relay's or the SDK's) ever validates an oversized structure. See structural-bound.ts.
   app.use(structuralBoundMiddleware);
@@ -695,6 +802,13 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       relaySelfOrigins(boundPort, hostAllowlistOverride ?? DEFAULT_LOOPBACK_HOSTNAMES, process.env.RELAY_TLS_ENABLED === "1"),
       config.allowed_dashboard_origins,
     );
+  // From the dashboard's OWN page: a present EXACT Origin or, when a browser omits Origin, Sec-Fetch-Site: same-origin.
+  // A page on another localhost port is same-site (its cookies ride, and it can read relay_csrf), so SameSite alone does
+  // not tell it apart. Used by csrfCheck and by the sign-in / sign-out forms.
+  const fromDashboardPage = (req: Request): boolean => {
+    const reqOrigin = req.headers.origin;
+    return typeof reqOrigin === "string" ? dashboardOriginOk(reqOrigin) : req.headers["sec-fetch-site"] === "same-origin";
+  };
   const originCheck = (req: Request, res: Response, next: NextFunction) => {
     const origin = req.headers.origin;
     if (origin === undefined) return next(); // a non-browser caller (no Origin header)
@@ -934,21 +1048,26 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     // A secret IS configured — require it. Resolve the presented credential via
     // the SHARED channel resolver — the same function csrfCheck consumes, so
     // "which channel authenticates" has ONE definition (ADR-0015 L4).
-    const { value: presented } = resolvePresentedCredential(req);
-    if (!presented || !timingSafeStringEq(presented, dashboardSecret)) {
-      res.status(401).json({
-        error: "Dashboard secret required",
-        // P2b — this is the REACHABLE 401 when a secret IS configured (this branch only runs when one exists). It
-        // says WHERE the secret lives in general terms; ADR-0052 PR2: never the file's path (it names the account and
-        // the instance, to any caller). On the relay's machine `relay doctor` names the file; the daemon's start log
-        // names the booted one (P2a).
-        hint:
-          "Present via `Authorization: Bearer <secret>`, `?auth=<secret>`, or cookie `relay_dashboard_auth=<secret>`. " +
-          "The configured secret is `dashboard_secret` in the relay's config.json (printed once at `relay init`); on the " +
-          "relay's machine, `relay doctor` names that file.",
-      });
+    const { value: presented, channel } = resolvePresentedCredential(req);
+    // ADR-0052 PR2a-1: the secret in a URL (history, proxy logs) is refused on a non-loopback bind; a browser signs in.
+    if (channel === "query" && !bindIsLoopback) {
+      res.status(401).json({ error: "?auth= is refused on a non-loopback bind", hint: SIGN_IN_HINT });
       return;
     }
+    // Each channel compares ONE thing: the cookie carries a SESSION value (never the secret); Bearer and ?auth= carry the
+    // secret, compared through the fixed-length hashed compare.
+    const ok =
+      presented !== null && (channel === "cookie" ? verifySessionValue(presented, dashboardSecret) : secretMatches(presented, dashboardSecret));
+    if (!ok) {
+      // P2b / ADR-0052 PR2: where the secret lives in general terms, never the file's path.
+      if ((req.path === "/" || req.path === "/dashboard") && req.method === "GET" && wantsHtml(req)) {
+        sendSignInPage(res, false);
+        return;
+      }
+      res.status(401).json({ error: "Dashboard secret required", hint: SIGN_IN_HINT });
+      return;
+    }
+    if (channel === "query") noteQueryAuthDeprecated();
     // v2.1.7 Item 2: on successful auth, (re-)issue BOTH cookies with
     // hardened attributes:
     //   - relay_dashboard_auth: HttpOnly + SameSite=Strict + Path=/
@@ -960,29 +1079,9 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     // These are refreshed on every successful auth so attributes are always
     // current even if the operator originally seeded the cookie manually.
     // No application-level state change beyond the cookie write — pure HTTP.
-    const tlsOn = process.env.RELAY_TLS_ENABLED === "1";
-    const secureFlag = tlsOn ? "; Secure" : "";
-    const authCookie =
-      `relay_dashboard_auth=${encodeURIComponent(presented)}` +
-      `; Path=/; HttpOnly; SameSite=Strict${secureFlag}`;
-    // Derive a deterministic CSRF token from the authenticated session
-    // (HMAC over the presented secret + a rotating per-process salt). Keeps
-    // the middleware stateless — no CSRF store to maintain — while still
-    // meeting the double-submit contract: cookie + header must agree, and
-    // neither side can be forged without knowing the dashboard secret.
-    const csrfToken = computeCsrfToken(presented);
-    const csrfCookie =
-      `relay_csrf=${encodeURIComponent(csrfToken)}` +
-      `; Path=/; SameSite=Strict${secureFlag}`;
-    // res.setHeader overwrites; use res.append to preserve other Set-Cookies.
-    const existing = res.getHeader("Set-Cookie");
-    if (existing === undefined) {
-      res.setHeader("Set-Cookie", [authCookie, csrfCookie]);
-    } else if (Array.isArray(existing)) {
-      res.setHeader("Set-Cookie", [...existing, authCookie, csrfCookie]);
-    } else {
-      res.setHeader("Set-Cookie", [String(existing), authCookie, csrfCookie]);
-    }
+    // ADR-0052 PR2a-1: the auth cookie is a SESSION value (dashboard-session.ts), re-issued on every authenticated request
+    // (sliding); relay_csrf derives from the configured secret under the per-process salt.
+    appendSetCookies(res, sessionCookies(dashboardSecret));
     // A real dashboard secret was verified — this caller IS authenticated and
     // may receive decrypted content / process metadata in the snapshot.
     res.locals.dashboardAuthenticated = true;
@@ -1030,9 +1129,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     // The ambient (cookie) path also needs the request to come FROM the dashboard's own page: a present EXACT Origin,
     // or, when a browser omits Origin, Sec-Fetch-Site: same-origin. A page on another localhost port is same-site (the
     // cookies ride, and it can read relay_csrf), so the double-submit alone does not tell it apart.
-    const reqOrigin = req.headers.origin;
-    const fromOwnPage = typeof reqOrigin === "string" ? dashboardOriginOk(reqOrigin) : req.headers["sec-fetch-site"] === "same-origin";
-    if (!fromOwnPage) {
+    if (!fromDashboardPage(req)) {
       res.status(403).json({
         error: "Origin required",
         hint:
@@ -1093,6 +1190,45 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // so per-route wiring drops it. dashboardAuthCheck + originCheck stay.
   app.get("/", dashboardAuthCheck, originCheck, renderDashboard);
   app.get("/dashboard", dashboardAuthCheck, originCheck, renderDashboard);
+  // ADR-0052 PR2a-1: sign in. The ONLY urlencoded parser in the app (route-scoped, 1 KB): /api stays JSON-only. The
+  // per-IP limiter (the 401 path's bucket) covers it. Wrong and malformed get one generic page; success sets the session
+  // and relay_csrf and redirects to exactly /dashboard (next=/return= are ignored: no open redirect). The secret is never
+  // logged, echoed, put in a Location, or used as a cookie value.
+  app.post(SIGN_IN_PATH, express.urlencoded({ extended: false, limit: "1kb" }), (req: Request, res: Response) => {
+    // The body gate (signInBodyGate) refuses a non-form body before any parser runs (it saves the 1 MB JSON parse). This
+    // is the belt at the authoritative site: should a path variant ever pass the gate, the app's JSON parser would have
+    // handed this route { secret }, and a JSON body would sign in.
+    if (!req.is("application/x-www-form-urlencoded")) {
+      res.status(415).json(SIGN_IN_415_BODY);
+      return;
+    }
+    if (!fromDashboardPage(req)) {
+      res.status(403).json({ error: "Origin required", hint: "Sign in from the dashboard's own page (/dashboard)." });
+      return;
+    }
+    const dashboardSecret = resolveDashboardSecret(config);
+    if (!dashboardSecret) {
+      res.status(303).setHeader("Location", "/dashboard").end();
+      return;
+    }
+    const body = req.body as Record<string, unknown> | undefined;
+    const submitted = body && typeof body.secret === "string" && body.secret.length > 0 ? body.secret : null;
+    if (submitted === null || !secretMatches(submitted, dashboardSecret)) {
+      sendSignInPage(res, true);
+      return;
+    }
+    appendSetCookies(res, sessionCookies(dashboardSecret));
+    res.status(303).setHeader("Location", "/dashboard").end();
+  });
+  // Sign out: clears THIS browser's cookies (a stateless session: revoking every session = rotating the secret).
+  app.post(SIGN_OUT_PATH, (req: Request, res: Response) => {
+    if (!fromDashboardPage(req)) {
+      res.status(403).json({ error: "Origin required", hint: "Sign out from the dashboard's own page (/dashboard)." });
+      return;
+    }
+    appendSetCookies(res, clearedCookies());
+    res.status(303).setHeader("Location", "/dashboard").end();
+  });
   app.get("/api/snapshot", dashboardAuthCheck, originCheck, snapshotApi);
   // v2.1 Phase 4b.3: keyring info endpoint. Returns current + known key_ids
   // + per-column legacy-row counts. NEVER exposes raw keys.

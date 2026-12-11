@@ -631,8 +631,8 @@ export async function run(argv: string[], rootOverride?: string): Promise<number
         `   ${generatedDashboardSecret}\n` +
         `   Stored in ${configPath}. Operator actions (kill-agent / wake-agent /\n` +
         `   set-status / focus-terminal / …) and the dashboard require it.\n` +
-        `   Present via \`Authorization: Bearer <secret>\`, \`?auth=<secret>\`, or the\n` +
-        `   \`relay_dashboard_auth\` cookie. Override with RELAY_DASHBOARD_SECRET.\n\n`,
+        `   For the dashboard, open /dashboard and sign in with it. Scripts send\n` +
+        `   \`Authorization: Bearer <secret>\`. Override with RELAY_DASHBOARD_SECRET.\n\n`,
     );
   }
 

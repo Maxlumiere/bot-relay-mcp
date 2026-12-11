@@ -176,17 +176,20 @@ describe("v2.1 Phase 4d — dashboard hardening", () => {
     expect(r.status).toBe(401);
   });
 
-  it("(7) cookie `relay_dashboard_auth=<secret>` also authorizes", async () => {
+  it("(7) the session cookie `relay_dashboard_auth=<session value>` authorizes; a cookie holding the raw secret does not (ADR-0052 PR2a-1)", async () => {
     server.close();
     process.env.RELAY_DASHBOARD_SECRET = "cookie-secret";
     server = startHttpServer(0, "127.0.0.1");
     await new Promise((r) => setTimeout(r, 100));
     const addr = server.address();
     port = typeof addr === "object" && addr ? addr.port : 0;
+    const { issueSessionValue } = await import("../src/transport/dashboard-session.js");
     const r = await getWithHeaders(`http://127.0.0.1:${port}/api/snapshot`, {
-      Cookie: "relay_dashboard_auth=cookie-secret",
+      Cookie: `relay_dashboard_auth=${encodeURIComponent(issueSessionValue("cookie-secret"))}`,
     });
     expect(r.status).toBe(200);
+    const raw = await getWithHeaders(`http://127.0.0.1:${port}/api/snapshot`, { Cookie: "relay_dashboard_auth=cookie-secret" });
+    expect(raw.status).toBe(401);
   });
 
   it("(8) snapshot payload does NOT leak token hashes or webhook secret strings", async () => {
