@@ -5,8 +5,8 @@
 // See LICENSE for full terms.
 
 /**
- * ci.yml's scope job: what this run must cover. Prints `docs_only=<bool>` and `full=<bool>` (GITHUB_OUTPUT
- * lines).
+ * ci.yml's scope job: what this run must cover. Prints `docs_only=<bool>`, `full=<bool>` and `draft_scoped=<bool>`
+ * (GITHUB_OUTPUT lines).
  *   docs_only  a PULL REQUEST whose every changed file is Markdown or under docs/ (base...head). Never on a push,
  *              the nightly or a dispatch: main always runs the full scope. Unknown (a git error) is NOT docs-only.
  *   full       run the macOS, Windows and timing-bars jobs. False for a DRAFT pull request without the
@@ -21,13 +21,19 @@ import { fileURLToPath } from "url";
 
 export const isDocPath = (f) => /\.md$/i.test(f) || f.startsWith("docs/");
 
-/** Pure: the scope for an event and its changed files (null = unknown). */
+/**
+ * Pure: the scope for an event and its changed files (null = unknown). `draftScoped`: the run is reduced BECAUSE the
+ * pull request is a draft without `ci-full` (never for a docs-only change, whose skips stay valid once it is ready);
+ * ci-ok then refuses to be the merge verdict if the PR is ready by the time it runs. Push, the nightly and a dispatch
+ * are full-scope by construction.
+ */
 export function scope({ event, draft, ciFull, changed }) {
   const docsOnly = event === "pull_request" && Array.isArray(changed) && changed.length > 0 && changed.every(isDocPath);
   let full = true;
-  if (event === "pull_request" && draft && !ciFull) full = false;
+  const draftReduced = event === "pull_request" && draft && !ciFull;
+  if (draftReduced) full = false;
   if (docsOnly) full = false;
-  return { docsOnly, full };
+  return { docsOnly, full, draftScoped: draftReduced && !docsOnly };
 }
 
 function changedFiles(env) {
@@ -46,6 +52,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const env = process.env;
   const changed = changedFiles(env);
   const s = scope({ event: env.EVENT, draft: env.DRAFT === "true", ciFull: env.CI_FULL === "true", changed });
-  process.stderr.write(`scope: event=${env.EVENT} draft=${env.DRAFT} ci-full=${env.CI_FULL} changed=${changed === null ? "unknown" : changed.length} -> docs_only=${s.docsOnly} full=${s.full}\n`);
-  process.stdout.write(`docs_only=${s.docsOnly}\nfull=${s.full}\n`);
+  process.stderr.write(`scope: event=${env.EVENT} draft=${env.DRAFT} ci-full=${env.CI_FULL} changed=${changed === null ? "unknown" : changed.length} -> docs_only=${s.docsOnly} full=${s.full} draft_scoped=${s.draftScoped}\n`);
+  process.stdout.write(`docs_only=${s.docsOnly}\nfull=${s.full}\ndraft_scoped=${s.draftScoped}\n`);
 }

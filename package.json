@@ -80,7 +80,8 @@
     "fast-check": "^4.7.0",
     "typescript": "^7.0.2",
     "typescript-legacy": "npm:typescript@^6.0.0",
-    "vitest": "^5.0.3"
+    "vitest": "^5.0.3",
+    "yaml": "2.9.1"
   },
   "optionalDependencies": {
     "sql.js": "^1.14.1"
