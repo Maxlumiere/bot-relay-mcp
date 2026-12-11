@@ -14,6 +14,8 @@
  *   - anything else becomes McpError(InternalError, "internal error (ref <8 hex>)"), and the full detail (the stack)
  *     goes to the daemon's own log under the same ref, so an operator can find it.
  * tests/adr-0052-pr2-canary-sweep.test.ts pins that every setRequestHandler in src/server.ts passes guarded(...).
+ * The HTTP app's one error handler (src/transport/http.ts) answers a 5xx with the same message, through
+ * internalErrorMessage.
  */
 import crypto from "crypto";
 import { ErrorCode as McpErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -24,13 +26,21 @@ function isZodError(err: unknown): boolean {
   return err instanceof ZodErrorV3 || (err instanceof Error && err.name === "ZodError");
 }
 
+/**
+ * Log `err`'s full detail under a fresh correlation id and return the only thing a caller may see:
+ * "internal error (ref <8 hex>)". `surface` tags the log line ("mcp", "http").
+ */
+export function internalErrorMessage(err: unknown, where: string, surface: string): string {
+  const ref = crypto.randomBytes(4).toString("hex");
+  const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
+  log.error(`[${surface}] ${where} failed (ref ${ref}): ${detail}`);
+  return `internal error (ref ${ref})`;
+}
+
 /** The error to give the caller for `err`, logging the detail under a correlation id when it is not client-facing. */
 export function publicError(err: unknown, where: string): unknown {
   if (err instanceof McpError || isZodError(err)) return err;
-  const ref = crypto.randomBytes(4).toString("hex");
-  const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
-  log.error(`[mcp] ${where} failed (ref ${ref}): ${detail}`);
-  return new McpError(McpErrorCode.InternalError, `internal error (ref ${ref})`);
+  return new McpError(McpErrorCode.InternalError, internalErrorMessage(err, where, "mcp"));
 }
 
 /** Wrap an MCP request handler so a non-client-facing failure reaches the caller as publicError's generic error. */

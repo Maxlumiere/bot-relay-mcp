@@ -67,6 +67,7 @@ import { checkHostHeader, parseHostAllowlist, DEFAULT_LOOPBACK_HOSTNAMES } from 
 import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { loadConfig, resolveDashboardSecret, getConfigPath } from "../config.js";
 import { log } from "../logger.js";
+import { internalErrorMessage } from "../public-error.js";
 import { prepareMintSecret } from "../mint-gate.js";
 import { publicHealthFields } from "../public-health.js";
 import { pushKanbanSnapshotOnce } from "../dashboard-push.js";
@@ -506,6 +507,16 @@ export interface StartHttpOptions {
   onListenError?: (err: Error) => void;
 }
 
+/**
+ * No page may frame the relay (clickjacking): a page on another localhost port is same-site, so a framed dashboard
+ * would carry the operator's cookie AND the relay's own Origin on every click. The ONE place these two headers are
+ * written on an HTTP response (the first middleware and the last handlers; the WebSocket refusals write the same two).
+ */
+function setFramingHeaders(res: Response): void {
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+}
+
 export function startHttpServer(port: number, host: string, opts: StartHttpOptions = {}): Server {
   const ownerPeek = opts.ownerPeek === true;
   if (ownerPeek && host !== OWNER_PEEK_HOST) {
@@ -535,8 +546,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // would carry the operator's cookie AND the relay's own Origin on every click. Set on every response (no route frames
   // itself, and a CSP with only frame-ancestors restricts nothing else).
   app.use((_req: Request, res: Response, next: NextFunction) => {
-    res.setHeader("X-Frame-Options", "DENY");
-    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+    setFramingHeaders(res);
     next();
   });
   // Hook PR 1 (Q9): the owner-peek gate is the FIRST middleware: method + path, before the rate limit, the body parser
@@ -2174,11 +2184,12 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     res.status(204).end();
   });
 
-  // The LAST middlewares. Express's default 404 and error handlers set their own CSP (default-src 'none'), which drops
-  // frame-ancestors, and the error page prints the stack whenever NODE_ENV is not "production". These answer JSON and
-  // leave the framing headers the first middleware set. ONE handler: ADR-0052 PR2 needed the same (a malformed JSON body
-  // reached Express's stack page from any caller), and uses this one.
+  // The LAST middlewares, ONE of each. Express's default 404 and error handlers set their own CSP (default-src 'none'),
+  // which drops frame-ancestors, and the error page prints the stack whenever NODE_ENV is not "production" (a malformed
+  // JSON body reached it from any caller). These answer JSON and write the framing headers themselves. A 5xx answers
+  // like an MCP handler (src/public-error.ts): "internal error (ref <id>)", the detail in the daemon's log under that ref.
   app.use((_req: Request, res: Response) => {
+    setFramingHeaders(res);
     res.status(404).json({ error: "not found" });
   });
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
@@ -2186,11 +2197,14 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     const e = err as { status?: unknown; statusCode?: unknown; message?: unknown };
     const raw = typeof e.status === "number" ? e.status : typeof e.statusCode === "number" ? e.statusCode : 500;
     const status = raw >= 400 && raw <= 599 ? raw : 500;
-    const message =
-      status === 400 ? "malformed request body" : status === 413 ? "request body too large" : status === 415 ? "unsupported request body encoding" : status < 500 ? "request refused" : "internal error";
-    const detail = `${req.method} ${req.path} -> ${status}: ${typeof e.message === "string" ? e.message : String(err)}`;
-    if (status >= 500) log.warn(`[http] ${detail}`);
-    else log.debug(`[http] ${detail}`);
+    let message: string;
+    if (status >= 500) {
+      message = internalErrorMessage(err, `${req.method} ${req.path} -> ${status}`, "http");
+    } else {
+      message = status === 400 ? "malformed request body" : status === 413 ? "request body too large" : status === 415 ? "unsupported request body encoding" : "request refused";
+      log.debug(`[http] ${req.method} ${req.path} -> ${status}: ${typeof e.message === "string" ? e.message : String(err)}`);
+    }
+    setFramingHeaders(res);
     res.status(status).json({ error: message });
   });
 
