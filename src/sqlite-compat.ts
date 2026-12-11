@@ -766,6 +766,19 @@ export function pragmaWrites(source: string): boolean {
 }
 
 /**
+ * The wasm adapter answers journal_mode and busy_timeout itself (an in-memory image with write-back has neither a
+ * journal file nor lock contention), but ONLY for the exact form: optional whitespace, an optional `main.`, the name,
+ * then optionally `= value` or `(value)`, an optional single `;`, end of string. A source that merely CONTAINS one of the
+ * names (a comment, a second statement) is not that pragma: it executes normally, through pragmaWrites.
+ */
+function exactPragmaForm(name: string): RegExp {
+  const value = `[\\w'"-]+`;
+  return new RegExp(`^\\s*(?:main\\.)?${name}\\s*(?:=\\s*${value}\\s*|\\(\\s*${value}\\s*\\)\\s*)?;?$`, "i");
+}
+const JOURNAL_MODE_EXACT = exactPragmaForm("journal_mode");
+const BUSY_TIMEOUT_EXACT = exactPragmaForm("busy_timeout");
+
+/**
  * The schema setup's connection pragmas: INVARIANT_PRAGMAS (already applied by the open) plus SESSION_PRAGMAS. On wasm
  * the adapter adopts the session list and re-applies both lists after every export.
  */
@@ -886,12 +899,12 @@ class WasmDatabase implements CompatDatabase {
     // DELETE, and other journal modes that touch the filesystem are meaningless
     // (and may error on Emscripten's virtual FS). Simply no-op and return the
     // current mode.
-    if (/journal_mode/i.test(source)) {
+    if (JOURNAL_MODE_EXACT.test(source)) {
       log.info("[db-wasm] journal_mode pragma skipped on wasm driver (in-memory + write-back).");
       return "memory";
     }
     // busy_timeout has no effect on in-memory wasm (single-process, no locking).
-    if (/busy_timeout/i.test(source)) {
+    if (BUSY_TIMEOUT_EXACT.test(source)) {
       return;
     }
     // Errors propagate, as on native better-sqlite3: a malformed pragma throws (it used to be caught and turned into
