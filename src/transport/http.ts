@@ -204,9 +204,8 @@ export function shouldReapSession(
  * is the "real" client IP. This is the leftmost-untrusted-hop rule from
  * RFC 7239 §7.4.
  */
-// v2.2.0 Codex audit H3: `matchesOrigin` + Host-header parsing moved to
-// `src/transport/boundary-checks.ts` as pure functions so the WebSocket
-// upgrade handler + the HTTP middleware chain share one implementation.
+// v2.2.0 Codex audit H3: Host-header parsing lives in `src/transport/boundary-checks.ts` as pure functions so the
+// WebSocket upgrade handler + the HTTP middleware chain share one implementation. Origins: src/transport/origin-canon.ts.
 
 /**
  * Constant-time string equality on UTF-8 byte content. Returns false on any
@@ -877,10 +876,9 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // and no preflight answer.
   app.use("/mcp", (req: Request, res: Response, next: NextFunction) => {
     const origin = req.headers.origin;
-    // ABSENT (header not sent) is served. A PRESENT value, empty or whitespace included, must be on the allowlist:
-    // checkOrigin alone treats "" as absent, so presence is decided here.
+    // ABSENT (header not sent) is served. A PRESENT value, empty or whitespace included, must be on the allowlist.
     if (origin === undefined) return next();
-    // Exact, normalised comparison (src/transport/boundary-checks.ts mcpOriginAllowed): no ":*" or any other glob.
+    // Exact comparison of canonical forms (boundary-checks.ts mcpOriginAllowed → origin-canon.ts): no glob of any kind.
     if (origin.trim() !== "" && mcpOriginAllowed(origin, configEarly.allowed_mcp_origins)) return next();
     // A bounded echo (a long Origin is cut, marked as such) and no MIME sniffing on the refusal.
     const MAX = 256;

@@ -3,11 +3,10 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE for full terms.
 
-import { isValidExactOriginEntry } from "./transport/origin-canon.js";
+import { canonicalEntrySuggestion, isValidExactOriginEntry } from "./transport/origin-canon.js";
 import fs from "fs";
 import path from "path";
 import os from "os";
-import net from "net";
 import { validateKeyringStrict } from "./encryption.js";
 import { resolveInstanceConfigPath } from "./instance.js";
 import { checkContainment } from "./approved-roots.js";
@@ -84,7 +83,8 @@ export interface RelayConfig {
    * Origins allowed to reach /mcp (every method, both MCP eras). Default EMPTY: a request that carries ANY Origin
    * header (including "null") is refused with 403, which names this setting; a request with no Origin header is
    * served. Every MCP client the relay runs sends none (the hooks' curl, the relay CLI, the MCP SDK client, Tether,
-   * Claude Code; Codex uses stdio). Same pattern forms as allowed_dashboard_origins. Env override:
+   * Claude Code; Codex uses stdio). Exact origins only, the same rule as allowed_dashboard_origins
+   * (src/transport/origin-canon.ts). Env override:
    * RELAY_MCP_ALLOWED_ORIGINS (comma-separated).
    */
   allowed_mcp_origins: string[];
@@ -326,41 +326,14 @@ function parseStrictInt(raw: string): { value: number } | { invalid: string } {
   return { value: n };
 }
 
-/**
- * One allowed_mcp_origins entry, validated SEMANTICALLY: an EXACT origin `http(s)://host[:port]`, with no wildcard of
- * any kind (no `:*`, no `*.`). The scheme and host may be in any case (the gate compares normalised forms). The host is a bracketed IPv6 literal (net.isIPv6), a dotted-numeric IPv4 literal (net.isIPv4), or an ASCII
- * DNS name (labels 1-63 chars of letters, digits and inner hyphens; 253 chars at most; unicode must be punycode). The
- * port is an integer 1-65535. No path, query, fragment, trailing slash or userinfo.
- */
-export function isValidMcpOriginEntry(entry: unknown): boolean {
-  if (typeof entry !== "string") return false;
-  const m = /^(https?):\/\/(.+)$/i.exec(entry);
-  if (!m) return false;
-  let rest = m[2];
-  let host: string;
-  if (rest.startsWith("[")) {
-    const close = rest.indexOf("]");
-    if (close < 0) return false;
-    host = rest.slice(1, close);
-    // net.isIPv6 accepts a zone id ("fe80::1%en0"); an HTTP origin never carries one.
-    if (host.includes("%") || !net.isIPv6(host)) return false;
-    rest = rest.slice(close + 1);
-  } else {
-    const colon = rest.lastIndexOf(":");
-    host = colon < 0 ? rest : rest.slice(0, colon);
-    rest = colon < 0 ? "" : rest.slice(colon);
-    if (/^[0-9.]+$/.test(host)) {
-      if (!net.isIPv4(host)) return false;
-    } else {
-      if (host.length === 0 || host.length > 253) return false;
-      const label = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
-      if (!host.split(".").every((l) => label.test(l))) return false;
-    }
-  }
-  if (rest === "") return true;
-  if (!/^:\d{1,5}$/.test(rest)) return false;
-  const port = Number(rest.slice(1));
-  return port >= 1 && port <= 65535;
+/** The exact-origin entry rule, as a start error states it (both origin settings; src/transport/origin-canon.ts). */
+const EXACT_ORIGIN_RULE =
+  "use scheme://host[:port] (http or https; an ASCII host, punycode for unicode; an IPv4 address as four decimal numbers; no path, query, trailing slash, userinfo or IPv6 zone id), with no wildcard (no :* and no *.).";
+
+/** ` (write "<canonical>")` when a refused entry has a canonical form, else "". */
+function suggestWrite(entry: unknown): string {
+  const c = canonicalEntrySuggestion(entry);
+  return c === null ? "" : ` (write ${JSON.stringify(c)})`;
 }
 
 export function validateConfigAndEnv(config: RelayConfig): void {
@@ -502,7 +475,7 @@ export function validateConfigAndEnv(config: RelayConfig): void {
     for (const entry of config.allowed_dashboard_origins as unknown[]) {
       if (!isValidExactOriginEntry(entry)) {
         errors.push(
-          `allowed_dashboard_origins entry ${JSON.stringify(entry)} is not an exact origin: use scheme://host[:port] (http or https, no path, query, userinfo or IPv6 zone id), with no wildcard (no :* and no *.). The dashboard always trusts its own origin; list only OTHER exact origins.`,
+          `allowed_dashboard_origins entry ${JSON.stringify(entry)} is not an exact origin${suggestWrite(entry)}: ${EXACT_ORIGIN_RULE} The dashboard always trusts its own origin; list only OTHER exact origins.`,
         );
       }
     }
@@ -516,10 +489,8 @@ export function validateConfigAndEnv(config: RelayConfig): void {
     errors.push(`allowed_mcp_origins must be an array of origin strings (got ${JSON.stringify(config.allowed_mcp_origins)})`);
   } else {
     for (const entry of config.allowed_mcp_origins as unknown[]) {
-      if (!isValidMcpOriginEntry(entry)) {
-        errors.push(
-          `allowed_mcp_origins entry ${JSON.stringify(entry)} is not an exact origin: use scheme://host[:port] (http or https, an ASCII host, punycode for unicode, no path, query, trailing slash or userinfo), with no wildcard (no :* and no *.)`,
-        );
+      if (!isValidExactOriginEntry(entry)) {
+        errors.push(`allowed_mcp_origins entry ${JSON.stringify(entry)} is not an exact origin${suggestWrite(entry)}: ${EXACT_ORIGIN_RULE}`);
       }
     }
   }
