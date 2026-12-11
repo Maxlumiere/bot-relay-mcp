@@ -194,6 +194,87 @@ function opened(key: Buffer, aad: Buffer, env: { iv?: string; ct?: string; tag?:
   }
 }
 
+describe("the intake's decision per message (review round 1)", () => {
+  const bad = (extra: Record<string, unknown>) => ({ jsonrpc: "2.0", method: "tools/call", params: { name: "health_check", arguments: [] }, ...extra });
+  /** A fake transport: what reached the server's handler (with its `this` and every argument) and what was sent. */
+  function fakeTransport() {
+    const reached: Array<{ self: unknown; args: unknown[] }> = [];
+    const sent: unknown[] = [];
+    const t = {
+      onmessage: function (this: unknown, ...args: unknown[]) {
+        reached.push({ self: this, args });
+      } as ((this: unknown, ...a: unknown[]) => void) | undefined,
+      send: async (m: unknown) => {
+        sent.push(m);
+      },
+    };
+    return { t, reached, sent };
+  }
+  it("v1: an explicit id: null is a REQUEST: refused with id null, never handed to the server", async () => {
+    const { guardToolArgumentsAtIntake } = await import("../src/transport/tool-args-intake.js");
+    const { t, reached, sent } = fakeTransport();
+    guardToolArgumentsAtIntake(t);
+    t.onmessage!.call(t, bad({ id: null }));
+    await new Promise((r) => setImmediate(r));
+    expect(reached).toEqual([]);
+    expect(sent).toEqual([{ jsonrpc: "2.0", id: null, error: EXPECTED_ERROR }]);
+  });
+  it("v1: an id that is neither a string nor a number (an object) → refused with id null", async () => {
+    const { guardToolArgumentsAtIntake } = await import("../src/transport/tool-args-intake.js");
+    const { t, reached, sent } = fakeTransport();
+    guardToolArgumentsAtIntake(t);
+    t.onmessage!.call(t, bad({ id: { no: 1 } }));
+    await new Promise((r) => setImmediate(r));
+    expect(reached).toEqual([]);
+    expect(sent).toEqual([{ jsonrpc: "2.0", id: null, error: EXPECTED_ERROR }]);
+  });
+  it("v1: a NOTIFICATION (no id) is CONSUMED: never handed to the server, and nothing is answered", async () => {
+    const { guardToolArgumentsAtIntake } = await import("../src/transport/tool-args-intake.js");
+    const { t, reached, sent } = fakeTransport();
+    guardToolArgumentsAtIntake(t);
+    t.onmessage!.call(t, bad({}));
+    await new Promise((r) => setImmediate(r));
+    expect(reached).toEqual([]);
+    expect(sent).toEqual([]);
+  });
+  it("v1: a message that passes reaches the server's handler with the caller's `this` and EVERY argument", async () => {
+    const { guardToolArgumentsAtIntake } = await import("../src/transport/tool-args-intake.js");
+    const { t, reached } = fakeTransport();
+    guardToolArgumentsAtIntake(t);
+    const self = { caller: true };
+    const msg = { jsonrpc: "2.0", id: 5, method: "tools/list", params: {} };
+    t.onmessage!.call(self, msg, { extra: 1 }, "third");
+    expect(reached).toEqual([{ self, args: [msg, { extra: 1 }, "third"] }]);
+  });
+  it("modern: one request → the refusal (200, its id; null for id: null); one notification → consumed (202, no body)", async () => {
+    const mod = (await import("../src/transport/modern-door.js")) as Record<string, unknown>;
+    const intake = mod.modernToolArgumentsIntake as (b: unknown) => { respond?: { status: number; json?: unknown }; body: unknown };
+    expect(typeof intake, "modernToolArgumentsIntake exists").toBe("function");
+    expect(intake(bad({ id: 3 })).respond).toEqual({ status: 200, json: { jsonrpc: "2.0", id: 3, error: EXPECTED_ERROR } });
+    expect(intake(bad({ id: null })).respond).toEqual({ status: 200, json: { jsonrpc: "2.0", id: null, error: EXPECTED_ERROR } });
+    expect(intake(bad({})).respond).toEqual({ status: 202 });
+    const ok = { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "health_check", arguments: {} } };
+    expect(intake(ok)).toEqual({ body: ok });
+  });
+  it("modern: a batch drops the notifications to consume (all of them → 202); a batch with a request is left for the SDK's own batch refusal", async () => {
+    const mod = (await import("../src/transport/modern-door.js")) as Record<string, unknown>;
+    const intake = mod.modernToolArgumentsIntake as (b: unknown) => { respond?: { status: number; json?: unknown }; body: unknown };
+    expect(typeof intake, "modernToolArgumentsIntake exists").toBe("function");
+    const goodNote = { jsonrpc: "2.0", method: "notifications/progress", params: {} };
+    expect(intake([bad({}), goodNote])).toEqual({ body: [goodNote] });
+    expect(intake([bad({})]).respond).toEqual({ status: 202 });
+    const withRequest = [bad({ id: 9 }), goodNote];
+    expect(intake(withRequest)).toEqual({ body: withRequest });
+  });
+  it("modern, end to end: a batch holding a request is refused by the SDK (400 -32600), so its bad tools/call never runs", async () => {
+    const r = await postMcp({ "MCP-Protocol-Version": MODERN, "Mcp-Method": "tools/call", "Mcp-Name": "health_check" }, [
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "health_check", arguments: [], _meta: meta } },
+    ]);
+    expect(r.status).toBe(400);
+    expect((JSON.parse(r.body) as { error: { code: number } }).error.code).toBe(-32600);
+  });
+});
+
 describe("the v1 guard is installed before any message can arrive", () => {
   it("AST pin (src/server.ts): createRelayServer's connect is EXACTLY `await connect(transport)` then `guardToolArgumentsAtIntake(transport)`: no statement, await or yield between them", async () => {
     const { parseGuardSource, ts } = (await import("../scripts/lib/guard-parse.mjs")) as {
