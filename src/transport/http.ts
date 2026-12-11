@@ -56,6 +56,7 @@ import { fireWebhooks } from "../webhooks.js";
 import { broadcastDashboardEvent, dashboardBaselineGeneration } from "./websocket.js";
 import { attachDashboardWs } from "./websocket.js";
 import { readRequestCookie } from "./request-cookies.js";
+import { isModernMcpRequest, serveModernMcp } from "./modern-door.js";
 import {
   DashboardStateBroadcaster,
   resolveTickIntervalMs,
@@ -2076,6 +2077,10 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       { sourceIp, authenticated, transport: "http", headerAgentToken, presentedSecret, pureLoopback: pureLoopbackOf(req) },
       async () => {
         try {
+          // The dual-era door (src/transport/modern-door.ts): a MODERN request is served by the v2 SDK; every legacy
+          // request continues below, unchanged. Before the session lookup, so a modern request's Mcp-Session-Id is
+          // never used.
+          if (await isModernMcpRequest(req)) return await serveModernMcp(req, res);
           const headerSession = req.headers["mcp-session-id"];
           if (typeof headerSession === "string" && headerSession.length > 0) {
             return await handleSessionRequest(req, res, headerSession, true);
@@ -2111,6 +2116,8 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       { sourceIp, authenticated, transport: "http", headerAgentToken, presentedSecret, pureLoopback: pureLoopbackOf(req) },
       async () => {
         try {
+          // The dual-era door: a modern GET is answered by the v2 SDK (405, per the 2026-07-28 spec).
+          if (await isModernMcpRequest(req)) return await serveModernMcp(req, res);
           const headerSession = req.headers["mcp-session-id"];
           // v2.7.1 — downgraded to debug per an audit finding: only
           // `fanout enter` stays at info.
@@ -2177,6 +2184,8 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // this is the canonical client-initiated tear-down. The transport's
   // onclose hook handles map cleanup + subscription drop.
   app.delete("/mcp", async (req: Request, res: Response) => {
+    // The dual-era door: a modern DELETE is answered by the v2 SDK (405, per the 2026-07-28 spec).
+    if (await isModernMcpRequest(req)) return await serveModernMcp(req, res);
     const headerSession = req.headers["mcp-session-id"];
     if (typeof headerSession !== "string" || headerSession.length === 0) {
       res.status(400).json({

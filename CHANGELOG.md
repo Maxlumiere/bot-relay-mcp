@@ -51,6 +51,13 @@
 
 - **Security (hardening):** the dashboard WebSocket (`/dashboard/ws`) only sends, yet it accepted and buffered an incoming message of up to 100 MiB (the `ws` default) before discarding it. It now accepts at most 4 KiB from a client; a larger message closes that connection with 1009 (Message Too Big), and every other client is unaffected. The dashboard page never sends, so it is not affected.
 
+### MCP 2026-07-28 on /mcp: a dual-era door (tools only)
+
+- **Added:** `/mcp` also serves the MCP 2026-07-28 revision: stateless requests with a per-request `_meta` and the `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` headers. It answers `server/discover`, `tools/list` and `tools/call`, through the same tool dispatch, gates and agent-token identity as before. Message delivery is unchanged: the relay's own session still marks what an agent has read.
+- **Unchanged:** every 2025-era request (stdio; HTTP `initialize`, sessions, GET streams, subscriptions; the hooks' one-shot calls) takes exactly the path it took before. The official v2 SDK's classifier decides which era a request is.
+- **Modern-era answers:** header/body mismatch 400 (`-32020`); unsupported version 400 (`-32022`); a missing `_meta` 400 (`-32602`); GET or DELETE 405. A modern request's `Mcp-Session-Id` is ignored. Prompts, resources and subscriptions are not served to modern clients yet.
+- **Dependencies:** `@modelcontextprotocol/server ~2.4` and `@modelcontextprotocol/node ~2.1` (both Apache-2.0) beside `@modelcontextprotocol/sdk ~1.32`; see SECURITY.md "Two MCP SDK lines ship".
+
 ### Dependency advisories: cross-spawn, hono, @hono/node-server
 
 - **Security:** `cross-spawn` resolves to 7.1.x (CRITICAL GHSA-ghv9-86vm-4v8m, command injection on Windows when spawning batch files). It comes in through the MCP SDK, whose only user of it is the stdio client transport, which neither the relay nor the Tether extension loads. The fix comes from range resolution; no override is added.

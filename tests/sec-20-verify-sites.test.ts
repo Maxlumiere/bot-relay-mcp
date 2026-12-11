@@ -34,7 +34,7 @@ const PINNED: Record<string, { allowed: string[]; why: string }> = {
     why: "the hash primitive: only the state-aware authenticator and the two locators (the dispatcher revalidates their verdicts)",
   },
   "src/token-verify.ts:verifySecretHash": {
-    allowed: ["src/server.ts:createServer", "src/db.ts:abandonRegistration"],
+    allowed: ["src/server.ts:createRelayServer", "src/db.ts:abandonRegistration"],
     why: "a recovery / registration-recovery HANDLE (no digest): verified in the dispatcher, or under a CAS on the verified hash",
   },
   "src/bcrypt-pool.ts:compareOffLoop": { allowed: ["src/token-verify.ts:verifyCredential"], why: "the pooled bcrypt: only the primitive" },
@@ -60,9 +60,9 @@ const PINNED: Record<string, { allowed: string[]; why: string }> = {
     why: "the locator: the dispatcher's resolver (its verdict is revalidated) and health_check (followed by authorizeAgentToken + revalidate)",
   },
   "src/db.ts:resolveAgentByToken": { allowed: [], why: "no consumer today; a new one is reviewed here" },
-  "src/db.ts:resolveAgentByTokenVerdict": { allowed: ["src/db.ts:resolveAgentByToken", "src/server.ts:createServer"], why: "the dispatcher's token-only resolver (its verdict is revalidated)" },
-  "src/db.ts:explicitCallerCachePut": { allowed: ["src/server.ts:createServer"], why: "the dispatcher's cache fill (generation-bound; every hit is revalidated)" },
-  "src/auth.ts:authenticateAgent": { allowed: ["src/server.ts:createServer", "src/authorize-token.ts:authorizeAgentToken"], why: "the state-aware half of authorization: the dispatcher and the one authorizer, each followed by revalidate" },
+  "src/db.ts:resolveAgentByTokenVerdict": { allowed: ["src/db.ts:resolveAgentByToken", "src/server.ts:createRelayServer"], why: "the dispatcher's token-only resolver (its verdict is revalidated)" },
+  "src/db.ts:explicitCallerCachePut": { allowed: ["src/server.ts:createRelayServer"], why: "the dispatcher's cache fill (generation-bound; every hit is revalidated)" },
+  "src/auth.ts:authenticateAgent": { allowed: ["src/server.ts:createRelayServer", "src/authorize-token.ts:authorizeAgentToken"], why: "the state-aware half of authorization: the dispatcher and the one authorizer, each followed by revalidate" },
 };
 
 const relOf = (f: string) => path.relative(REPO, f).split(path.sep).join("/");

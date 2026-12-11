@@ -238,11 +238,34 @@ function schemaCallerKeys(schema: unknown): Set<string> {
 }
 
 /**
- * `transport`: which transport this server instance serves. The HTTP transport passes "http", so a call that ever
- * arrives OUTSIDE requestContext.run gets an HTTP context with no pureLoopback and local-only capabilities fail
- * CLOSED (src/remote-privilege.ts). Default "stdio" (the stdio transport and in-process clients).
+ * The relay's `tools/list` and `tools/call`: ONE implementation, with every gate (auth, revalidation, rate limit,
+ * audit, schemas) inside it. Both SDK lines call it: the v1 Server registered below (stdio, and HTTP legacy
+ * clients), and the v2 modern door's per-request factory (src/transport/modern-door.ts). The gates therefore cannot
+ * drift between the two eras.
  */
-export function createServer(opts: { transport?: "stdio" | "http" } = {}): Server {
+export interface ToolDispatch {
+  listTools(): Promise<{ tools: Array<{ name: string; [key: string]: unknown }> }>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  callTool(request: { params: { name: string; arguments?: any } }): Promise<any>;
+}
+
+/**
+ * `transport`: which transport this server instance serves. The HTTP transport passes "http" (the legacy wiring and
+ * the modern door alike), so a call that ever arrives OUTSIDE requestContext.run gets an HTTP context with no
+ * pureLoopback and local-only capabilities fail CLOSED (src/remote-privilege.ts). Default "stdio" (the stdio
+ * transport and in-process clients).
+ */
+export interface RelayServerOptions {
+  transport?: "stdio" | "http";
+}
+
+/** The legacy (v1 SDK) server for stdio and HTTP legacy clients. */
+export function createServer(opts: RelayServerOptions = {}): Server {
+  return createRelayServer(opts).server;
+}
+
+/** The v1 server AND the tool dispatch it is wired to (the modern door uses `tools` alone). */
+export function createRelayServer(opts: RelayServerOptions = {}): { server: Server; tools: ToolDispatch } {
   const server = new Server(
     {
       name: "bot-relay",
@@ -285,13 +308,14 @@ export function createServer(opts: { transport?: "stdio" | "http" } = {}): Serve
     if (typeof priorOnClose === "function") priorOnClose();
   };
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => {
+  const listTools = async () => {
     const { bundles, hidden } = resolveSurfaceShape();
     const all = ALL_TOOLS_DEFINITION;
     return {
       tools: all.filter((t) => isToolVisible(t.name, bundles, hidden)),
     };
-  });
+  };
+  server.setRequestHandler(ListToolsRequestSchema, () => listTools());
 
   // v2.4.0 Part F.1 — MCP prompts. Pre-baked instruction templates
   // the client surfaces in a prompts menu. See src/mcp-prompts.ts.
@@ -1416,7 +1440,8 @@ export function createServer(opts: { transport?: "stdio" | "http" } = {}): Serve
     return token ? "wrong_token" : "missing_token";
   }
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const callTool = async (request: { params: { name: string; arguments?: any } }): Promise<any> => {
     // v2.1 Phase 4k: guarantee a per-call request-context store exists so
     // enforceAuth can record the resolved caller name and handlers that need
     // it for authz (e.g. handleGetTask's party-membership check) can read
@@ -1426,7 +1451,8 @@ export function createServer(opts: { transport?: "stdio" | "http" } = {}): Serve
     const existingStore = requestContext.getStore();
     const callStore = existingStore ?? { transport: opts.transport ?? ("stdio" as const) };
     return requestContext.run(callStore, () => runCall(request));
-  });
+  };
+  server.setRequestHandler(CallToolRequestSchema, (request) => callTool(request));
 
   /**
    * PR-B (architect b11ef8ad, 6f35008c #5/#6): revalidate and the handler as ONE contiguous synchronous block.
@@ -1650,5 +1676,5 @@ export function createServer(opts: { transport?: "stdio" | "http" } = {}): Serve
     }
   }
 
-  return server;
+  return { server, tools: { listTools, callTool } };
 }
