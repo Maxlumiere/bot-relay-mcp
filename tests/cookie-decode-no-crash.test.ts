@@ -106,7 +106,8 @@ describe("a request cookie that does not decode is treated as absent, at every s
     const r = await req(
       "POST",
       "/api/set-status",
-      { "Content-Type": "application/json", Cookie: `relay_dashboard_auth=${encodeURIComponent(SECRET)}; relay_csrf=${BAD}`, "X-Relay-CSRF": "x" },
+      // The dashboard's exact Origin, so the request reaches the CSRF check (the Origin check runs first).
+      { "Content-Type": "application/json", Origin: `http://127.0.0.1:${port}`, Cookie: `relay_dashboard_auth=${encodeURIComponent(SECRET)}; relay_csrf=${BAD}`, "X-Relay-CSRF": "x" },
       JSON.stringify({ agent_name: "cd-target", agent_status: "idle" }),
     );
     expect(r.status, r.body).toBe(403);
