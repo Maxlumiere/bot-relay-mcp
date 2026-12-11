@@ -24,7 +24,6 @@ delete process.env.RELAY_MCP_ALLOWED_ORIGINS;
 const { startHttpServer } = await import("../src/transport/http.js");
 const { _resetDashboardWsForTests } = await import("../src/transport/websocket.js");
 const { validateConfigAndEnv, loadConfig } = await import("../src/config.js");
-const { matchesOrigin } = await import("../src/transport/boundary-checks.js");
 const db = await import("../src/db.js");
 
 afterAll(() => {
@@ -162,18 +161,12 @@ describe("present-but-empty, joined and oversized Origins", () => {
       expect((await rawPost(port, null)).status).toBe(200);
     });
   });
-  it("the dashboard's :* port pattern takes digits only; on /mcp a :* entry matches NOTHING (no wildcards)", async () => {
+  it("on /mcp a :* entry matches NOTHING (no wildcards)", async () => {
     const joined = "http://127.0.0.1:1/, http://evil.example";
-    expect(matchesOrigin(joined, "http://127.0.0.1:*")).toBe(false);
-    expect(matchesOrigin("http://127.0.0.1:5173", "http://127.0.0.1:*")).toBe(true);
     // validateConfigAndEnv refuses a ":*" entry at start; even if it were bypassed, the /mcp gate never globs.
     await withServer("http://127.0.0.1:*", async (port) => {
       expect((await call(port, "POST", joined)).status).toBe(403);
       expect((await call(port, "POST", "http://127.0.0.1:5173")).status).toBe(403);
-      // The dashboard shares the matcher: a normal allowed dashboard origin still passes; the joined value does not.
-      const dash = (origin: string) => fetch(`http://127.0.0.1:${port}/api/snapshot`, { headers: { Origin: origin } }).then((r) => r.status);
-      expect(await dash("http://localhost:5173")).toBe(200);
-      expect(await dash(joined)).toBe(403);
     });
   });
   it("an 8 KB Origin: the 403 echoes at most 256 chars (marked as cut) and sends nosniff", async () => {
@@ -186,6 +179,68 @@ describe("present-but-empty, joined and oversized Origins", () => {
       expect(echo.length).toBeLessThanOrEqual(256);
       expect(echo.endsWith("...(truncated)")).toBe(true);
     });
+  });
+});
+
+describe("one origin rule for /mcp and the dashboard (origin-canon.ts)", () => {
+  const PROBES = [
+    "http://localhost", "http://localhost:5173", "HTTP://LocalHost:80", "https://example.com:443",
+    "http://[::1]:8080", "http://[0:0:0:0:0:0:0:1]", "http://[fe80::1%25en0]", "http://127.0.0.1",
+    "http://999.1.1.1", "http://1.2.3", "http://0x7f.0.0.1", "http://a..b", "http://-a.example", "http://a-.example",
+    `http://${"a".repeat(64)}.example`, `http://${"a".repeat(63)}.example`, `http://${("a".repeat(60) + ".").repeat(5)}example`,
+    "http://exa_mple.com", "http://example.com/", "http://user@example.com", "http://example.com:0", "http://example.com:65536",
+    "http://example.com:*", "http://*.example.com", "ftp://example.com", "http://xn--bcher-kva.example", "http://bücher.example",
+    "http://example.com.", "http://1.2.3.4.5", "http://01.02.03.04", "http://127.1",
+  ];
+  /** The 7 the stricter entry rule refuses and the old dashboard rule accepted. */
+  const TIGHTENED = ["http://1.2.3", "http://a..b", "http://a-.example", `http://${"a".repeat(64)}.example`, `http://${("a".repeat(60) + ".").repeat(5)}example`, "http://01.02.03.04", "http://127.1"];
+  const startError = (patch: Record<string, unknown>): string => {
+    try {
+      validateConfigAndEnv({ ...loadConfig(), ...patch } as Parameters<typeof validateConfigAndEnv>[0]);
+      return "";
+    } catch (e) {
+      return (e as Error).message;
+    }
+  };
+
+  it("the /mcp gate and the dashboard COMPARE identically: every (Origin, entry) pair over the probes", async () => {
+    const { mcpOriginAllowed } = await import("../src/transport/boundary-checks.js");
+    const { dashboardOriginAllowed } = await import("../src/transport/origin-canon.js");
+    const differ: string[] = [];
+    for (const origin of PROBES) {
+      for (const entry of PROBES) {
+        if (mcpOriginAllowed(origin, [entry]) !== dashboardOriginAllowed(origin, new Set(), [entry])) differ.push(`${origin} vs ${entry}`);
+      }
+    }
+    expect(differ).toEqual([]);
+  });
+
+  it("ONE entry rule for both settings: each setting refuses exactly the same probes at start", () => {
+    const refusedBy = (key: string) => PROBES.filter((p) => startError({ [key]: [p] }) !== "");
+    const dash = refusedBy("allowed_dashboard_origins");
+    expect(refusedBy("allowed_mcp_origins")).toEqual(dash);
+    for (const t of TIGHTENED) expect(dash, t).toContain(t);
+  });
+
+  it("a refused entry's start error names its canonical form when one exists", () => {
+    for (const key of ["allowed_dashboard_origins", "allowed_mcp_origins"]) {
+      for (const [entry, canonical] of [["http://127.1", "http://127.0.0.1"], ["http://01.02.03.04", "http://1.2.3.4"], ["http://example.com/", "http://example.com"], ["http://bücher.example", "http://xn--bcher-kva.example"]]) {
+        const msg = startError({ [key]: [entry] });
+        expect(msg, `${key} ${entry}`).toContain(`${key} entry ${JSON.stringify(entry)} is not an exact origin`);
+        expect(msg, `${key} ${entry}`).toContain(`write ${JSON.stringify(canonical)}`);
+      }
+      // no canonical form: no suggestion
+      for (const entry of ["http://a-.example", "http://127.0.0.1:*", "garbage"]) {
+        expect(startError({ [key]: [entry] }), `${key} ${entry}`).not.toContain("write ");
+      }
+    }
+  });
+
+  it("the pattern helpers are gone (no glob matcher is left to reach): matchesOrigin, checkOrigin, normalizeExactOrigin, isValidMcpOriginEntry", async () => {
+    const bc = (await import("../src/transport/boundary-checks.js")) as Record<string, unknown>;
+    const cfg = (await import("../src/config.js")) as Record<string, unknown>;
+    expect(["matchesOrigin", "checkOrigin", "normalizeExactOrigin"].filter((k) => k in bc)).toEqual([]);
+    expect("isValidMcpOriginEntry" in cfg).toBe(false);
   });
 });
 
