@@ -605,6 +605,32 @@ let doorSealThrowForTests: (() => unknown) | null = null;
 export function _setDoorSealThrowForTests(make: (() => unknown) | null): void {
   doorSealThrowForTests = make;
 }
+/**
+ * Send a sealed owner-door reply, or CUT the connection when sealing fails: an authenticated exchange is never
+ * answered in plaintext (the app's last error handler would). A failed seal is its own fault: it is logged ONCE (a
+ * ref, the sealing error described, no payload), even when another fault (already logged with its own ref) led here.
+ * Never throws.
+ */
+function sendSealedOrCut(res: Response, status: number, seal: () => string, where: string): void {
+  let sealedBody: string;
+  try {
+    sealedBody = seal();
+  } catch (sealErr) {
+    try {
+      internalErrorMessage(sealErr, `${where}: the ${status} reply could not be sealed; the connection is cut`, "http");
+    } catch {
+      /* the logger itself failed: the cut below is all that is left */
+    }
+    try {
+      res.destroy();
+    } catch {
+      /* nothing more can be done for this response */
+    }
+    return;
+  }
+  res.status(status).type("text/plain").send(sealedBody);
+}
+
 /** sealDoorResponse, through the test-only seal-failure seam. */
 function sealDoorReply(...a: Parameters<typeof sealDoorResponse>): string {
   if (doorSealThrowForTests) throw doorSealThrowForTests();
@@ -1013,12 +1039,14 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     const v = openDoorRequest(doorPath, req.body);
     if (!v.ok) {
       // Before authentication (no ts/nonce to bind a reply to): unsealed. After it: sealed, like every reply.
-      if (v.ts === undefined || v.nonce === undefined) res.status(v.status).type("text/plain").send(JSON.stringify({ ok: false, error: v.error }));
-      else res.status(v.status).type("text/plain").send(sealDoorReply(doorPath, v.ts, v.nonce, v.status, { ok: false, error: v.error }));
+      const { ts: rts, nonce: rnonce, status: rstatus, error: rerror } = v;
+      if (rts === undefined || rnonce === undefined) res.status(rstatus).type("text/plain").send(JSON.stringify({ ok: false, error: rerror }));
+      else sendSealedOrCut(res, rstatus, () => sealDoorReply(doorPath, rts, rnonce, rstatus, { ok: false, error: rerror }), `owner door ${doorPath}`);
       return;
     }
     const { agent_name, args, ts, nonce } = v.req;
-    const reply = (status: number, payload: unknown) => res.status(status).type("text/plain").send(sealDoorReply(doorPath, ts, nonce, status, payload));
+    const reply = (status: number, payload: unknown) =>
+      sendSealedOrCut(res, status, () => sealDoorReply(doorPath, ts, nonce, status, payload), `owner door ${doorPath}`);
     try {
       if (doorPath === "/owner/v1/peek") {
         const n = args.with_content;
@@ -1095,15 +1123,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       } catch {
         /* the classification or its logging failed: the fixed message stands */
       }
-      try {
-        reply(500, { ok: false, error });
-      } catch {
-        try {
-          res.destroy();
-        } catch {
-          /* nothing more can be done for this response */
-        }
-      }
+      reply(500, { ok: false, error }); // sealed, or the connection is cut (sendSealedOrCut): never plaintext
     }
   };
   app.post("/owner/v1/peek", doorBody, doorHandler("/owner/v1/peek"));

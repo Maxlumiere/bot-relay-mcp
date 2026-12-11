@@ -196,9 +196,10 @@ describe("the owner door's failure reply names no local detail", () => {
     expect(fault[0]).toContain(`ref ${ref}`);
   });
 
-  it("an AUTHENTICATED request rejected in validation (args not an object) whose sealing FAILS: the connection is cut; never a plaintext reply", async () => {
-    vi.spyOn(log, "error").mockImplementation(() => {});
-    vi.spyOn(log, "warn").mockImplementation(() => {});
+  it("an AUTHENTICATED request rejected in validation (args not an object) whose sealing FAILS: the connection is cut; never a plaintext reply; ONE log line (a ref)", async () => {
+    const lines: string[] = [];
+    vi.spyOn(log, "error").mockImplementation((...a: unknown[]) => void lines.push(a.map(String).join(" ")));
+    vi.spyOn(log, "warn").mockImplementation((...a: unknown[]) => void lines.push(a.map(String).join(" ")));
     _setDoorSealThrowForTests(() => new Error(`seal failed reading '${SECRET_PATH}'`));
     let r: Awaited<ReturnType<typeof doorRaw>>;
     try {
@@ -208,6 +209,29 @@ describe("the owner door's failure reply names no local detail", () => {
     }
     expect(r!.outcome, `a sealed door never answers in plaintext: ${JSON.stringify(r!)}`).toBe("cut");
     expect(r!.body).not.toContain(TEST_DIR);
+    expect(faultLinesOf(lines), `a cut is logged once:\n${lines.join("\n")}`).toHaveLength(1);
+  });
+
+  it("the door's own failure AND a sealing failure: the connection is cut; TWO faults, TWO log lines, each with its own ref", async () => {
+    setupFault.on = true;
+    const lines: string[] = [];
+    vi.spyOn(log, "error").mockImplementation((...a: unknown[]) => void lines.push(a.map(String).join(" ")));
+    vi.spyOn(log, "warn").mockImplementation((...a: unknown[]) => void lines.push(a.map(String).join(" ")));
+    _setDoorSealThrowForTests(() => new Error("seal failed"));
+    let r: Awaited<ReturnType<typeof doorRaw>>;
+    try {
+      r = await doorRaw("/owner/v1/health", { agent_name: "od-agent", args: { rpc: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "health_check", arguments: {} } } } });
+    } finally {
+      _setDoorSealThrowForTests(null);
+    }
+    expect(r!.outcome, JSON.stringify(r!)).toBe("cut");
+    expect(r!.body).not.toContain(TEST_DIR);
+    const fault = faultLinesOf(lines);
+    expect(fault, `two faults, two lines:\n${lines.join("\n")}`).toHaveLength(2);
+    expect(fault.some((l) => l.includes(SECRET_PATH)), "the setup fault's line").toBe(true);
+    expect(fault.some((l) => /could not be sealed; the connection is cut/.test(l)), "the sealing fault's line").toBe(true);
+    const refs = fault.map((l) => /ref ([0-9a-f]{8})/.exec(l)?.[1]);
+    expect(new Set(refs).size, "each fault its own ref").toBe(2);
   });
 
   it("control: the same rejected request with sealing working → a SEALED 400 that opens and names the reason", async () => {
