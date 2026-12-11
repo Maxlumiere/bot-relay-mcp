@@ -179,7 +179,24 @@ export function doorExchange(
         m.on("error", (e) => finish(e));
       },
     );
-    const timer = setTimeout(() => finish(new Error("the owner did not answer in time (timed out)")), Math.max(1, deadlineMs - Date.now()));
+    // The deadline names its PHASE (as relay-client's pinnedRequest): before the connection is up nothing was written ("could
+    // not be reached", a plain failure); after it the request may have been written ("did not answer within", which
+    // `relay send` retries only with its key, then ends as `unknown`). MEASURED: a door that took the request and never
+    // answered used to end as "did not answer in time", which relay send did not read as written (exit 2, not 3).
+    let connected = false;
+    req.on("socket", (sock) => {
+      sock.once("connect", () => {
+        connected = true;
+      });
+    });
+    const waitMs = Math.max(1, deadlineMs - Date.now());
+    const timer = setTimeout(
+      () =>
+        finish(
+          new Error(connected ? `the owner did not answer within ${waitMs}ms (timed out)` : `the owner door could not be reached (no connection within ${waitMs}ms)`),
+        ),
+      waitMs,
+    );
     req.on("error", (e) => finish(new Error(`the owner door could not be reached (${(e as NodeJS.ErrnoException).code ?? e.message})`)));
     req.end(body);
   });

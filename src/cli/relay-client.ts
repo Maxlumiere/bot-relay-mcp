@@ -179,7 +179,21 @@ function pinnedRequest(
         reject(err);
       } else resolve(value!);
     };
-    const timer = setTimeout(() => finish(new RelayClientError(`the relay did not answer within ${timeoutMs < 1000 ? `${timeoutMs}ms` : `${Math.round(timeoutMs / 1000)}s`}`)), timeoutMs);
+    // The deadline names its PHASE. Before the transport is up (TCP connected; for TLS, the handshake done) nothing of the
+    // request was written: "could not be reached", a plain failure. After it, the request may have been written: "did not
+    // answer", which `relay send` retries only with its key (ADR-0052 PR1). MEASURED on Windows: a refused connection to a
+    // LAN address is retried by the OS past one attempt's budget, and used to end as "did not answer".
+    let connected = false;
+    const within = timeoutMs < 1000 ? `${timeoutMs}ms` : `${Math.round(timeoutMs / 1000)}s`;
+    const timer = setTimeout(
+      () =>
+        finish(
+          connected
+            ? new RelayClientError(`the relay did not answer within ${within}`)
+            : new RelayClientError(`the relay could not be reached (no connection within ${within})`, "ECONNTIMEOUT"),
+        ),
+      timeoutMs,
+    );
     const onAbort = () => finish(new RelayClientError("the request was cancelled (its caller's deadline)"));
     if (signal?.aborted) {
       onAbort();
@@ -220,6 +234,12 @@ function pinnedRequest(
       finish(new RelayClientError(`the relay could not be reached (${(e as Error).message})`));
       return;
     }
+    // agent: false gives every request a FRESH socket, so the phase event always lies ahead of it.
+    req.on("socket", (sock) => {
+      sock.once(r.secure ? "secureConnect" : "connect", () => {
+        connected = true;
+      });
+    });
     req.on("error", (e) => {
       const code = (e as NodeJS.ErrnoException).code;
       finish(new RelayClientError(`the relay could not be reached (${code ?? e.message})`, code));
