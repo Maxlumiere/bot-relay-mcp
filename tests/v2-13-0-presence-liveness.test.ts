@@ -461,8 +461,19 @@ describe("v2.13.0 — (7) host-scope, back-compat, errno, parsers", () => {
     expect(parseWindowsMachineGuid("    MachineGuid    REG_SZ    abcd-1234")).toBe("abcd-1234");
   });
 
+  // A fake ps: the table (`-axo pid=,ppid=,lstart=,command=`, VALID start tokens so the parser keeps every row) has this
+  // process under `parentCmd` (pid 90); the comm read (`-axo pid=,comm=`) gives each row its argv0. /proc is faked too
+  // (NO_PROC): on Linux a real /proc/90/exe could belong to a live process on the runner.
+  const ancestry = (parentCmd: string) => (_cmd: string, args: string[]) =>
+    args.includes("pid=,comm=")
+      ? `  ${process.pid} node\n   90 ${parentCmd.split(" ")[0]}\n`
+      : `  ${process.pid}  90 Mon Nov 24 10:00:02 2026 node /path/bot-relay/dist/index.js\n   90  1 Mon Nov 24 10:00:01 2026 ${parentCmd}\n`;
+  const NO_PROC = { readlink: (): string => { throw new Error("no /proc for a fake pid"); } };
   it("detectAgentProcess returns null in a non-agent ancestry (e.g. the daemon)", () => {
-    const run = () => `  ${process.pid}  90 x x x x x node /path/bot-relay/dist/index.js\n   90  1 x x x x x launchd\n`;
-    expect(detectAgentProcess(process.pid, run)).toBeNull();
+    expect(detectAgentProcess(process.pid, ancestry("/sbin/launchd"), undefined, NO_PROC)).toBeNull();
+  });
+  it("control: the SAME fixture with an agent parent finds it (so the row above can fail: the table is not empty)", () => {
+    const found = detectAgentProcess(process.pid, ancestry("/opt/claude/claude"), undefined, NO_PROC);
+    expect(found?.pid).toBe(90);
   });
 });
