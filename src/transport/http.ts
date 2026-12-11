@@ -565,8 +565,15 @@ function sendSignInPage(res: Response, failed: boolean): void {
     );
 }
 
+let signInBodyGateOffForTests = false;
+/** Test-only: switch signInBodyGate off, so a row can prove the sign-in route refuses a non-form body by itself. */
+export function _setSignInBodyGateOffForTests(off: boolean): void {
+  signInBodyGateOffForTests = off;
+}
+
 /** Sign-in and sign-out: a body, when present, must be application/x-www-form-urlencoded (else 415, nothing parsed). */
 function signInBodyGate(req: Request, res: Response, next: NextFunction): void {
+  if (signInBodyGateOffForTests) return next();
   if (req.method !== "POST") return next();
   // The path as Express ROUTES it: case-insensitive, one optional trailing slash (its defaults). An exact compare let
   // /DASHBOARD/LOGIN or /dashboard/login/ reach the sign-in route past this gate.

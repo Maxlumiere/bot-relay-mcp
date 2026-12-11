@@ -37,7 +37,7 @@ const WRONG_GUESS = crypto.randomBytes(8).toString("hex");
 
 const db = await import("../src/db.js");
 const { _resetDashboardWsForTests } = await import("../src/transport/websocket.js");
-const { startHttpServer } = await import("../src/transport/http.js");
+const { startHttpServer, _setSignInBodyGateOffForTests } = await import("../src/transport/http.js");
 db.getDb();
 afterAll(() => {
   db.closeDb();
@@ -199,6 +199,20 @@ describe("a loopback bind with a dashboard secret", () => {
       }
       const out = await req(b.port, "POST", "/Dashboard/Logout/", { "Content-Type": "application/json", Origin: self() }, "{}");
       expect(out.status, out.body).toBe(415);
+    });
+    it("belt at the route: with the body gate switched OFF, a JSON sign-in with the right secret still gets 415 and no session", async () => {
+      _setSignInBodyGateOffForTests(true);
+      try {
+        const r = await req(b.port, "POST", "/dashboard/login", { "Content-Type": "application/json", Origin: self() }, JSON.stringify({ secret: SECRET }));
+        expect(r.status, r.body).toBe(415);
+        expect(JSON.parse(r.body)).toEqual({ error: "unsupported request body encoding", hint: "Sign in with the form at /dashboard (application/x-www-form-urlencoded)." });
+        expect(setCookies(r).filter((c) => c.startsWith("relay_dashboard_auth=") && !/Max-Age=0/i.test(c))).toEqual([]);
+        // control: the form still signs in with the gate off (the refusal above is the route's, not a broken route)
+        const ok = await req(b.port, "POST", "/dashboard/login", { "Content-Type": "application/x-www-form-urlencoded", Origin: self() }, `secret=${SECRET}`);
+        expect(ok.status, ok.body).toBe(303);
+      } finally {
+        _setSignInBodyGateOffForTests(false);
+      }
     });
     it("a JSON sign-in over 1 KB is refused the same (415), never parsed by the 1 MB JSON parser", async () => {
       const big = JSON.stringify({ secret: SECRET, pad: "x".repeat(2000) });
