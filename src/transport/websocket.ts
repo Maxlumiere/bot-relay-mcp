@@ -41,8 +41,7 @@ import { loadConfig, resolveDashboardSecret } from "../config.js";
 import { isLoopbackPeer } from "../cidr.js";
 import { log } from "../logger.js";
 import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
-import { readRequestCookie } from "./request-cookies.js";
-import { noteQueryAuthDeprecated, secretMatches, SIGN_IN_HINT, verifySessionValue } from "./dashboard-session.js";
+import { noteQueryAuthDeprecated, readSessionCookie, secretMatches, SIGN_IN_HINT, verifySessionValue } from "./dashboard-session.js";
 import {
   checkHostHeader,
   DEFAULT_LOOPBACK_HOSTNAMES,
@@ -165,9 +164,9 @@ function extractSecretCandidate(req: IncomingMessage): { value: string; channel:
     if (q) return { value: q, channel: "query" };
   }
   // 2. Cookie relay_dashboard_auth=<secret>
-  // A cookie that does not decode reads as absent (request-cookies.ts): a 401, never a throw.
-  const cookieValue = readRequestCookie(req.headers.cookie, "relay_dashboard_auth");
-  if (cookieValue !== null) return { value: cookieValue, channel: "cookie" };
+  // The session cookie is read RAW, never decoded (dashboard-session.ts): a percent sign fails the session shape.
+  const sessionCookie = readSessionCookie(req.headers.cookie);
+  if (sessionCookie !== null) return { value: sessionCookie, channel: "cookie" };
   // 3. Sec-WebSocket-Protocol: bearer.<secret> — programmatic clients that
   //    cannot set cookies (e.g. Node scripts).
   const proto = req.headers["sec-websocket-protocol"];

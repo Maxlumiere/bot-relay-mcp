@@ -62,6 +62,17 @@ export function verifySessionValue(value: string, secret: string, nowSec: number
   return timingSafeEqual(presented, sessionDigest(secret, m[1]));
 }
 
+/**
+ * The session cookie's value, RAW: never URI-decoded. A session value is digits, a dot and base64url, all URL-safe, so
+ * a percent sign can only be malleability (or garbage that would make a decoder throw): the raw text then fails the
+ * strict shape in verifySessionValue, like any wrong value.
+ */
+export function readSessionCookie(cookieHeader: string | string[] | undefined): string | null {
+  if (typeof cookieHeader !== "string") return null;
+  const m = /(?:^|;\s*)relay_dashboard_auth=([^;]+)/.exec(cookieHeader);
+  return m ? m[1] : null;
+}
+
 let queryAuthNoted = false;
 /** Once per process: `?auth=` was used (on a loopback bind, where it is still served). Never logs the value. */
 export function noteQueryAuthDeprecated(): void {

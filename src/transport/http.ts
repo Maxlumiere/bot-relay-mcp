@@ -57,7 +57,7 @@ import { broadcastDashboardEvent, dashboardBaselineGeneration } from "./websocke
 import { attachDashboardWs } from "./websocket.js";
 import { readRequestCookie } from "./request-cookies.js";
 import { isModernMcpRequest, serveModernMcp } from "./modern-door.js";
-import { issueSessionValue, noteQueryAuthDeprecated, secretMatches, SIGN_IN_HINT, verifySessionValue } from "./dashboard-session.js";
+import { issueSessionValue, noteQueryAuthDeprecated, readSessionCookie, secretMatches, SIGN_IN_HINT, verifySessionValue } from "./dashboard-session.js";
 import {
   DashboardStateBroadcaster,
   resolveTickIntervalMs,
@@ -324,6 +324,11 @@ const DASHBOARD_ROUTES_BYPASSING_HTTP_SECRET: ReadonlySet<string> = new Set([
   // the MCP set_dashboard_theme tool directly (no agent_token needed —
   // dashboardAuthCheck + origin/CSRF cover it).
   "/api/dashboard-theme",
+  // ADR-0052 PR2a-1: sign-in and sign-out are reached by a browser, which cannot hold the transport secret. Each checks
+  // the dashboard's Origin rule itself; sign-in checks the dashboard secret. With http_secret set (required on every
+  // non-loopback bind) they were refused here, so remote sign-in was dead.
+  "/dashboard/login",
+  "/dashboard/logout",
 ]);
 
 /**
@@ -370,16 +375,14 @@ function authMiddleware(req: Request, res: Response, next: NextFunction): void {
   }
 
   // Check primary first, then previous (rotation grace).
-  // v1.7.1: use crypto.timingSafeEqual to prevent byte-by-byte side-channel
-  // leakage of the shared secret. Length mismatch short-circuits (secret-length
-  // is operational metadata, not a secret itself). Content comparison is
-  // constant-time.
+  // ADR-0052 PR2a-1: secretMatches hashes both values to 32 bytes first, so the compare is constant-time whatever the
+  // lengths (it used to return early on a length mismatch).
   let secretIdUsed: string | null = null;
-  if (timingSafeStringEq(presented, config.http_secret)) {
+  if (secretMatches(presented, config.http_secret)) {
     secretIdUsed = "primary";
   } else {
     for (let i = 0; i < config.http_secrets_previous.length; i++) {
-      if (timingSafeStringEq(presented, config.http_secrets_previous[i])) {
+      if (secretMatches(presented, config.http_secrets_previous[i])) {
         secretIdUsed = `previous[${i}]`;
         // Attach a rotation hint to response headers so clients see they should
         // upgrade — but do not fail the request.
@@ -466,9 +469,9 @@ function resolvePresentedCredential(req: Request): { value: string | null; chann
   if (typeof q === "string" && q.length > 0) {
     return { value: q, channel: "query" };
   }
-  // A cookie that does not decode reads as absent (request-cookies.ts): a 401, never a 500.
-  const cookieValue = readRequestCookie(req.headers.cookie, "relay_dashboard_auth");
-  if (cookieValue !== null) return { value: cookieValue, channel: "cookie" };
+  // The session cookie is read RAW, never decoded (dashboard-session.ts): a percent sign fails the session shape.
+  const sessionCookie = readSessionCookie(req.headers.cookie);
+  if (sessionCookie !== null) return { value: sessionCookie, channel: "cookie" };
   return { value: null, channel: "none" };
 }
 /**
