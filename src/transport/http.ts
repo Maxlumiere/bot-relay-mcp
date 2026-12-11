@@ -715,6 +715,19 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   app.use(rateLimitCheck);
 
   app.use(express.json({ limit: process.env.RELAY_HTTP_BODY_LIMIT || "1mb" }));
+  // ADR-0052 PR2a-1: /api is JSON-only BY ITS CONTENT TYPE. A state-changing /api request that carries a body in any
+  // other encoding (a form, multipart, text) is refused here, before any route reads it, so no parser elsewhere (the
+  // sign-in form's own urlencoded parser is route-scoped) can ever feed /api. Every in-repo client sends JSON.
+  app.use("/api", (req: Request, res: Response, next: NextFunction) => {
+    if (req.method !== "POST" && req.method !== "PUT" && req.method !== "PATCH" && req.method !== "DELETE") return next();
+    const len = req.headers["content-length"];
+    const hasBody = (len !== undefined && len !== "0") || req.headers["transfer-encoding"] !== undefined;
+    if (hasBody && !req.is("application/json")) {
+      res.status(415).json({ error: "unsupported request body encoding", hint: "/api accepts application/json only." });
+      return;
+    }
+    next();
+  });
   // SEC-24: the parsed body's structural bound (arrays <= 1000, nesting <= 64), right after parsing and BEFORE auth and
   // every route, so no schema (the relay's or the SDK's) ever validates an oversized structure. See structural-bound.ts.
   app.use(structuralBoundMiddleware);
