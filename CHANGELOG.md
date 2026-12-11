@@ -16,6 +16,13 @@
 
 - **Changed (docs):** `SECURITY.md` names a limit: behind a reverse proxy or tunnel that forwards to the relay over loopback (127.0.0.0/8 or ::1), every proxied client reaches it from a loopback address, so with no dashboard secret it gets what a local browser gets (the restricted snapshot; every `POST /api/*` route still refuses it), it receives `/health`'s `mint_fault` detail whether or not a dashboard secret is set, and, when the proxy adds no forwarding header, it can use the local-only capabilities with the registration secret or an agent token.
 
+### The wasm driver enforces foreign keys again
+
+- **Fixed:** on the sql.js (wasm) driver, every write-back reopened the database and reset its connection pragmas, so `foreign_keys` was off and no `ON DELETE CASCADE` fired: deleting a channel left its members and messages behind. The connection pragmas (`foreign_keys = ON`, `busy_timeout = 5000`) are now one list, applied when a relay connection is set up and re-applied after every wasm write-back. The native driver was not affected.
+- **Added:** each database is audited once for orphaned rows that earlier wasm writes left behind. The audit runs after the relay is listening, so it never delays readiness, and reports any orphans on stderr with a count per table. Counting stops past 10,000 ("more than 10000"). It deletes nothing. A completed audit is recorded (schema v28: `schema_info.fk_audit_completed_at`), and later starts skip it. `relay doctor` runs it again on demand ("foreign keys"). It took 238 ms native and 332 ms wasm with a million rows per table (MEASURED).
+- **Changed:** a wasm database handle that dies now ends the relay process: exactly one `[db-wasm] FATAL` line on stderr, then exit code 70. A handle dies when its write-back failed after sql.js closed the database, or when its pragmas could not be restored. Before, the process kept running and every request failed, and the outbox tail retried every 100 ms forever. A failure that repeats on every open becomes launchd's throttled restart loop, visible in the logs. That is intended.
+- **Fixed:** on the wasm driver, a `pragma()` or a `close()` inside a transaction no longer writes the database back mid-transaction, which ended the transaction and kept only part of it. A write-back requested inside a transaction is refused by name, a `close()` there is refused loudly, and a wasm connection whose pragmas cannot be restored after a write-back is closed to further use.
+
 ### Node 24.23 in the fleet classifier's option table
 
 - **Fixed:** `relay fleet` knows the options node 24.23 adds (3 that take a value, 9 flags, and `--config-file`, a flag), and reads `--experimental-config-file` both ways because it takes the next argument on some node versions and not on others (readings that disagree make the process UNKNOWN).
@@ -39,6 +46,10 @@
 - **Added:** `.github/workflows/advisory-watch.yml` (push to main, nightly, manual; not part of `ci-ok`). It keeps one issue per advisory id, flags an advisory open more than 7 days with no fix pull request and no SECURITY.md acceptance, and flags a nightly that has been silent for 36 hours.
 - **Added:** `tools/lint` is audited in CI. `scripts/check-lock-sources.mjs` refuses a lockfile entry that does not come from the public npm registry, in CI and in the publish gate.
 - **Security:** `tools/lint` resolves `cross-spawn` 7.1.2 (CRITICAL GHSA-ghv9-86vm-4v8m and two related advisories, in the lint toolchain only, which is not shipped).
+
+### The dashboard WebSocket caps incoming messages at 4 KiB
+
+- **Security (hardening):** the dashboard WebSocket (`/dashboard/ws`) only sends, yet it accepted and buffered an incoming message of up to 100 MiB (the `ws` default) before discarding it. It now accepts at most 4 KiB from a client; a larger message closes that connection with 1009 (Message Too Big), and every other client is unaffected. The dashboard page never sends, so it is not affected.
 
 ### Dependency advisories: cross-spawn, hono, @hono/node-server
 

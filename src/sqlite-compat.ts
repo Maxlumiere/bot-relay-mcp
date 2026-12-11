@@ -17,6 +17,7 @@
  * sharing the same DB file will overwrite each other's changes. Use native
  * for multi-terminal stdio setups. See docs/sqlite-wasm-driver.md.
  */
+import { reportDeadHandle } from "./dead-handle.js";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
@@ -291,14 +292,14 @@ export async function restampStagedCopy(file: string, kind: SqliteDriver): Promi
     if (id === RELAY_APP_ID_WASM && journal === JOURNAL_BYTES_DELETE) return;
     const SQL = await loadSqlJs();
     const db = new SQL.Database(Uint8Array.from(bytes)); // a copy: sql.js adopts the array it is given
-    let image: Uint8Array;
     try {
       db.exec("PRAGMA journal_mode = DELETE");
       db.exec(`PRAGMA application_id = ${RELAY_APP_ID_WASM}`);
-      image = db.export();
-    } finally {
+    } catch (err) {
       db.close();
+      throw err;
     }
+    const image = exportThenClose(db);
     fs.writeFileSync(file, image);
   } else {
     if (id === RELAY_APP_ID_NATIVE) return;
@@ -461,6 +462,22 @@ function readDriverHeaderForDriver(dbPath: string, driver: SqliteDriver): Driver
 const loadNative = () => createRequire(import.meta.url)("better-sqlite3") as typeof BetterSqlite3;
 
 /**
+ * Connection-scoped pragmas, in two named lists (sql.js's export() closes and reopens its database and resets every
+ * connection pragma to its default, MEASURED: foreign_keys 1 before one wasm write-back, 0 after; so a list applied
+ * once at open is not enough on wasm). journal_mode is not here: it is a property of the database file.
+ * - INVARIANT_PRAGMAS hold on EVERY relay connection, by construction: openNativeDb applies them to every native open
+ *   (the schema-set-up connection, the CLI's raw opens, read-only probes, an export source), the wasm adapter's
+ *   constructor to every wasm open, and its export primitive after every export. On a read-only connection
+ *   foreign_keys is a connection setting: it writes nothing.
+ * - SESSION_PRAGMAS only where the schema setup prepares a connection (applyConnectionPragmas), and after every wasm
+ *   export of such a connection. busy_timeout is a per-caller choice: other native opens keep better-sqlite3's own
+ *   default (its `timeout` option, 5000 ms) or set theirs (the CLI's bind and pending choose 1000), so openNativeDb
+ *   does not override it. A wasm connection has no locking, so busy_timeout changes nothing there.
+ */
+export const INVARIANT_PRAGMAS: readonly string[] = ["foreign_keys = ON"];
+export const SESSION_PRAGMAS: readonly string[] = ["busy_timeout = 5000"];
+
+/**
  * INV-DB-01 slices 2a/2b-i: THE one construction of a native handle on a relay DB (the compat initializer, openReadOnly
  * and the export source, getDb()'s fallback, the raw CLI open). It is the only code that changes the in-process
  * native-handle COUNT (db-header.ts): +1 on a successful open, -1 when a close actually closed the handle
@@ -472,6 +489,12 @@ export function openNativeDb(dbPath: string, options: BetterSqlite3.Options, _ve
   // between its awaits, refuses it by name.
   if (wasmUseRecorded(dbPath)) throw new DbHeaderRefusedError(WASM_USE_REFUSAL(dbPath));
   const db = new (loadNative())(dbPath, options);
+  try {
+    for (const p of INVARIANT_PRAGMAS) db.pragma(p); // a connection setting: reads and writes nothing in the file
+  } catch (err) {
+    db.close();
+    throw err;
+  }
   const token = noteNativeHandleOpened(dbPath, db);
   const close = db.close.bind(db);
   db.close = () => {
@@ -707,6 +730,23 @@ export function _setWasmPersistWriteForTests(fn: ((dbPath: string, bytes: Buffer
 }
 let wasmExport: (rawDb: any) => Uint8Array = (rawDb) => rawDb.export();
 /**
+ * A one-shot export of a THROWAWAY sql.js handle (a header stamp, a fresh image), closed in the same call: it is never
+ * used again, so it carries no connection state. Every export of a live relay connection goes through exportTallied.
+ */
+const exportThenClose = (raw: any): Uint8Array => { try { return raw.export(); } finally { raw.close(); } };
+
+/**
+ * The schema setup's connection pragmas: INVARIANT_PRAGMAS (already applied by the open) plus SESSION_PRAGMAS. On wasm
+ * the adapter adopts the session list and re-applies both lists after every export.
+ */
+export function applyConnectionPragmas(db: CompatDatabase): void {
+  if (db instanceof WasmDatabase) {
+    db.adoptSessionPragmas(SESSION_PRAGMAS);
+    return;
+  }
+  for (const p of [...INVARIANT_PRAGMAS, ...SESSION_PRAGMAS]) db.pragma(p);
+}
+/**
  * Test-only: replaces sql.js's export() for the wasm write-back and serialize(). sql.js's export() CLOSES the database
  * before reading its in-memory file, so a test that emulates a failed export closes the raw handle and then throws.
  */
@@ -743,6 +783,13 @@ class WasmDatabase implements CompatDatabase {
   /** Set when an export failed after sql.js had closed the database: the handle is unusable from then on. */
   private dead: Error | null = null;
   private closed = false;
+  /** The session pragmas adopted by applyConnectionPragmas: re-applied, with INVARIANT_PRAGMAS, after every export. */
+  private sessionPragmas: readonly string[] = [];
+  /**
+   * A handle killed by a failed pragma restore AFTER a successful export: its report (which, in a relay process, exits)
+   * waits until the exported image has been persisted, so the committed changes in it are never lost to the exit.
+   */
+  private pendingDeadReport: Error | null = null;
 
   constructor(rawDb: any, dbPath: string) {
     this.db = rawDb;
@@ -753,10 +800,23 @@ class WasmDatabase implements CompatDatabase {
     (this.db as any).__flush = () => {
       if (this.txDepth === 0) this.flush();
     };
+    // Every wasm open carries the invariant pragmas (raw exec, no write-back: a read-only open stays unwritten).
+    this.reapplyConnectionPragmas();
   }
 
   private assertAlive(): void {
     if (this.dead) throw this.dead;
+  }
+
+  /** Adopt the schema setup's session pragmas: applied now, on the raw handle, and after every export from now on. */
+  adoptSessionPragmas(list: readonly string[]): void {
+    this.sessionPragmas = list;
+    this.reapplyConnectionPragmas();
+  }
+
+  /** Raw exec, no write-back: these change connection state only, never the database image. */
+  private reapplyConnectionPragmas(): void {
+    for (const p of [...INVARIANT_PRAGMAS, ...this.sessionPragmas]) this.db.exec(`PRAGMA ${p}`);
   }
 
   prepare(sql: string): CompatStatement {
@@ -806,7 +866,8 @@ class WasmDatabase implements CompatDatabase {
     }
     try {
       const result = this.db.exec(`PRAGMA ${source}`);
-      this.flush();
+      // Like exec(): never an export inside a transaction (it would end it). The outermost commit writes it back.
+      if (this.txDepth === 0) this.flush();
       if (result.length > 0 && result[0].values.length > 0) {
         return result[0].values[0][0];
       }
@@ -887,6 +948,13 @@ class WasmDatabase implements CompatDatabase {
 
   close(): void {
     if (this.closed) return;
+    if (this.txDepth > 0) {
+      const msg =
+        `wasm close refused: a transaction is open (depth ${this.txDepth}); closing now would write back part of it. ` +
+        `The connection stays open; close it after the transaction ends.`;
+      log.error(`[db-wasm] ${msg}`);
+      throw new Error(msg);
+    }
     let first: Error | null = null;
     try {
       this.flush("close");
@@ -949,7 +1017,25 @@ class WasmDatabase implements CompatDatabase {
    */
   serialize(): Uint8Array {
     this.assertAlive();
-    return this.exportTallied();
+    let data: Uint8Array;
+    try {
+      data = this.exportTallied();
+    } catch (err) {
+      // The export failed, and a restore after it may have killed the handle: report it NOW (nothing was exported, so
+      // nothing waits to be persisted), naming both failures. Never left pending for a next use that may not come.
+      const dead = this.takePendingDeadReport();
+      if (dead) reportDeadHandle(new Error(`${dead.message} The export failed too (${(err as Error).message}).`));
+      throw err;
+    }
+    const dead = this.takePendingDeadReport();
+    if (dead) setImmediate(() => reportDeadHandle(dead)); // after the caller has the bytes
+    return data;
+  }
+
+  private takePendingDeadReport(): Error | null {
+    const dead = this.pendingDeadReport;
+    this.pendingDeadReport = null;
+    return dead;
   }
 
   /**
@@ -960,6 +1046,14 @@ class WasmDatabase implements CompatDatabase {
    */
   private exportTallied(): Uint8Array {
     this.assertAlive();
+    if (this.txDepth > 0) {
+      // sql.js's export() closes and reopens the database: inside a transaction it would end it, rolling back the
+      // statements before it, and the COMMIT after would fail. A partial write, so it is refused by name.
+      throw new Error(
+        `wasm write-back refused: a transaction is open (depth ${this.txDepth}); an export now would end it and keep ` +
+          `only part of it. The write-back runs when the outermost transaction commits.`
+      );
+    }
     const sinceExport = Math.max(0, this.totalChanges() - this.rolledBackSinceExport);
     this.exportEpoch++;
     let data: Uint8Array;
@@ -974,6 +1068,11 @@ class WasmDatabase implements CompatDatabase {
       } catch {
         alive = false;
       }
+      if (alive) {
+        // A failed export may still have reopened the database: put the connection pragmas back before any next use, or
+        // mark the handle dead (the export's own failure is still the error thrown below).
+        this.restorePragmasOrMarkDead("after a failed export");
+      }
       if (!alive) {
         this.dead = new Error(
           `wasm DB handle is unusable: an export failed after sql.js had closed the database (${(err as Error).message}); ` +
@@ -981,7 +1080,7 @@ class WasmDatabase implements CompatDatabase {
             `(restart the relay) to continue from its file.`
         );
         (this.db as any).__dead = this.dead;
-        log.error(`[db-wasm] ${this.dead.message}`);
+        reportDeadHandle(this.dead);
         throw this.dead;
       }
       throw new Error(
@@ -991,13 +1090,58 @@ class WasmDatabase implements CompatDatabase {
     }
     this.unwrittenChanges += sinceExport;
     this.rolledBackSinceExport = 0;
+    // export() closed and reopened the database: the connection pragmas are back to their defaults until this runs.
+    // A restore that fails marks the handle dead at once (nothing more runs without its invariants) but DEFERS the
+    // report: flush() persists the image just exported first (its changes committed before the export) and reports in
+    // its `finally`; serialize() reports after it returns. The report is what exits a relay process.
+    this.restorePragmasOrMarkDead("after a write-back");
     return data;
+  }
+
+  /** Re-apply the connection pragmas; if that fails, the handle is DEAD (fail closed): never usable without them. */
+  private restorePragmasOrMarkDead(when: string): void {
+    try {
+      this.reapplyConnectionPragmas();
+    } catch (err) {
+      this.dead = new Error(
+        `wasm DB handle is unusable: its connection pragmas (${[...INVARIANT_PRAGMAS, ...this.sessionPragmas].join(", ")}) ` +
+          `could not be restored ${when} (${(err as Error).message}). Nothing more runs on this connection; reopen the ` +
+          `database (restart the relay).`
+      );
+      (this.db as any).__dead = this.dead;
+      this.pendingDeadReport = this.dead; // reported by flush()/serialize() once the exported image is persisted
+    }
   }
 
   // flush propagates every failure (fail-closed): a disk write (ENOSPC, permissions) and an export alike. An export
   // error used to be swallowed as "data safe in memory", but sql.js's export() closes SQLite before reading its
   // in-memory file, so a failed export can leave the handle closed: nothing about it was safe.
   private flush(cause: "write" | "close" = "write"): void {
+    let failure: Error | null = null;
+    try {
+      this.flushInner(cause);
+    } catch (err) {
+      failure = err as Error;
+      throw err;
+    } finally {
+      // A handle that died during this write-back is reported only NOW, after the image was persisted (or the attempt
+      // failed): in a relay process the report exits, so nothing committed is lost to it. If the write-back failed too,
+      // the one line names both.
+      const dead = this.takePendingDeadReport();
+      if (dead) {
+        reportDeadHandle(
+          failure
+            ? new Error(
+                `${dead.message} The write-back failed too: ${this.unwrittenChanges} row change(s) since the last successful ` +
+                  `write-back were NOT written (${failure.message}).`
+              )
+            : dead
+        );
+      }
+    }
+  }
+
+  private flushInner(cause: "write" | "close"): void {
     void cause;
     const data = this.exportTallied();
     this.unwrittenAtFailure = this.unwrittenChanges;
@@ -1173,9 +1317,13 @@ async function createOwnedWasmDb(dbPath: string, header: DriverHeader): Promise<
     let initialBytes: Uint8Array | undefined;
     if (header.kind === "absent") {
       const fresh = new SQL.Database();
-      fresh.exec(`PRAGMA application_id = ${RELAY_APP_ID_WASM}`);
-      initialBytes = fresh.export();
-      fresh.close();
+      try {
+        fresh.exec(`PRAGMA application_id = ${RELAY_APP_ID_WASM}`);
+      } catch (err) {
+        fresh.close();
+        throw err;
+      }
+      initialBytes = exportThenClose(fresh);
     }
     let lock: OwnerLock;
     try {

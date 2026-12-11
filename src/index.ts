@@ -11,6 +11,7 @@ import "./deps-snapshot.js";
 import { loadConfig, validateConfigAndEnv, InvalidConfigError, readConfigFileKeys, getConfigPath } from "./config.js";
 import { startStdioServer } from "./transport/stdio.js";
 import { startHttpServer } from "./transport/http.js";
+import { installDeadHandleExit } from "./dead-handle.js";
 import { registerConfigSecret } from "./secret-registry.js";
 import { closeDb, initializeDb } from "./db.js";
 import { markInstanceServer, markStdioServer, ownedDbPath } from "./sqlite-compat.js";
@@ -285,6 +286,9 @@ async function main(): Promise<void> {
   };
   let ownerPeekServer: HttpServer | null = null;
   let mcpInput: import("node:stream").Readable | null = null;
+
+  // A dead wasm handle can never serve again: this process exits with a named code and one line (src/dead-handle.ts).
+  installDeadHandleExit();
 
   if (config.transport === "http" || config.transport === "both") {
     httpServer = startHttpServer(config.http_port, config.http_host, { onListenError: onMainListenError });
