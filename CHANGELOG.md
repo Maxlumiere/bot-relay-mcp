@@ -12,6 +12,10 @@
 - **Fixed:** `GET /api/operator-identity` now checks Origin like the other dashboard routes. A `host:port` entry in `RELAY_HTTP_ALLOWED_HOSTS` is trusted as an origin at that port.
 - **Tested:** no CORS grant is ever sent (no `Access-Control-Allow-Credentials`, no preflight grant), and every dashboard WebSocket frame has exactly its metadata keys.
 
+### SECURITY.md: a reverse proxy that forwards over loopback makes every client loopback
+
+- **Changed (docs):** `SECURITY.md` names a limit: behind a reverse proxy or tunnel that forwards to the relay over loopback (127.0.0.0/8 or ::1), every proxied client reaches it from a loopback address, so with no dashboard secret it gets what a local browser gets (the restricted snapshot; every `POST /api/*` route still refuses it), it receives `/health`'s `mint_fault` detail whether or not a dashboard secret is set, and, when the proxy adds no forwarding header, it can use the local-only capabilities with the registration secret or an agent token.
+
 ### Node 24.23 in the fleet classifier's option table
 
 - **Fixed:** `relay fleet` knows the options node 24.23 adds (3 that take a value, 9 flags, and `--config-file`, a flag), and reads `--experimental-config-file` both ways because it takes the next argument on some node versions and not on others (readings that disagree make the process UNKNOWN).
@@ -27,7 +31,7 @@
 - **Added:** `RELAY_ALLOW_REMOTE_PRIVILEGED=1` lifts the rule; the relay writes a DANGER line to stderr at every start while it is set, whatever `RELAY_LOG_LEVEL` says.
 - **Fixed:** the `RELAY_ALLOW_OPEN_PUBLIC=1` DANGER line is no longer hidden by `RELAY_LOG_LEVEL=error`.
 - **Fixed:** `revoke_token`'s description named a `revoke_others` capability; the tool needs `admin` (a missing capability is `CAP_DENIED`).
-- **Named limit:** a same-machine reverse proxy that strips every forwarding header and forwards to a loopback bind looks like a local client.
+- **Named limit:** a same-machine reverse proxy that adds no forwarding header (or strips them) and forwards to a loopback bind looks like a local client.
 
 ### A new advisory no longer blocks unrelated changes; the advisory watch tracks it
 
