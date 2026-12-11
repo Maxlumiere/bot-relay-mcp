@@ -16,6 +16,7 @@ import os from "os";
 import path from "path";
 import type http from "http";
 import type { AddressInfo } from "net";
+import { fileURLToPath } from "url";
 
 const TEST_DB_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "bot-relay-dual-era-"));
 process.env.RELAY_DB_PATH = path.join(TEST_DB_DIR, "relay.db");
@@ -153,6 +154,38 @@ describe("modern requests (MCP 2026-07-28) through the relay's one tool dispatch
     expect(r.status).toBe(200);
     expect(toolText(r).status).toBe("ok");
     expect(r.headers.get("mcp-session-id")).toBeNull();
+  });
+});
+
+describe("local-only capabilities over HTTP hold on the modern door too (src/remote-privilege.ts)", () => {
+  const refusedAsRemote = (p: { error_code?: string; error?: string }) =>
+    p.error_code === "CAP_DENIED" && typeof p.error === "string" && p.error.includes("local-only capability over HTTP");
+
+  it("a modern list_webhooks from a holder of `webhooks` with a forwarding header: CAP_DENIED; from pure loopback: served", async () => {
+    const reg = db.registerAgent("door-priv", "r", ["webhooks"]);
+    const token = reg.plaintext_token as string;
+    const remote = await post({ ...modernHeaders("tools/call", "list_webhooks"), "X-Forwarded-For": "203.0.113.9" }, callBody(40, "list_webhooks", { agent_token: token }));
+    expect(remote.status).toBe(200);
+    expect(refusedAsRemote(toolText(remote)), JSON.stringify(toolText(remote))).toBe(true);
+    const local = await post(modernHeaders("tools/call", "list_webhooks"), callBody(41, "list_webhooks", { agent_token: token }));
+    expect(local.status).toBe(200);
+    expect(local.json.result.isError ?? false, JSON.stringify(toolText(local))).toBe(false);
+  });
+
+  it("the dispatch the modern door uses, created for HTTP, fails CLOSED on a call outside any request context; stdio's does not", async () => {
+    const { createRelayServer } = await import("../src/server.js");
+    const reg = db.registerAgent("door-priv-ctx", "r", ["webhooks"]);
+    const args = { agent_token: reg.plaintext_token as string };
+    const viaHttp = await createRelayServer({ transport: "http" }).tools.callTool({ params: { name: "list_webhooks", arguments: args } });
+    expect(refusedAsRemote(JSON.parse(viaHttp.content[0].text)), viaHttp.content[0].text).toBe(true);
+    const viaStdio = await createRelayServer().tools.callTool({ params: { name: "list_webhooks", arguments: args } });
+    expect(viaStdio.isError ?? false, viaStdio.content[0].text).toBe(false);
+  });
+
+  it("the modern door's factory creates its dispatch for HTTP (source pin: no default-transport dispatch in the door)", () => {
+    const src = fs.readFileSync(fileURLToPath(new URL("../src/transport/modern-door.ts", import.meta.url)), "utf8");
+    expect(src).toContain('createRelayServer({ transport: "http" })');
+    expect(src).not.toMatch(/createRelayServer\(\s*\)/);
   });
 });
 
