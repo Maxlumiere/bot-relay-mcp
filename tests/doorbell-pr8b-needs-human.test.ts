@@ -11,7 +11,7 @@
  * never an alarm). NULL and any read error stay UNCOVERED (the alarm); two live windows bound to an agent that armed
  * --until-wake stay UNCOVERED with reason two_windows.
  */
-import { describe, it, expect, beforeEach, afterAll, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -260,8 +260,18 @@ describe("the mutation fixture (tests/fixtures/doorbell-pr8b-mutants.json)", () 
 });
 
 describe("the relay OBSERVES the profile (ruling cc9f2199; 9d0bb9e6: the nearest agent decides; a bounded probe)", () => {
-  beforeEach(() => reset());
   const L = () => import("../src/liveness.js");
+  // These rows fake `ps`; they must fake /proc too. On Linux the executable judge first reads /proc/<pid>/exe, and a fake
+  // pid (4343, 4242, 9001…) can be a LIVE process on the runner: the judge then takes the exe branch and the row's `seen`
+  // differs (MEASURED, main b7c3649d, job 149872801870). Every row here gets the comm path deterministically; the exe
+  // path has its own row below, with a faked readlink.
+  beforeEach(async () => {
+    reset();
+    (await L())._setExeOptsForTests({ readlink: () => { throw new Error("no /proc in this row: the comm path"); } });
+  });
+  afterEach(async () => {
+    (await L())._setExeOptsForTests(null);
+  });
   it("observedProfileOf: one process's identity → exactly one profile, else null", async () => {
     const { observedProfileOf } = await L();
     expect(observedProfileOf("/usr/local/bin/codex --foo", "codex")).toBe("codex");
@@ -322,6 +332,43 @@ describe("the relay OBSERVES the profile (ruling cc9f2199; 9d0bb9e6: the nearest
     expect((await probeAgentProfile(undefined, `${START} UTC`)).why).toBe("no agent pid");
     expect((await probeAgentProfile(4242, null)).why).toMatch(/no agent start token/);
   });
+  it("the EXE path (Linux /proc/<pid>/exe readable): the judge reads the exe, then the start AGAIN (bracketed); a start that moved → NULL", async () => {
+    const { probeAgentProfile, _setExeOptsForTests } = await L();
+    const START = "Mon Nov 24 10:00:00 2026";
+    _setExeOptsForTests({ platform: "linux", readlink: (p) => (p === "/proc/4343/exe" ? "/usr/local/bin/codex" : (() => { throw new Error("ENOENT"); })()) });
+    let seen: string[][] = [];
+    const fake = (lstartAfter = START) => async (args: string[]) => {
+      seen.push(args);
+      return args.includes("pid=,lstart=,command=") ? `4343 ${START} /usr/local/bin/codex --flag` : `4343 ${lstartAfter}`;
+    };
+    expect(await probeAgentProfile(4343, `${START} UTC`, { run: fake() })).toEqual({ profile: "codex" });
+    expect(seen, "the command read, then the bracketing start read (no comm read on this path)").toEqual([
+      ["-ww", "-o", "pid=,lstart=,command=", "-p", "4343"],
+      ["-o", "pid=,lstart=", "-p", "4343"],
+    ]);
+    seen = [];
+    expect((await probeAgentProfile(4343, `${START} UTC`, { run: fake("Tue Nov 25 10:00:00 2026") })).profile, "another process owns the pid after the exe read").toBeNull();
+    // An extra guard: a pid above Linux's pid_max (2^22) can never be a live process, so no /proc entry is read for it.
+    const impossible = 4_194_305;
+    _setExeOptsForTests({ platform: "linux", readlink: (p) => { throw new Error(`no ${p}`); } });
+    const r = await probeAgentProfile(impossible, `${START} UTC`, { run: async (args) => (args.includes("pid=,lstart=,command=") ? `${impossible} ${START} /usr/local/bin/codex --flag` : `${impossible} ${START} /usr/local/bin/codex`) });
+    expect(r.profile, "the comm path, when /proc has no entry").toBe("codex");
+  });
+  it("PRODUCTION never sees the /proc fake: nothing in src/ installs it, and with none installed the judge reads the real /proc", async () => {
+    const { _setExeOptsForTests, _exeOptsInstalledForTests } = await L();
+    _setExeOptsForTests(null);
+    expect(_exeOptsInstalledForTests()).toBe(false);
+    const installers: string[] = [];
+    const walk = (d: string) => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (/\.ts$/.test(e.name) && /_setExeOptsForTests\(/.test(fs.readFileSync(p, "utf-8").replace(/export function _setExeOptsForTests\(/, ""))) installers.push(path.relative(REPO, p));
+      }
+    };
+    walk(path.join(REPO, "src"));
+    expect(installers, "no src file calls _setExeOptsForTests").toEqual([]);
+  });
   /**
    * A fake `ps`: the table (`-axo pid=,ppid=,lstart=,command=`) has THIS process under `parentCmd`, under a claude
    * ancestor; a comm read (`-o pid=,lstart=,comm= -p <pid>`) answers that pid's argv0, or `comms[pid]` when given.
@@ -335,7 +382,12 @@ describe("the relay OBSERVES the profile (ruling cc9f2199; 9d0bb9e6: the nearest
       return row ? `${pid} ${row[2]} ${comms[pid] ?? row[3]}` : "";
     };
   };
-  const settle = () => new Promise((res) => setTimeout(res, 50));
+  /**
+   * Wait for the REAL outcome: every profile probe this module started (its whole walk and its landing) has settled.
+   * A fixed sleep was not enough: the fake ps runner is process-global, so a walk still running after a short sleep made
+   * its ps calls through the NEXT row's runner (and landed in that row's `seen`).
+   */
+  const settle = async () => (await L())._settleProfileProbesForTests();
   /** The registration generation the row carries now (registerAgent wrote it). */
   const genOf = (name: string) => (db.getDb().prepare("SELECT cli_profile_observed_gen AS g FROM agents WHERE name = ?").get(name) as { g: string }).g;
   it("a STDIO server walks its OWN ancestry at registration (the nearest agent decides); a supplied profile that disagrees writes ONE log line", async () => {
@@ -350,8 +402,8 @@ describe("the relay OBSERVES the profile (ruling cc9f2199; 9d0bb9e6: the nearest
       expect(db.getDb().prepare("SELECT cli_profile, cli_profile_observed FROM agents WHERE name = 's-obs'").get()).toEqual({ cli_profile: "claude", cli_profile_observed: "codex" });
       expect(warn.mock.calls.flat().map(String).filter((l) => l.includes("cli_profile supplied")).length).toBe(1);
     } finally {
+      await _resetStdioObserverForTests();
       _setAsyncPsRunnerForTests(null);
-      _resetStdioObserverForTests();
       warn.mockRestore();
     }
   });
@@ -366,8 +418,8 @@ describe("the relay OBSERVES the profile (ruling cc9f2199; 9d0bb9e6: the nearest
       await settle();
       expect(db.getDb().prepare("SELECT cli_profile_observed FROM agents WHERE name = 's-p1'").get()).toEqual({ cli_profile_observed: "claude" });
     } finally {
+      await _resetStdioObserverForTests();
       _setAsyncPsRunnerForTests(null);
-      _resetStdioObserverForTests();
     }
   });
   it("P1, transport \"both\": on a process that is ALSO a stdio server, an HTTP request still gets the HTTP probe of its named pid (never the relay's own ancestry)", async () => {
@@ -392,8 +444,8 @@ describe("the relay OBSERVES the profile (ruling cc9f2199; 9d0bb9e6: the nearest
       ]);
       expect(db.getDb().prepare("SELECT cli_profile_observed FROM agents WHERE name = 's-both'").get()).toEqual({ cli_profile_observed: "claude" });
     } finally {
+      await _resetStdioObserverForTests();
       _setAsyncPsRunnerForTests(null);
-      _resetStdioObserverForTests();
     }
   });
   it("P2: FRESH at every registration on stdio (never the startup cache): the ancestry changed between two registrations → the second records the new nearest agent", async () => {
@@ -411,8 +463,8 @@ describe("the relay OBSERVES the profile (ruling cc9f2199; 9d0bb9e6: the nearest
       await settle();
       expect(db.getDb().prepare("SELECT cli_profile_observed FROM agents WHERE name = 's-fresh'").get()).toEqual({ cli_profile_observed: "claude" });
     } finally {
+      await _resetStdioObserverForTests();
       _setAsyncPsRunnerForTests(null);
-      _resetStdioObserverForTests();
     }
   });
   it("RE-DERIVED at every registration (no COALESCE): the re-registration's own statement resets codex to NULL, with a NEW generation", () => {
@@ -446,17 +498,19 @@ describe("the relay OBSERVES the profile (ruling cc9f2199; 9d0bb9e6: the nearest
       // B's probe starts first; A's starts LATE (A's handler resumes after B's whole registration, as across processes).
       deriveObservedCliProfile("s-race", { name: "s-race", role: "r", capabilities: [] } as never, b.observed_gen);
       deriveObservedCliProfile("s-race", { name: "s-race", role: "r", capabilities: [] } as never, a.observed_gen);
-      await settle();
-      expect(pending.length, "both probes are waiting").toBe(2);
+      await vi.waitFor(() => expect(pending.length, "both probes are waiting").toBe(2), { timeout: 5000 });
+      const inFlight = (await L())._profileProbesInFlightForTests;
+      expect(inFlight(), "each probe is tracked twice: its walk and its landing").toBe(4);
       pending[1]!("/usr/local/bin/codex"); // A's probe answers codex
-      await settle();
+      await vi.waitFor(() => expect(inFlight(), "A's walk and its landing have settled; B's still wait").toBe(2), { timeout: 5000 });
       expect(db.getDb().prepare("SELECT cli_profile_observed FROM agents WHERE name = 's-race'").get(), "A's answer writes nothing: the row carries B's generation").toEqual({ cli_profile_observed: null });
       pending[0]!("/bin/zsh"); // B's probe: the nearest agent is claude
       await settle();
       expect(db.getDb().prepare("SELECT cli_profile_observed FROM agents WHERE name = 's-race'").get()).toEqual({ cli_profile_observed: "claude" });
     } finally {
+      for (const release of pending) release("/bin/zsh"); // a failed row must not leave a walk waiting forever
+      await _resetStdioObserverForTests();
       _setAsyncPsRunnerForTests(null);
-      _resetStdioObserverForTests();
     }
   });
   /**
@@ -468,7 +522,7 @@ describe("the relay OBSERVES the profile (ruling cc9f2199; 9d0bb9e6: the nearest
    * the property must not depend on it.
    */
   async function hangingPsRow(name: string, stallMs: number): Promise<void> {
-    const { _setAsyncPsRunnerForTests } = await L();
+    const { _setAsyncPsRunnerForTests, _settleProfileProbesForTests } = await L();
     const { handleRegisterAgent } = await import("../src/tools/identity.js");
     const warn = vi.spyOn(log, "warn").mockImplementation(() => {});
     let calls = 0;
@@ -499,6 +553,8 @@ describe("the relay OBSERVES the profile (ruling cc9f2199; 9d0bb9e6: the nearest
       expect(observed()).toEqual({ cli_profile_observed: null });
       expect(timeoutLines()).toBe(1);
     } finally {
+      open(); // a failed row must not leave the walk waiting forever
+      await _settleProfileProbesForTests();
       _setAsyncPsRunnerForTests(null);
       warn.mockRestore();
     }
