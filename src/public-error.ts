@@ -22,8 +22,46 @@ import { ErrorCode as McpErrorCode, McpError } from "@modelcontextprotocol/sdk/t
 import { ZodError as ZodErrorV3 } from "zod/v3";
 import { log } from "./logger.js";
 
+/** `f()`, or undefined when it throws (a hostile getter, a revoked Proxy). */
+function safely<T>(f: () => T): T | undefined {
+  try {
+    return f();
+  } catch {
+    return undefined;
+  }
+}
+
+/** `value instanceof C`, false when the check itself throws (a revoked Proxy, a Proxy whose getPrototypeOf trap throws). */
+function isInstance(value: unknown, C: abstract new (...a: never[]) => unknown): boolean {
+  return safely(() => value instanceof C) === true;
+}
+
 function isZodError(err: unknown): boolean {
-  return err instanceof ZodErrorV3 || (err instanceof Error && err.name === "ZodError");
+  return isInstance(err, ZodErrorV3) || (isInstance(err, Error) && safely(() => (err as Error).name) === "ZodError");
+}
+
+/**
+ * A thrown value's detail for the daemon's own log: its stack, else its message, else String(value). It never throws,
+ * whatever was thrown (a null-prototype object, a getter that throws, a revoked Proxy): the classification is guarded
+ * as well as every read.
+ */
+export function describeError(err: unknown): string {
+  if (isInstance(err, Error)) {
+    const e = err as Error;
+    const stack = safely(() => e.stack);
+    if (typeof stack === "string" && stack.length > 0) return stack;
+    const message = safely(() => e.message);
+    if (typeof message === "string") return message;
+  }
+  const s = safely(() => String(err));
+  if (typeof s === "string") return s;
+  return safely(() => Object.prototype.toString.call(err)) ?? "<unprintable thrown value>";
+}
+
+/** A thrown value's message (for a 4xx's debug line), else describeError. Never throws. */
+export function errorMessageOf(err: unknown): string {
+  const message = err !== null && typeof err === "object" ? safely(() => (err as { message?: unknown }).message) : undefined;
+  return typeof message === "string" ? message : describeError(err);
 }
 
 /**
@@ -32,14 +70,14 @@ function isZodError(err: unknown): boolean {
  */
 export function internalErrorMessage(err: unknown, where: string, surface: string): string {
   const ref = crypto.randomBytes(4).toString("hex");
-  const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
+  const detail = describeError(err);
   log.error(`[${surface}] ${where} failed (ref ${ref}): ${detail}`);
   return `internal error (ref ${ref})`;
 }
 
 /** The error to give the caller for `err`, logging the detail under a correlation id when it is not client-facing. */
 export function publicError(err: unknown, where: string): unknown {
-  if (err instanceof McpError || isZodError(err)) return err;
+  if (isInstance(err, McpError) || isZodError(err)) return err;
   return new McpError(McpErrorCode.InternalError, internalErrorMessage(err, where, "mcp"));
 }
 
