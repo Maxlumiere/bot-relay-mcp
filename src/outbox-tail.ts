@@ -50,6 +50,7 @@
  */
 
 import { getDb } from "./db.js";
+import { driverOf } from "./sqlite-compat.js";
 import { log } from "./logger.js";
 import { broadcastInboxChange } from "./mcp-subscriptions.js";
 import { touchMarker } from "./filesystem-marker.js";
@@ -149,8 +150,15 @@ function tickOnce(): { rowsProcessed: number; hitLimit: boolean } {
   // `localDirty` is set by the in-process bus whenever this process commits an
   // inbox event, so a same-connection write forces the SELECT that data_version
   // will not. Cross-process writes still ride the cheap pragma check.
-  const dv = readDataVersion();
-  if (!localDirty && dv !== null && lastDataVersion !== null && dv === lastDataVersion) {
+  //
+  // WASM: no data_version poll at all. A wasm database has one connection in this process (the owner; an unowned
+  // connection holds an in-memory image that never sees another process's writes either), so data_version can never
+  // change and the poll could detect nothing, while each read through the adapter used to be a full write-back of the
+  // database (about 10 a second while idle, MEASURED). The in-process signal (localDirty) is what wakes it, exactly
+  // as before: the skip below already depended on it alone on wasm.
+  const wasm = driverOf(db) === "wasm";
+  const dv = wasm ? null : readDataVersion();
+  if (!localDirty && (wasm || (dv !== null && lastDataVersion !== null && dv === lastDataVersion))) {
     return { rowsProcessed: 0, hitLimit: false };
   }
   localDirty = false;
@@ -257,7 +265,7 @@ export function startOutboxTail(): void {
       .prepare("SELECT COALESCE(MAX(id), 0) AS max_id FROM inbox_events")
       .get() as { max_id: number | bigint };
     cursorId = Number(row.max_id);
-    lastDataVersion = readDataVersion();
+    lastDataVersion = driverOf(db) === "wasm" ? null : readDataVersion();
     log.info(
       `[outbox-tail] started; initial cursor=${cursorId}, poll_ms=${pollIntervalMs()}, ` +
       `data_version=${lastDataVersion ?? "n/a"}`,

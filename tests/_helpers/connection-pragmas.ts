@@ -309,8 +309,8 @@ export function pragmaRows(m: Mods): void {
         db.transaction(() => {
           db.prepare("INSERT INTO channels (id, name, description, created_by, created_at) VALUES ('tx-1', 'tx-1', NULL, 'cp-a', 'x')").run();
           db.pragma("user_version = 7");
-          // A read pragma inside the transaction returns its value: no write-back is attempted there, so nothing is
-          // refused and swallowed on the way (pragma()'s own depth guard; the export primitive's refusal is the backstop).
+          // A read pragma inside the transaction returns its value: a read never writes back, and a writing pragma
+          // inside a transaction never does either (pragma()'s depth guard; the export primitive's refusal backs it).
           expect(Number(db.pragma("user_version", { simple: true }))).toBe(7);
           insideAfterPragma = calls.n;
           db.prepare("INSERT INTO channels (id, name, description, created_by, created_at) VALUES ('tx-2', 'tx-2', NULL, 'cp-a', 'x')").run();

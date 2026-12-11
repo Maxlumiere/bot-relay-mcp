@@ -736,6 +736,49 @@ let wasmExport: (rawDb: any) => Uint8Array = (rawDb) => rawDb.export();
 const exportThenClose = (raw: any): Uint8Array => { try { return raw.export(); } finally { raw.close(); } };
 
 /**
+ * The pragma READS the wasm adapter skips a write-back for: a closed set. Each, issued bare, only reads (data_version,
+ * page_count and freelist_count report; integrity_check and quick_check verify; the rest return their current value).
+ * Covers every read the codebase issues (a row in tests/wasm-pragma-parity.test.ts enumerates the call sites).
+ */
+export const WASM_PRAGMA_PURE_READS: readonly string[] = [
+  "data_version",
+  "user_version",
+  "application_id",
+  "integrity_check",
+  "quick_check",
+  "foreign_keys",
+  "journal_mode",
+  "busy_timeout",
+  "page_count",
+  "freelist_count",
+];
+const PURE_READ = new RegExp(`^\\s*(?:main\\.)?(?:${WASM_PRAGMA_PURE_READS.join("|")})\\s*;?$`, "i");
+
+/**
+ * Whether the wasm adapter writes the image back after this pragma. It fails SAFE: it writes back UNLESS the string is
+ * exactly a known read (optional whitespace, an optional `main.`, a name from WASM_PRAGMA_PURE_READS, optional
+ * whitespace, an optional single `;`). Anything else writes back: an assignment, a parenthesised setter
+ * (`user_version(5)`), a schema-prefixed maintenance pragma (`main.incremental_vacuum(1)`), a comment, a second
+ * statement, an unknown name. A false "write" costs one export; a false "read" would lose the change at exit.
+ */
+export function pragmaWrites(source: string): boolean {
+  return !PURE_READ.test(source);
+}
+
+/**
+ * The wasm adapter answers journal_mode and busy_timeout itself (an in-memory image with write-back has neither a
+ * journal file nor lock contention), but ONLY for the exact form: optional whitespace, an optional `main.`, the name,
+ * then optionally `= value` or `(value)`, an optional single `;`, end of string. A source that merely CONTAINS one of the
+ * names (a comment, a second statement) is not that pragma: it executes normally, through pragmaWrites.
+ */
+function exactPragmaForm(name: string): RegExp {
+  const value = `[\\w'"-]+`;
+  return new RegExp(`^\\s*(?:main\\.)?${name}\\s*(?:=\\s*${value}\\s*|\\(\\s*${value}\\s*\\)\\s*)?;?$`, "i");
+}
+const JOURNAL_MODE_EXACT = exactPragmaForm("journal_mode");
+const BUSY_TIMEOUT_EXACT = exactPragmaForm("busy_timeout");
+
+/**
  * The schema setup's connection pragmas: INVARIANT_PRAGMAS (already applied by the open) plus SESSION_PRAGMAS. On wasm
  * the adapter adopts the session list and re-applies both lists after every export.
  */
@@ -856,25 +899,25 @@ class WasmDatabase implements CompatDatabase {
     // DELETE, and other journal modes that touch the filesystem are meaningless
     // (and may error on Emscripten's virtual FS). Simply no-op and return the
     // current mode.
-    if (/journal_mode/i.test(source)) {
+    if (JOURNAL_MODE_EXACT.test(source)) {
       log.info("[db-wasm] journal_mode pragma skipped on wasm driver (in-memory + write-back).");
       return "memory";
     }
     // busy_timeout has no effect on in-memory wasm (single-process, no locking).
-    if (/busy_timeout/i.test(source)) {
+    if (BUSY_TIMEOUT_EXACT.test(source)) {
       return;
     }
-    try {
-      const result = this.db.exec(`PRAGMA ${source}`);
-      // Like exec(): never an export inside a transaction (it would end it). The outermost commit writes it back.
-      if (this.txDepth === 0) this.flush();
-      if (result.length > 0 && result[0].values.length > 0) {
-        return result[0].values[0][0];
-      }
-      return undefined;
-    } catch {
-      return undefined;
+    // Errors propagate, as on native better-sqlite3: a malformed pragma throws (it used to be caught and turned into
+    // undefined). An unknown pragma still returns undefined: SQLite ignores it on both engines (MEASURED).
+    const result = this.db.exec(`PRAGMA ${source}`);
+    // A known READ (pragmaWrites: a closed set, exact forms only) writes nothing back. Anything else does, never inside
+    // a transaction (an export would end it; the outermost commit writes it back), and a
+    // write-back failure is thrown, never swallowed (flush's fail-closed rule).
+    if (this.txDepth === 0 && pragmaWrites(source)) this.flush();
+    if (result.length > 0 && result[0].values.length > 0) {
+      return result[0].values[0][0];
     }
+    return undefined;
   }
 
   // v1.11.1: nested transaction support via SAVEPOINT/RELEASE. The outermost
