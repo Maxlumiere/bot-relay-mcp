@@ -18,10 +18,11 @@ import os from "os";
 import path from "path";
 import http from "http";
 import crypto from "crypto";
-import { spawn } from "child_process";
+import { spawn, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
 import type { AddressInfo } from "net";
 import { sandboxEnv } from "./_helpers/sandbox-env.js";
+import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TEST_DIR = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bot-relay-args-intake-")));
@@ -78,32 +79,38 @@ async function modernCall(id: number, name: string, args: unknown): Promise<Reco
   return rpcOf((await postMcp({ "MCP-Protocol-Version": MODERN, "Mcp-Method": "tools/call", "Mcp-Name": name }, { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args, _meta: meta } })).body);
 }
 
-/** Run the BUILT relay over stdio (a sandboxed HOME), send `requests` after initialize, and return each answer by id. */
-async function stdioAnswers(requests: Array<Record<string, unknown>>): Promise<Map<number, Record<string, unknown>>> {
-  const home = fs.mkdtempSync(path.join(TEST_DIR, "stdio-home-"));
+/**
+ * Start the BUILT relay over stdio (a sandboxed HOME), send `requests` after initialize, and return the child (the
+ * caller stops it and removes its home: stopAndRemove) with a promise of each answer by id.
+ */
+function startStdioRaw(requests: Array<Record<string, unknown>>): ReturnType<typeof startStdio> {
+  return startStdio(requests, false);
+}
+function startStdio(requests: Array<Record<string, unknown>>, initialize = true): { child: ChildProcess; home: string; answers: Promise<Map<number, Record<string, unknown>>> } {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "bot-relay-args-intake-stdio-"));
   const env = { ...sandboxEnv(home), RELAY_DB_PATH: path.join(home, "relay.db"), RELAY_WAKE_COVERAGE_STATUS_PATH: path.join(home, "wc.json") };
   delete (env as Record<string, string | undefined>).RELAY_HOME;
   const child = spawn(process.execPath, [path.join(REPO, "dist", "index.js")], { env, stdio: ["pipe", "pipe", "pipe"] });
-  const answers = new Map<number, Record<string, unknown>>();
-  let buf = "";
+  const got = new Map<number, Record<string, unknown>>();
   const want = new Set(requests.map((r) => r.id as number));
-  const done = new Promise<void>((resolve, reject) => {
+  let buf = "";
+  const answers = new Promise<Map<number, Record<string, unknown>>>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`stdio: answers for ${[...want].join(",")} did not all arrive`)), 15_000);
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (c: string) => {
+    child.stdout!.setEncoding("utf8");
+    child.stdout!.on("data", (c: string) => {
       buf += c;
-      let i: number;
-      while ((i = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, i).trim();
-        buf = buf.slice(i + 1);
+      let k: number;
+      while ((k = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, k).trim();
+        buf = buf.slice(k + 1);
         if (!line) continue;
         const m = JSON.parse(line) as Record<string, unknown>;
         if (typeof m.id === "number" && want.has(m.id)) {
-          answers.set(m.id, m);
+          got.set(m.id, m);
           want.delete(m.id);
           if (want.size === 0) {
             clearTimeout(timer);
-            resolve();
+            resolve(got);
           }
         }
       }
@@ -115,21 +122,24 @@ async function stdioAnswers(requests: Array<Record<string, unknown>>): Promise<M
       }
     });
   });
-  const send = (m: unknown) => child.stdin.write(JSON.stringify(m) + "\n");
-  send({ jsonrpc: "2.0", id: 9000, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "args-intake-test", version: "0" } } });
-  send({ jsonrpc: "2.0", method: "notifications/initialized" });
-  for (const r of requests) send(r);
-  try {
-    await done;
-  } finally {
-    child.kill("SIGTERM");
+  const send = (m: unknown) => child.stdin!.write(JSON.stringify(m) + "\n");
+  if (initialize) {
+    send({ jsonrpc: "2.0", id: 9000, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "args-intake-test", version: "0" } } });
+    send({ jsonrpc: "2.0", method: "notifications/initialized" });
   }
-  return answers;
+  for (const r of requests) send(r);
+  return { child, home, answers };
 }
 
 describe("a tools/call whose arguments is not a plain object: ONE -32602 on every door, byte for byte", () => {
   it("the parity table (an array, a string, a number, null, true): stdio, the legacy door and the modern door answer the same bytes", async () => {
-    const stdio = await stdioAnswers(NON_OBJECTS.map(([, args], i) => ({ jsonrpc: "2.0", id: 100 + i, method: "tools/call", params: { name: "health_check", arguments: args } })));
+    const run = startStdio(NON_OBJECTS.map(([, args], i) => ({ jsonrpc: "2.0", id: 100 + i, method: "tools/call", params: { name: "health_check", arguments: args } })));
+    let stdio: Map<number, Record<string, unknown>>;
+    try {
+      stdio = await run.answers;
+    } finally {
+      await stopAndRemove(run.child, run.home);
+    }
     for (const [i, [label, args]] of NON_OBJECTS.entries()) {
       const id = 100 + i;
       const expected = { jsonrpc: "2.0", id, error: EXPECTED_ERROR };
@@ -142,7 +152,13 @@ describe("a tools/call whose arguments is not a plain object: ONE -32602 on ever
   }, 30_000);
 
   it("control: an OBJECT with a bad field keeps today's answer on every door (the VALIDATION tool result, never the -32602 refusal)", async () => {
-    const stdio = await stdioAnswers([{ jsonrpc: "2.0", id: 200, method: "tools/call", params: { name: "register_agent", arguments: { name: "" } } }]);
+    const run = startStdio([{ jsonrpc: "2.0", id: 200, method: "tools/call", params: { name: "register_agent", arguments: { name: "" } } }]);
+    let stdio: Map<number, Record<string, unknown>>;
+    try {
+      stdio = await run.answers;
+    } finally {
+      await stopAndRemove(run.child, run.home);
+    }
     const answers: Array<[string, Record<string, unknown> | undefined]> = [
       ["legacy", await legacyCall(200, "register_agent", { name: "" })],
       ["modern", await modernCall(200, "register_agent", { name: "" })],
@@ -177,6 +193,50 @@ function opened(key: Buffer, aad: Buffer, env: { iv?: string; ct?: string; tag?:
     return null;
   }
 }
+
+describe("the v1 guard is installed before any message can arrive", () => {
+  it("AST pin (src/server.ts): createRelayServer's connect is EXACTLY `await connect(transport)` then `guardToolArgumentsAtIntake(transport)`: no statement, await or yield between them", async () => {
+    const { parseGuardSource, ts } = (await import("../scripts/lib/guard-parse.mjs")) as {
+      parseGuardSource: (f: string, s: string) => import("typescript-legacy").SourceFile;
+      ts: typeof import("typescript-legacy");
+    };
+    const file = path.join(REPO, "src", "server.ts");
+    const sf = parseGuardSource(file, fs.readFileSync(file, "utf-8"));
+    const found: import("typescript-legacy").ArrowFunction[] = [];
+    const visit = (n: import("typescript-legacy").Node): void => {
+      if (
+        ts.isBinaryExpression(n) &&
+        n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isPropertyAccessExpression(n.left) &&
+        n.left.name.text === "connect" &&
+        ts.isIdentifier(n.left.expression) &&
+        n.left.expression.text === "server" &&
+        ts.isArrowFunction(n.right)
+      ) {
+        found.push(n.right);
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+    expect(found, "exactly one `server.connect = async (transport) => {…}`").toHaveLength(1);
+    const body = found[0]!.body;
+    expect(ts.isBlock(body)).toBe(true);
+    const stmts = (body as import("typescript-legacy").Block).statements.map((st) => st.getText(sf).replace(/\s+/g, " "));
+    expect(stmts).toEqual(["await connect(transport);", "guardToolArgumentsAtIntake(transport);"]);
+  });
+
+  it("race: a bad tools/call written to stdin BEFORE the server has started (pre-buffered) still gets the -32602 bytes", async () => {
+    // startStdio writes every line at spawn, before the child can have connected. Here the bad call is the ONLY line
+    // (startStdioRaw sends no initialize ahead of it).
+    const run = startStdioRaw([{ jsonrpc: "2.0", id: 77, method: "tools/call", params: { name: "health_check", arguments: [] } }]);
+    try {
+      const got = await run.answers;
+      expect(got.get(77)).toEqual({ jsonrpc: "2.0", id: 77, error: EXPECTED_ERROR });
+    } finally {
+      await stopAndRemove(run.child, run.home);
+    }
+  }, 30_000);
+});
 
 describe("the owner door (its in-process client): its own sealed 400 answers non-object arguments first, unchanged", () => {
   it("POST /owner/v1/tool, a tools/call whose arguments is an array → the sealed 400 naming the door's own rule", async () => {
