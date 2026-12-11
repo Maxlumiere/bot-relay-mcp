@@ -1358,6 +1358,53 @@ describe("ADR-0052 PR1: relay send, LOCAL path (the owner door) carries the key"
   }, 120_000);
 });
 
+describe("ADR-0052 PR1: relay send, LOCAL path: an owner door that took the request and never answered is `unknown`", () => {
+  /** A server that reads each request to its end and never answers (the owner door held, or a thief on its port). */
+  async function silentDoor(): Promise<{ port: number; posts: () => number }> {
+    let n = 0;
+    const s = http.createServer((req) => {
+      req.on("data", () => {});
+      req.on("end", () => {
+        n += 1;
+      });
+    });
+    servers.push(s);
+    await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
+    return { port: (s.address() as AddressInfo).port, posts: () => n };
+  }
+
+  it("written, never answered: retried with ONE key, then `unknown` (exit 3) with the key, never exit 2", async () => {
+    const c = newCase("pr1-local-hang");
+    const token = seedNativeDb(c);
+    registerExtra(c, "pr1-peer");
+    const d = await startDaemon(c);
+    const door = await silentDoor();
+    // the record now names the silent door's port: each attempt is written there and never answered
+    fs.writeFileSync(c.record, JSON.stringify({ ...readRecord(c), port: door.port }), { mode: 0o600 });
+    const env = { RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(door.port), RELAY_AGENT_TOKEN: token };
+    const r = await relayAsync(c, ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-lh", "--timeout-ms", "3000"], env);
+    await stopDaemon(d.child);
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toMatch(/unknown/);
+    expect(r.stderr).toContain("pr1-k-lh");
+    expect(door.posts(), "every attempt reached the door").toBeGreaterThanOrEqual(2);
+  }, 120_000);
+
+  it("twin: an owner door that refuses the connection (nothing written) is a plain failure, exit 2, never `unknown`", async () => {
+    const c = newCase("pr1-local-refused");
+    const token = seedNativeDb(c);
+    registerExtra(c, "pr1-peer");
+    const d = await startDaemon(c);
+    const closed = await getFreePort();
+    fs.writeFileSync(c.record, JSON.stringify({ ...readRecord(c), port: closed }), { mode: 0o600 });
+    const env = { RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(closed), RELAY_AGENT_TOKEN: token };
+    const r = await relayAsync(c, ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-lr", "--timeout-ms", "3000"], env);
+    await stopDaemon(d.child);
+    expect(r.status, r.stderr).toBe(2);
+    expect(r.stderr).not.toMatch(/\bunknown\b/);
+  }, 120_000);
+});
+
 describe.skipIf(!REMOTE_IP)("ADR-0052 PR1: relay send, REMOTE path (/api/send-message) carries the key and retries only with it", () => {
   const LOCAL_TOKEN = "pr1-remote-launcher-token-aaaaaaaa";
   type Sock = import("node:net").Socket;
