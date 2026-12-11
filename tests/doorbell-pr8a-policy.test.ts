@@ -297,15 +297,15 @@ describe.skipIf(!OWN)("the --until-wake watch honours the policy (real windows)"
     db.upsertAgentBinding(db.getDb(), { hostId: OWN as string, windowPid: win.pid, windowPidStart: startToken(win.pid), agentName: "p-bob", agentClass: null, conversationId: `conv-${win.pid}`, conversationTitle: null, cwd: ROOT, boundVia: "launch-intent" });
   });
   const WATCH = ["p-bob", "--until-wake", "--interval", "1", "--dormant-check-s", "1"];
-  const lockStatus = () => relay(["watch", "p-bob", "--lock-status"]).stdout.trim();
-  async function untilLive(): Promise<void> {
-    for (let i = 0; i < 100 && lockStatus() !== "live"; i++) await new Promise((r) => setTimeout(r, 150));
-    expect(lockStatus()).toBe("live");
-  }
+  /** One `--lock-status` read, bounded by `timeoutMs` (the time left to waitLive's deadline). */
+  const lockStatus = (timeoutMs: number): string => {
+    const r = spawnSync("node", [RELAY_BIN, "watch", "p-bob", "--lock-status"], { env: env(), encoding: "utf-8", timeout: Math.max(1, timeoutMs) });
+    return (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" ? STATUS_TIMED_OUT : (r.stdout ?? "").trim();
+  };
   it("an UNLISTED sender's mail does not wake; a LISTED sender's mail wakes once", async () => {
     writePolicy(GOOD);
     const r = win.runRelayWatch(WATCH);
-    await untilLive();
+    await waitLive(r, lockStatus);
     db.sendMessage("p-carol", "p-bob", "x", "normal");
     expect(await within(r.exited, 3_000)).toBe("timeout");
     db.sendMessage("p-alice", "p-bob", "x", "normal");
@@ -315,13 +315,194 @@ describe.skipIf(!OWN)("the --until-wake watch honours the policy (real windows)"
   it("the policy DELETED while the watch is live → a listed sender's new mail does NOT wake; doorbell status shows it held as policy_invalid", async () => {
     writePolicy(GOOD);
     const r = win.runRelayWatch(WATCH);
-    await untilLive();
+    await waitLive(r, lockStatus);
     fs.rmSync(POLICY);
     db.sendMessage("p-alice", "p-bob", "x", "normal");
     expect(await within(r.exited, 4_000)).toBe("timeout");
     const j = JSON.parse(relay(["doorbell", "status", "--json"]).stdout) as { held: Record<string, { reason: string; count: number }> };
     expect(j.held["p-bob"]).toMatchObject({ reason: "policy_invalid", count: 1 });
   }, 40_000);
+  it("waitLive on a REAL watch that exits at once fails fast, naming its exit code (not the deadline)", async () => {
+    const r = win.runRelayWatch(["p-bob", "--until-wake", "--no-such-flag"]);
+    const t0 = Date.now();
+    const err = await waitLive(r, lockStatus).then(() => null, (e: Error) => e);
+    // rc 1: the CLI's argument parser throws ("unknown flag") before it does anything (MEASURED, 3 of 3 runs).
+    expect(err?.message).toMatch(/^the watch EXITED with rc 1 before it was live: /);
+    expect(err?.message).toContain("unknown flag: --no-such-flag");
+    expect(Date.now() - t0).toBeLessThan(LIVE_DEADLINE_MS);
+  }, 40_000);
+});
+
+/**
+ * Wait until the watch's lock is LIVE, ending on the FIRST decisive event (a passing run ends on the first live
+ * status and its one re-read, as before); each failure names its cause:
+ *   - the watch EXITED (its recorded exit code and stderr tail);
+ *   - the watch announced it is DORMANT (its line, quoted: a product state, not a timing);
+ *   - LIVE_DEADLINE_MS of wall time passed (the last status, the poll count, the elapsed time, and whether the
+ *     RECORDED watch pid is alive).
+ * It replaces a COUNT bound (100 polls, each a CLI process plus 150 ms) that printed none of this: one macOS failure
+ * (36.8 s, `absent`) could not say whether the watch was dormant, gone or never started. No retry, no longer window.
+ */
+const LIVE_DEADLINE_MS = 15_000;
+const STDERR_TAIL_BYTES = 2048;
+/** The watch's DORMANT announcement (src/cli/watch-until-wake.ts; pinned against that source by a row below). */
+const DORMANT_MARK = "is DORMANT (";
+type LiveRun = { pid: () => Promise<number>; err: () => string; exited: Promise<number>; code: () => number | null };
+const pidAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+/** What a status read that ran out of time returns (never mistaken for a status word). */
+const STATUS_TIMED_OUT = "(the --lock-status read timed out)";
+/**
+ * `status(timeoutMs)` must return within `timeoutMs`: it is given the time left to the deadline, so no read can run
+ * past it. The rules, in order, before and after EVERY read:
+ *   - exit and stderr state is settled first (one event-loop turn: an exit promise that already resolved has run its
+ *     handler), and the watch EXITED or DORMANT beats any status: a live read never hides either;
+ *   - the deadline is checked AFTER each read: a live read that returned after the deadline is a deadline failure;
+ *   - after the first live, the status is read ONCE more and must still be live (the old helper's final assertion):
+ *     a lock that flaps away is a failure, as it was.
+ */
+async function waitLive(r: LiveRun, status: (timeoutMs: number) => string, opts: { deadlineMs?: number; pollMs?: number } = {}): Promise<void> {
+  const deadlineMs = opts.deadlineMs ?? LIVE_DEADLINE_MS;
+  const pollMs = opts.pollMs ?? 150;
+  const t0 = Date.now();
+  const elapsed = () => Date.now() - t0;
+  let exitCode: number | null = null;
+  void r.exited.then((c) => (exitCode = c));
+  let polls = 0;
+  let last = "";
+  const fail = async (why: string): Promise<never> => {
+    const pid = await within(r.pid().catch(() => null), 50);
+    const who = typeof pid === "number" ? `watch pid ${pid} (recorded) alive=${pidAlive(pid)}` : "watch pid not recorded";
+    const tail = r.err().slice(-STDERR_TAIL_BYTES);
+    throw new Error(`${why}: last --lock-status ${JSON.stringify(last)} after ${polls} poll(s), ${elapsed()} ms; ${who}; stderr tail: ${JSON.stringify(tail)}`);
+  };
+  const settle = () => new Promise<void>((res) => setImmediate(res));
+  /**
+   * The exit or DORMANT failure, if either holds now (they beat any status). The exit is read SYNCHRONOUSLY from its
+   * source (the run's code file, r.code()): the `exited` promise is fed by a 50 ms poll of that file, so an exit
+   * written during a read could otherwise land after the verdict.
+   */
+  const blocked = (): Promise<never> | null => {
+    const now = r.code();
+    if (now !== null) exitCode = now;
+    if (exitCode !== null) return fail(`the watch EXITED with rc ${exitCode} before it was live`);
+    const dormant = r.err().split("\n").find((l) => l.includes(DORMANT_MARK));
+    return dormant ? fail(`the watch is DORMANT: ${dormant.slice(0, 500)}`) : null;
+  };
+  /** One bounded read, judged: null = keep going; otherwise the failure. */
+  const read = async (): Promise<Promise<never> | null> => {
+    await settle();
+    const before = blocked();
+    if (before) return before;
+    const left = deadlineMs - elapsed();
+    if (left <= 0) return fail(`not live within ${deadlineMs} ms`);
+    last = status(left);
+    polls++;
+    await settle();
+    const after = blocked();
+    if (after) return after;
+    if (elapsed() >= deadlineMs) return fail(`not live within ${deadlineMs} ms${last === "live" ? " (a live status was read only after the deadline)" : ""}`);
+    return null;
+  };
+  for (;;) {
+    const f = await read();
+    if (f) return f;
+    if (last === "live") {
+      const g = await read();
+      if (g) return g;
+      if (last !== "live") return fail(`the lock was live, then ${JSON.stringify(last)} on the re-read (a flap)`);
+      return;
+    }
+    await new Promise((res) => setTimeout(res, Math.max(0, Math.min(pollMs, deadlineMs - elapsed()))));
+  }
+}
+
+describe("waitLive: ends on the first decisive event, and names it", () => {
+  const run = (o: { err?: string; exited?: Promise<number>; pid?: number | null; code?: () => number | null } = {}): LiveRun => ({
+    pid: async () => {
+      if (o.pid === null) throw new Error("never started");
+      return o.pid ?? process.pid;
+    },
+    err: () => o.err ?? "",
+    exited: o.exited ?? new Promise<number>(() => {}),
+    code: o.code ?? (() => null),
+  });
+  it("an exit WRITTEN during the final live read (the exit promise not yet fed by its poll) is EXITED, not a pass", async () => {
+    let written: number | null = null;
+    let reads = 0;
+    // The first live read is followed by the re-read; the watch's exit file is written while that re-read runs.
+    const status = () => {
+      reads++;
+      if (reads === 2) written = 3;
+      return "live";
+    };
+    await expect(waitLive(run({ code: () => written }), status, { pollMs: 10 })).rejects.toThrow(/^the watch EXITED with rc 3 before it was live/);
+  });
+  const seq = (...s: string[]) => {
+    let i = 0;
+    return () => s[Math.min(i++, s.length - 1)];
+  };
+  it("a passing run ends on the FIRST live status, plus the one re-read the old helper also made", async () => {
+    let polls = 0;
+    const status = () => (++polls >= 2 ? "live" : "absent");
+    await waitLive(run(), status, { pollMs: 10 });
+    expect(polls).toBe(3);
+  });
+  it("each read is given at most the time left to the deadline", async () => {
+    const given: number[] = [];
+    await expect(waitLive(run(), (t) => (given.push(t), "absent"), { deadlineMs: 200, pollMs: 20 })).rejects.toThrow(/^not live within 200 ms/);
+    expect(given.length).toBeGreaterThan(1);
+    for (const t of given) expect(t).toBeLessThanOrEqual(200);
+    expect(given[given.length - 1]).toBeLessThan(given[0]);
+  });
+  it("a LIVE read that returns after the deadline is a deadline failure (review payload: 10 ms deadline, a 40 ms read)", async () => {
+    const slowLive = () => {
+      const end = Date.now() + 40;
+      while (Date.now() < end) {
+        /* a synchronous read that blocks, as a CLI process does */
+      }
+      return "live";
+    };
+    await expect(waitLive(run(), slowLive, { deadlineMs: 10, pollMs: 5 })).rejects.toThrow(/^not live within 10 ms \(a live status was read only after the deadline\)/);
+  });
+  it("an exit that ALREADY happened beats a live status, and so does DORMANT (review payload: rc 3 + DORMANT + live)", async () => {
+    const line = "[sentinel] relay watch for p-bob is DORMANT (x): it will not wake anyone; it ends when its window does.";
+    await expect(waitLive(run({ exited: Promise.resolve(3), err: `${line}\n` }), () => "live", { pollMs: 10 })).rejects.toThrow(/^the watch EXITED with rc 3 before it was live/);
+    await expect(waitLive(run({ err: `${line}\n` }), () => "live", { pollMs: 10 })).rejects.toThrow(/^the watch is DORMANT: /);
+  });
+  it("a lock that is live and then flaps away fails, as the old helper's final read did", async () => {
+    await expect(waitLive(run(), seq("absent", "live", "absent"), { pollMs: 10 })).rejects.toThrow(/^the lock was live, then "absent" on the re-read \(a flap\)/);
+  });
+  it("the watch EXITED: fails at once with its exit code and stderr tail", async () => {
+    await expect(waitLive(run({ exited: Promise.resolve(3), err: "boom\n" }), seq("absent", "absent"), { pollMs: 10 })).rejects.toThrow(/^the watch EXITED with rc 3 before it was live: .*"boom\\n"/);
+  });
+  it("the watch is DORMANT: fails quoting its line", async () => {
+    const line = "[sentinel] relay watch for p-bob is DORMANT (the window cannot be observed): it will not wake anyone; it ends when its window does.";
+    await expect(waitLive(run({ err: `x\n${line}\n` }), seq("absent"), { pollMs: 10 })).rejects.toThrow(/^the watch is DORMANT: \[sentinel\] relay watch for p-bob is DORMANT \(/);
+  });
+  it("the deadline: names the last status, the polls, the elapsed time and the RECORDED pid's liveness", async () => {
+    await expect(waitLive(run(), seq("absent"), { deadlineMs: 200, pollMs: 20 })).rejects.toThrow(new RegExp(`^not live within 200 ms: last --lock-status "absent" after \\d+ poll\\(s\\), \\d+ ms; watch pid ${process.pid} \\(recorded\\) alive=true;`));
+    await expect(waitLive(run({ pid: null }), seq("absent"), { deadlineMs: 50, pollMs: 10 })).rejects.toThrow(/watch pid not recorded/);
+  });
+  it("the stderr tail is bounded to the last 2 KiB", async () => {
+    const err = await waitLive(run({ exited: Promise.resolve(1), err: "A".repeat(10_000) + "END" }), seq("absent"), { pollMs: 10 }).then(() => null, (e: Error) => e);
+    const tail = JSON.parse(err!.message.slice(err!.message.indexOf("stderr tail: ") + "stderr tail: ".length)) as string;
+    expect(tail.length).toBe(STDERR_TAIL_BYTES);
+    expect(tail.endsWith("END")).toBe(true);
+  });
+  it("the DORMANT mark is the watch's own announcement (pinned against its source)", () => {
+    const src = fs.readFileSync(path.join(REPO, "src", "cli", "watch-until-wake.ts"), "utf8");
+    expect(src).toContain("say(`[sentinel] relay watch for ${agent} " + DORMANT_MARK);
+  });
+  it("the rows that use it allow the deadline plus teardown inside their own timeout (the diagnostic prints, not a vitest timeout)", () => {
+    expect(LIVE_DEADLINE_MS + 5_000).toBeLessThan(40_000);
+  });
 });
 
 describe("the SessionStart lines (policyLines): QUIET before the rollout, LOUD after", () => {
