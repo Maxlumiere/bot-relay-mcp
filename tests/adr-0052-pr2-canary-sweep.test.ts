@@ -236,6 +236,8 @@ describe("boot A: a dashboard secret set, default limits", () => {
   // No route answers OPTIONS: the app's one JSON 404 does (it used to be Express's automatic Allow reply).
   row("OPTIONS /mcp", () => raw(port(), "OPTIONS", "/mcp"), 404, (s) => expect(JSON.parse(s.body)).toEqual({ error: "not found" }));
   row("GET /dashboard, no credential", () => raw(port(), "GET", "/dashboard"), 401, errorIs("Dashboard secret required"));
+  row("GET /dashboard, a browser with no credential (the sign-in page)", () => raw(port(), "GET", "/dashboard", { Accept: "text/html" }), 401, (s) => expect(s.body).toContain('action="/dashboard/login"'));
+  row("POST /dashboard/login, a wrong secret (the generic page)", () => raw(port(), "POST", "/dashboard/login", { "Content-Type": "application/x-www-form-urlencoded", "Sec-Fetch-Site": "same-origin" }, "secret=wrong"), 401, (s) => expect(s.body).toContain("That secret was not accepted."));
   row("GET /api/snapshot, no credential", () => raw(port(), "GET", "/api/snapshot"), 401, errorIs("Dashboard secret required"));
   row("GET /api/snapshot, a wrong bearer", () => raw(port(), "GET", "/api/snapshot", { Authorization: "Bearer wrong" }), 401, errorIs("Dashboard secret required"));
   // A state-changing dashboard route: csrfCheck refuses before the credential is checked (MEASURED: 403, not 401). With

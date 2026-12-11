@@ -70,6 +70,19 @@ Single-user dev laptops running no other local webservers aren't meaningfully ex
 
 **Named limit: a reverse proxy that forwards over loopback makes every client loopback.** The dashboard's loopback allowance reads the socket's peer address, never `X-Forwarded-For`, so `RELAY_TRUSTED_PROXIES` does not change it. Behind a reverse proxy or tunnel that forwards to the relay over loopback (`127.0.0.0/8` or `::1`; for example Caddy, nginx, an SSH tunnel, or `tailscale serve` forwarding to `127.0.0.1:3777`), every proxied client arrives from a loopback address. A proxy that connects to the relay's LAN address is a non-loopback peer and gets none of this. With no dashboard secret set, each proxied client passes `dashboardAuthCheck` and the dashboard WebSocket check as an unauthenticated local caller, exactly as a local browser would: it gets the restricted snapshot and the WebSocket's change notices, and every `POST /api/*` route still refuses it, because `operatorAuthCheck` accepts only a verified dashboard secret. `/health` needs no credential and answers before the Host check, so a proxied client reaches it too, even with an unapproved `Host`. It carries no path, account, owner, mode or SID, for any caller: `mint` says only whether the registration secret is usable, and `relay doctor`, run on the relay's machine, names the cause. Set `RELAY_DASHBOARD_SECRET` (or keep the `dashboard_secret` that `relay init` generates by default) before putting any proxy in front of the relay. That covers the dashboard only. A proxy that adds no forwarding header (an SSH tunnel, which forwards TCP, never adds one) also makes each proxied request pure loopback for the MCP endpoint on a loopback bind with no `trusted_proxies`, so a client holding the registration secret or an agent token can hold and use the local-only capabilities: see "Local-only capabilities over HTTP" below. If you put any proxy or tunnel in front of the relay, configure `trusted_proxies`. For the local-only capabilities, a non-empty `trusted_proxies` list turns the loopback exemption off. It does not change the dashboard or its WebSocket, which never read it, so the dashboard-secret advice above still applies. The cost: with the list set, no HTTP request is pure loopback, so a genuinely local HTTP client that holds a local-only capability is refused too (`CAP_DENIED`); it must move to stdio, or the operator must set `RELAY_ALLOW_REMOTE_PRIVILEGED=1`, which writes a DANGER line at every start.
 
+### Dashboard sessions are stateless (sign-in, ADR-0052 PR2a-1)
+
+A browser signs in at `/dashboard` with the dashboard secret. The relay then sets `relay_dashboard_auth`, a SESSION value
+(`iat.HMAC-SHA256(secret, …)`), never the secret itself.
+- **Expiry:** a session is refused when it is older than 30 days, or stamped more than 5 minutes in the future.
+- **Refresh:** each authenticated dashboard request re-issues it.
+- **Signing out** (`POST /dashboard/logout`) clears THAT browser's cookies only. Nothing on the server records a session.
+- **Revoking every session** means rotating the dashboard secret: every existing session is refused at once.
+- **`?auth=<secret>`** (the secret in a URL, so in history and proxy logs) is refused on a non-loopback bind. On loopback
+  it is still served, with one deprecation line per process, until the next minor version.
+- **Plain HTTP:** until the relay serves TLS itself, a sign-in on a non-loopback bind sends the secret across the network
+  in clear. The relay warns at start.
+
 ### Encryption keyring cache reload
 
 `src/encryption.ts` caches the parsed keyring at first read, keyed on the `RELAY_ENCRYPTION_KEYRING` / `RELAY_ENCRYPTION_KEYRING_PATH` env value. In-place edits to the keyring file contents do NOT auto-reload — the daemon continues using the cached keyring until restart. This is intentional: detecting file content change mid-operation would complicate the re-encryption state machine.

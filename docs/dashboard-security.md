@@ -22,11 +22,21 @@ Every dashboard request passes through `dashboardHostCheck`. If the `Host` heade
 
 **Secret-by-default:** `relay init` generates a random `dashboard_secret` for every HTTP install (ADR-0006 a), so the "unset" rows apply only to legacy installs (pre-`relay init`) and tests — a fresh loopback dashboard requires the printed secret. The RESTRICTED loopback view exists so those legacy/no-secret configs still surface presence/status/counts (never cross-agent content) rather than hard-failing.
 
-**Secret presentation** — all constant-time compared:
+**Signing in** (ADR-0052 PR2a-1). To sign in, a browser opens `/dashboard` and enters the dashboard secret on a one-field
+page (`POST /dashboard/login`, from the dashboard's own page only). The relay then sets two cookies:
+- `relay_dashboard_auth`: a SESSION value, never the secret. It is `iat.HMAC-SHA256(secret, …)`, valid for 30 days and
+  refreshed on every authenticated request.
+- `relay_csrf`.
 
-- `Authorization: Bearer <secret>` (first-class; matches the `/mcp` token pattern)
-- `?auth=<secret>` query parameter (convenience for bookmarked dashboard URLs)
-- `Cookie: relay_dashboard_auth=<secret>` (stickier if you want session-like access)
+`POST /dashboard/logout` clears that browser's cookies. Sessions are stateless, so signing out clears ONE browser.
+Revoking every session means rotating the dashboard secret.
+
+**Other ways to present the secret** (each compared in constant time over fixed-length digests):
+- `Authorization: Bearer <secret>`, for scripts and the CLI.
+- `Sec-WebSocket-Protocol: bearer.<secret>`, for a program opening the dashboard WebSocket.
+- `?auth=<secret>`, which is deprecated: it puts the secret in URLs, history and proxy logs. It is refused on a
+  non-loopback bind. On loopback it still works, logs one deprecation line per process, and will be refused in the
+  next minor version.
 
 **Peer IP trumps Host header** for the loopback RESTRICTED path. The socket's `remoteAddress` is not attacker-controllable; `Host` is. A loopback peer with no dashboard secret gets the restricted read view; a non-loopback one gets 403.
 

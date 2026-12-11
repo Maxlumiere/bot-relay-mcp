@@ -35,7 +35,6 @@
  * reconnect on their own (spec §Phase 2: exponential backoff on the client).
  */
 import { WebSocketServer, WebSocket } from "ws";
-import { timingSafeEqual } from "crypto";
 import type { IncomingMessage, Server as HttpServer } from "http";
 import type { Duplex } from "stream";
 import { loadConfig, resolveDashboardSecret } from "../config.js";
@@ -43,6 +42,7 @@ import { isLoopbackPeer } from "../cidr.js";
 import { log } from "../logger.js";
 import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { readRequestCookie } from "./request-cookies.js";
+import { noteQueryAuthDeprecated, secretMatches, SIGN_IN_HINT, verifySessionValue } from "./dashboard-session.js";
 import {
   checkHostHeader,
   DEFAULT_LOOPBACK_HOSTNAMES,
@@ -154,14 +154,6 @@ export function dashboardRateLimitedDrops(): Record<string, number> {
 }
 const BROADCAST_MIN_INTERVAL_MS = 500;
 
-/** Constant-time string compare for shared secrets. */
-function timingSafeStringEq(a: string, b: string): boolean {
-  const ab = Buffer.from(a, "utf8");
-  const bb = Buffer.from(b, "utf8");
-  if (ab.length !== bb.length) return false;
-  return timingSafeEqual(ab, bb);
-}
-
 type WsCredentialChannel = "query" | "cookie" | "bearer";
 function extractSecretCandidate(req: IncomingMessage): { value: string; channel: WsCredentialChannel } | null {
   // 1. Query string ?auth=<secret>
@@ -192,7 +184,7 @@ function extractSecretCandidate(req: IncomingMessage): { value: string; channel:
  * Gate: is this incoming upgrade allowed to open a dashboard WS session?
  * Exported for testability.
  */
-export function dashboardWsAuthOk(req: IncomingMessage): { ok: boolean; reason?: string; channel?: WsCredentialChannel } {
+export function dashboardWsAuthOk(req: IncomingMessage, bindIsLoopback = true): { ok: boolean; reason?: string; channel?: WsCredentialChannel } {
   // ADR-0006: SAME resolver as the HTTP dashboard gate — `RELAY_DASHBOARD_SECRET`
   // || `dashboard_secret`, no http_secret fallback (a removed escalation path).
   // One predicate across the HTTP and WS surfaces (ADR-0015 L4).
@@ -210,15 +202,18 @@ export function dashboardWsAuthOk(req: IncomingMessage): { ok: boolean; reason?:
   const candidate = extractSecretCandidate(req);
   const presented = candidate?.value ?? null;
   if (!presented) {
-    return {
-      ok: false,
-      reason: "dashboard secret required — present via cookie relay_dashboard_auth, ?auth=<secret>, or Sec-WebSocket-Protocol: bearer.<secret>",
-    };
+    return { ok: false, reason: `dashboard secret required. ${SIGN_IN_HINT} A program sends Sec-WebSocket-Protocol: bearer.<secret>.` };
   }
-  if (!timingSafeStringEq(presented, dashboardSecret)) {
-    return { ok: false, reason: "invalid dashboard secret" };
+  const channel = candidate!.channel;
+  // ADR-0052 PR2a-1: the secret in a URL is refused on a non-loopback bind (served on loopback, deprecated).
+  if (channel === "query" && !bindIsLoopback) {
+    return { ok: false, reason: `?auth= is refused on a non-loopback bind. ${SIGN_IN_HINT}` };
   }
-  return { ok: true, channel: candidate!.channel };
+  // The cookie carries a SESSION value (never the secret); ?auth= and bearer.<x> carry the secret (fixed-length compare).
+  const ok = channel === "cookie" ? verifySessionValue(presented, dashboardSecret) : secretMatches(presented, dashboardSecret);
+  if (!ok) return { ok: false, reason: "invalid dashboard credential" };
+  if (channel === "query") noteQueryAuthDeprecated();
+  return { ok: true, channel };
 }
 
 /**
@@ -350,7 +345,8 @@ export function attachDashboardWs(server: HttpServer): void {
       return;
     }
 
-    const authRes = dashboardWsAuthOk(req);
+    const bound = server.address();
+    const authRes = dashboardWsAuthOk(req, bound !== null && typeof bound === "object" && isLoopbackPeer(bound.address));
     if (!authRes.ok) {
       // 401 response + close. No upgrade.
       log.info(`[dashboard-ws] upgrade rejected: ${authRes.reason}`);

@@ -303,6 +303,17 @@ describe("a non-loopback bind: ?auth= is refused, with the sign-in text", () => 
     expect(r.body).toMatch(/sign in/i);
     expect((await req(b.port, "GET", "/api/snapshot", { Authorization: `Bearer ${SECRET}` })).status).toBe(200);
   });
+  it("at start, a non-loopback bind with a dashboard secret and no TLS warns that the sign-in secret crosses IN CLEAR", async () => {
+    const cap = captureStderr();
+    let again: Awaited<ReturnType<typeof boot>> | null = null;
+    try {
+      again = await boot("0.0.0.0", { RELAY_DASHBOARD_SECRET: SECRET, RELAY_HTTP_SECRET: crypto.randomBytes(16).toString("hex") });
+    } finally {
+      cap.restore();
+      await again?.close();
+    }
+    expect(cap.lines.join("")).toMatch(/not a loopback bind and this relay serves no TLS[^\n]*IN CLEAR/);
+  });
   it("the WebSocket with ?auth=<secret> → refused", async () => {
     expect(await wsOpen(b.port, { Origin: `http://127.0.0.1:${b.port}` }, { query: `?auth=${SECRET}` })).toMatch(/^REFUSED 401/);
   });
@@ -327,7 +338,10 @@ describe("source pins", () => {
   const http_ = fs.readFileSync(new URL("../src/transport/http.ts", import.meta.url), "utf8");
   const ws_ = fs.readFileSync(new URL("../src/transport/websocket.ts", import.meta.url), "utf8");
   it("every dashboard secret compare goes through the fixed-length hashed compare (no length-revealing compare of the secret)", () => {
-    expect(http_).toMatch(/function secretMatches\(/);
+    const session = fs.readFileSync(new URL("../src/transport/dashboard-session.ts", import.meta.url), "utf8");
+    expect(session).toMatch(/export function secretMatches\(presented: string, secret: string\): boolean \{\n  return timingSafeEqual\(sha256\(presented\), sha256\(secret\)\);/);
+    expect(http_).toMatch(/import \{[^}]*\bsecretMatches\b[^}]*\} from "\.\/dashboard-session\.js"/);
+    expect(ws_).toMatch(/import \{[^}]*\bsecretMatches\b[^}]*\} from "\.\/dashboard-session\.js"/);
     expect(http_).not.toMatch(/timingSafeStringEq\(presented, dashboardSecret\)/);
     expect(ws_).not.toMatch(/timingSafeStringEqWs\(candidate\.value, secret\)|safeEqual\(candidate\.value, secret\)/);
   });
