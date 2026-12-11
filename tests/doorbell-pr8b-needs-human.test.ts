@@ -519,7 +519,7 @@ describe("the relay OBSERVES the profile (ruling cc9f2199; 9d0bb9e6: the nearest
     expect(db.getDb().prepare("SELECT cli_profile_observed FROM agents WHERE name = 's-cas'").get()).toEqual({ cli_profile_observed: "claude" });
   });
   it("schema v27: the two columns exist on a fresh DB", () => {
-    expect(db.CURRENT_SCHEMA_VERSION).toBe(27);
+    expect(db.CURRENT_SCHEMA_VERSION).toBe(28);
     const cols = (db.getDb().prepare("PRAGMA table_info(agents)").all() as Array<{ name: string }>).map((c) => c.name);
     expect(cols).toEqual(expect.arrayContaining(["cli_profile_observed", "cli_profile_observed_at", "cli_profile_observed_gen"]));
   });
