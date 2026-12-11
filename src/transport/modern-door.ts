@@ -26,6 +26,7 @@ import { toNodeHandler, toWebRequest } from "@modelcontextprotocol/node";
 import { createRelayServer } from "../server.js";
 import { VERSION } from "../version.js";
 import { log } from "../logger.js";
+import { toolArgumentsRefusal } from "./tool-args-intake.js";
 
 const modernHandler = createMcpHandler(
   () => {
@@ -92,6 +93,13 @@ export async function serveModernMcp(req: Request, res: Response): Promise<void>
   if (refused) {
     const id = (refused as { id?: unknown }).id ?? null;
     res.status(404).json({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${(refused as { method: string }).method} is not served by this relay (modern scope: server/discover, tools/list, tools/call)` } });
+    return;
+  }
+  // The same refusal as every v1 transport (src/transport/tool-args-intake.ts): the v2 handler owns its transport, so the
+  // parsed body is checked here, at this door's intake, before the handler runs.
+  const argsRefusal = Array.isArray(body) ? null : toolArgumentsRefusal(body);
+  if (argsRefusal) {
+    res.status(200).json(argsRefusal);
     return;
   }
   await serveNode(req, res, body);

@@ -145,6 +145,7 @@ import {
   unsubscribeAllForServer,
 } from "./mcp-subscriptions.js";
 import { VERSION } from "./version.js";
+import { guardToolArgumentsAtIntake } from "./transport/tool-args-intake.js";
 
 /**
  * v2.3.0 Part B.2 — surface-shaping.
@@ -1684,5 +1685,13 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     }
   }
 
+  // A tools/call whose `arguments` is present and not a plain object is refused at the message intake (one -32602 on
+  // every door): every transport this server connects to gets the guard on its handler as soon as the connect has set
+  // it, before any message can arrive (src/transport/tool-args-intake.ts).
+  const connect = server.connect.bind(server);
+  server.connect = async (transport) => {
+    await connect(transport);
+    guardToolArgumentsAtIntake(transport);
+  };
   return { server, tools: { listTools, callTool } };
 }
