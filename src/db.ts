@@ -6027,7 +6027,17 @@ export interface HealthSnapshot {
  * v2.0 final (#20): counts for the health_check tool. Cheap — one SELECT
  * COUNT each, runs on every caller's request.
  */
+/**
+ * Test-only (ADR-0052 PR2 G2): runs at the start of getHealthSnapshot, so a row can make the health_check tool fail
+ * the way a database or fs error would. (dispatch() keeps its switch-only form: SEC-20 pins it.)
+ */
+let healthSnapshotThrowForTests: (() => void) | null = null;
+export function _setHealthSnapshotThrowForTests(fn: (() => void) | null): void {
+  healthSnapshotThrowForTests = fn;
+}
+
 export function getHealthSnapshot(): HealthSnapshot {
+  healthSnapshotThrowForTests?.();
   const db = getDb();
   const agentCount = (db.prepare("SELECT COUNT(*) AS c FROM agents").get() as { c: number }).c;
   // #53 — route through the canonical session-agnostic backlog predicate.

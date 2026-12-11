@@ -375,12 +375,22 @@ describe("ADR-0047 PR 1 — TRIPWIRES: the loaded value is never re-read or reco
   it("src/loaded-build.ts never recomputes the CODE id (only the stamp names it)", () => {
     expect(src("loaded-build.ts")).not.toMatch(/computeCodeId|checkInstall/);
   });
-  for (const f of ["tools/status.ts", "transport/http.ts"]) {
+  // ADR-0052 PR2: /health's fields are built by src/public-health.ts (shared with the health_check tool's no-token
+  // reply), so that is where /health's LOADED_BUILD comes from now; http.ts serves it and still never imports build-id.
+  for (const [f, spec] of [
+    ["tools/status.ts", "\\.\\.\\/loaded-build\\.js"],
+    ["public-health.ts", "\\.\\/loaded-build\\.js"],
+  ] as const) {
     it(`${f} reports LOADED_BUILD from the static import and never imports build-id`, () => {
-      expect(src(f)).toMatch(/import\s*\{[^}]*\bLOADED_BUILD\b[^}]*\}\s*from\s*"\.\.\/loaded-build\.js"/);
+      expect(src(f)).toMatch(new RegExp(`import\\s*\\{[^}]*\\bLOADED_BUILD\\b[^}]*\\}\\s*from\\s*"${spec}"`));
       expect(src(f)).not.toMatch(/build-id\.js/);
     });
   }
+  it("transport/http.ts serves /health through publicHealthFields (static import) and never imports build-id", () => {
+    expect(src("transport/http.ts")).toMatch(/import\s*\{\s*publicHealthFields\s*\}\s*from\s*"\.\.\/public-health\.js"/);
+    expect(src("transport/http.ts")).toMatch(/app\.get\("\/health",[\s\S]{0,400}publicHealthFields\(/);
+    expect(src("transport/http.ts")).not.toMatch(/build-id\.js/);
+  });
   it("cli/where.ts takes LOADED_BUILD only for --json (a one-shot process: still its load), never build-id; --fields, on every hook's path, does not pay for it", () => {
     expect(src("cli/where.ts")).toMatch(/const\s*\{\s*LOADED_BUILD\s*\}\s*=\s*await import\("\.\.\/loaded-build\.js"\)/);
     expect(src("cli/where.ts")).not.toMatch(/^import[^\n]*loaded-build/m);

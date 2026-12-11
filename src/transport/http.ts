@@ -67,15 +67,13 @@ import { checkHostHeader, parseHostAllowlist, DEFAULT_LOOPBACK_HOSTNAMES } from 
 import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { loadConfig, resolveDashboardSecret, getConfigPath } from "../config.js";
 import { log } from "../logger.js";
-import { mintFault, mintMode, prepareMintSecret } from "../mint-gate.js";
+import { internalErrorMessage } from "../public-error.js";
+import { prepareMintSecret } from "../mint-gate.js";
+import { publicHealthFields } from "../public-health.js";
 import { pushKanbanSnapshotOnce } from "../dashboard-push.js";
 import { hasForwardingHeader, isPureLoopback, remotePrivilegeOptIn, REMOTE_PRIVILEGE_OPT_IN } from "../remote-privilege.js";
 import { requestContext } from "../request-context.js";
 import { canonicalCidr, canonicalIp, cidrContains, formatIp, isLoopbackPeer, type CanonicalCidr } from "../cidr.js";
-import { VERSION } from "../version.js";
-import { RESOLVER_REVISION } from "../resolve-instance.js";
-import { LOADED_BUILD } from "../loaded-build.js";
-import { PROTOCOL_VERSION } from "../protocol.js";
 import type { Server } from "http";
 import { structuralBoundMiddleware } from "../structural-bound.js";
 import { shutdown } from "../shutdown.js";
@@ -509,6 +507,16 @@ export interface StartHttpOptions {
   onListenError?: (err: Error) => void;
 }
 
+/**
+ * No page may frame the relay (clickjacking): a page on another localhost port is same-site, so a framed dashboard
+ * would carry the operator's cookie AND the relay's own Origin on every click. The ONE place these two headers are
+ * written on an HTTP response (the first middleware and the last handlers; the WebSocket refusals write the same two).
+ */
+function setFramingHeaders(res: Response): void {
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+}
+
 export function startHttpServer(port: number, host: string, opts: StartHttpOptions = {}): Server {
   const ownerPeek = opts.ownerPeek === true;
   if (ownerPeek && host !== OWNER_PEEK_HOST) {
@@ -538,8 +546,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // would carry the operator's cookie AND the relay's own Origin on every click. Set on every response (no route frames
   // itself, and a CSP with only frame-ancestors restricts nothing else).
   app.use((_req: Request, res: Response, next: NextFunction) => {
-    res.setHeader("X-Frame-Options", "DENY");
-    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+    setFramingHeaders(res);
     next();
   });
   // Hook PR 1 (Q9): the owner-peek gate is the FIRST middleware: method + path, before the rate limit, the body parser
@@ -659,49 +666,19 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   /** Remote-privilege rule: loopback bind AND no trusted_proxies AND no forwarding header on THIS request. */
   const pureLoopbackOf = (req: Request): boolean =>
     isPureLoopback({ bindIsLoopback, trustedProxies: config.trusted_proxies, forwardingHeader: hasForwardingHeader(req.headers) });
-  // P2a — capture the config PATH at boot, next to the config the daemon actually
-  // loaded. The recovery hint must name THIS file, not a live getConfigPath():
-  // after a `use-instance` switch the daemon keeps enforcing the booted config
-  // while getConfigPath() re-resolves the now-active instance, so a live call would
-  // point a locked-out operator at a file the daemon is not reading.
+  // P2a — the config PATH at boot, next to the config the daemon actually loaded. After a `use-instance` switch the
+  // daemon keeps enforcing the booted config while getConfigPath() re-resolves the now-active instance. ADR-0052 PR2:
+  // it is never in a reply to an unauthenticated caller; the daemon's own log names it once, here, for an operator
+  // locked out of the dashboard, and `relay doctor` names the active instance's file.
   const bootConfigPath = getConfigPath();
+  if (!ownerPeek && resolveDashboardSecret(config)) {
+    log.info(`[http] the dashboard secret is RELAY_DASHBOARD_SECRET, or else \`dashboard_secret\` in ${bootConfigPath}`);
+  }
 
   // Health check (auth-free)
-  app.get("/health", (req: Request, res: Response) => {
-    const mint = mintMode();
-    res.json({
-      status: "ok",
-      version: VERSION,
-      protocol_version: PROTOCOL_VERSION,
-      // ADR-0048 PR D: Tether bundles this resolver and compares this value to its own.
-      resolver_revision: RESOLVER_REVISION,
-      // ADR-0047: the build the daemon LOADED (fixed at load, never re-read from disk).
-      build: LOADED_BUILD,
-      transport: "http",
-      auth_required: !!config.http_secret,
-      // PR-D (Q1, Q5): whether creating a NEW agent name over HTTP needs the registration secret. Anything
-      // but "secret" is a deploy-check FAIL; "open-dev" is RELAY_ALLOW_OPEN_MINT=1 (loopback only).
-      mint,
-      // Codex R1 #2: WHY the secret is unusable (the offending path, and the uid, mode or SID), only to a LOOPBACK
-      // caller: /health is auth-free and may face a network on a hub bind, and the reason names local paths.
-      ...(mint === "unavailable" && isLoopbackPeer(req.socket.remoteAddress) ? { mint_fault: mintFault() } : {}),
-      // v2.15.2 — MONOTONIC process uptime (process.uptime(), NOT Date.now
-      // wall-clock, which can jump on clock adjustments). A follow-on Tether
-      // health-poll uses this as a silent-death detector: a decrease across
-      // polls means the daemon restarted under a still-open connection. The
-      // detector MUST compare with a STRICT `<` (uptime went backwards), never
-      // `<=` — uptime is non-decreasing within one process, so `<=` would
-      // false-trigger on two equal readings.
-      uptime_seconds: Math.floor(process.uptime()),
-      // The daemon's outbox tail is the SOLE writer of wake markers, so this
-      // process is the only thing that can answer "will markers actually be
-      // written?". Exposed so `relay watch` can assert the wake path END TO END
-      // instead of echoing its own env — a watcher that merely reads its own
-      // RELAY_FILESYSTEM_MARKERS can print "event-driven" while nothing on the
-      // producer side ever touches the marker. Reachability alone is not proof;
-      // this field is what makes the assertion honest.
-      filesystem_markers: markersEnabled(),
-    });
+  app.get("/health", (_req: Request, res: Response) => {
+    // ADR-0052 PR2: the one public builder (src/public-health.ts), shared with the health_check tool's no-token reply.
+    res.json(publicHealthFields({ transport: "http", authRequired: !!config.http_secret }));
   });
 
   // v1.7 + v2.2.0 Codex H3: Origin check delegates to the shared helper
@@ -961,13 +938,14 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     if (!presented || !timingSafeStringEq(presented, dashboardSecret)) {
       res.status(401).json({
         error: "Dashboard secret required",
-        // P2b — this is the REACHABLE 401 when a secret IS configured (this branch
-        // only runs when one exists). Name WHERE it lives so an operator who missed
-        // the install-time print can recover it: there is no CLI to read the secret
-        // back, so the config file is the recovery path. Boot-captured path (P2a).
+        // P2b — this is the REACHABLE 401 when a secret IS configured (this branch only runs when one exists). It
+        // says WHERE the secret lives in general terms; ADR-0052 PR2: never the file's path (it names the account and
+        // the instance, to any caller). On the relay's machine `relay doctor` names the file; the daemon's start log
+        // names the booted one (P2a).
         hint:
           "Present via `Authorization: Bearer <secret>`, `?auth=<secret>`, or cookie `relay_dashboard_auth=<secret>`. " +
-          `The configured secret is stored under \`dashboard_secret\` in ${bootConfigPath} (printed once at \`relay init\`).`,
+          "The configured secret is `dashboard_secret` in the relay's config.json (printed once at `relay init`); on the " +
+          "relay's machine, `relay doctor` names that file.",
       });
       return;
     }
@@ -2206,11 +2184,12 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     res.status(204).end();
   });
 
-  // The LAST middlewares. Express's default 404 and error handlers set their own CSP (default-src 'none'), which drops
-  // frame-ancestors, and the error page prints the stack whenever NODE_ENV is not "production". These answer JSON and
-  // leave the framing headers the first middleware set. (ADR-0052 PR2's JSON error handler is the same handler: whichever
-  // of the two lands second merges them into one.)
+  // The LAST middlewares, ONE of each. Express's default 404 and error handlers set their own CSP (default-src 'none'),
+  // which drops frame-ancestors, and the error page prints the stack whenever NODE_ENV is not "production" (a malformed
+  // JSON body reached it from any caller). These answer JSON and write the framing headers themselves. A 5xx answers
+  // like an MCP handler (src/public-error.ts): "internal error (ref <id>)", the detail in the daemon's log under that ref.
   app.use((_req: Request, res: Response) => {
+    setFramingHeaders(res);
     res.status(404).json({ error: "not found" });
   });
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
@@ -2218,11 +2197,14 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     const e = err as { status?: unknown; statusCode?: unknown; message?: unknown };
     const raw = typeof e.status === "number" ? e.status : typeof e.statusCode === "number" ? e.statusCode : 500;
     const status = raw >= 400 && raw <= 599 ? raw : 500;
-    const message =
-      status === 400 ? "malformed request body" : status === 413 ? "request body too large" : status === 415 ? "unsupported request body encoding" : status < 500 ? "request refused" : "internal error";
-    const detail = `${req.method} ${req.path} -> ${status}: ${typeof e.message === "string" ? e.message : String(err)}`;
-    if (status >= 500) log.warn(`[http] ${detail}`);
-    else log.debug(`[http] ${detail}`);
+    let message: string;
+    if (status >= 500) {
+      message = internalErrorMessage(err, `${req.method} ${req.path} -> ${status}`, "http");
+    } else {
+      message = status === 400 ? "malformed request body" : status === 413 ? "request body too large" : status === 415 ? "unsupported request body encoding" : "request refused";
+      log.debug(`[http] ${req.method} ${req.path} -> ${status}: ${typeof e.message === "string" ? e.message : String(err)}`);
+    }
+    setFramingHeaders(res);
     res.status(status).json({ error: message });
   });
 

@@ -153,7 +153,7 @@ describe("fail closed, audited, throttled", () => {
     expect(db.getAgentAuthData("after-delete")).toBeNull();
   });
 
-  it.skipIf(process.platform === "win32")("Codex R1 #2: a secrets dir opened to the group AFTER start → the CORRECT secret is refused, and a LOOPBACK /health names the path (mint_fault)", async () => {
+  it.skipIf(process.platform === "win32")("Codex R1 #2: a secrets dir opened to the group AFTER start → the CORRECT secret is refused; `relay doctor` names the path (never /health, ADR-0052 PR2)", async () => {
     await withDaemon(async (port) => {
       const dir = path.dirname(mintSecretPath(ROOT));
       fs.chmodSync(dir, 0o770);
@@ -162,8 +162,14 @@ describe("fail closed, audited, throttled", () => {
         expect(r.body.error_code).toBe("MINT_SECRET_REQUIRED");
         const health = await (await fetch(`http://127.0.0.1:${port}/health`)).json();
         expect(health.mint).toBe("unavailable");
-        expect(health.mint_fault).toMatch(new RegExp(`${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} has mode 0770`));
+        expect(health).not.toHaveProperty("mint_fault");
+        expect(JSON.stringify(health)).not.toContain(dir);
         expect(JSON.stringify(health)).not.toContain(secretNow.unchecked());
+        const { checkMintSecret } = await import("../src/cli/doctor.js");
+        const doctor = await checkMintSecret(path.join(ROOT, "relay.db"));
+        expect(doctor.status).toBe("FAIL");
+        expect(doctor.detail).toContain(`${dir} has mode 0770`);
+        expect(doctor.detail).not.toContain(secretNow.unchecked());
       } finally {
         fs.chmodSync(dir, 0o700);
       }

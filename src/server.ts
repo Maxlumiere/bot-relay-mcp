@@ -15,6 +15,7 @@ import {
   SubscribeRequestSchema,
   UnsubscribeRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import { guarded } from "./public-error.js";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import {
   RegisterAgentSchema,
@@ -308,31 +309,35 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     if (typeof priorOnClose === "function") priorOnClose();
   };
 
-  const listTools = async () => {
+  // ADR-0052 PR2 (G2): the guard lives INSIDE listTools/callTool, because the dual-era door
+  // (src/transport/modern-door.ts) calls these two functions directly, not the registrations below. The registrations
+  // keep their own guarded(...) (the canary sweep's syntax pin); an McpError passes it unchanged, so one fault is still
+  // one ref and one log line.
+  const listTools = guarded("tools/list", async () => {
     const { bundles, hidden } = resolveSurfaceShape();
     const all = ALL_TOOLS_DEFINITION;
     return {
       tools: all.filter((t) => isToolVisible(t.name, bundles, hidden)),
     };
-  };
-  server.setRequestHandler(ListToolsRequestSchema, () => listTools());
+  });
+  server.setRequestHandler(ListToolsRequestSchema, guarded("tools/list", () => listTools()));
 
   // v2.4.0 Part F.1 — MCP prompts. Pre-baked instruction templates
   // the client surfaces in a prompts menu. See src/mcp-prompts.ts.
-  server.setRequestHandler(ListPromptsRequestSchema, async () => {
+  server.setRequestHandler(ListPromptsRequestSchema, guarded("prompts/list", async () => {
     return { prompts: listPrompts() };
-  });
-  server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+  }));
+  server.setRequestHandler(GetPromptRequestSchema, guarded("prompts/get", async (request) => {
     const { name, arguments: args } = request.params;
     return getPrompt(name, args as Record<string, string> | undefined);
-  });
+  }));
 
   // v2.4.0 Part F.2 — MCP resources. Read-only JSON data endpoints
   // the client can fetch via resources/read. See src/mcp-resources.ts.
-  server.setRequestHandler(ListResourcesRequestSchema, async () => {
+  server.setRequestHandler(ListResourcesRequestSchema, guarded("resources/list", async () => {
     return { resources: listResources() };
-  });
-  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+  }));
+  server.setRequestHandler(ReadResourceRequestSchema, guarded("resources/read", async (request) => {
     const { uri } = request.params;
     const content = readResource(uri);
     return {
@@ -344,14 +349,14 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
         },
       ],
     };
-  });
+  }));
 
   // v2.5.0 Tether Phase 1 — Part S — MCP resource subscription handlers.
   // Per spec, subscribe binds the calling session to receive
   // notifications/resources/updated for the given URI; unsubscribe drops
   // the binding. Server-instance is the unit of subscription because the
   // SDK scopes sendResourceUpdated to the transport bound to the Server.
-  server.setRequestHandler(SubscribeRequestSchema, async (request) => {
+  server.setRequestHandler(SubscribeRequestSchema, guarded("resources/subscribe", async (request) => {
     const { uri } = request.params;
     // v2.7.0 — debug-level RPC-arrival trace. The semantic "subscriber
     // now registered" event surfaces at info via
@@ -360,13 +365,13 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     log.debug(`[broadcast-trace] resources/subscribe RPC arrived uri=${uri}`);
     subscribeResource(uri, server);
     return {};
-  });
-  server.setRequestHandler(UnsubscribeRequestSchema, async (request) => {
+  }));
+  server.setRequestHandler(UnsubscribeRequestSchema, guarded("resources/unsubscribe", async (request) => {
     const { uri } = request.params;
     log.debug(`[broadcast-trace] resources/unsubscribe RPC arrived uri=${uri}`);
     unsubscribeResource(uri, server);
     return {};
-  });
+  }));
 
   // v2.3.0 Part B.2 — frozen tool definition list. Pulled out of the
   // setRequestHandler closure so isToolVisible can filter it; same data
@@ -1078,6 +1083,9 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     const gate = checkMintGate(ctx.transport, ctx.presentedSecret);
     if (gate.ok) return null;
     if (!mintRefusalTake(authSource())) return undecidedAuthError({ refused: "throttled" });
+    // The full cause (a path, a uid, mode or SID) goes to the daemon's own log, bounded by the refusal budget above;
+    // the reply carries only the generic detail (ADR-0052 PR2).
+    if (gate.reason === "unavailable") log.warn(`[mint] refused a new-name register: ${gate.cause}`);
     const what = kind === "create" ? `Registering a NEW agent name ("${claimedName}")` : `Re-registering the pre-v1.7 agent "${claimedName}" (it has no token yet)`;
     return authError(
       `${what} over HTTP requires this relay's registration secret: ${gate.detail}. Clients send it as the ` +
@@ -1441,7 +1449,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const callTool = async (request: { params: { name: string; arguments?: any } }): Promise<any> => {
+  const callTool = guarded("tools/call", async (request: { params: { name: string; arguments?: any } }): Promise<any> => {
     // v2.1 Phase 4k: guarantee a per-call request-context store exists so
     // enforceAuth can record the resolved caller name and handlers that need
     // it for authz (e.g. handleGetTask's party-membership check) can read
@@ -1451,8 +1459,8 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     const existingStore = requestContext.getStore();
     const callStore = existingStore ?? { transport: opts.transport ?? ("stdio" as const) };
     return requestContext.run(callStore, () => runCall(request));
-  };
-  server.setRequestHandler(CallToolRequestSchema, (request) => callTool(request));
+  });
+  server.setRequestHandler(CallToolRequestSchema, guarded("tools/call", (request) => callTool(request)));
 
   /**
    * PR-B (architect b11ef8ad, 6f35008c #5/#6): revalidate and the handler as ONE contiguous synchronous block.

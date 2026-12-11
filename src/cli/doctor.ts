@@ -310,7 +310,37 @@ export async function checkBlindWatches(dbPath: string): Promise<CheckResult> {
   return { name: "watches", status: "WARN", detail: `${found.length} dormant watch(es) cannot observe their window (its start time stayed unreadable for the whole bound), so the agent gets no wake: ${found.join("; ")}. Re-arm from the agent's session.` };
 }
 
-async function checkMintSecret(dbPath: string): Promise<CheckResult> {
+/**
+ * ADR-0052 PR2: the dashboard's 401 tells an unauthenticated caller only that the secret is `dashboard_secret` in the
+ * relay's config.json; this check names WHICH file (and whether the environment overrides it), locally. Never the
+ * secret itself.
+ */
+export async function checkDashboardSecret(configPath: { path: string } | { fault: string }): Promise<CheckResult> {
+  if (process.env.RELAY_DASHBOARD_SECRET) {
+    return { name: "dashboard secret", status: "PASS", detail: "set by RELAY_DASHBOARD_SECRET (the environment overrides the config file)" };
+  }
+  // ADR-0048: the path run() resolved ONCE; never re-resolved here. A fault is already the config.json FAIL above.
+  if ("fault" in configPath) {
+    return { name: "dashboard secret", status: "WARN", detail: "cannot tell: the config path could not be resolved (see config.json)" };
+  }
+  const file = configPath.path;
+  let set = false;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as { dashboard_secret?: unknown };
+    set = typeof parsed.dashboard_secret === "string" && parsed.dashboard_secret.length > 0;
+  } catch {
+    set = false; // absent or unparseable: config.json above names which
+  }
+  return set
+    ? { name: "dashboard secret", status: "PASS", detail: `\`dashboard_secret\` in ${file}` }
+    : { name: "dashboard secret", status: "WARN", detail: `not set (neither RELAY_DASHBOARD_SECRET nor \`dashboard_secret\` in ${file}): run \`relay init\`` };
+}
+
+/**
+ * ADR-0052 PR2: this is the ONE place that names WHY the registration secret is unusable (its path, and the uid, mode
+ * or SID of a link that is not private). Unauthenticated /health reports only `mint: unavailable`, from any peer.
+ */
+export async function checkMintSecret(dbPath: string): Promise<CheckResult> {
   const { openMintAllowed, OPEN_MINT_ENV } = await import("../mint-gate.js");
   const { readMintSecret, mintSecretPath } = await import("../mint-secret.js");
   const home = path.dirname(dbPath);
@@ -687,6 +717,7 @@ export async function run(argv: string[]): Promise<number> {
       results.push(...(await checkDb(resolution.dbPath)));
       results.push(...checkPerms(resolution.dbPath));
       results.push(await checkMintSecret(resolution.dbPath));
+      results.push(await checkDashboardSecret(configPath));
       results.push(await checkBlindWatches(resolution.dbPath));
       results.push(await checkDiskSpace(resolution.dbPath));
     } finally {

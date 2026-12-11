@@ -193,6 +193,9 @@ describe("ADR-0006 — INNOCENT TWIN: an authenticated operator performs the sam
     expect(r.status).toBe(401);
     expect(r.json.hint).toContain("dashboard_secret");
     expect(r.json.hint).toContain("config.json");
+    // ADR-0052 PR2: where in general terms, never the file's path; `relay doctor` names the file locally.
+    expect(r.json.hint).toContain("relay doctor");
+    expect(r.json.hint).not.toMatch(/[\\/][^\s]*config\.json/);
   });
 
   it("a WRONG bearer is refused at the auth gate even from loopback (secret set, no bypass)", async () => {

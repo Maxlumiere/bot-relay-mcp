@@ -1,0 +1,80 @@
+{
+  "legacy": {
+    "validation": {
+      "status": 200,
+      "rpc": {
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"success\": false,\n  \"error\": \"name: String must contain at least 1 character(s); name: name must match [A-Za-z0-9_.-] (1-64 chars; no spaces, no unicode — blocks reserved-name confusables); role: Required; capabilities: Required\",\n  \"error_code\": \"VALIDATION\",\n  \"issues\": [\n    {\n      \"code\": \"too_small\",\n      \"minimum\": 1,\n      \"type\": \"string\",\n      \"inclusive\": true,\n      \"exact\": false,\n      \"message\": \"String must contain at least 1 character(s)\",\n      \"path\": [\n        \"name\"\n      ]\n    },\n    {\n      \"validation\": \"regex\",\n      \"code\": \"invalid_string\",\n      \"message\": \"name must match [A-Za-z0-9_.-] (1-64 chars; no spaces, no unicode — blocks reserved-name confusables)\",\n      \"path\": [\n        \"name\"\n      ]\n    },\n    {\n      \"code\": \"invalid_type\",\n      \"expected\": \"string\",\n      \"received\": \"undefined\",\n      \"path\": [\n        \"role\"\n      ],\n      \"message\": \"Required\"\n    },\n    {\n      \"code\": \"invalid_type\",\n      \"expected\": \"array\",\n      \"received\": \"undefined\",\n      \"path\": [\n        \"capabilities\"\n      ],\n      \"message\": \"Required\"\n    }\n  ]\n}"
+            }
+          ],
+          "isError": true
+        },
+        "jsonrpc": "2.0"
+      }
+    },
+    "auth": {
+      "status": 200,
+      "rpc": {
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"success\": false,\n  \"error\": \"Tool \\\"no_such_tool\\\" requires an agent_token. Pass it as agent_token arg, X-Agent-Token header, or RELAY_AGENT_TOKEN env.\",\n  \"error_code\": \"AUTH_FAILED\",\n  \"auth_error\": true\n}"
+            }
+          ],
+          "isError": true
+        },
+        "jsonrpc": "2.0"
+      }
+    }
+  },
+  "modern": {
+    "validation": {
+      "status": 200,
+      "rpc": {
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"success\": false,\n  \"error\": \"name: String must contain at least 1 character(s); name: name must match [A-Za-z0-9_.-] (1-64 chars; no spaces, no unicode — blocks reserved-name confusables); role: Required; capabilities: Required\",\n  \"error_code\": \"VALIDATION\",\n  \"issues\": [\n    {\n      \"code\": \"too_small\",\n      \"minimum\": 1,\n      \"type\": \"string\",\n      \"inclusive\": true,\n      \"exact\": false,\n      \"message\": \"String must contain at least 1 character(s)\",\n      \"path\": [\n        \"name\"\n      ]\n    },\n    {\n      \"validation\": \"regex\",\n      \"code\": \"invalid_string\",\n      \"message\": \"name must match [A-Za-z0-9_.-] (1-64 chars; no spaces, no unicode — blocks reserved-name confusables)\",\n      \"path\": [\n        \"name\"\n      ]\n    },\n    {\n      \"code\": \"invalid_type\",\n      \"expected\": \"string\",\n      \"received\": \"undefined\",\n      \"path\": [\n        \"role\"\n      ],\n      \"message\": \"Required\"\n    },\n    {\n      \"code\": \"invalid_type\",\n      \"expected\": \"array\",\n      \"received\": \"undefined\",\n      \"path\": [\n        \"capabilities\"\n      ],\n      \"message\": \"Required\"\n    }\n  ]\n}"
+            }
+          ],
+          "isError": true,
+          "resultType": "complete",
+          "_meta": {
+            "io.modelcontextprotocol/serverInfo": {
+              "name": "bot-relay",
+              "version": "__PACKAGE_VERSION__"
+            }
+          }
+        },
+        "jsonrpc": "2.0"
+      }
+    },
+    "auth": {
+      "status": 200,
+      "rpc": {
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\n  \"success\": false,\n  \"error\": \"Tool \\\"no_such_tool\\\" requires an agent_token. Pass it as agent_token arg, X-Agent-Token header, or RELAY_AGENT_TOKEN env.\",\n  \"error_code\": \"AUTH_FAILED\",\n  \"auth_error\": true\n}"
+            }
+          ],
+          "isError": true,
+          "resultType": "complete",
+          "_meta": {
+            "io.modelcontextprotocol/serverInfo": {
+              "name": "bot-relay",
+              "version": "__PACKAGE_VERSION__"
+            }
+          }
+        },
+        "jsonrpc": "2.0"
+      }
+    }
+  }
+}
