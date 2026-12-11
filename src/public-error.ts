@@ -31,19 +31,26 @@ function safely<T>(f: () => T): T | undefined {
   }
 }
 
+/** `value instanceof C`, false when the check itself throws (a revoked Proxy, a Proxy whose getPrototypeOf trap throws). */
+function isInstance(value: unknown, C: abstract new (...a: never[]) => unknown): boolean {
+  return safely(() => value instanceof C) === true;
+}
+
 function isZodError(err: unknown): boolean {
-  return err instanceof ZodErrorV3 || (err instanceof Error && safely(() => err.name) === "ZodError");
+  return isInstance(err, ZodErrorV3) || (isInstance(err, Error) && safely(() => (err as Error).name) === "ZodError");
 }
 
 /**
  * A thrown value's detail for the daemon's own log: its stack, else its message, else String(value). It never throws,
- * whatever was thrown (a null-prototype object, a getter that throws, a revoked Proxy).
+ * whatever was thrown (a null-prototype object, a getter that throws, a revoked Proxy): the classification is guarded
+ * as well as every read.
  */
 export function describeError(err: unknown): string {
-  if (err instanceof Error) {
-    const stack = safely(() => err.stack);
+  if (isInstance(err, Error)) {
+    const e = err as Error;
+    const stack = safely(() => e.stack);
     if (typeof stack === "string" && stack.length > 0) return stack;
-    const message = safely(() => err.message);
+    const message = safely(() => e.message);
     if (typeof message === "string") return message;
   }
   const s = safely(() => String(err));
@@ -70,7 +77,7 @@ export function internalErrorMessage(err: unknown, where: string, surface: strin
 
 /** The error to give the caller for `err`, logging the detail under a correlation id when it is not client-facing. */
 export function publicError(err: unknown, where: string): unknown {
-  if (err instanceof McpError || isZodError(err)) return err;
+  if (isInstance(err, McpError) || isZodError(err)) return err;
   return new McpError(McpErrorCode.InternalError, internalErrorMessage(err, where, "mcp"));
 }
 

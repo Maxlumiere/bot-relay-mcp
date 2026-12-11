@@ -608,6 +608,14 @@ let healthPartialReplyThrowForTests: (() => unknown) | null = null;
 export function _setHealthPartialReplyThrowForTests(make: (() => unknown) | null): void {
   healthPartialReplyThrowForTests = make;
 }
+/** The seam's effect, called first in GET /health: when set, start the reply (status line, headers, part of the body), then throw. */
+function startHealthReplyThenThrowForTests(res: Response): void {
+  const make = healthPartialReplyThrowForTests;
+  if (!make) return;
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.write('{"partial":');
+  throw make();
+}
 
 /**
  * An error's HTTP status for the last handler: its `status`, else its `statusCode`, when that is an INTEGER from 400 to
@@ -627,12 +635,17 @@ function errorStatusOf(err: unknown): number {
   return 500;
 }
 
-/** The last handler's own failure: a fixed JSON 500 with both framing headers, written raw (no res.json), never throwing. */
-function sendFixedInternalError(res: Response, handlerErr: unknown): void {
-  try {
-    log.warn(`[http] the last error handler failed; answered a fixed 500: ${errorMessageOf(handlerErr)}`);
-  } catch {
-    /* the logger itself failed: the reply below is all that is left */
+/**
+ * The last handler's own failure: a fixed JSON 500 with both framing headers, written raw (no res.json), never throwing.
+ * One fault is one log line: when the fault's ref line was already logged, the handler's own failure is not logged again.
+ */
+function sendFixedInternalError(res: Response, handlerErr: unknown, refLogged: boolean): void {
+  if (!refLogged) {
+    try {
+      log.warn(`[http] the last error handler failed; answered a fixed 500: ${errorMessageOf(handlerErr)}`);
+    } catch {
+      /* the logger itself failed: the reply below is all that is left */
+    }
   }
   try {
     if (res.headersSent) {
@@ -649,6 +662,20 @@ function sendFixedInternalError(res: Response, handlerErr: unknown): void {
     } catch {
       /* nothing more can be done for this response */
     }
+  }
+}
+
+/** A route failed after its reply started: one log line (a ref), then the connection is cut. Never throws. */
+function cutStartedReply(req: Request, res: Response, err: unknown): void {
+  try {
+    internalErrorMessage(err, `${req.method} ${req.path} -> the reply had already started`, "http");
+  } catch {
+    /* the logger itself failed: cutting the connection is all that is left */
+  }
+  try {
+    res.destroy();
+  } catch {
+    /* nothing more can be done for this response */
   }
 }
 
@@ -836,14 +863,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
 
   // Health check (auth-free)
   app.get("/health", (_req: Request, res: Response) => {
-    if (healthPartialReplyThrowForTests) {
-      // Test-only (off unless set): the reply has started (status line and headers sent, part of the body written)
-      // when the route fails, so a row can drive the last error handler's headers-already-sent path.
-      const make = healthPartialReplyThrowForTests;
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.write('{"partial":');
-      throw make();
-    }
+    startHealthReplyThenThrowForTests(res); // test-only, off unless set
     // ADR-0052 PR2: the one public builder (src/public-health.ts), shared with the health_check tool's no-token reply.
     res.json(publicHealthFields({ transport: "http", authRequired: !!config.http_secret }));
   });
@@ -1056,7 +1076,23 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       // The door's OWN failure (building the in-process server, connecting the client) answers like an MCP handler: a
       // generic message and a ref, the detail in the daemon's log. A tool's failure arrives as an McpError, already
       // generic, and passes unchanged (publicError), so it is not logged twice.
-      reply(500, { ok: false, error: `the owner could not answer: ${errorMessageOf(publicError(err, `owner door ${doorPath}`))}` });
+      // A sealed door never answers in plaintext: if even the classification fails, the sealed reply carries a fixed
+      // message; if sealing itself fails, the connection is cut.
+      let error = "the owner could not answer: internal error";
+      try {
+        error = `the owner could not answer: ${errorMessageOf(publicError(err, `owner door ${doorPath}`))}`;
+      } catch {
+        /* the classification or its logging failed: the fixed message stands */
+      }
+      try {
+        reply(500, { ok: false, error });
+      } catch {
+        try {
+          res.destroy();
+        } catch {
+          /* nothing more can be done for this response */
+        }
+      }
     }
   };
   app.post("/owner/v1/peek", doorBody, doorHandler("/owner/v1/peek"));
@@ -2396,12 +2432,21 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // describeError, errorMessageOf). If the handler still fails (its logging throws, or its reply cannot serialize), the
   // reply is a fixed JSON 500, written without res.json and without a ref (a ref the log never recorded would mislead).
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
-    if (res.headersSent) return next(err);
+    void next; // never called (a thrown value is never handed on); the 4-argument signature is what makes this the error middleware
+    // The reply has already started: it can no longer become an error reply. Log the fault once (a ref) and CUT the
+    // connection. Never hand the thrown value to Express's finalhandler (it reads the value's properties, and it left a
+    // half-sent reply hanging).
+    if (res.headersSent) {
+      cutStartedReply(req, res, err);
+      return;
+    }
+    let refLogged = false;
     try {
       const status = errorStatusOf(err);
       let message: string;
       if (status >= 500) {
         message = internalErrorMessage(err, `${req.method} ${req.path} -> ${status}`, "http");
+        refLogged = true;
       } else {
         message = status === 400 ? "malformed request body" : status === 413 ? "request body too large" : status === 415 ? "unsupported request body encoding" : "request refused";
         log.debug(`[http] ${req.method} ${req.path} -> ${status}: ${errorMessageOf(err)}`);
@@ -2409,7 +2454,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       setFramingHeaders(res);
       res.status(status).json({ error: message });
     } catch (handlerErr) {
-      sendFixedInternalError(res, handlerErr);
+      sendFixedInternalError(res, handlerErr, refLogged);
     }
   });
 

@@ -17,7 +17,7 @@
 
 ### The HTTP error handler never throws; the owner door's failure reply names no local detail
 
-- **Fixed:** the HTTP app's last error handler could itself throw on an unusual error (a non-integer status, a getter that throws, an object with no prototype), and Express then answered with its own HTML page: the stack, with the install path, and a CSP without `frame-ancestors`. Every read of the error is now guarded. A 5xx still answers `internal error (ref <id>)`, with the detail in the daemon's log. If the handler cannot log or serialize its reply, it answers a fixed JSON 500 (`{"error":"internal error"}`) that keeps the framing headers.
+- **Fixed:** the HTTP app's last error handler could itself throw on an unusual error (a non-integer status, a getter that throws, an object with no prototype), and Express then answered with its own HTML page: the stack, with the install path, and a CSP without `frame-ancestors`. Every read of the error is now guarded. A 5xx still answers `internal error (ref <id>)`, with the detail in the daemon's log. If the handler cannot log or serialize its reply, it answers a fixed JSON 500 (`{"error":"internal error"}`) that keeps the framing headers. A route that fails after its reply has started is logged once and its connection is cut: before, the half-sent reply was left open.
 - **Fixed:** a failure in the owner door's own setup (not in the tool it runs) reached its sealed reply with the error's message, which could name a path. It now answers `internal error (ref <id>)` too, with the detail logged under that ref. A tool's own failure keeps its reply.
 
 ### The dashboard trusts only its exact origin
