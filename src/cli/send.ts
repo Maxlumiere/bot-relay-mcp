@@ -321,6 +321,9 @@ export async function run(argv: string[]): Promise<number> {
   let text = "";
   let lastWhy = "";
   let answered = false;
+  // Once an attempt was written but unanswered, the message MAY be stored: no later failure can make the outcome
+  // certain again (review round 1), so a later unreachable daemon still ends as `unknown`, with the key.
+  let uncertain = false;
   for (let attempt = 1; attempt <= SEND_ATTEMPTS && !answered; attempt++) {
     const left = deadline - Date.now();
     if (left <= 0) break;
@@ -346,9 +349,14 @@ export async function run(argv: string[]): Promise<number> {
     } catch (err) {
       const why = err instanceof RelayClientError || err instanceof Error ? err.message : String(err);
       if (!writtenUnanswered(why)) {
+        if (uncertain) {
+          lastWhy = `${lastWhy}; then ${why}`;
+          break;
+        }
         process.stderr.write(`relay send: could not reach the daemon at ${host}:${port} — is it running? (${why})\n`);
         return SEND_EXIT.local;
       }
+      uncertain = true;
       lastWhy = why;
       const backoff = Math.min(200 * attempt, Math.max(0, deadline - Date.now()));
       if (attempt < SEND_ATTEMPTS && backoff > 0) await new Promise((r) => setTimeout(r, backoff));

@@ -86,6 +86,9 @@
 - **Added:** `relay send` sends a key on every run (a fresh UUIDv4, or `--idempotency-key K`). If a request is sent but no answer comes, it retries with the same key, at most twice, inside `--timeout-ms` (default 10000). It then exits 3 (`unknown`), with the key on stderr. Exit codes: 0 stored, 1 refused, 2 local or unreachable, 3 unknown.
 - **Added:** `GET /v1/meta` returns `{ protocol_version, capabilities }` (today `["idempotent-send"]`). It needs no credential but is behind the Host check.
 - **Schema v29:** a new `send_idempotency` table. The migration is additive.
+- **Changed:** when the database stays busy before anything is done, the call is the retryable `CONCURRENT_UPDATE` and nothing was stored. That covers a keyed send's write, and the first-auth stamp of any authenticated call: REST answers 503 with `Retry-After: 1`, and every MCP tool returns a tool error. Before, a busy stamp was a generic internal error.
+- **Security:** a retry whose stored message cannot be read back (for example, its decryption fails) gets a fixed message with a reference; the cause is logged under that reference and never returned.
+- **Fixed:** `relay send`: once an attempt was sent but not answered, a later failure to reach the daemon still ends as `unknown` (exit 3) and prints the key to retry with. It used to exit 2.
 
 ### Node 24.23 in the fleet classifier's option table
 

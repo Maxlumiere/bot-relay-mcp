@@ -30,6 +30,9 @@ import crypto from "crypto";
 import { fileURLToPath } from "url";
 import type { Server as HttpServer } from "http";
 import BetterSqlite3 from "better-sqlite3";
+import { spawn } from "child_process";
+import { createRequire } from "module";
+const require = createRequire(import.meta.url);
 import { mintHeaders } from "./_helpers/mint.js";
 import { OPERATOR_SECRET, operatorPost, rawRequest } from "./_helpers/operator-auth.js";
 
@@ -495,6 +498,100 @@ describe("review round 1: busy BEFORE the auth stamp is the same retryable CONCU
   });
 });
 
+describe("review round 1 (as ruled): a busy first-auth stamp did NOTHING; a stamp that gets the lock in time runs once", () => {
+  /** The state a call could change: messages (read-marks included), the sender's agents row, audit_log, tasks. */
+  function snapshot(from: string): string {
+    const db = getDb();
+    return JSON.stringify({
+      messages: db.prepare("SELECT * FROM messages ORDER BY rowid").all(),
+      agent: db.prepare("SELECT * FROM agents WHERE name = ?").get(from),
+      audit: db.prepare("SELECT * FROM audit_log ORDER BY rowid").all(),
+      tasks: db.prepare("SELECT * FROM tasks ORDER BY rowid").all(),
+    });
+  }
+  /** Hold the write lock from BEFORE the call until after it (this connection gives up after 150 ms). */
+  async function withLockHeld<T>(fn: () => Promise<T>): Promise<T> {
+    const holder = new BetterSqlite3(TEST_DB_PATH);
+    holder.exec("BEGIN IMMEDIATE");
+    getDb().pragma("busy_timeout = 150");
+    try {
+      return await fn();
+    } finally {
+      holder.exec("ROLLBACK");
+      holder.close();
+      getDb().pragma("busy_timeout = 5000");
+    }
+  }
+  async function neverAuthedPair() {
+    const p = await pair();
+    getDb().prepare("UPDATE agents SET first_authed_at = NULL, established_at = NULL WHERE name = ?").run(p.from);
+    return p;
+  }
+
+  for (const keyed of [true, false]) {
+    it(`REST ${keyed ? "keyed" : "unkeyed"}: 503 CONCURRENT_UPDATE, Retry-After: 1, and every table byte-equal after`, async () => {
+      const p = await neverAuthedPair();
+      const before = snapshot(p.from);
+      const r = await withLockHeld(() =>
+        operatorPost(port, "/api/send-message", { from: p.from, to: p.to, content: "stamp busy", from_agent_token: p.tok, ...(keyed ? { idempotency_key: "k-sb-rest" } : {}) }),
+      );
+      expect(r.status, JSON.stringify(r.json)).toBe(503);
+      expect(r.headers["retry-after"]).toBe("1");
+      expect(r.json.error_code).toBe("CONCURRENT_UPDATE");
+      expect(snapshot(p.from)).toBe(before);
+    });
+  }
+
+  it("MCP send_message: CONCURRENT_UPDATE, and every table byte-equal after", async () => {
+    const p = await neverAuthedPair();
+    const before = snapshot(p.from);
+    const r = await withLockHeld(() => send(p, { idempotency_key: "k-sb-mcp", content: "stamp busy mcp" }));
+    expect(r.error_code, JSON.stringify(r)).toBe("CONCURRENT_UPDATE");
+    expect(r.error).toBe("the relay's database was busy; nothing was done; retry");
+    expect(snapshot(p.from)).toBe(before);
+  });
+
+  it("MCP get_messages with mail waiting: CONCURRENT_UPDATE, nothing read-marked, every table byte-equal after", async () => {
+    const p = await pair();
+    const mail = await send({ from: p.to, to: p.from, tok: p.toTok }, { content: "for you" });
+    expect(mail.success).toBe(true);
+    // the mail's webhook delivery logs a row asynchronously: let it land BEFORE the lock is taken (else that INSERT meets
+    // the held lock, outside this row's call)
+    await settleHooks();
+    getDb().prepare("UPDATE agents SET first_authed_at = NULL, established_at = NULL WHERE name = ?").run(p.from);
+    const before = snapshot(p.from);
+    const r = await withLockHeld(() => tool("get_messages", { agent_name: p.from, agent_token: p.tok, status: "pending" }));
+    expect(r.error_code, JSON.stringify(r)).toBe("CONCURRENT_UPDATE");
+    expect(snapshot(p.from)).toBe(before);
+    expect((getDb().prepare("SELECT status FROM messages WHERE id = ?").get(mail.message_id) as { status: string }).status).toBe("pending");
+  });
+
+  it("the lock frees within busy_timeout: the stamp waits, commits once, and the send succeeds", async () => {
+    const p = await neverAuthedPair();
+    // The holder is ANOTHER process: this process's own busy wait is synchronous, so an in-process holder could never let go.
+    const holderSrc = `const D = require(${JSON.stringify(require.resolve("better-sqlite3"))}); const db = new D(process.argv[1]); db.exec("BEGIN IMMEDIATE"); process.stdout.write("held\\n"); setTimeout(() => { db.exec("ROLLBACK"); db.close(); process.exit(0); }, 300);`;
+    const holder = spawn(process.execPath, ["-e", holderSrc, TEST_DB_PATH], { stdio: ["ignore", "pipe", "inherit"] });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        holder.stdout!.once("data", () => resolve());
+        holder.once("exit", (c) => reject(new Error(`holder exited (${c}) before taking the lock`)));
+      });
+      const r = await send(p, { idempotency_key: "k-sb-ok", content: "stamp waits" });
+      expect(r.success, JSON.stringify(r)).toBe(true);
+    } finally {
+      if (holder.exitCode === null) holder.kill("SIGKILL");
+    }
+    const row = getDb().prepare("SELECT first_authed_at, established_at FROM agents WHERE name = ?").get(p.from) as { first_authed_at: string | null; established_at: string | null };
+    expect(row.first_authed_at).not.toBeNull();
+    expect(row.established_at).not.toBeNull();
+    // once: a later call leaves the stamp as it is
+    const again = await send(p, { idempotency_key: "k-sb-ok2", content: "second" });
+    expect(again.success).toBe(true);
+    expect((getDb().prepare("SELECT first_authed_at FROM agents WHERE name = ?").get(p.from) as { first_authed_at: string }).first_authed_at).toBe(row.first_authed_at);
+    expect(messageRows(p.from)).toHaveLength(2);
+  }, 30_000);
+});
+
 describe("review round 1: an unverifiable stored row answers a FIXED public error (no inner detail)", () => {
   /** Store a keyed send, then break its ciphertext so the retry cannot read it back. */
   async function brokenStoredSend(key: string) {
@@ -533,13 +630,14 @@ describe("review round 1: an unverifiable stored row answers a FIXED public erro
 describe("a REST 503 CONCURRENT_UPDATE always means nothing was committed", () => {
   it("the ONLY REST emitter of CONCURRENT_UPDATE is /api/send-message's IdempotencyBusyError branch (a syntax pin)", () => {
     // A 503 invites automatic retries, so every route that can send one must mean "nothing committed". Today that is one
-    // branch: the keyed send whose write lock never came. A new emitter fails this pin until it is reviewed and listed.
+    // branch: the keyed send whose write lock never came, or (as ruled in review round 1) the first-auth stamp that never
+    // got it, which runs before anything else. A new emitter fails this pin until it is reviewed and listed.
     const src = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "transport", "http.ts"), "utf-8");
     const lines = src.split("\n");
     const sites = lines.map((l, i) => ({ l, i })).filter((x) => /CONCURRENT_UPDATE/.test(x.l) && !/^\s*\/\//.test(x.l));
     expect(sites, sites.map((s) => s.l.trim()).join("\n")).toHaveLength(1);
     const before = lines.slice(Math.max(0, sites[0].i - 6), sites[0].i).join("\n");
-    expect(before).toMatch(/if \(err instanceof IdempotencyBusyError\) \{/);
+    expect(before).toMatch(/if \(err instanceof IdempotencyBusyError \|\| err instanceof AuthStampBusyError\) \{/);
     expect(before).toMatch(/res\.setHeader\("Retry-After", "1"\);/);
   });
 });

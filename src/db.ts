@@ -7,7 +7,7 @@ import { v4 as uuidv4 } from "uuid";
 import path from "path";
 import fs from "fs";
 import os from "os";
-import { createHash } from "crypto";
+import { createHash, randomBytes } from "crypto";
 // ESM-safe synchronous require for the native driver. The package is
 // "type":"module", so a bare `require(...)` is undefined at runtime — importing
 import {
@@ -3017,10 +3017,37 @@ export function markAgentAuthenticated(name: string, evidence: { basis: "current
   // registration recovery handle (which markEstablished retires). No evidence, no stamp (nothing was proven).
   // At the WRITE, not the dispatch, so every caller is guarded (dispatch, health_check, the dashboard send).
   if (!credentialStillOnRow(name, evidence)) return;
-  getDb()
-    .prepare("UPDATE agents SET first_authed_at = ? WHERE name = ? AND first_authed_at IS NULL")
-    .run(now(), name);
-  markEstablished(name);
+  // Review round 1 (as ruled): the two stamp writes commit together or not at all, and a database that stays busy
+  // (or locked) for the whole wait is the TYPED AuthStampBusyError: nothing was done, so every caller can answer the
+  // retryable CONCURRENT_UPDATE. Only this wrapper throws that type: a busy inside a tool handler keeps its own path.
+  const db = getDb();
+  try {
+    db.transaction(() => {
+      db.prepare("UPDATE agents SET first_authed_at = ? WHERE name = ? AND first_authed_at IS NULL").run(now(), name);
+      markEstablished(name);
+    })();
+  } catch (err) {
+    if (isBusyOrLocked(err)) throw new AuthStampBusyError();
+    throw err;
+  }
+}
+
+/** SQLITE_BUSY / SQLITE_LOCKED, extended codes included (better-sqlite3's `code`). */
+function isBusyOrLocked(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(code);
+}
+
+/**
+ * Review round 1 (as ruled): the first-auth stamp could not take the write lock within busy_timeout. It runs before
+ * any handler, in one transaction, so NOTHING was done: the call is the retryable CONCURRENT_UPDATE (REST 503 with
+ * Retry-After; an MCP tool error).
+ */
+export class AuthStampBusyError extends Error {
+  constructor() {
+    super("the relay's database was busy; nothing was done; retry");
+    this.name = "AuthStampBusyError";
+  }
 }
 
 /** ADR-0005 — orphan TTL (handle expiry + GC threshold). Default 30min (> any legit register→first-auth gap). Env: RELAY_ORPHAN_TTL_MINUTES. */
@@ -6618,10 +6645,16 @@ export class IdempotencyBusyError extends Error {
   }
 }
 
-/** ADR-0052: the stored message a retry must be compared with cannot be read (e.g. its decryption failed): fail closed. */
+/**
+ * ADR-0052: the stored message a retry must be compared with cannot be read (e.g. its decryption failed): fail closed.
+ * The caller gets a FIXED message with a correlation ref; the cause (the decryption's own error) is logged under that
+ * ref and never returned (review round 1: the inner message is not the caller's to read).
+ */
 export class IdempotencyUnverifiableError extends Error {
-  constructor(why: string) {
-    super(`idempotency_key matches a stored message that cannot be read back to compare (${why}); nothing was sent`);
+  constructor(cause: unknown) {
+    const ref = randomBytes(4).toString("hex");
+    log.error(`[send] idempotent send: the stored message for this key cannot be read back (ref ${ref}): ${cause instanceof Error ? cause.message : String(cause)}`);
+    super(`idempotency_key matches a stored message that cannot be read back to compare; nothing was sent (ref ${ref})`);
     this.name = "IdempotencyUnverifiableError";
   }
 }
@@ -6681,7 +6714,7 @@ export function sendMessageIdempotent(
     try {
       stored = decryptContent(m.content) ?? "";
     } catch (err) {
-      throw new IdempotencyUnverifiableError((err as Error).message);
+      throw new IdempotencyUnverifiableError(err);
     }
     const same =
       m.to_agent === to && stored === content && m.priority === priority && m.disposition === disposition && sameDeadline(m.deadline, deadline);
