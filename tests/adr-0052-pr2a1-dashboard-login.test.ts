@@ -191,6 +191,15 @@ describe("a loopback bind with a dashboard secret", () => {
       expect(r.status, r.body).toBe(415);
       expect(setCookies(r).filter((c) => c.startsWith("relay_dashboard_auth=") && !/Max-Age=0/i.test(c))).toEqual([]);
     });
+    it("the path variants Express routes to sign-in (/DASHBOARD/LOGIN, /dashboard/login/, /Dashboard/Logout/) get the same gate: JSON → 415, no session", async () => {
+      for (const p of ["/DASHBOARD/LOGIN", "/dashboard/login/", "/Dashboard/Login"]) {
+        const r = await req(b.port, "POST", p, { "Content-Type": "application/json", Origin: self() }, JSON.stringify({ secret: SECRET }));
+        expect(r.status, `${p}: ${r.body}`).toBe(415);
+        expect(setCookies(r).filter((c) => c.startsWith("relay_dashboard_auth=") && !/Max-Age=0/i.test(c)), p).toEqual([]);
+      }
+      const out = await req(b.port, "POST", "/Dashboard/Logout/", { "Content-Type": "application/json", Origin: self() }, "{}");
+      expect(out.status, out.body).toBe(415);
+    });
     it("a JSON sign-in over 1 KB is refused the same (415), never parsed by the 1 MB JSON parser", async () => {
       const big = JSON.stringify({ secret: SECRET, pad: "x".repeat(2000) });
       const r = await req(b.port, "POST", "/dashboard/login", { "Content-Type": "application/json", Origin: self() }, big);
