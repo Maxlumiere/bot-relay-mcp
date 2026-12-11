@@ -61,11 +61,8 @@ import {
   isDisabledByEnv,
 } from "../dashboard-state-broadcaster.js";
 import { resolveThresholdsFromEnv } from "../agent-state-machine.js";
-import {
-  checkHostHeader,
-  checkOrigin,
-  parseHostAllowlist,
-} from "./boundary-checks.js";
+import { checkHostHeader, parseHostAllowlist, DEFAULT_LOOPBACK_HOSTNAMES } from "./boundary-checks.js";
+import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { loadConfig, resolveDashboardSecret, getConfigPath } from "../config.js";
 import { log } from "../logger.js";
 import { mintFault, mintMode, prepareMintSecret } from "../mint-gate.js";
@@ -536,6 +533,15 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
 
   const app = express();
   let boundPort = port; // the port actually bound (set once listening: port 0 is the kernel's pick)
+  // The FIRST middleware, so every response carries it, early refusals included (the owner-peek 403, a 429, a 421).
+  // No page may frame the relay (clickjacking): a page on another localhost port is same-site, so a framed dashboard
+  // would carry the operator's cookie AND the relay's own Origin on every click. Set on every response (no route frames
+  // itself, and a CSP with only frame-ancestors restricts nothing else).
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+    next();
+  });
   // Hook PR 1 (Q9): the owner-peek gate is the FIRST middleware: method + path, before the rate limit, the body parser
   // and every route. (The JSON-RPC shape is checked right after the parse, below.)
   if (ownerPeek) {
@@ -702,16 +708,26 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // in boundary-checks.ts. Pure function returns {ok, origin?, reason?};
   // this middleware wraps the result into an Express response + echoes
   // Access-Control-Allow-Origin on allow.
+  // The dashboard trusts only EXACT origins: its own (each Host-allowlist hostname at the bound port) plus the
+  // operator's exact allowed_dashboard_origins (src/transport/origin-canon.ts). Cookies are port-blind on localhost, so
+  // "any localhost port" would admit any other local web page. Evaluated per request: the bound port is known once
+  // listening (port 0 = the kernel's pick).
+  const dashboardOriginOk = (origin: string): boolean =>
+    dashboardOriginAllowed(
+      origin,
+      relaySelfOrigins(boundPort, hostAllowlistOverride ?? DEFAULT_LOOPBACK_HOSTNAMES, process.env.RELAY_TLS_ENABLED === "1"),
+      config.allowed_dashboard_origins,
+    );
   const originCheck = (req: Request, res: Response, next: NextFunction) => {
-    const r = checkOrigin(req.headers.origin, config.allowed_dashboard_origins);
-    if (!r.ok) {
-      res.status(403).json({ error: "Origin not allowed", origin: r.origin });
+    const origin = req.headers.origin;
+    if (origin === undefined) return next(); // a non-browser caller (no Origin header)
+    if (!dashboardOriginOk(origin)) {
+      res.status(403).json({ error: "Origin not allowed", origin, setting: "allowed_dashboard_origins" });
       return;
     }
-    if (r.origin) {
-      res.setHeader("Access-Control-Allow-Origin", r.origin);
-      res.setHeader("Vary", "Origin");
-    }
+    // Same-origin only: no Access-Control-Allow-Credentials and no preflight grant anywhere (a row pins it).
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
     next();
   };
 
@@ -1033,6 +1049,21 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     // fallthrough), so CSRF is moot — exempt it (this is what lets the `relay send`
     // CLI work without a browser handshake). Cookie / none → enforce.
     if (isExplicitCredentialChannel(resolvePresentedCredential(req).channel)) return next();
+    // The ambient (cookie) path also needs the request to come FROM the dashboard's own page: a present EXACT Origin,
+    // or, when a browser omits Origin, Sec-Fetch-Site: same-origin. A page on another localhost port is same-site (the
+    // cookies ride, and it can read relay_csrf), so the double-submit alone does not tell it apart.
+    const reqOrigin = req.headers.origin;
+    const fromOwnPage = typeof reqOrigin === "string" ? dashboardOriginOk(reqOrigin) : req.headers["sec-fetch-site"] === "same-origin";
+    if (!fromOwnPage) {
+      res.status(403).json({
+        error: "Origin required",
+        hint:
+          "A cookie-authenticated, state-changing dashboard request must come from the dashboard's own page (an exact " +
+          "Origin, or Sec-Fetch-Site: same-origin). Scripts use Authorization: Bearer <secret> instead. Extra exact " +
+          "origins go in allowed_dashboard_origins.",
+      });
+      return;
+    }
     const cookieHeader = req.headers.cookie;
     let cookieToken: string | null = null;
     if (typeof cookieHeader === "string") {
@@ -1210,7 +1241,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // The cookie beats RELAY_DASHBOARD_OPERATOR in the audit-log operator
   // marker so a shared deployment (one daemon, multiple humans) can still
   // attribute every mutation to the individual who ran it.
-  app.get("/api/operator-identity", dashboardAuthCheck, operatorAuthCheck, (req: Request, res: Response) => {
+  app.get("/api/operator-identity", dashboardAuthCheck, operatorAuthCheck, originCheck, (req: Request, res: Response) => {
     const env = process.env.RELAY_DASHBOARD_OPERATOR || null;
     const cookieHeader = req.headers.cookie;
     let cookieVal: string | null = null;
@@ -2180,6 +2211,26 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       log.warn(`[http] DELETE /mcp transport.close threw: ${err instanceof Error ? err.message : String(err)}`);
     }
     res.status(204).end();
+  });
+
+  // The LAST middlewares. Express's default 404 and error handlers set their own CSP (default-src 'none'), which drops
+  // frame-ancestors, and the error page prints the stack whenever NODE_ENV is not "production". These answer JSON and
+  // leave the framing headers the first middleware set. (ADR-0052 PR2's JSON error handler is the same handler: whichever
+  // of the two lands second merges them into one.)
+  app.use((_req: Request, res: Response) => {
+    res.status(404).json({ error: "not found" });
+  });
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) return next(err);
+    const e = err as { status?: unknown; statusCode?: unknown; message?: unknown };
+    const raw = typeof e.status === "number" ? e.status : typeof e.statusCode === "number" ? e.statusCode : 500;
+    const status = raw >= 400 && raw <= 599 ? raw : 500;
+    const message =
+      status === 400 ? "malformed request body" : status === 413 ? "request body too large" : status === 415 ? "unsupported request body encoding" : status < 500 ? "request refused" : "internal error";
+    const detail = `${req.method} ${req.path} -> ${status}: ${typeof e.message === "string" ? e.message : String(err)}`;
+    if (status >= 500) log.warn(`[http] ${detail}`);
+    else log.debug(`[http] ${detail}`);
+    res.status(status).json({ error: message });
   });
 
   const server = app.listen(port, host, (listenErr?: Error) => {

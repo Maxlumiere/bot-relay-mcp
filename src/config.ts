@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE for full terms.
 
+import { isValidExactOriginEntry } from "./transport/origin-canon.js";
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -71,11 +72,11 @@ export interface RelayConfig {
    */
   trusted_proxies: string[];
   /**
-   * Allowed browser Origins for the dashboard and /api/snapshot (CORS).
-   * Defaults cover local dev: http://localhost and http://127.0.0.1 on any port.
-   * A request with an Origin header NOT in this list returns 403. Non-browser
-   * callers (no Origin header) are always allowed. /health is always exempt.
-   * Glob supported: a trailing "*" after a scheme+host matches any port/path.
+   * EXTRA browser Origins the dashboard trusts, besides its own. The dashboard always trusts its own origins (each
+   * hostname the Host check accepts, at the bound port); this list adds EXACT origins only (`http(s)://host[:port]`,
+   * no wildcard), validated at start. Cookies are port-blind on localhost, so "any port" would admit any other local
+   * web page. A present Origin not trusted = 403; a cookie-authenticated state-changing request or WebSocket handshake
+   * needs a present trusted Origin (or Sec-Fetch-Site: same-origin). /health is exempt.
    */
   allowed_dashboard_origins: string[];
 }
@@ -95,12 +96,7 @@ export const DEFAULT_CONFIG: RelayConfig = {
   rate_limit_tasks_per_hour: 200,
   rate_limit_spawns_per_hour: 50,
   trusted_proxies: [],
-  allowed_dashboard_origins: [
-    "http://localhost",
-    "http://localhost:*",
-    "http://127.0.0.1",
-    "http://127.0.0.1:*",
-  ],
+  allowed_dashboard_origins: [],
 };
 
 export function getConfigPath(): string {
@@ -444,6 +440,19 @@ export function validateConfigAndEnv(config: RelayConfig): void {
     const rawPath = process.env.RELAY_DB_PATH;
     const c = checkContainment(rawPath);
     if (!c.ok) errors.push(`RELAY_DB_PATH '${rawPath}': ${c.reason}`);
+  }
+
+  // The dashboard's extra origins: exact entries only (src/transport/origin-canon.ts).
+  if (!Array.isArray(config.allowed_dashboard_origins)) {
+    errors.push(`allowed_dashboard_origins must be an array of origin strings (got ${JSON.stringify(config.allowed_dashboard_origins)})`);
+  } else {
+    for (const entry of config.allowed_dashboard_origins as unknown[]) {
+      if (!isValidExactOriginEntry(entry)) {
+        errors.push(
+          `allowed_dashboard_origins entry ${JSON.stringify(entry)} is not an exact origin: use scheme://host[:port] (http or https, no path, query, userinfo or IPv6 zone id), with no wildcard (no :* and no *.). The dashboard always trusts its own origin; list only OTHER exact origins.`,
+        );
+      }
+    }
   }
 
   // Rate limits

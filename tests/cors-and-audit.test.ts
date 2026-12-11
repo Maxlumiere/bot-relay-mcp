@@ -58,20 +58,21 @@ describe("CORS / Origin allow-list on dashboard (v1.7)", () => {
     expect(body).toContain("bot-relay dashboard");
   });
 
-  it("localhost Origin → allowed with CORS header echoed back", async () => {
+  it("the relay's OWN origin (localhost at the bound port) → allowed with the Origin echoed back", async () => {
+    const own = `http://localhost:${new URL(baseUrl).port}`;
     const res = await fetch(`${baseUrl}/api/snapshot`, {
-      headers: { Origin: "http://localhost:5173" },
+      headers: { Origin: own },
     });
     expect(res.status).toBe(200);
-    expect(res.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+    expect(res.headers.get("access-control-allow-origin")).toBe(own);
     expect(res.headers.get("vary")).toContain("Origin");
   });
 
-  it("127.0.0.1 Origin with any port → allowed", async () => {
-    const res = await fetch(`${baseUrl}/api/snapshot`, {
-      headers: { Origin: "http://127.0.0.1:9999" },
-    });
-    expect(res.status).toBe(200);
+  it("127.0.0.1 or localhost on ANOTHER port → 403 (cookies are port-blind; only the exact origin is trusted)", async () => {
+    for (const origin of ["http://127.0.0.1:9999", "http://localhost:5173"]) {
+      const res = await fetch(`${baseUrl}/api/snapshot`, { headers: { Origin: origin } });
+      expect(res.status, origin).toBe(403);
+    }
   });
 
   it("arbitrary external Origin → 403", async () => {
