@@ -47,6 +47,10 @@
 - **Added:** `tools/lint` is audited in CI. `scripts/check-lock-sources.mjs` refuses a lockfile entry that does not come from the public npm registry, in CI and in the publish gate.
 - **Security:** `tools/lint` resolves `cross-spawn` 7.1.2 (CRITICAL GHSA-ghv9-86vm-4v8m and two related advisories, in the lint toolchain only, which is not shipped).
 
+### The dashboard WebSocket caps incoming messages at 4 KiB
+
+- **Security (hardening):** the dashboard WebSocket (`/dashboard/ws`) only sends, yet it accepted and buffered an incoming message of up to 100 MiB (the `ws` default) before discarding it. It now accepts at most 4 KiB from a client; a larger message closes that connection with 1009 (Message Too Big), and every other client is unaffected. The dashboard page never sends, so it is not affected.
+
 ### Dependency advisories: cross-spawn, hono, @hono/node-server
 
 - **Security:** `cross-spawn` resolves to 7.1.x (CRITICAL GHSA-ghv9-86vm-4v8m, command injection on Windows when spawning batch files). It comes in through the MCP SDK, whose only user of it is the stdio client transport, which neither the relay nor the Tether extension loads. The fix comes from range resolution; no override is added.
