@@ -230,18 +230,24 @@ describe("a loopback bind with a dashboard secret", () => {
     });
   });
 
-  describe("/api stays JSON-only", () => {
-    it("POST /api/send-message with a urlencoded body and with a multipart body is refused and stores nothing", async () => {
-      const ok = await login({ secret: SECRET });
-      const jar = cookieJar(ok);
-      const csrf = decodeURIComponent(/relay_csrf=([^;]+)/.exec(jar)?.[1] ?? "");
-      const before = db.getDb().prepare("SELECT COUNT(*) AS n FROM messages").get() as { n: number };
-      const url = await req(b.port, "POST", "/api/send-message", { ...FORM, Origin: self(), Cookie: jar, "X-Relay-CSRF": csrf }, form({ from: "login-target", to: "login-target", content: "x" }));
-      const mp = await req(b.port, "POST", "/api/send-message", { "Content-Type": "multipart/form-data; boundary=zz", Origin: self(), Cookie: jar, "X-Relay-CSRF": csrf }, `--zz\r\nContent-Disposition: form-data; name="content"\r\n\r\nx\r\n--zz--\r\n`);
-      expect(url.status, url.body).toBeGreaterThanOrEqual(400);
-      expect(mp.status, mp.body).toBeGreaterThanOrEqual(400);
-      const after = db.getDb().prepare("SELECT COUNT(*) AS n FROM messages").get() as { n: number };
-      expect(after.n).toBe(before.n);
+  describe("/api stays JSON-only (the content-type gate, not a field check)", () => {
+    const fields = { agent_name: "login-target", agent_status: "idle" };
+    const bearer = { Authorization: `Bearer ${SECRET}` };
+    it("TWIN: the same set-status as JSON, with a valid Bearer, is served (200)", async () => {
+      const r = await req(b.port, "POST", "/api/set-status", { ...bearer, "Content-Type": "application/json" }, JSON.stringify(fields));
+      expect(r.status, r.body).toBe(200);
+    });
+    it("the same fields urlencoded, with the same valid Bearer: 415 'unsupported request body encoding' (the gate), and nothing changes", async () => {
+      db.getDb().prepare("UPDATE agents SET agent_status = 'busy' WHERE name = ?").run("login-target");
+      const r = await req(b.port, "POST", "/api/set-status", { ...bearer, ...FORM }, form(fields));
+      expect(r.status, r.body).toBe(415);
+      expect(JSON.parse(r.body)).toMatchObject({ error: "unsupported request body encoding" });
+      const row = db.getDb().prepare("SELECT agent_status FROM agents WHERE name = ?").get("login-target") as { agent_status: string };
+      expect(row.agent_status).toBe("busy");
+    });
+    it("a multipart body with the same valid Bearer: 415 (the gate)", async () => {
+      const r = await req(b.port, "POST", "/api/set-status", { ...bearer, "Content-Type": "multipart/form-data; boundary=zz" }, `--zz\r\nContent-Disposition: form-data; name="agent_name"\r\n\r\nlogin-target\r\n--zz--\r\n`);
+      expect(r.status, r.body).toBe(415);
     });
   });
 
