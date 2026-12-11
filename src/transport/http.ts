@@ -301,6 +301,13 @@ export function extractSourceIp(req: Request, trustedProxies: string[]): string 
  * routes that should be HTTP-secret-gated don't silently inherit the bypass.
  * Add new dashboard-auth routes here when they land.
  */
+/** ADR-0052 PR2a-1: the sign-in and sign-out routes. ONE spelling, used by the route registrations, the body gate and the
+ * transport-secret bypass list. */
+const SIGN_IN_PATH = "/dashboard/login";
+const SIGN_OUT_PATH = "/dashboard/logout";
+/** The one refusal for a sign-in or sign-out body that is not a form (the body gate and the sign-in route send it). */
+const SIGN_IN_415_BODY = { error: "unsupported request body encoding", hint: "Sign in with the form at /dashboard (application/x-www-form-urlencoded)." };
+
 const DASHBOARD_ROUTES_BYPASSING_HTTP_SECRET: ReadonlySet<string> = new Set([
   "/",
   "/dashboard",
@@ -327,8 +334,8 @@ const DASHBOARD_ROUTES_BYPASSING_HTTP_SECRET: ReadonlySet<string> = new Set([
   // ADR-0052 PR2a-1: sign-in and sign-out are reached by a browser, which cannot hold the transport secret. Each checks
   // the dashboard's Origin rule itself; sign-in checks the dashboard secret. With http_secret set (required on every
   // non-loopback bind) they were refused here, so remote sign-in was dead.
-  "/dashboard/login",
-  "/dashboard/logout",
+  SIGN_IN_PATH,
+  SIGN_OUT_PATH,
 ]);
 
 /**
@@ -557,7 +564,7 @@ function sendSignInPage(res: Response, failed: boolean): void {
     .send(
       `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">` +
         `<title>Relay dashboard: sign in</title></head><body><main><h1>Sign in to the relay dashboard</h1>${notice}` +
-        `<form method="post" action="/dashboard/login"><label for="secret">Dashboard secret</label> ` +
+        `<form method="post" action="${SIGN_IN_PATH}"><label for="secret">Dashboard secret</label> ` +
         `<input id="secret" type="password" name="secret" autocomplete="current-password" required> ` +
         `<button type="submit">Sign in</button></form>` +
         `<p>The secret is <code>dashboard_secret</code> in the relay's config.json, printed once at <code>relay init</code>. ` +
@@ -578,11 +585,11 @@ function signInBodyGate(req: Request, res: Response, next: NextFunction): void {
   // The path as Express ROUTES it: case-insensitive, one optional trailing slash (its defaults). An exact compare let
   // /DASHBOARD/LOGIN or /dashboard/login/ reach the sign-in route past this gate.
   const routed = req.path.toLowerCase().replace(/\/$/, "");
-  if (routed !== "/dashboard/login" && routed !== "/dashboard/logout") return next();
+  if (routed !== SIGN_IN_PATH && routed !== SIGN_OUT_PATH) return next();
   const len = req.headers["content-length"];
   const hasBody = (len !== undefined && len !== "0") || req.headers["transfer-encoding"] !== undefined;
-  if (routed === "/dashboard/login" ? !req.is("application/x-www-form-urlencoded") : hasBody && !req.is("application/x-www-form-urlencoded")) {
-    res.status(415).json({ error: "unsupported request body encoding", hint: "Sign in with the form at /dashboard (application/x-www-form-urlencoded)." });
+  if (routed === SIGN_IN_PATH ? !req.is("application/x-www-form-urlencoded") : hasBody && !req.is("application/x-www-form-urlencoded")) {
+    res.status(415).json(SIGN_IN_415_BODY);
     return;
   }
   next();
@@ -1187,7 +1194,14 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // per-IP limiter (the 401 path's bucket) covers it. Wrong and malformed get one generic page; success sets the session
   // and relay_csrf and redirects to exactly /dashboard (next=/return= are ignored: no open redirect). The secret is never
   // logged, echoed, put in a Location, or used as a cookie value.
-  app.post("/dashboard/login", express.urlencoded({ extended: false, limit: "1kb" }), (req: Request, res: Response) => {
+  app.post(SIGN_IN_PATH, express.urlencoded({ extended: false, limit: "1kb" }), (req: Request, res: Response) => {
+    // The body gate (signInBodyGate) refuses a non-form body before any parser runs (it saves the 1 MB JSON parse). This
+    // is the belt at the authoritative site: should a path variant ever pass the gate, the app's JSON parser would have
+    // handed this route { secret }, and a JSON body would sign in.
+    if (!req.is("application/x-www-form-urlencoded")) {
+      res.status(415).json(SIGN_IN_415_BODY);
+      return;
+    }
     if (!fromDashboardPage(req)) {
       res.status(403).json({ error: "Origin required", hint: "Sign in from the dashboard's own page (/dashboard)." });
       return;
@@ -1207,7 +1221,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     res.status(303).setHeader("Location", "/dashboard").end();
   });
   // Sign out: clears THIS browser's cookies (a stateless session: revoking every session = rotating the secret).
-  app.post("/dashboard/logout", (req: Request, res: Response) => {
+  app.post(SIGN_OUT_PATH, (req: Request, res: Response) => {
     if (!fromDashboardPage(req)) {
       res.status(403).json({ error: "Origin required", hint: "Sign out from the dashboard's own page (/dashboard)." });
       return;

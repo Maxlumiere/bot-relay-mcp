@@ -478,7 +478,9 @@ describe("source pins", () => {
   });
   it("the urlencoded parser is route-scoped: no app-wide urlencoded parser", () => {
     expect(http_).not.toMatch(/app\.use\(express\.urlencoded/);
-    expect(http_).toMatch(/app\.post\("\/dashboard\/login",[^\n]*express\.urlencoded\(\{ extended: false, limit: "1kb" \}\)/);
+    expect(http_).toMatch(/app\.post\(SIGN_IN_PATH,[^\n]*express\.urlencoded\(\{ extended: false, limit: "1kb" \}\)/);
+    expect(http_).toMatch(/^const SIGN_IN_PATH = "\/dashboard\/login";$/m);
+    expect(http_.match(/express\.urlencoded\(/g) ?? [], "exactly one urlencoded parser in the app").toHaveLength(1);
   });
   it("the user-facing texts say to sign in at /dashboard, not ?auth=", () => {
     const init = fs.readFileSync(new URL("../src/cli/init.ts", import.meta.url), "utf8");
