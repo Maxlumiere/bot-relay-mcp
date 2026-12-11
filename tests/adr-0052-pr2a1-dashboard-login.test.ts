@@ -186,6 +186,32 @@ describe("a loopback bind with a dashboard secret", () => {
       expect(sc.some((c) => c.startsWith("relay_csrf="))).toBe(true);
       expect(JSON.stringify(r.headers) + r.body, "the secret is never echoed").not.toContain(SECRET);
     });
+    it("ONLY a urlencoded body signs in: JSON with the right secret → 415 and no session (the app's JSON parser must not reach sign-in)", async () => {
+      const r = await req(b.port, "POST", "/dashboard/login", { "Content-Type": "application/json", Origin: self() }, JSON.stringify({ secret: SECRET }));
+      expect(r.status, r.body).toBe(415);
+      expect(setCookies(r).filter((c) => c.startsWith("relay_dashboard_auth=") && !/Max-Age=0/i.test(c))).toEqual([]);
+    });
+    it("a JSON sign-in over 1 KB is refused the same (415), never parsed by the 1 MB JSON parser", async () => {
+      const big = JSON.stringify({ secret: SECRET, pad: "x".repeat(2000) });
+      const r = await req(b.port, "POST", "/dashboard/login", { "Content-Type": "application/json", Origin: self() }, big);
+      expect(r.status, r.body).toBe(415);
+      expect(setCookies(r).filter((c) => c.startsWith("relay_dashboard_auth="))).toEqual([]);
+    });
+    it("multipart sign-in → 415", async () => {
+      const r = await req(b.port, "POST", "/dashboard/login", { "Content-Type": "multipart/form-data; boundary=zz", Origin: self() }, `--zz\r\nContent-Disposition: form-data; name="secret"\r\n\r\n${SECRET}\r\n--zz--\r\n`);
+      expect(r.status, r.body).toBe(415);
+    });
+    it("a urlencoded body of 1,025 bytes → 413; a valid urlencoded sign-in → 303, as before", async () => {
+      const prefix = `secret=${SECRET}&pad=`;
+      const body = prefix + "x".repeat(1025 - prefix.length);
+      expect(body.length).toBe(1025);
+      expect((await req(b.port, "POST", "/dashboard/login", { ...FORM, Origin: self() }, body)).status).toBe(413);
+      expect((await login({ secret: SECRET })).status).toBe(303);
+    });
+    it("sign-out with a body that is not urlencoded → 415; body-less sign-out → 303", async () => {
+      expect((await req(b.port, "POST", "/dashboard/logout", { "Content-Type": "application/json", Origin: self() }, "{}")).status).toBe(415);
+      expect((await req(b.port, "POST", "/dashboard/logout", { Origin: self() })).status).toBe(303);
+    });
     it("no open redirect: next= and return= are ignored (Location is exactly /dashboard)", async () => {
       const r = await login({ secret: SECRET, next: "https://evil.example/", return: "//evil.example" });
       expect(r.status).toBe(303);
@@ -419,6 +445,13 @@ describe("source pins", () => {
     expect(http_).not.toMatch(/timingSafeStringEq\(presented, config\.http_secret\)/);
     expect(http_).not.toMatch(/timingSafeStringEq\(presented, config\.http_secrets_previous\[i\]\)/);
     expect(http_).toMatch(/secretMatches\(presented, config\.http_secret\)/);
+  });
+  it("the sign-in body gate is registered BEFORE the app's JSON parser (an order regression fails here)", () => {
+    const gate = http_.indexOf("app.use(signInBodyGate)");
+    const json = http_.indexOf("app.use(express.json(");
+    expect(gate, "the gate is registered").toBeGreaterThan(-1);
+    expect(json).toBeGreaterThan(-1);
+    expect(gate, "the gate comes before the JSON parser").toBeLessThan(json);
   });
   it("the urlencoded parser is route-scoped: no app-wide urlencoded parser", () => {
     expect(http_).not.toMatch(/app\.use\(express\.urlencoded/);
