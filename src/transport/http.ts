@@ -600,6 +600,15 @@ function setFramingHeaders(res: Response): void {
   res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
 }
 
+let healthPartialReplyThrowForTests: (() => unknown) | null = null;
+/**
+ * Test-only: when set, GET /health starts its reply (status line, headers, part of the body) and then throws what
+ * `make` returns, so a row (or a probe) can drive the last error handler's headers-already-sent path. Null = off.
+ */
+export function _setHealthPartialReplyThrowForTests(make: (() => unknown) | null): void {
+  healthPartialReplyThrowForTests = make;
+}
+
 /**
  * An error's HTTP status for the last handler: its `status`, else its `statusCode`, when that is an INTEGER from 400 to
  * 599; otherwise 500. Express 5's res.status() throws on a non-integer, and a getter can throw: both read as 500.
@@ -827,6 +836,14 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
 
   // Health check (auth-free)
   app.get("/health", (_req: Request, res: Response) => {
+    if (healthPartialReplyThrowForTests) {
+      // Test-only (off unless set): the reply has started (status line and headers sent, part of the body written)
+      // when the route fails, so a row can drive the last error handler's headers-already-sent path.
+      const make = healthPartialReplyThrowForTests;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.write('{"partial":');
+      throw make();
+    }
     // ADR-0052 PR2: the one public builder (src/public-health.ts), shared with the health_check tool's no-token reply.
     res.json(publicHealthFields({ transport: "http", authRequired: !!config.http_secret }));
   });

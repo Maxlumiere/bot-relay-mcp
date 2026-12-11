@@ -26,13 +26,13 @@ delete process.env.RELAY_HTTP_SECRET;
 delete process.env.RELAY_DASHBOARD_SECRET;
 const SECRET_PATH = path.join(TEST_DIR, "instance", "relay.db");
 
-const setupFault = { on: false };
+const setupFault: { on: boolean; make: () => unknown } = { on: false, make: () => new Error(`EACCES: permission denied, open '${SECRET_PATH}'`) };
 vi.mock("../src/server.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("../src/server.js")>();
   return {
     ...real,
     createServer: (...a: Parameters<typeof real.createServer>) => {
-      if (setupFault.on) throw new Error(`EACCES: permission denied, open '${SECRET_PATH}'`);
+      if (setupFault.on) throw setupFault.make();
       return real.createServer(...a);
     },
   };
@@ -53,6 +53,7 @@ beforeAll(async () => {
 });
 afterEach(() => {
   setupFault.on = false;
+  setupFault.make = () => new Error(`EACCES: permission denied, open '${SECRET_PATH}'`);
   db._setHealthSnapshotThrowForTests(null);
   vi.restoreAllMocks();
 });
@@ -130,6 +131,23 @@ describe("the owner door's failure reply names no local detail", () => {
     expect(fault, lines.join("\n")).toHaveLength(1);
     expect(fault[0]).toContain(`ref ${ref}`);
     expect(fault[0]).toContain(SECRET_PATH);
+  });
+
+  it("the door's own setup throws a revoked Proxy (every operation on it throws): still the sealed generic 500 with a ref, one log line", async () => {
+    setupFault.on = true;
+    setupFault.make = () => {
+      const { proxy, revoke } = Proxy.revocable({}, {});
+      revoke();
+      return proxy;
+    };
+    const { status, reply, lines } = await doorHealth();
+    expect(status, JSON.stringify(reply)).toBe(500);
+    expect(reply, "the reply is sealed and opens").not.toBeNull();
+    const ref = /^the owner could not answer: MCP error -32603: internal error \(ref ([0-9a-f]{8})\)$/.exec(String(reply!.error))?.[1];
+    expect(ref, String(reply!.error)).toBeTruthy();
+    const fault = faultLinesOf(lines);
+    expect(fault, lines.join("\n")).toHaveLength(1);
+    expect(fault[0]).toContain(`ref ${ref}`);
   });
 
   it("control: a TOOL's failure (already generic) keeps its reply, with ONE log line (no second ref)", async () => {

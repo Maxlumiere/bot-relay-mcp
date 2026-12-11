@@ -45,7 +45,7 @@ vi.mock("../src/public-health.js", async (importOriginal) => {
   };
 });
 
-const { startHttpServer } = await import("../src/transport/http.js");
+const { startHttpServer, _setHealthPartialReplyThrowForTests } = await import("../src/transport/http.js");
 const { _resetDashboardWsForTests } = await import("../src/transport/websocket.js");
 const { log } = await import("../src/logger.js");
 const db = await import("../src/db.js");
@@ -103,6 +103,58 @@ function expectJsonFramed(r: Seen, label: string): Record<string, unknown> {
   return JSON.parse(r.body) as Record<string, unknown>;
 }
 const REF = /^internal error \(ref ([0-9a-f]{8})\)$/;
+/** A revoked Proxy: EVERY operation on it throws, instanceof and property reads included. */
+function revokedProxy(): object {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  return proxy;
+}
+/** A Proxy whose EVERY trap throws (its handler is itself a Proxy that answers each trap with a throwing function). */
+function allTrapsThrowProxy(): object {
+  const handler = new Proxy({}, { get: () => () => { throw new Error("trap"); } });
+  return new Proxy({}, handler);
+}
+/** Error and warn lines that log a fault (one fault must be one such line). */
+const faultLines = (lines: string[]) => lines.filter((l) => /^(error|warn) /.test(l));
+const uncaught: unknown[] = [];
+const onUncaught = (e: unknown) => uncaught.push(e);
+process.prependListener("uncaughtException", onUncaught);
+afterAll(() => {
+  process.removeListener("uncaughtException", onUncaught);
+});
+/**
+ * A request on its OWN socket (no keep-alive pool, so a stuck response cannot stall later rows) that reports how it
+ * ended: "complete" (the whole reply), "cut" (the server closed the connection mid-reply), or "hung" (neither within
+ * `boundMs`; the socket is then destroyed by the test).
+ */
+function requestEnding(p: string, boundMs = 2000): Promise<{ status: number; outcome: "complete" | "cut" | "hung"; body: string }> {
+  return new Promise((resolve) => {
+    let status = 0;
+    let body = "";
+    let done = false;
+    const finish = (outcome: "complete" | "cut" | "hung") => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve({ status, outcome, body });
+    };
+    const req = http.request({ host: "127.0.0.1", port, path: p, method: "GET", agent: false, headers: { Host: `127.0.0.1:${port}` } }, (res) => {
+      status = res.statusCode ?? 0;
+      res.setEncoding("utf8");
+      res.on("data", (c) => (body += c));
+      res.on("end", () => finish(res.complete ? "complete" : "cut"));
+      res.on("aborted", () => finish("cut"));
+      res.on("error", () => finish("cut"));
+      res.on("close", () => finish(res.complete ? "complete" : "cut"));
+    });
+    req.on("error", () => finish("cut"));
+    const timer = setTimeout(() => {
+      finish("hung");
+      req.destroy();
+    }, boundMs);
+    req.end();
+  });
+}
 /** Over MCP the SDK sends the message as "MCP error -32603: <message>". */
 const MCP_REF = /^MCP error -32603: internal error \(ref ([0-9a-f]{8})\)$/;
 
@@ -196,16 +248,62 @@ describe("the HTTP app's last error handler never throws (a hostile thrown value
     expect(expectJsonFramed(r, "logger throws")).toEqual({ error: "internal error" });
   });
 
-  it("a throwing serializer (res.json throws, as on a BigInt): still a fixed JSON 500 { error: 'internal error' } with both framing headers", async () => {
-    captureLog();
+  it("a throwing serializer (res.json throws, as on a BigInt): still a fixed JSON 500 { error: 'internal error' } with both framing headers, and ONE log line", async () => {
     // Every res.json throws, as JSON.stringify does on a BigInt: /health's own reply throws into the last handler, and
     // the last handler's reply throws too. The fallback must not serialize through res.json.
     vi.spyOn(express.response, "json").mockImplementation(() => {
       throw new TypeError("Do not know how to serialize a BigInt");
     });
+    const lines = captureLog();
     const r = await request("GET", "/health");
     expect(r.status).toBe(500);
     expect(expectJsonFramed(r, "throwing serializer")).toEqual({ error: "internal error" });
+    expect(faultLines(lines), `one fault, one log line:\n${lines.join("\n")}`).toHaveLength(1);
+  });
+
+  it("a revoked Proxy (every operation on it throws, instanceof included): 500, JSON 'internal error (ref …)', both framing headers; ONE log line has the ref", async () => {
+    const lines = captureLog();
+    forced.make = () => revokedProxy();
+    const r = await request("GET", "/health");
+    expect(r.status).toBe(500);
+    const ref = REF.exec(String(expectJsonFramed(r, "revoked Proxy").error))?.[1];
+    expect(ref, r.body).toBeTruthy();
+    const fault = faultLines(lines);
+    expect(fault, lines.join("\n")).toHaveLength(1);
+    expect(fault[0]).toContain(`ref ${ref}`);
+  });
+
+  it("a Proxy whose every trap throws: 500, JSON 'internal error (ref …)', both framing headers; ONE log line has the ref", async () => {
+    const lines = captureLog();
+    forced.make = () => allTrapsThrowProxy();
+    const r = await request("GET", "/health");
+    expect(r.status).toBe(500);
+    const ref = REF.exec(String(expectJsonFramed(r, "all-traps-throw Proxy").error))?.[1];
+    expect(ref, r.body).toBeTruthy();
+    const fault = faultLines(lines);
+    expect(fault, lines.join("\n")).toHaveLength(1);
+    expect(fault[0]).toContain(`ref ${ref}`);
+  });
+
+  it("headers already sent, then a revoked Proxy is thrown: the response is cut (never handed to Express's finalhandler), nothing is uncaught, ONE log line, and the server keeps serving", async () => {
+    const lines = captureLog();
+    const before = uncaught.length;
+    // /health's reply starts (status line and headers sent, part of the body written), then throws (the test-only seam).
+    _setHealthPartialReplyThrowForTests(() => revokedProxy());
+    let cut: Awaited<ReturnType<typeof requestEnding>>;
+    try {
+      cut = await requestEnding("/health");
+    } finally {
+      _setHealthPartialReplyThrowForTests(null);
+    }
+    expect(cut!.outcome, `the half-sent reply must be CUT by the server (not completed, not left hanging): ${JSON.stringify(cut!)}`).toBe("cut");
+    await new Promise((r) => setTimeout(r, 50));
+    expect(uncaught.length - before, String(uncaught.slice(before))).toBe(0);
+    expect(faultLines(lines), lines.join("\n")).toHaveLength(1);
+    vi.restoreAllMocks();
+    const next = await requestEnding("/health");
+    expect(next.status, "the server still serves").toBe(200);
+    expect(next.outcome).toBe("complete");
   });
 
   it("control: an ordinary Error still answers 500 'internal error (ref …)' (the rows above are not vacuous)", async () => {
@@ -256,6 +354,49 @@ describe("over MCP, a tool handler's hostile rejection still reaches the caller 
     captureLog();
     db._setHealthSnapshotThrowForTests(() => {
       throw new Error("ordinary");
+    });
+    const err = rpcError(await call());
+    expect(err.code).toBe(-32603);
+    expect(err.message).toMatch(MCP_REF);
+  });
+
+  // The modern (MCP 2026-07-28) door calls the shared callTool directly: only its OWN guard stands between a rejection
+  // and the caller (the legacy registration adds a second one).
+  const MODERN = "2026-07-28";
+  const modernCall = () =>
+    request(
+      "POST",
+      "/mcp",
+      { ...MCP, "MCP-Protocol-Version": MODERN, "Mcp-Method": "tools/call", "Mcp-Name": "health_check" },
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: {
+          name: "health_check",
+          arguments: {},
+          _meta: { "io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "never-throw-test", version: "0" } },
+        },
+      }),
+    );
+  it("a revoked Proxy over the MODERN door: JSON-RPC -32603 'internal error (ref …)'; ONE log line has the ref", async () => {
+    const lines = captureLog();
+    db._setHealthSnapshotThrowForTests(() => {
+      throw revokedProxy();
+    });
+    const r = await modernCall();
+    const err = rpcError(r);
+    expect(err.code, r.body).toBe(-32603);
+    const ref = MCP_REF.exec(err.message)?.[1];
+    expect(ref, err.message).toBeTruthy();
+    const fault = faultLines(lines);
+    expect(fault, lines.join("\n")).toHaveLength(1);
+    expect(fault[0]).toContain(`ref ${ref}`);
+  });
+  it("control: a revoked Proxy over the LEGACY door gives the same shape", async () => {
+    captureLog();
+    db._setHealthSnapshotThrowForTests(() => {
+      throw revokedProxy();
     });
     const err = rpcError(await call());
     expect(err.code).toBe(-32603);
