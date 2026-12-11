@@ -251,6 +251,21 @@ describe("a loopback bind with a dashboard secret", () => {
     });
   });
 
+  describe("the /api content-type gate passes what it must", () => {
+    const bearer = { Authorization: `Bearer ${SECRET}` };
+    it("a GET (no body) passes the gate: /api/snapshot with Bearer → 200", async () => {
+      expect((await req(b.port, "GET", "/api/snapshot", bearer)).status).toBe(200);
+    });
+    it("a body-less POST is not refused by the gate (any refusal is the route's own, never 415)", async () => {
+      const r = await req(b.port, "POST", "/api/set-status", { ...bearer, "Content-Length": "0" });
+      expect(r.status, r.body).not.toBe(415);
+    });
+    it("application/json; charset=utf-8 passes: set-status is served (200)", async () => {
+      const r = await req(b.port, "POST", "/api/set-status", { ...bearer, "Content-Type": "application/json; charset=utf-8" }, JSON.stringify({ agent_name: "login-target", agent_status: "idle" }));
+      expect(r.status, r.body).toBe(200);
+    });
+  });
+
   describe("the session cookie", () => {
     const withCookie = (value: string) => req(b.port, "GET", "/api/snapshot", { Cookie: `relay_dashboard_auth=${encodeURIComponent(value)}` });
     it("a cookie from the login authenticates GET /api/snapshot and the WebSocket (exact Origin)", async () => {
@@ -289,6 +304,17 @@ describe("a loopback bind with a dashboard secret", () => {
       for (const v of [SECRET, `abc.${sessionValue(SECRET, nowSec()).split(".")[1]}`, `${nowSec()}.!!!`, `${nowSec()}`, ""]) {
         const r = await withCookie(v);
         expect(r.status, v).toBe(401);
+        expect(r.body).toBe(wrong.body);
+      }
+    });
+    it("a session value with any percent-encoding is refused (the cookie is never decoded): the same as wrong", async () => {
+      const v = sessionValue(SECRET, nowSec());
+      const [iat, mac] = v.split(".");
+      const wrong = await withCookie(sessionValue("another-secret", nowSec()));
+      const pct = (c: string) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0");
+      for (const bad of [`${iat}.${pct(mac[0])}${mac.slice(1)}`, `${pct(iat[0])}${iat.slice(1)}.${mac}`, `${iat}%2E${mac}`]) {
+        const r = await req(b.port, "GET", "/api/snapshot", { Cookie: `relay_dashboard_auth=${bad}` });
+        expect(r.status, bad).toBe(401);
         expect(r.body).toBe(wrong.body);
       }
     });
@@ -345,6 +371,24 @@ describe("a non-loopback bind: ?auth= is refused, with the sign-in text", () => 
   });
 });
 
+describe("sign-in and sign-out with http_secret set (B1: they must not need the transport secret)", () => {
+  for (const host of ["127.0.0.1", "0.0.0.0"]) {
+    it(`${host} + http_secret: the right secret signs in (303 + session cookie), and sign-out clears it (303)`, async () => {
+      const b = await boot(host, { RELAY_DASHBOARD_SECRET: SECRET, RELAY_HTTP_SECRET: crypto.randomBytes(16).toString("hex") });
+      try {
+        const self = `http://127.0.0.1:${b.port}`;
+        const login = await req(b.port, "POST", "/dashboard/login", { ...FORM, Origin: self }, form({ secret: SECRET }));
+        expect(login.status, login.body).toBe(303);
+        expect(setCookies(login).some((c) => c.startsWith("relay_dashboard_auth=") && !/Max-Age=0/i.test(c))).toBe(true);
+        const logout = await req(b.port, "POST", "/dashboard/logout", { Origin: self });
+        expect(logout.status, logout.body).toBe(303);
+      } finally {
+        await b.close();
+      }
+    });
+  }
+});
+
 describe("the login uses the 401 path's rate-limit bucket (the per-IP limiter)", () => {
   it("with RELAY_HTTP_RATE_LIMIT_PER_MINUTE=2, the third login POST is 429", async () => {
     const b = await boot("127.0.0.1", { RELAY_DASHBOARD_SECRET: SECRET, RELAY_HTTP_RATE_LIMIT_PER_MINUTE: "2" });
@@ -370,6 +414,11 @@ describe("source pins", () => {
     expect(ws_).toMatch(/import \{[^}]*\bsecretMatches\b[^}]*\} from "\.\/dashboard-session\.js"/);
     expect(http_).not.toMatch(/timingSafeStringEq\(presented, dashboardSecret\)/);
     expect(ws_).not.toMatch(/timingSafeStringEqWs\(candidate\.value, secret\)|safeEqual\(candidate\.value, secret\)/);
+  });
+  it("http_secret is compared through the fixed-length hashed compare too (primary and previous)", () => {
+    expect(http_).not.toMatch(/timingSafeStringEq\(presented, config\.http_secret\)/);
+    expect(http_).not.toMatch(/timingSafeStringEq\(presented, config\.http_secrets_previous\[i\]\)/);
+    expect(http_).toMatch(/secretMatches\(presented, config\.http_secret\)/);
   });
   it("the urlencoded parser is route-scoped: no app-wide urlencoded parser", () => {
     expect(http_).not.toMatch(/app\.use\(express\.urlencoded/);
