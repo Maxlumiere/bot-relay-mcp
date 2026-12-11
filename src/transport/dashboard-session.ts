@@ -11,7 +11,8 @@
  * - The session cookie is never the secret. Its value is `iat "." base64url(HMAC-SHA256(secret,
  *   "relay-dashboard-session/v1|" + iat))`, iat in whole seconds. It is stateless: it survives a daemon restart, a
  *   rotated secret refuses every session at once, and it is refused when older than 30 days or more than 5 minutes in
- *   the future. Each authenticated dashboard request re-issues a fresh one (sliding). A malformed value is refused
+ *   the future (an age of exactly 30 days is expired). iat is canonical decimal and the HMAC covers its exact text.
+ *   Each authenticated dashboard request re-issues a fresh one (sliding). A malformed value is refused
  *   exactly like a wrong one.
  * - `?auth=` (the secret in a URL) is deprecated: served on a loopback bind with one line per process, refused on a
  *   non-loopback bind. A browser signs in at /dashboard instead.
@@ -22,7 +23,8 @@ import { log } from "../logger.js";
 export const SESSION_MAX_AGE_SEC = 30 * 86400;
 export const SESSION_FUTURE_SKEW_SEC = 300;
 const SESSION_LABEL = "relay-dashboard-session/v1|";
-const SESSION_SHAPE = /^([0-9]{1,12})\.([A-Za-z0-9_-]{43})$/;
+// iat is canonical decimal (no leading zero, no sign, no space), so one session has exactly one spelling.
+const SESSION_SHAPE = /^([1-9][0-9]{0,11})\.([A-Za-z0-9_-]{43})$/;
 
 /** What a caller is told to do instead of putting the secret in a URL. */
 export const SIGN_IN_HINT =
@@ -36,13 +38,15 @@ export function secretMatches(presented: string, secret: string): boolean {
   return timingSafeEqual(sha256(presented), sha256(secret));
 }
 
-function sessionDigest(secret: string, iat: number): Buffer {
-  return createHmac("sha256", secret).update(SESSION_LABEL + String(iat), "utf8").digest();
+/** The HMAC over the EXACT iat text the cookie carries (never a re-serialised number). */
+function sessionDigest(secret: string, iatText: string): Buffer {
+  return createHmac("sha256", secret).update(SESSION_LABEL + iatText, "utf8").digest();
 }
 
 /** A fresh session value for `secret`, issued at `nowSec`. */
 export function issueSessionValue(secret: string, nowSec: number = Math.floor(Date.now() / 1000)): string {
-  return `${nowSec}.${sessionDigest(secret, nowSec).toString("base64url")}`;
+  const iatText = String(nowSec);
+  return `${iatText}.${sessionDigest(secret, iatText).toString("base64url")}`;
 }
 
 /** Whether `value` is a live session for `secret` at `nowSec`. Malformed, expired, future and forged all read false. */
@@ -51,11 +55,11 @@ export function verifySessionValue(value: string, secret: string, nowSec: number
   if (!m) return false;
   const iat = Number(m[1]);
   if (!Number.isSafeInteger(iat)) return false;
-  if (nowSec - iat > SESSION_MAX_AGE_SEC) return false;
+  if (nowSec - iat >= SESSION_MAX_AGE_SEC) return false; // an age of exactly 30 days is already expired
   if (iat - nowSec > SESSION_FUTURE_SKEW_SEC) return false;
   const presented = Buffer.from(m[2], "base64url");
   if (presented.length !== 32) return false;
-  return timingSafeEqual(presented, sessionDigest(secret, iat));
+  return timingSafeEqual(presented, sessionDigest(secret, m[1]));
 }
 
 let queryAuthNoted = false;

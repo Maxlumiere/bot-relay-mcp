@@ -74,7 +74,7 @@ Single-user dev laptops running no other local webservers aren't meaningfully ex
 
 A browser signs in at `/dashboard` with the dashboard secret. The relay then sets `relay_dashboard_auth`, a SESSION value
 (`iat.HMAC-SHA256(secret, …)`), never the secret itself.
-- **Expiry:** a session is refused when it is older than 30 days, or stamped more than 5 minutes in the future.
+- **Expiry:** a session is refused once it is 30 days old, or when it is stamped more than 5 minutes in the future.
 - **Refresh:** each authenticated dashboard request re-issues it.
 - **Signing out** (`POST /dashboard/logout`) clears THAT browser's cookies only. Nothing on the server records a session.
 - **Revoking every session** means rotating the dashboard secret: every existing session is refused at once.
