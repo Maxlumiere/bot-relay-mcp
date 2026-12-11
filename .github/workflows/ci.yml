@@ -44,6 +44,10 @@ jobs:
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
       full: ${{ steps.scope.outputs.full }}
+      # true when the change can move the dependency audit (a manifest, lockfile or .npmrc at any depth, .github/,
+      # or the audit gate's own files). Only an exact `false` from a SUCCESSFUL scope lets the audits report instead
+      # of block (scripts/lib/audit-mode.sh).
+      deps_changed: ${{ steps.scope.outputs.deps_changed }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -55,6 +59,9 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+          PUSH_FORCED: ${{ github.event.forced }}
           DRAFT: ${{ github.event.pull_request.draft }}
           CI_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         run: node scripts/ci-scope.mjs >> "$GITHUB_OUTPUT"
@@ -187,6 +194,10 @@ jobs:
   # Linux checks that are not the vitest suite: types, the extension's unit suite, the dashboard's suite, audit.
   checks:
     name: Checks (Node 22)
+    # The Scope decides whether the audits below block or report. `!cancelled()`: if the Scope itself failed, the
+    # checks still run, and the audits block (an unknown scope is never report-only).
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -222,10 +233,33 @@ jobs:
         run: |
           cd dashboard
           node --test test/*.test.mjs
+      # Every lockfile in the repository (found by basename) must take every package from the public npm registry,
+      # as its own name@version with an sha512 integrity. Always blocking (a bad entry can only arrive with a
+      # lockfile change, so main never carries one); the publish gate runs it too.
+      - name: Lockfile sources (public npm registry only)
+        run: node scripts/check-lock-sources.mjs --all
+      # Every `npm audit` in a workflow goes through scripts/audit-with-retry.sh (registry flakes), and every audit
+      # RUNS on every event (no `if:`): guarded by tests/v2-4-3-ci-audit-bypass-guard.test.ts. Whether a high+
+      # finding blocks or only reports is decided by scripts/lib/audit-mode.sh from the Scope: a change that touches
+      # no dependency and not the gate reports (a `::warning::` per advisory; the advisory-watch workflow opens the
+      # issue); a deps change, an unknown scope and a dispatch block.
       - name: npm audit (high+) — via resilience wrapper
-        # Every `npm audit` in a workflow goes through scripts/audit-with-retry.sh (registry flakes):
-        # guarded by tests/v2-4-3-ci-audit-bypass-guard.test.ts.
-        run: bash scripts/audit-with-retry.sh high
+        env:
+          SCOPE_RESULT: ${{ needs.changes.result }}
+          DEPS_CHANGED: ${{ needs.changes.outputs.deps_changed }}
+        run: |
+          . scripts/lib/audit-mode.sh
+          bash scripts/audit-with-retry.sh high $(relay_audit_flag)
+      # The lint toolchain's own tree (eslint, typescript, typescript-eslint): audited under the same rule. It is
+      # not shipped, so the publish gate does not audit it.
+      - name: npm audit (high+), tools/lint — via resilience wrapper
+        env:
+          SCOPE_RESULT: ${{ needs.changes.result }}
+          DEPS_CHANGED: ${{ needs.changes.outputs.deps_changed }}
+        run: |
+          . scripts/lib/audit-mode.sh
+          cd tools/lint
+          bash ../../scripts/audit-with-retry.sh high $(relay_audit_flag)
 
   # BLOCKING secrets gate: gitleaks, one exact release verified by its SHA-256 (scripts/ci-gitleaks.sh), never a
   # floating tag. A canary built at runtime must be caught first, or the gate refuses to run blind. Then the commits
@@ -727,6 +761,10 @@ jobs:
         run: bash scripts/pre-publish-check.sh
         env:
           RELAY_SMOKE_ONLY: '1'
+          # The gate's two audits report instead of blocking only for a change the Scope proved deps-free
+          # (scripts/lib/audit-mode.sh); never under a real publish.
+          SCOPE_RESULT: ${{ needs.changes.result }}
+          DEPS_CHANGED: ${{ needs.changes.outputs.deps_changed }}
           RELAY_SMOKE_SKIP_SUITE: ${{ github.event_name == 'pull_request' && '1' || '' }}
 
   # The ONE check to require once branch protection is switched to it (a repository settings change, listed in the

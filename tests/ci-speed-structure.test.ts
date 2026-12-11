@@ -49,20 +49,21 @@ describe("scope: docs-only and full", () => {
   });
   it("the scope table", () => {
     const pr = (o: object) => scope({ event: "pull_request", draft: false, ciFull: false, changed: ["src/a.ts"], ...o });
-    expect(pr({})).toEqual({ docsOnly: false, full: true });
-    expect(pr({ draft: true })).toEqual({ docsOnly: false, full: false });
-    expect(pr({ draft: true, ciFull: true })).toEqual({ docsOnly: false, full: true });
-    expect(pr({ changed: ["README.md", "docs/a.md"] })).toEqual({ docsOnly: true, full: false });
-    expect(pr({ changed: ["README.md", "src/a.ts"] })).toEqual({ docsOnly: false, full: true });
-    // Fail SAFE: unknown or empty changes are never docs-only.
-    expect(pr({ changed: null })).toEqual({ docsOnly: false, full: true });
-    expect(pr({ changed: [] })).toEqual({ docsOnly: false, full: true });
-    expect(scope({ event: "push", draft: false, ciFull: false, changed: ["src/a.ts"] })).toEqual({ docsOnly: false, full: true });
+    expect(pr({})).toEqual({ docsOnly: false, full: true, depsChanged: false });
+    expect(pr({ draft: true })).toEqual({ docsOnly: false, full: false, depsChanged: false });
+    expect(pr({ draft: true, ciFull: true })).toEqual({ docsOnly: false, full: true, depsChanged: false });
+    expect(pr({ changed: ["README.md", "docs/a.md"] })).toEqual({ docsOnly: true, full: false, depsChanged: false });
+    expect(pr({ changed: ["README.md", "src/a.ts"] })).toEqual({ docsOnly: false, full: true, depsChanged: false });
+    // Fail SAFE: unknown or empty changes are never docs-only, and always count as a deps change.
+    expect(pr({ changed: null })).toEqual({ docsOnly: false, full: true, depsChanged: true });
+    expect(pr({ changed: [] })).toEqual({ docsOnly: false, full: true, depsChanged: true });
+    expect(scope({ event: "push", draft: false, ciFull: false, changed: ["src/a.ts"] })).toEqual({ docsOnly: false, full: true, depsChanged: false });
     // A push to main (and the nightly, and a dispatch) NEVER takes the docs-only path: main always runs the full scope.
-    expect(scope({ event: "push", draft: false, ciFull: false, changed: ["CHANGELOG.md"] })).toEqual({ docsOnly: false, full: true });
-    for (const event of ["schedule", "workflow_dispatch"]) {
-      expect(scope({ event, draft: false, ciFull: false, changed: null })).toEqual({ docsOnly: false, full: true });
-      expect(scope({ event, draft: false, ciFull: false, changed: ["README.md"] })).toEqual({ docsOnly: false, full: true });
+    expect(scope({ event: "push", draft: false, ciFull: false, changed: ["CHANGELOG.md"] })).toEqual({ docsOnly: false, full: true, depsChanged: false });
+    // The nightly's audits report (deps_changed=false); a dispatch can run on any branch, so it blocks (true).
+    for (const [event, deps] of [["schedule", false], ["workflow_dispatch", true]] as const) {
+      expect(scope({ event, draft: false, ciFull: false, changed: null })).toEqual({ docsOnly: false, full: true, depsChanged: deps });
+      expect(scope({ event, draft: false, ciFull: false, changed: ["README.md"] })).toEqual({ docsOnly: false, full: true, depsChanged: deps });
     }
   });
 });

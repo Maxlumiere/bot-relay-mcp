@@ -1,0 +1,48 @@
+name: advisory-watch
+
+# Dependency advisories published AFTER a change was merged: one GitHub issue per high+ advisory (label `advisory`),
+# kept by scripts/advisory-watch.mjs. Red while any is open, a tree's audit failed, an advisory passed its 7-day
+# deadline with no fix pull request and no SECURITY.md acceptance, or the nightly went silent (36 h).
+# NOT part of ci-ok, and never runs on a pull request: a new advisory blocks the next DEPENDENCY change (ci.yml,
+# scripts/lib/audit-mode.sh) and every publish, and this watch makes it visible in the meantime.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '41 2 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisory-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: advisory-watch
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    # Writing issues is its only write access. The two reads let it check for a fix pull request (pull-requests)
+    # and for the last successful nightly (actions).
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      # Every tree is audited through scripts/audit-with-retry.sh inside the script; advisory text reaches gh only
+      # as an argument vector or a --body-file.
+      - name: Audit every tree; keep one issue per advisory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/advisory-watch.mjs

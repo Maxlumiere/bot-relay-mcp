@@ -93,4 +93,49 @@ describe("v2.4.3 R1 — CI audit bypass guard", () => {
     // for bin/relay + bin/spawn-agent.sh.
     expect((stat.mode & 0o100) !== 0).toBe(true);
   });
+
+  /** Each workflow step that calls the wrapper: its step block, and the `if:` of the job it sits in. */
+  function auditSteps(): Array<{ file: string; job: string; jobIf: string | null; step: string }> {
+    const out: Array<{ file: string; job: string; jobIf: string | null; step: string }> = [];
+    for (const file of listYamlFiles(WORKFLOWS_DIR)) {
+      const lines = fs.readFileSync(file, "utf-8").split("\n");
+      lines.forEach((line, idx) => {
+        if (!/audit-with-retry\.sh/.test(line.replace(/#.*$/, ""))) return;
+        let s = idx;
+        while (s > 0 && !/^ {6}- /.test(lines[s])) s--;
+        let e = idx + 1;
+        while (e < lines.length && !/^ {6}- /.test(lines[e]) && !/^ {2}\S/.test(lines[e])) e++;
+        let j = idx;
+        while (j > 0 && !/^ {2}[A-Za-z0-9_-]+:\s*$/.test(lines[j])) j--;
+        let k = j + 1;
+        let jobIf: string | null = null;
+        while (k < lines.length && !/^ {4}steps:/.test(lines[k]) && !/^ {2}\S/.test(lines[k])) {
+          const m = lines[k].match(/^ {4}if: (.*)$/);
+          if (m) jobIf = m[1].trim();
+          k++;
+        }
+        out.push({ file: path.relative(PROJECT_ROOT, file), job: lines[j].trim(), jobIf, step: lines.slice(s, e).join("\n") });
+      });
+    }
+    return out;
+  }
+
+  it("(G3) every audit RUNS on every event: no `if:` on its step, and its job runs unless the run is cancelled", () => {
+    const steps = auditSteps();
+    expect(steps.length).toBeGreaterThanOrEqual(2); // the root and the tools/lint audits in checks
+    for (const s of steps) {
+      expect(s.step, `${s.file} ${s.job}`).not.toMatch(/^\s+if:/m);
+      expect([null, "${{ !cancelled() }}"], `${s.file} ${s.job} if: ${s.jobIf}`).toContain(s.jobIf);
+    }
+  });
+
+  it("(G4) whether an audit blocks comes ONLY from scripts/lib/audit-mode.sh: no literal --report-only in a workflow or the gate", () => {
+    for (const s of auditSteps()) {
+      expect(s.step, s.file).not.toMatch(/--report-only/);
+      expect(s.step, s.file).toMatch(/\. scripts\/lib\/audit-mode\.sh\n[\s\S]*audit-with-retry\.sh high \$\(relay_audit_flag\)/);
+    }
+    for (const f of ["scripts/pre-publish-check.sh"]) {
+      expect(fs.readFileSync(path.join(PROJECT_ROOT, f), "utf-8"), f).not.toMatch(/--report-only/);
+    }
+  });
 });
