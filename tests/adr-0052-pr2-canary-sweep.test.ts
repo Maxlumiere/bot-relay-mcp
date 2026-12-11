@@ -233,12 +233,14 @@ describe("boot A: a dashboard secret set, default limits", () => {
   row("GET /health", () => raw(port(), "GET", "/health"), 200);
   row("HEAD /health", () => raw(port(), "HEAD", "/health"), 200);
   // Express's automatic OPTIONS answer: the route's methods, as text (MEASURED).
-  row("OPTIONS /mcp", () => raw(port(), "OPTIONS", "/mcp"), 200, (s) => expect(s.body).toBe("DELETE, GET, HEAD, POST"));
+  // No route answers OPTIONS: the app's one JSON 404 does (it used to be Express's automatic Allow reply).
+  row("OPTIONS /mcp", () => raw(port(), "OPTIONS", "/mcp"), 404, (s) => expect(JSON.parse(s.body)).toEqual({ error: "not found" }));
   row("GET /dashboard, no credential", () => raw(port(), "GET", "/dashboard"), 401, errorIs("Dashboard secret required"));
   row("GET /api/snapshot, no credential", () => raw(port(), "GET", "/api/snapshot"), 401, errorIs("Dashboard secret required"));
   row("GET /api/snapshot, a wrong bearer", () => raw(port(), "GET", "/api/snapshot", { Authorization: "Bearer wrong" }), 401, errorIs("Dashboard secret required"));
-  // A state-changing dashboard route: csrfCheck refuses before the credential is checked (MEASURED: 403, not 401).
-  row("POST /api/send-message, no credential", () => raw(port(), "POST", "/api/send-message", JSON_CT, JSON.stringify({ from: "a", to: "b", content: "x" })), 403, errorIs("CSRF token missing or mismatched"));
+  // A state-changing dashboard route: csrfCheck refuses before the credential is checked (MEASURED: 403, not 401). With
+  // no Origin and no Sec-Fetch-Site, the exact-origin rule refuses first.
+  row("POST /api/send-message, no credential", () => raw(port(), "POST", "/api/send-message", JSON_CT, JSON.stringify({ from: "a", to: "b", content: "x" })), 403, errorIs("Origin required"));
   row("WS /dashboard/ws, no credential", () => wsUpgrade(port()), 401, errorIs("Unauthorized"));
   row("WS /dashboard/ws, a Host this relay does not serve", () => wsUpgrade(port(), { Host: "evil.example" }), 421, errorIs("Misdirected Request"));
   row("WS /dashboard/ws, an Origin not allowed", () => wsUpgrade(port(), { Origin: "https://evil.example" }), 403, errorIs("Origin not allowed"));
