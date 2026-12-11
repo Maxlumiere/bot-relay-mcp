@@ -481,9 +481,10 @@ export function detectAgentProcess(
   selfPid: number = process.pid,
   run: CommandRunner = defaultRunner,
   agentPattern: RegExp = resolveAgentPattern(),
+  exeOpts: ExeOpts = {},
 ): AgentProcess | null {
   try {
-    return findAgentProcess(selfPid, buildProcessTable(run), agentPattern);
+    return findAgentProcess(selfPid, buildProcessTable(run, exeOpts), agentPattern);
   } catch {
     return null;
   }
