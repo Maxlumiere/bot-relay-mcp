@@ -312,6 +312,7 @@ describe("PR-D (architect fd2f6b9f Q-B): the deploy check's MINT line", () => {
 // SILENTLY, an UNRECORDED connector (no connectors row to rescue it) vanished from the board and the
 // deploy check could PASS on an incomplete snapshot.
 describe("Codex R2 N3: a malformed process row never vanishes into a PASS", () => {
+  const NO_PROC = { readlink: (): string => { throw new Error("no /proc for a fake pid"); } };
   const raw = (n: number) => START(n).replace(/ UTC$/, "");
   const world = (extraMalformed: boolean) => {
     const rows = [`   10     1 ${raw(1)} claude`, `   11    10 ${raw(2)} node ${SCRIPT}`, `   99     1 ${raw(9)} node ${SCRIPT}`, ...(extraMalformed ? [`   12    10 - - - - - node ${SCRIPT}`] : [])].join("\n");
@@ -322,7 +323,9 @@ describe("Codex R2 N3: a malformed process row never vanishes into a PASS", () =
     const { buildProcessTable } = await import("../src/liveness.js");
     const w = world(extraMalformed);
     const sys = {
-      processTable: () => buildProcessTable((_cmd: string, args: string[]) => (args.includes("pid=,comm=") ? w.comms : w.rows)),
+      // Fake ps rows, so fake /proc too: on Linux a real /proc/<pid>/exe of a fake pid (10, 11, 12, 99) can belong to a
+      // live process on the runner and change what the table carries.
+      processTable: () => buildProcessTable((_cmd: string, args: string[]) => (args.includes("pid=,comm=") ? w.comms : w.rows), NO_PROC),
       cwds: () => new Map<number, string>(),
       exactArgv: () => null,
       allListeners: () => [99],

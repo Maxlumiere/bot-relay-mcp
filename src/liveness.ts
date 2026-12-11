@@ -481,9 +481,10 @@ export function detectAgentProcess(
   selfPid: number = process.pid,
   run: CommandRunner = defaultRunner,
   agentPattern: RegExp = resolveAgentPattern(),
+  exeOpts: ExeOpts = {},
 ): AgentProcess | null {
   try {
-    return findAgentProcess(selfPid, buildProcessTable(run), agentPattern);
+    return findAgentProcess(selfPid, buildProcessTable(run, exeOpts), agentPattern);
   } catch {
     return null;
   }
@@ -714,11 +715,26 @@ export function agreedProfileOf(command: string, executable: string | undefined)
 }
 
 /**
+ * TESTS ONLY: the /proc reader every executable judge uses when its caller passes none (both profile probes), the way
+ * _setAsyncPsRunnerForTests fakes `ps`. A row that fakes `ps` must fake /proc too: on Linux the real /proc/<pid>/exe of a
+ * fake pid can belong to a LIVE process on the runner, which sends the judge down the other branch. Null (the default,
+ * and production: nothing in src/ installs it) = the real /proc.
+ */
+let exeOptsForTests: ExeOpts | null = null;
+export function _setExeOptsForTests(opts: ExeOpts | null): void {
+  exeOptsForTests = opts;
+}
+/** TESTS ONLY: whether a /proc fake is installed (production: never). */
+export function _exeOptsInstalledForTests(): boolean {
+  return exeOptsForTests !== null;
+}
+
+/**
  * 8b's second judge for `pid`: the kernel's executable (Linux /proc/<pid>/exe), BRACKETED by the instance's start
  * (the caller read `start`; it is read again AFTER the exe, and must be equal: else another process now owns the pid
  * → null). Independent of argv. Where the exe is unreadable (or not Linux), the comm read with the same start.
  */
-export async function executableJudgeOf(run: AsyncPsRunner, pid: number, start: string, timeoutMs: number, exeOpts: ExeOpts = {}): Promise<string | null> {
+export async function executableJudgeOf(run: AsyncPsRunner, pid: number, start: string, timeoutMs: number, exeOpts: ExeOpts = exeOptsForTests ?? {}): Promise<string | null> {
   const exe = executableIdentity(pid, exeOpts);
   if (exe === undefined) return commOf(run, pid, start, timeoutMs);
   const out = (await run(["-o", "pid=,lstart=", "-p", String(pid)], { startTokenForm: "utc", timeoutMs })).trim();
@@ -755,8 +771,40 @@ export function getOwnDetectedAgent(): AgentProcess | null {
 export function isStdioObserver(): boolean {
   return stdioObserver;
 }
-/** TESTS ONLY. */
-export function _resetStdioObserverForTests(): void {
+/**
+ * Every profile probe started on the module's own ps runner: its WHOLE work (which can outlive its bound: a late `ps`
+ * answer still runs the rest of the walk) and the registration's landing of its result. Production only adds and
+ * removes; TESTS await it, because the ps runner a test installs is process-global: a walk still in flight from one
+ * row would otherwise make its `ps` calls through the NEXT row's runner.
+ */
+const profileProbesInFlight = new Set<Promise<unknown>>();
+/** Track `p` until it settles; returns `p`. */
+export function trackProfileProbe<T>(p: Promise<T>): Promise<T> {
+  profileProbesInFlight.add(p);
+  const done = (): void => {
+    profileProbesInFlight.delete(p);
+  };
+  p.then(done, done);
+  return p;
+}
+/** A probe's work: tracked when it runs on the module's own ps runner (an injected runner is the caller's business). */
+function probeWork<T>(injected: AsyncPsRunner | undefined, p: Promise<T>): Promise<T> {
+  return injected ? p : trackProfileProbe(p);
+}
+/** TESTS ONLY: how many tracked probes (work or landing) are still in flight. */
+export function _profileProbesInFlightForTests(): number {
+  return profileProbesInFlight.size;
+}
+/** TESTS ONLY: wait until every tracked probe has settled, including any a settling one starts. */
+export async function _settleProfileProbesForTests(): Promise<void> {
+  while (profileProbesInFlight.size > 0) {
+    await Promise.allSettled([...profileProbesInFlight]);
+    await new Promise<void>((res) => setImmediate(res));
+  }
+}
+/** TESTS ONLY: AWAITS every in-flight probe (walks and their landings), then forgets the stdio observer. */
+export async function _resetStdioObserverForTests(): Promise<void> {
+  await _settleProfileProbesForTests();
   stdioObserver = false;
   ownDetectedAgent = null;
 }
@@ -809,7 +857,7 @@ export async function probeAgentProfile(
   const run = opts.run ?? asyncPs;
   const timeoutMs = opts.timeoutMs ?? PROFILE_PROBE_TIMEOUT_MS;
   return bounded(
-    (async () => {
+    probeWork(opts.run, (async () => {
       const out = (await run(["-ww", "-o", "pid=,lstart=,command=", "-p", String(pid)], { startTokenForm: "utc", timeoutMs })).trim();
       const m = out.match(/^(\d+)\s+(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s+(.*)$/);
       if (!m || Number(m[1]) !== pid || !RAW_START_TOKEN_RE.test(m[2]!)) return { profile: null, why: "no coherent process record for the agent pid" };
@@ -817,7 +865,7 @@ export async function probeAgentProfile(
       const judge = await executableJudgeOf(run, pid, m[2]!.trim(), timeoutMs);
       const profile = agreedProfileOf(m[3]!.trim(), judge ?? undefined);
       return profile === null ? { profile: null, why: "the command line and the executable name do not agree on one CLI" } : { profile };
-    })(),
+    })()),
     timeoutMs,
   );
 }
@@ -831,7 +879,7 @@ export async function probeOwnAncestryProfile(opts: { run?: AsyncPsRunner; timeo
   const run = opts.run ?? asyncPs;
   const timeoutMs = opts.timeoutMs ?? PROFILE_PROBE_TIMEOUT_MS;
   return bounded(
-    (async () => {
+    probeWork(opts.run, (async () => {
       const table = parseProcessTable(await run(["-ww", "-axo", "pid=,ppid=,lstart=,command="], { startTokenForm: "utc", timeoutMs }));
       const agent = findAgentProcess(opts.selfPid ?? process.pid, table);
       if (!agent) return { profile: null, why: "no agent process above this relay" };
@@ -840,7 +888,7 @@ export async function probeOwnAncestryProfile(opts: { run?: AsyncPsRunner; timeo
       const judge = entry ? await executableJudgeOf(run, agent.pid, entry.startedAt, timeoutMs) : null;
       const profile = entry ? agreedProfileOf(entry.command, judge ?? undefined) : null;
       return profile === null ? { profile: null, why: "the command line and the executable name do not agree on one CLI" } : { profile };
-    })(),
+    })()),
     timeoutMs,
   );
 }

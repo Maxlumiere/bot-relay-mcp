@@ -26,7 +26,7 @@ import {
   setObservedCliProfile,
   normalizeCliProfile,
 } from "../db.js";
-import { getOwnHostId, isStdioObserver, probeAgentProfile, probeOwnAncestryProfile } from "../liveness.js";
+import { getOwnHostId, isStdioObserver, probeAgentProfile, probeOwnAncestryProfile, trackProfileProbe } from "../liveness.js";
 import { fireWebhooks } from "../webhooks.js";
 import { broadcastDashboardEvent } from "../transport/websocket.js";
 import { log } from "../logger.js";
@@ -130,13 +130,13 @@ export function deriveObservedCliProfile(name: string, input: RegisterAgentInput
   };
   // Per REQUEST (a relay serving both transports picks per request): a stdio request on a stdio server.
   if (isStdioObserver() && currentContext().transport === "stdio") {
-    void probeOwnAncestryProfile().then(land);
+    void trackProfileProbe(probeOwnAncestryProfile().then(land));
     return;
   }
   const ownHost = getOwnHostId();
   if (typeof input.agent_pid !== "number") return;
   if (input.host_id && (!ownHost || input.host_id !== ownHost)) return; // another host's process cannot be probed here
-  void probeAgentProfile(input.agent_pid, input.agent_pid_start ?? null).then(land);
+  void trackProfileProbe(probeAgentProfile(input.agent_pid, input.agent_pid_start ?? null).then(land));
 }
 
 export function handleRegisterAgent(input: RegisterAgentInput) {
