@@ -189,6 +189,69 @@ describe("present-but-empty, joined and oversized Origins", () => {
   });
 });
 
+describe("the 2026-07-28 door (the modern era) is behind the same gate", () => {
+  const MODERN = "2026-07-28";
+  const meta = { "io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "origin-test", version: "0" } };
+  const modern = (port: number, method: string, origin?: string, body?: string) =>
+    fetch(`http://127.0.0.1:${port}/mcp`, {
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "MCP-Protocol-Version": MODERN,
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "health_check",
+        ...(origin === undefined ? {} : { Origin: origin }),
+      },
+      body: method === "POST" ? (body ?? JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "health_check", arguments: {}, _meta: meta } })) : undefined,
+    }).then(async (r) => ({ status: r.status, text: await r.text() }));
+
+  it("POST: absent and allowed reach the modern door (a modern result); a foreign Origin and \"null\" get the gate's 403", async () => {
+    await withServer("http://allowed.example", async (port) => {
+      for (const origin of [undefined, "http://allowed.example"]) {
+        const r = await modern(port, "POST", origin);
+        expect(r.status, `${origin}: ${r.text.slice(0, 200)}`).toBe(200);
+        const body = JSON.parse(r.text) as { id?: number; result?: { content?: Array<{ text?: string }> } };
+        expect(body.id).toBe(7);
+        expect(body.result?.content?.[0]?.text).toContain('"status": "ok"');
+      }
+      for (const origin of ["http://evil.example", "null"]) {
+        const r = await modern(port, "POST", origin);
+        expect(r.status).toBe(403);
+        expect(JSON.parse(r.text)).toMatchObject({ error: "Origin not allowed on /mcp", setting: "allowed_mcp_origins" });
+      }
+    });
+  });
+
+  it("POST with a foreign Origin and a malformed body: the gate's 403, never the parser's or the modern door's answer", async () => {
+    await withServer("http://allowed.example", async (port) => {
+      const r = await modern(port, "POST", "http://evil.example", "{not json");
+      expect(r.status).toBe(403);
+      expect(JSON.parse(r.text)).toMatchObject({ error: "Origin not allowed on /mcp" });
+      // TWIN: no Origin, the same body reaches the parser (not 403)
+      expect((await modern(port, "POST", undefined, "{not json")).status).not.toBe(403);
+    });
+  });
+
+  it("GET and DELETE with the modern header: a foreign Origin gets the gate's 403; absent gets the door's own answer (not 403)", async () => {
+    await withServer("http://allowed.example", async (port) => {
+      for (const method of ["GET", "DELETE"]) {
+        const refused = await modern(port, method, "http://evil.example");
+        expect(refused.status, method).toBe(403);
+        expect(JSON.parse(refused.text)).toMatchObject({ error: "Origin not allowed on /mcp" });
+        expect((await modern(port, method)).status, `${method} without Origin`).not.toBe(403);
+      }
+    });
+  });
+
+  it("the default (no allowlist): a modern request with any Origin is refused; without one it is served", async () => {
+    await withServer(undefined, async (port) => {
+      expect((await modern(port, "POST", "http://127.0.0.1")).status).toBe(403);
+      expect((await modern(port, "POST")).status).toBe(200);
+    });
+  });
+});
+
 describe("IPv6 origins are canonicalised (a browser sends the compressed form)", () => {
   it("an EXPANDED entry matches a COMPRESSED Origin, and the reverse; the default port folds too", async () => {
     await withServer("http://[0:0:0:0:0:0:0:1]:8080,http://[::2]", async (port) => {
