@@ -438,6 +438,98 @@ describe("busy_timeout exhausted on a keyed send: nothing stored, the retryable 
   });
 });
 
+describe("review round 1: busy BEFORE the auth stamp is the same retryable CONCURRENT_UPDATE", () => {
+  /** Another writer holds the write lock BEFORE the request arrives (so the caller's own auth stamp meets it first). */
+  function holdLockNow(): { release: () => void } {
+    const holder = new BetterSqlite3(TEST_DB_PATH);
+    holder.exec("BEGIN IMMEDIATE");
+    getDb().pragma("busy_timeout = 150");
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      holder.exec("ROLLBACK");
+      holder.close();
+      getDb().pragma("busy_timeout = 5000");
+    };
+    setTimeout(release, 600);
+    return { release };
+  }
+  /** A pair whose sender has NEVER authenticated (first_authed_at IS NULL), so the stamp is a real write. */
+  async function freshPair() {
+    const p = await pair();
+    getDb().prepare("UPDATE agents SET first_authed_at = NULL WHERE name = ?").run(p.from);
+    return p;
+  }
+
+  it("REST, keyed: the lock held before the request → 503 CONCURRENT_UPDATE, Retry-After: 1, nothing stored", async () => {
+    const p = await freshPair();
+    const h = holdLockNow();
+    let r: any;
+    try {
+      r = await operatorPost(port, "/api/send-message", { from: p.from, to: p.to, content: "busy before auth", from_agent_token: p.tok, idempotency_key: "k-pa-rest" });
+    } finally {
+      await new Promise((res) => setTimeout(res, 650));
+      h.release();
+    }
+    expect(r.status, JSON.stringify(r.json)).toBe(503);
+    expect(r.headers["retry-after"]).toBe("1");
+    expect(r.json.error_code).toBe("CONCURRENT_UPDATE");
+    expect(messageRows(p.from)).toHaveLength(0);
+    expect(keyRows(p.from)).toHaveLength(0);
+  });
+
+  it("MCP, keyed: the lock held before the request → CONCURRENT_UPDATE, nothing stored", async () => {
+    const p = await freshPair();
+    const h = holdLockNow();
+    let r: any;
+    try {
+      r = await send(p, { idempotency_key: "k-pa-mcp", content: "busy before auth mcp" });
+    } finally {
+      await new Promise((res) => setTimeout(res, 650));
+      h.release();
+    }
+    expect(r.error_code, JSON.stringify(r)).toBe("CONCURRENT_UPDATE");
+    expect(messageRows(p.from)).toHaveLength(0);
+    expect(keyRows(p.from)).toHaveLength(0);
+  });
+});
+
+describe("review round 1: an unverifiable stored row answers a FIXED public error (no inner detail)", () => {
+  /** Store a keyed send, then break its ciphertext so the retry cannot read it back. */
+  async function brokenStoredSend(key: string) {
+    const p = await pair();
+    const first = await send(p, { idempotency_key: key, content: "original plaintext" });
+    expect(first.success).toBe(true);
+    const db = getDb();
+    const stored = (db.prepare("SELECT content FROM messages WHERE id = ?").get(first.message_id) as { content: string }).content;
+    // drop every separator after the version tag: the decrypt fails with its own inner message (a parse error)
+    const broken = stored.split(":")[0] + ":" + stored.split(":").slice(1).join("");
+    db.prepare("UPDATE messages SET content = ? WHERE id = ?").run(broken, first.message_id);
+    return p;
+  }
+  const INNER = /ciphertext|separator|key_id|iv|decrypt/i;
+
+  it("MCP: the retry's error is the fixed message with a ref; the inner decryption message is not in it", async () => {
+    const p = await brokenStoredSend("k-uv-mcp");
+    const r = await send(p, { idempotency_key: "k-uv-mcp", content: "original plaintext" });
+    expect(r.success).toBe(false);
+    expect(String(r.error)).toMatch(/cannot be read back.*\(ref [0-9a-f]{8}\)/);
+    expect(String(r.error)).not.toMatch(INNER);
+    expect(messageRows(p.from)).toHaveLength(1);
+  });
+
+  it("REST: the same fixed message with a ref, 500 INTERNAL; the inner decryption message is not in it", async () => {
+    const p = await brokenStoredSend("k-uv-rest");
+    const r = await operatorPost(port, "/api/send-message", { from: p.from, to: p.to, content: "original plaintext", from_agent_token: p.tok, idempotency_key: "k-uv-rest" });
+    expect(r.status).toBe(500);
+    expect(r.json.error_code).toBe("INTERNAL");
+    expect(String(r.json.error)).toMatch(/cannot be read back.*\(ref [0-9a-f]{8}\)/);
+    expect(String(r.json.error)).not.toMatch(INNER);
+    expect(messageRows(p.from)).toHaveLength(1);
+  });
+});
+
 describe("a REST 503 CONCURRENT_UPDATE always means nothing was committed", () => {
   it("the ONLY REST emitter of CONCURRENT_UPDATE is /api/send-message's IdempotencyBusyError branch (a syntax pin)", () => {
     // A 503 invites automatic retries, so every route that can send one must mean "nothing committed". Today that is one

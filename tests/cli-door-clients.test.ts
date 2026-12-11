@@ -1464,6 +1464,22 @@ describe.skipIf(!REMOTE_IP)("ADR-0052 PR1: relay send, REMOTE path (/api/send-me
     await f.close();
   }, 60_000);
 
+  it("review round 1: a reset after the write, THEN a refused connection: still `unknown` (exit 3, the key), never exit 2", async () => {
+    let f: Awaited<ReturnType<typeof fakeRemote>> | null = null;
+    f = await fakeRemote((n, _res, sock) => {
+      if (n === 1) {
+        sock.destroy(); // written, unanswered: the message may be stored
+        void f!.close(); // the daemon goes away: the next attempt is refused
+      }
+    });
+    const c = remoteCase("pr1-remote-reset-then-refused", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-unc", "--timeout-ms", "5000"]);
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toMatch(/unknown/);
+    expect(r.stderr).toContain("pr1-k-unc");
+    expect(f.keys()).toEqual(["pr1-k-unc"]);
+  }, 60_000);
+
   it("a refused connection BEFORE the write is a plain failure: exit 2, never `unknown`", async () => {
     const port = await getFreePort();
     const c = remoteCase("pr1-remote-refused", port);
