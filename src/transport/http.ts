@@ -567,10 +567,14 @@ function sendSignInPage(res: Response, failed: boolean): void {
 
 /** Sign-in and sign-out: a body, when present, must be application/x-www-form-urlencoded (else 415, nothing parsed). */
 function signInBodyGate(req: Request, res: Response, next: NextFunction): void {
-  if (req.method !== "POST" || (req.path !== "/dashboard/login" && req.path !== "/dashboard/logout")) return next();
+  if (req.method !== "POST") return next();
+  // The path as Express ROUTES it: case-insensitive, one optional trailing slash (its defaults). An exact compare let
+  // /DASHBOARD/LOGIN or /dashboard/login/ reach the sign-in route past this gate.
+  const routed = req.path.toLowerCase().replace(/\/$/, "");
+  if (routed !== "/dashboard/login" && routed !== "/dashboard/logout") return next();
   const len = req.headers["content-length"];
   const hasBody = (len !== undefined && len !== "0") || req.headers["transfer-encoding"] !== undefined;
-  if (req.path === "/dashboard/login" ? !req.is("application/x-www-form-urlencoded") : hasBody && !req.is("application/x-www-form-urlencoded")) {
+  if (routed === "/dashboard/login" ? !req.is("application/x-www-form-urlencoded") : hasBody && !req.is("application/x-www-form-urlencoded")) {
     res.status(415).json({ error: "unsupported request body encoding", hint: "Sign in with the form at /dashboard (application/x-www-form-urlencoded)." });
     return;
   }
