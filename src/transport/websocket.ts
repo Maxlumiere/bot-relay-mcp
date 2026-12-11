@@ -300,7 +300,11 @@ export function attachDashboardWs(server: HttpServer): void {
     const url = req.url ?? "";
     const pathOnly = url.split("?")[0];
     log.debug(`[dashboard-ws] upgrade request url="${url}" path="${pathOnly}"`);
-    if (pathOnly !== "/dashboard/ws") return;
+    // Nothing else in this process accepts an upgrade: close it (left open, it held a socket until the client gave up).
+    if (pathOnly !== "/dashboard/ws") {
+      socket.destroy();
+      return;
+    }
 
     // v2.2.0 Codex H3: Host-header check BEFORE auth. DNS-rebinding
     // attempts against /dashboard/ws now get the same 421 signal as the
@@ -368,6 +372,13 @@ export function attachDashboardWs(server: HttpServer): void {
   // Nothing thrown while handling an upgrade may reach the process: the daemon answers an uncaught exception with
   // shutdown(1), so one malformed handshake would stop the relay for everyone. A throw destroys THAT socket only.
   server.on("upgrade", (req, socket, head) => {
+    // FIRST, before any branch: Node removes its own 'error' listener when it hands a socket to the 'upgrade'
+    // listener, so a client reset (ECONNRESET, EPIPE) on this socket would otherwise be an uncaught error, which the
+    // daemon answers with shutdown(1). The ws library adds its own once it takes the socket; this one stays as a floor.
+    socket.on("error", (err) => {
+      log.debug(`[dashboard-ws] upgrade socket error (${(err as Error).message}): closed.`);
+      socket.destroy();
+    });
     try {
       onUpgrade(req, socket, head);
     } catch (err) {
