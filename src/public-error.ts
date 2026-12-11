@@ -22,8 +22,39 @@ import { ErrorCode as McpErrorCode, McpError } from "@modelcontextprotocol/sdk/t
 import { ZodError as ZodErrorV3 } from "zod/v3";
 import { log } from "./logger.js";
 
+/** `f()`, or undefined when it throws (a hostile getter, a revoked Proxy). */
+function safely<T>(f: () => T): T | undefined {
+  try {
+    return f();
+  } catch {
+    return undefined;
+  }
+}
+
 function isZodError(err: unknown): boolean {
-  return err instanceof ZodErrorV3 || (err instanceof Error && err.name === "ZodError");
+  return err instanceof ZodErrorV3 || (err instanceof Error && safely(() => err.name) === "ZodError");
+}
+
+/**
+ * A thrown value's detail for the daemon's own log: its stack, else its message, else String(value). It never throws,
+ * whatever was thrown (a null-prototype object, a getter that throws, a revoked Proxy).
+ */
+export function describeError(err: unknown): string {
+  if (err instanceof Error) {
+    const stack = safely(() => err.stack);
+    if (typeof stack === "string" && stack.length > 0) return stack;
+    const message = safely(() => err.message);
+    if (typeof message === "string") return message;
+  }
+  const s = safely(() => String(err));
+  if (typeof s === "string") return s;
+  return safely(() => Object.prototype.toString.call(err)) ?? "<unprintable thrown value>";
+}
+
+/** A thrown value's message (for a 4xx's debug line), else describeError. Never throws. */
+export function errorMessageOf(err: unknown): string {
+  const message = err !== null && typeof err === "object" ? safely(() => (err as { message?: unknown }).message) : undefined;
+  return typeof message === "string" ? message : describeError(err);
 }
 
 /**
@@ -32,7 +63,7 @@ function isZodError(err: unknown): boolean {
  */
 export function internalErrorMessage(err: unknown, where: string, surface: string): string {
   const ref = crypto.randomBytes(4).toString("hex");
-  const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
+  const detail = describeError(err);
   log.error(`[${surface}] ${where} failed (ref ${ref}): ${detail}`);
   return `internal error (ref ${ref})`;
 }

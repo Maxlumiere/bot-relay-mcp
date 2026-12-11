@@ -68,7 +68,7 @@ import { checkHostHeader, parseHostAllowlist, DEFAULT_LOOPBACK_HOSTNAMES } from 
 import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { loadConfig, resolveDashboardSecret, getConfigPath } from "../config.js";
 import { log } from "../logger.js";
-import { internalErrorMessage } from "../public-error.js";
+import { errorMessageOf, internalErrorMessage, publicError } from "../public-error.js";
 import { prepareMintSecret } from "../mint-gate.js";
 import { publicHealthFields } from "../public-health.js";
 import { pushKanbanSnapshotOnce } from "../dashboard-push.js";
@@ -600,6 +600,49 @@ function setFramingHeaders(res: Response): void {
   res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
 }
 
+/**
+ * An error's HTTP status for the last handler: its `status`, else its `statusCode`, when that is an INTEGER from 400 to
+ * 599; otherwise 500. Express 5's res.status() throws on a non-integer, and a getter can throw: both read as 500.
+ */
+function errorStatusOf(err: unknown): number {
+  if (err === null || typeof err !== "object") return 500;
+  for (const key of ["status", "statusCode"] as const) {
+    let v: unknown;
+    try {
+      v = (err as Record<string, unknown>)[key];
+    } catch {
+      return 500;
+    }
+    if (typeof v === "number") return Number.isInteger(v) && v >= 400 && v <= 599 ? v : 500;
+  }
+  return 500;
+}
+
+/** The last handler's own failure: a fixed JSON 500 with both framing headers, written raw (no res.json), never throwing. */
+function sendFixedInternalError(res: Response, handlerErr: unknown): void {
+  try {
+    log.warn(`[http] the last error handler failed; answered a fixed 500: ${errorMessageOf(handlerErr)}`);
+  } catch {
+    /* the logger itself failed: the reply below is all that is left */
+  }
+  try {
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    res.statusCode = 500;
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    setFramingHeaders(res);
+    res.end('{"error":"internal error"}');
+  } catch {
+    try {
+      res.destroy();
+    } catch {
+      /* nothing more can be done for this response */
+    }
+  }
+}
+
 export function startHttpServer(port: number, host: string, opts: StartHttpOptions = {}): Server {
   const ownerPeek = opts.ownerPeek === true;
   if (ownerPeek && host !== OWNER_PEEK_HOST) {
@@ -993,7 +1036,10 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       const result = await doorDispatch(req, tool, call.params.arguments as Record<string, unknown>, token as string | undefined, secret as string | undefined);
       reply(200, { ok: true, result });
     } catch (err) {
-      reply(500, { ok: false, error: `the owner could not answer: ${(err as Error).message}` });
+      // The door's OWN failure (building the in-process server, connecting the client) answers like an MCP handler: a
+      // generic message and a ref, the detail in the daemon's log. A tool's failure arrives as an McpError, already
+      // generic, and passes unchanged (publicError), so it is not logged twice.
+      reply(500, { ok: false, error: `the owner could not answer: ${errorMessageOf(publicError(err, `owner door ${doorPath}`))}` });
     }
   };
   app.post("/owner/v1/peek", doorBody, doorHandler("/owner/v1/peek"));
@@ -2328,20 +2374,26 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     setFramingHeaders(res);
     res.status(404).json({ error: "not found" });
   });
+  // This handler never throws: if it did, Express would answer with its own HTML page (the stack, a CSP without
+  // frame-ancestors). Any value can be thrown, so every read of it is guarded (errorStatusOf; src/public-error.ts
+  // describeError, errorMessageOf). If the handler still fails (its logging throws, or its reply cannot serialize), the
+  // reply is a fixed JSON 500, written without res.json and without a ref (a ref the log never recorded would mislead).
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) return next(err);
-    const e = err as { status?: unknown; statusCode?: unknown; message?: unknown };
-    const raw = typeof e.status === "number" ? e.status : typeof e.statusCode === "number" ? e.statusCode : 500;
-    const status = raw >= 400 && raw <= 599 ? raw : 500;
-    let message: string;
-    if (status >= 500) {
-      message = internalErrorMessage(err, `${req.method} ${req.path} -> ${status}`, "http");
-    } else {
-      message = status === 400 ? "malformed request body" : status === 413 ? "request body too large" : status === 415 ? "unsupported request body encoding" : "request refused";
-      log.debug(`[http] ${req.method} ${req.path} -> ${status}: ${typeof e.message === "string" ? e.message : String(err)}`);
+    try {
+      const status = errorStatusOf(err);
+      let message: string;
+      if (status >= 500) {
+        message = internalErrorMessage(err, `${req.method} ${req.path} -> ${status}`, "http");
+      } else {
+        message = status === 400 ? "malformed request body" : status === 413 ? "request body too large" : status === 415 ? "unsupported request body encoding" : "request refused";
+        log.debug(`[http] ${req.method} ${req.path} -> ${status}: ${errorMessageOf(err)}`);
+      }
+      setFramingHeaders(res);
+      res.status(status).json({ error: message });
+    } catch (handlerErr) {
+      sendFixedInternalError(res, handlerErr);
     }
-    setFramingHeaders(res);
-    res.status(status).json({ error: message });
   });
 
   const server = app.listen(port, host, (listenErr?: Error) => {

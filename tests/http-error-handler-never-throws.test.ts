@@ -119,6 +119,16 @@ describe("the HTTP app's last error handler never throws (a hostile thrown value
     expect(lines.some((l) => l.includes(`ref ${ref}`)), lines.join("\n")).toBe(true);
   });
 
+  it("an INTEGER status outside 400-599 (200, 1000, 302, -1) is never sent: 500, JSON 'internal error (ref …)', both framing headers", async () => {
+    captureLog();
+    for (const status of [200, 1000, 302, -1]) {
+      forced.make = () => Object.assign(new Error("out-of-range status"), { status });
+      const r = await request("GET", "/health");
+      expect(r.status, `status ${status}`).toBe(500);
+      expect(String(expectJsonFramed(r, `status ${status}`).error)).toMatch(REF);
+    }
+  });
+
   it("a status getter that throws: 500, JSON, both framing headers", async () => {
     captureLog();
     forced.make = () => {

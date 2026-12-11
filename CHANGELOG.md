@@ -15,6 +15,11 @@
 - **Changed:** the dashboard's 401 hint, `relay init`'s printout and the WebSocket refusal say to open `/dashboard` and
   sign in. A non-loopback bind with a dashboard secret and no TLS warns at start that the sign-in crosses in clear.
 
+### The HTTP error handler never throws; the owner door's failure reply names no local detail
+
+- **Fixed:** the HTTP app's last error handler could itself throw on an unusual error (a non-integer status, a getter that throws, an object with no prototype), and Express then answered with its own HTML page: the stack, with the install path, and a CSP without `frame-ancestors`. Every read of the error is now guarded. A 5xx still answers `internal error (ref <id>)`, with the detail in the daemon's log. If the handler cannot log or serialize its reply, it answers a fixed JSON 500 (`{"error":"internal error"}`) that keeps the framing headers.
+- **Fixed:** a failure in the owner door's own setup (not in the tool it runs) reached its sealed reply with the error's message, which could name a path. It now answers `internal error (ref <id>)` too, with the detail logged under that ref. A tool's own failure keeps its reply.
+
 ### The dashboard trusts only its exact origin
 
 - **Security:** cookies are port-blind on localhost (SameSite compares sites, not ports), so a page on another localhost port is same-site with the relay and its browser sends the dashboard cookies. Before, the dashboard trusted any localhost port, and such a page could open the dashboard WebSocket with the operator's cookie and watch activity metadata (event names, agent and channel names, message and task ids; never message content). The dashboard now trusts only its own exact origins: each hostname the Host check accepts, at the bound port.
