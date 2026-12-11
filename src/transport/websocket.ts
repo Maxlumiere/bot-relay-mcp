@@ -42,6 +42,7 @@ import { loadConfig, resolveDashboardSecret } from "../config.js";
 import { isLoopbackPeer } from "../cidr.js";
 import { log } from "../logger.js";
 import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
+import { readRequestCookie } from "./request-cookies.js";
 import {
   checkHostHeader,
   DEFAULT_LOOPBACK_HOSTNAMES,
@@ -172,11 +173,9 @@ function extractSecretCandidate(req: IncomingMessage): { value: string; channel:
     if (q) return { value: q, channel: "query" };
   }
   // 2. Cookie relay_dashboard_auth=<secret>
-  const cookie = req.headers.cookie;
-  if (typeof cookie === "string") {
-    const m = cookie.match(/(?:^|;\s*)relay_dashboard_auth=([^;]+)/);
-    if (m) return { value: decodeURIComponent(m[1]), channel: "cookie" };
-  }
+  // A cookie that does not decode reads as absent (request-cookies.ts): a 401, never a throw.
+  const cookieValue = readRequestCookie(req.headers.cookie, "relay_dashboard_auth");
+  if (cookieValue !== null) return { value: cookieValue, channel: "cookie" };
   // 3. Sec-WebSocket-Protocol: bearer.<secret> — programmatic clients that
   //    cannot set cookies (e.g. Node scripts).
   const proto = req.headers["sec-websocket-protocol"];
@@ -294,7 +293,8 @@ export function attachDashboardWs(server: HttpServer): void {
   const hostAllowlistOverride = parseHostAllowlist(process.env);
   const config = loadConfig();
 
-  server.on("upgrade", (req, socket, head) => {
+  const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer): void => {
+    upgradeThrowForTests?.();
     // Only handle /dashboard/ws; ignore other paths to leave room for
     // future transports + to avoid interfering with Node-internal upgrades.
     const url = req.url ?? "";
@@ -364,6 +364,20 @@ export function attachDashboardWs(server: HttpServer): void {
     wss!.handleUpgrade(req, socket, head, (ws) => {
       wss!.emit("connection", ws, req);
     });
+  };
+  // Nothing thrown while handling an upgrade may reach the process: the daemon answers an uncaught exception with
+  // shutdown(1), so one malformed handshake would stop the relay for everyone. A throw destroys THAT socket only.
+  server.on("upgrade", (req, socket, head) => {
+    try {
+      onUpgrade(req, socket, head);
+    } catch (err) {
+      log.warn(`[dashboard-ws] upgrade handling failed (${(err as Error)?.message ?? String(err)}): the socket is closed.`);
+      try {
+        socket.destroy();
+      } catch {
+        /* already gone */
+      }
+    }
   });
 }
 
@@ -430,6 +444,12 @@ export function broadcastDashboardEvent(evt: DashboardEvent): DashboardBroadcast
 /** Testing-only: register a stand-in client (a fake socket) so a test can drive OPEN / CLOSING / failing sends. */
 export function _addDashboardClientForTests(c: unknown): void {
   clients.add(c as WebSocket);
+}
+
+/** Test-only: a throw at the start of upgrade handling (null = none), so the listener's catch-all is observable. */
+let upgradeThrowForTests: (() => void) | null = null;
+export function _setUpgradeThrowForTests(fn: (() => void) | null): void {
+  upgradeThrowForTests = fn;
 }
 
 /** Testing-only: clear module-scope state between runs. */

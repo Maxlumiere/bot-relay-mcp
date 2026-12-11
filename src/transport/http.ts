@@ -55,6 +55,7 @@ import { startWakeCoverageSweep } from "../wake-coverage-detector.js";
 import { fireWebhooks } from "../webhooks.js";
 import { broadcastDashboardEvent, dashboardBaselineGeneration } from "./websocket.js";
 import { attachDashboardWs } from "./websocket.js";
+import { readRequestCookie } from "./request-cookies.js";
 import {
   DashboardStateBroadcaster,
   resolveTickIntervalMs,
@@ -465,11 +466,9 @@ function resolvePresentedCredential(req: Request): { value: string | null; chann
   if (typeof q === "string" && q.length > 0) {
     return { value: q, channel: "query" };
   }
-  const cookieHeader = req.headers.cookie;
-  if (typeof cookieHeader === "string") {
-    const match = cookieHeader.match(/(?:^|;\s*)relay_dashboard_auth=([^;]+)/);
-    if (match) return { value: decodeURIComponent(match[1]), channel: "cookie" };
-  }
+  // A cookie that does not decode reads as absent (request-cookies.ts): a 401, never a 500.
+  const cookieValue = readRequestCookie(req.headers.cookie, "relay_dashboard_auth");
+  if (cookieValue !== null) return { value: cookieValue, channel: "cookie" };
   return { value: null, channel: "none" };
 }
 /**
@@ -1064,12 +1063,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       });
       return;
     }
-    const cookieHeader = req.headers.cookie;
-    let cookieToken: string | null = null;
-    if (typeof cookieHeader === "string") {
-      const match = cookieHeader.match(/(?:^|;\s*)relay_csrf=([^;]+)/);
-      if (match) cookieToken = decodeURIComponent(match[1]);
-    }
+    const cookieToken = readRequestCookie(req.headers.cookie, "relay_csrf");
     const headerToken = req.headers["x-relay-csrf"];
     const headerTokenStr = typeof headerToken === "string" ? headerToken : null;
     if (!cookieToken || !headerTokenStr || !timingSafeStringEq(cookieToken, headerTokenStr)) {
@@ -1189,14 +1183,9 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // when TLS is on. 90-day expiry, renewed on each POST.
   function dashboardOperatorIdentity(req?: Request): string {
     if (req) {
-      const cookieHeader = req.headers.cookie;
-      if (typeof cookieHeader === "string") {
-        const match = cookieHeader.match(/(?:^|;\s*)relay_operator_identity=([^;]+)/);
-        if (match) {
-          const v = decodeURIComponent(match[1]);
-          if (v && v.length > 0 && v.length <= 64) return v;
-        }
-      }
+      // A malformed cookie reads as absent: the action is still audited, under the env/default operator.
+      const v = readRequestCookie(req.headers.cookie, "relay_operator_identity");
+      if (v && v.length > 0 && v.length <= 64) return v;
     }
     return process.env.RELAY_DASHBOARD_OPERATOR || "dashboard-user";
   }
@@ -1243,12 +1232,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // attribute every mutation to the individual who ran it.
   app.get("/api/operator-identity", dashboardAuthCheck, operatorAuthCheck, originCheck, (req: Request, res: Response) => {
     const env = process.env.RELAY_DASHBOARD_OPERATOR || null;
-    const cookieHeader = req.headers.cookie;
-    let cookieVal: string | null = null;
-    if (typeof cookieHeader === "string") {
-      const m = cookieHeader.match(/(?:^|;\s*)relay_operator_identity=([^;]+)/);
-      if (m) cookieVal = decodeURIComponent(m[1]);
-    }
+    const cookieVal = readRequestCookie(req.headers.cookie, "relay_operator_identity");
     const resolved = dashboardOperatorIdentity(req);
     const source: "cookie" | "env" | "default" =
       cookieVal && cookieVal.length > 0 ? "cookie" : env ? "env" : "default";

@@ -37,7 +37,7 @@ const BAD = "%E0%A4%A";
 
 const db = await import("../src/db.js");
 const { startHttpServer } = await import("../src/transport/http.js");
-const { _resetDashboardWsForTests } = await import("../src/transport/websocket.js");
+const { _resetDashboardWsForTests, _setUpgradeThrowForTests } = await import("../src/transport/websocket.js");
 
 const uncaught: unknown[] = [];
 const onUncaught = (e: unknown) => uncaught.push(e);
@@ -128,6 +128,24 @@ describe("a request cookie that does not decode is treated as absent, at every s
     );
     expect(r.status, r.body).toBe(200);
     expect(count(), "the operator action is audited").toBe(before + 1);
+  });
+});
+
+describe("the upgrade listener's catch-all (defence in depth)", () => {
+  it("ANY throw while handling an upgrade closes that socket only: no uncaught exception, and /health is still 200", async () => {
+    const before = uncaught.length;
+    _setUpgradeThrowForTests(() => {
+      throw new Error("forced upgrade failure");
+    });
+    let result: string;
+    try {
+      result = await wsResult({ Origin: `http://127.0.0.1:${port}` });
+    } finally {
+      _setUpgradeThrowForTests(null);
+    }
+    expect(result, "the socket is closed, not left hanging").toMatch(/^ERROR /);
+    expect(uncaught.length, String(uncaught[uncaught.length - 1])).toBe(before);
+    expect((await req("GET", "/health")).status).toBe(200);
   });
 });
 
