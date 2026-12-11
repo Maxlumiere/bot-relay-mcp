@@ -147,6 +147,7 @@ async function checkDb(p: string): Promise<CheckResult[]> {
       results.push({ name: "schema_info", status: "PASS", detail: `version=${v} (matches CURRENT_SCHEMA_VERSION)` });
       results.push(await checkLegacyStartTokens());
       results.push(await checkTokenDigests());
+      results.push(await checkForeignKeyOrphans());
     } else {
       results.push({
         name: "schema_info",
@@ -609,6 +610,19 @@ async function remoteDoctor(hubUrlRaw: string): Promise<number> {
   }
   process.stdout.write(`\nResult: ${failCount === 0 ? "healthy" : `${failCount} failure(s)`}\n`);
   return failCount === 0 ? 0 : 1;
+}
+
+/**
+ * The foreign key audit, on demand (a forced run of the one-time start-up audit; a complete run sets its marker).
+ * PASS: no orphaned row. WARN: orphaned rows, counted per table (left in place: nothing is deleted).
+ */
+async function checkForeignKeyOrphans(): Promise<CheckResult> {
+  const { getDb, runForeignKeyAuditOnce } = await import("../db.js");
+  const r = runForeignKeyAuditOnce(getDb(), { force: true });
+  if (!r.complete) return { name: "foreign keys", status: "WARN", detail: "the foreign key check could not run (see the log line above)" };
+  const parts = Object.keys(r.counts).sort().map((k) => `${k} ${r.counts[k]}`);
+  if (parts.length === 0) return { name: "foreign keys", status: "PASS", detail: "no orphaned rows" };
+  return { name: "foreign keys", status: "WARN", detail: `orphaned rows (${parts.join(", ")}): left in place, nothing deleted` };
 }
 
 export async function run(argv: string[]): Promise<number> {
