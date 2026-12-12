@@ -319,6 +319,29 @@ describe("the 2026-07-28 door (the modern era) is behind the same gate", () => {
     });
   });
 
+  it("a dashboard origin never admits /mcp: an allowed_dashboard_origins entry gets the gate's 403 in BOTH eras, while the dashboard still serves it", async () => {
+    // The sibling of the self-origin rule: the two settings are separate lists, and /mcp reads only its own.
+    const cfgPath = path.join(TEST_DB_DIR, "dashboard-origin-config.json");
+    fs.writeFileSync(cfgPath, JSON.stringify({ allowed_dashboard_origins: ["http://dash.example"] }), { mode: 0o600 });
+    process.env.RELAY_CONFIG_PATH = cfgPath;
+    try {
+      await withServer(undefined, async (port) => {
+        expect(loadConfig().allowed_dashboard_origins, "precondition: the dashboard entry is loaded").toEqual(["http://dash.example"]);
+        const legacy = await call(port, "POST", "http://dash.example");
+        expect(legacy.status, legacy.text.slice(0, 200)).toBe(403);
+        expect(JSON.parse(legacy.text)).toMatchObject({ error: "Origin not allowed on /mcp", setting: "allowed_mcp_origins" });
+        const mod = await modern(port, "POST", "http://dash.example");
+        expect(mod.status, mod.text.slice(0, 200)).toBe(403);
+        expect(JSON.parse(mod.text)).toMatchObject({ error: "Origin not allowed on /mcp", setting: "allowed_mcp_origins" });
+        // the dashboard does admit it (the entry is live, not ignored)
+        const dash = await fetch(`http://127.0.0.1:${port}/api/snapshot`, { headers: { Origin: "http://dash.example" } });
+        expect(dash.status).toBe(200);
+      });
+    } finally {
+      delete process.env.RELAY_CONFIG_PATH;
+    }
+  });
+
   it("the default (no allowlist): a modern request with any Origin is refused; without one it is served", async () => {
     await withServer(undefined, async (port) => {
       expect((await modern(port, "POST", "http://127.0.0.1")).status).toBe(403);
