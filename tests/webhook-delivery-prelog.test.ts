@@ -284,3 +284,111 @@ describe("deleting a webhook, and purge", () => {
     expect(left).toEqual(["live-failed-once-old", "live-scheduled-old"]);
   });
 });
+
+describe("review R1 P1: the retry claim lease covers a whole attempt, and a claim fences its outcome (two workers)", () => {
+  afterEach(() => vi.useRealTimers());
+  const seedDue = (hookId: string) => {
+    db.scheduleWebhookRetry(hookId, "message.sent", "{}", "seed");
+    db.getDb().prepare("UPDATE webhook_delivery_log SET next_retry_at = '2000-01-01T00:00:00.000Z' WHERE webhook_id = ?").run(hookId);
+  };
+  it("a 120 s timeout: a second worker 61 s later does NOT claim the row (the lease is max(60 s, 2 x timeout), not the fixed 60 s)", () => {
+    const hook = db.registerWebhook("http://127.0.0.1:9/hook", "message.sent");
+    seedDue(hook.id);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = Date.now();
+    vi.setSystemTime(t0);
+    const w1 = db.claimDueWebhookRetries(120_000);
+    expect(w1).toHaveLength(1);
+    const r = rows(hook.id)[0]!;
+    expect(Date.parse(r.claim_expires_at!) - Date.parse(r.claimed_at!)).toBeGreaterThanOrEqual(240_000);
+    vi.setSystemTime(t0 + 61_000); // past the old fixed lease, while worker 1's attempt may still be out
+    expect(db.claimDueWebhookRetries(120_000), "worker 2 must not claim it").toEqual([]);
+  });
+
+  it("after the lease, worker 2 claims; worker 1's LATE outcome (its old claim) changes nothing; worker 2's outcome lands", () => {
+    const hook = db.registerWebhook("http://127.0.0.1:9/hook", "message.sent");
+    seedDue(hook.id);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = Date.now();
+    vi.setSystemTime(t0);
+    const [j1] = db.claimDueWebhookRetries(1000);
+    vi.setSystemTime(t0 + 5 * 60_000);
+    const [j2] = db.claimDueWebhookRetries(1000);
+    expect(j1 && j2, "both workers claimed, one after the other").toBeTruthy();
+    expect(j2!.claim_token).not.toBe(j1!.claim_token);
+    db.recordWebhookRetryOutcome(j1!.log_id, true, 200, null, j1!.claim_token);
+    let r = rows(hook.id)[0]!;
+    expect(r.terminal_status, "worker 1's late success did not apply").toBeNull();
+    expect(r.claimed_at, "worker 2's claim is intact").toBe(j2!.claim_token);
+    db.recordWebhookRetryOutcome(j2!.log_id, true, 204, null, j2!.claim_token);
+    r = rows(hook.id)[0]!;
+    expect(r.terminal_status).toBe("delivered");
+    expect(r.status_code).toBe(204);
+  });
+
+  it("the FIRST attempt's outcome is fenced too: once its in-flight lease ran out and a retry claimed the row, its late outcome changes nothing", () => {
+    const hook = db.registerWebhook("http://127.0.0.1:9/hook", "message.sent");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = Date.now();
+    vi.setSystemTime(t0);
+    const first = db.prelogWebhookDelivery(hook.id, "message.sent", "{}", 1000);
+    vi.setSystemTime(t0 + 5 * 60_000);
+    const [retry] = db.claimDueWebhookRetries(1000);
+    expect(retry?.log_id).toBe(first.id);
+    db.recordFirstWebhookAttempt(first.id, first.claim, true, 200, null);
+    const r = rows(hook.id)[0]!;
+    expect(r.terminal_status).toBeNull();
+    expect(r.claimed_at).toBe(retry!.claim_token);
+  });
+});
+
+describe("review R1 P2: the deadline covers the DNS check; a DNS expiry is the retryable timeout, never a refusal", () => {
+  const SLOW = "slow-dns.test";
+  afterEach(async () => {
+    const { _setWebhookDnsLookupForTests } = await import("../src/url-safety.js");
+    _setWebhookDnsLookupForTests(null);
+  });
+  const slowLookup = async (ms: number) => {
+    const { _setWebhookDnsLookupForTests } = await import("../src/url-safety.js");
+    _setWebhookDnsLookupForTests(async (host: string) => {
+      if (host === SLOW) await new Promise((r) => setTimeout(r, ms));
+      return [{ address: "127.0.0.1" }];
+    });
+  };
+
+  it("the first attempt: a lookup slower than the timeout ends it within timeout + 250 ms as a retryable timeout; nothing posted", async () => {
+    const rx = await receiver(() => 200);
+    const port = new URL(rx.url).port;
+    const hook = db.registerWebhook(`http://${SLOW}:${port}/hook`, "message.sent");
+    await slowLookup(TIMEOUT_MS * 3);
+    const t0 = Date.now();
+    fire();
+    expect(await until(() => rows(hook.id)[0]?.error != null, TIMEOUT_MS * 4)).toBe(true);
+    const took = Date.now() - t0;
+    expect(took, `took ${took} ms`).toBeLessThanOrEqual(TIMEOUT_MS + 250);
+    const r = rows(hook.id);
+    expect(r).toHaveLength(1);
+    expect(r[0]!.error).toMatch(/timed out/);
+    expect(r[0]!.terminal_status, "retryable, not a refusal").toBeNull();
+    expect(r[0]!.retry_count).toBe(1);
+    expect(rx.hits).toEqual([]);
+  });
+
+  it("a retry: a lookup slower than the timeout ends it within timeout + 250 ms as a retryable failure (inside its lease)", async () => {
+    const rx = await receiver(() => 200);
+    const port = new URL(rx.url).port;
+    const hook = db.registerWebhook(`http://${SLOW}:${port}/hook`, "task.posted");
+    db.scheduleWebhookRetry(hook.id, "task.posted", "{}", "seed");
+    db.getDb().prepare("UPDATE webhook_delivery_log SET next_retry_at = '2000-01-01T00:00:00.000Z' WHERE webhook_id = ?").run(hook.id);
+    await slowLookup(TIMEOUT_MS * 3);
+    const t0 = Date.now();
+    webhooks.processDueWebhookRetries();
+    expect(await until(() => rows(hook.id)[0]?.retry_count === 2, TIMEOUT_MS * 4)).toBe(true);
+    const took = Date.now() - t0;
+    expect(took, `took ${took} ms`).toBeLessThanOrEqual(TIMEOUT_MS + 250);
+    const r = rows(hook.id)[0]!;
+    expect(r.error).toMatch(/timed out/);
+    expect(r.terminal_status).toBeNull();
+    expect(rx.hits).toEqual([]);
+  });
+});

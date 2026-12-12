@@ -79,3 +79,25 @@ describe("webhook_timeout_ms bounds the whole delivery", () => {
     expect([a.hits(), b.hits(), c.hits()]).toEqual([1, 1, 1]);
   });
 });
+
+describe("review R1 P2: a redirect's DNS check is inside the same deadline", () => {
+  afterEach(async () => {
+    const { _setWebhookDnsLookupForTests } = await import("../src/url-safety.js");
+    _setWebhookDnsLookupForTests(null);
+  });
+  it("a redirect to a host whose lookup is slower than the timeout ends within timeout + 250 ms, as a timeout", async () => {
+    const { _setWebhookDnsLookupForTests } = await import("../src/url-safety.js");
+    _setWebhookDnsLookupForTests(async (host: string) => {
+      if (host === "slow-redirect.test") await new Promise((r) => setTimeout(r, TIMEOUT_MS * 3));
+      return [{ address: "127.0.0.1" }];
+    });
+    const target = await server({ delayMs: 0, status: 200 });
+    const a = await server({ delayMs: 0, status: 302, location: () => `http://slow-redirect.test:${new URL(target.url).port}/hook` });
+    const t0 = Date.now();
+    const r = await post(a.url);
+    const took = Date.now() - t0;
+    expect(took, `took ${took} ms`).toBeLessThanOrEqual(TIMEOUT_MS + 250);
+    expect(r.error ?? "", JSON.stringify(r)).toMatch(/timed out/);
+    expect(target.hits()).toBe(0);
+  });
+});

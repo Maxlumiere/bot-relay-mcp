@@ -19,6 +19,7 @@ import { execFileSync } from "child_process";
 import { fileURLToPath } from "url";
 import {
   hunkAddedLines, onAddedLines, inLintScope, canaryExpectations, changedFiles, addedLinesBetween, changeRange, ghData, ghProperty,
+  trackedFiles,
 } from "../scripts/ci-lint-lib.mjs";
 import { narrowConfig, ALLOWED_PATHS, UPSTREAM, UPSTREAM_URL } from "../scripts/ci-gitleaks-config.mjs";
 import { verdict } from "../scripts/ci-verdict.mjs";
@@ -102,6 +103,20 @@ describe("the changed-lines reader, on real git repos", () => {
   afterAll(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); });
   const git = (d: string, ...args: string[]) =>
     execFileSync("git", ["-c", "user.email=t@example.invalid", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...args], { cwd: d, encoding: "utf8" }).trim();
+  it("webhook review R1: the whole-tree gate lists every tracked file by its REAL name (git ls-files -z), hostile names included", () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "lint-gate-ls-"));
+    dirs.push(d);
+    git(d, "init", "-q");
+    fs.mkdirSync(path.join(d, "src"));
+    const names = ["src/plain.ts", "src/a\tb.ts", "src/a\nb.ts", 'src/a"b.ts', "src/\u00fcn\u00ef.ts", "src/a\u2028b.ts", "src/has space.ts"];
+    for (const n of names) fs.writeFileSync(path.join(d, n), "export const x = 1;\n");
+    git(d, "add", "-A");
+    git(d, "commit", "-q", "-m", "hostile names");
+    const listed = trackedFiles(d);
+    expect([...listed].sort()).toEqual([...names].sort());
+    // every one of them is in the lint scope, so the gate cannot drop it before its "not linted" check
+    for (const n of names) expect(inLintScope(n), JSON.stringify(n)).toBe(true);
+  });
   const repo = () => {
     const d = fs.mkdtempSync(path.join(os.tmpdir(), "lint-gate-"));
     dirs.push(d);
