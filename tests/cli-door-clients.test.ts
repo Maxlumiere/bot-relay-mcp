@@ -1559,6 +1559,11 @@ describe("review R3: relay send trusts only a validated reply (a fake owner door
     expectUnknown(r, key);
   }, 120_000);
 
+  it("compatibility rule: attempt 1 lost, attempt 2 a 200 success that names NO key (a relay older than the echo): `unknown` (exit 3) with the key, never exit 0", async () => {
+    const { r, key } = await sendVia("nokey-after-lost", ["reset", toolOk({ success: true, message_id: "m-old-relay" })]);
+    expectUnknown(r, key);
+  }, 120_000);
+
   it("P2-1: a FIRST-attempt 200 success carrying a different key: `unknown` (exit 3), never exit 0 (the reply is not for this key)", async () => {
     const { r, key } = await sendVia("mismatch-first", [toolOk({ success: true, message_id: "m-other", idempotency_key: "some-other-key" })]);
     expectUnknown(r, key);
