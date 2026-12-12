@@ -117,9 +117,12 @@ async function sendWithIpFailover(input: DeliveryInput): Promise<SingleResult> {
     error: "no IPs supplied for delivery",
   };
   for (let i = 0; i < attempts; i++) {
+    const left = timeLeft(input);
+    if (left <= 0) return deadlineReached(input);
     const attempt = await sendOnce({
       ...input,
       pinnedIp: ips[i],
+      timeoutMs: Math.min(input.timeoutMs, left),
     });
     lastResult = attempt;
     if (!attempt.error && attempt.statusCode !== null) {
@@ -149,8 +152,41 @@ async function sendWithIpFailover(input: DeliveryInput): Promise<SingleResult> {
   return lastResult;
 }
 
+/**
+ * Webhook ruling (b), condition 2 (as ruled, option A): ONE absolute deadline per delivery, `timeoutMs` from its start,
+ * across every hop, every IP failover attempt and every redirect's DNS check. Before it, a 5 s timeout applied to each
+ * attempt, so one delivery could run up to (MAX_REDIRECTS + 1) x MAX_IP_ATTEMPTS = 18 timeouts. Bounding the delivery is
+ * what makes the in-flight lease (max(60 s, 2 x timeout), src/db.ts) a true bound, so the retry scan never starts a
+ * second attempt while the first is still out. Reaching the deadline is the same retryable timeout failure as before.
+ */
+const deadlines = new WeakMap<DeliveryInput, { at: number; budgetMs: number }>();
+function timeLeft(input: DeliveryInput): number {
+  const d = deadlines.get(input);
+  return d ? d.at - Date.now() : input.timeoutMs;
+}
+function deadlineReached(input: DeliveryInput): SingleResult {
+  const budget = deadlines.get(input)?.budgetMs ?? input.timeoutMs;
+  return { statusCode: null, bodyText: "", error: `request timed out after ${budget}ms (the delivery's deadline)` };
+}
+/** `p`, or the deadline's timeout result if the time left runs out first. */
+async function withinDeadline<T>(input: DeliveryInput, p: Promise<T>): Promise<T | SingleResult> {
+  const left = timeLeft(input);
+  if (left <= 0) return deadlineReached(input);
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<SingleResult>((resolve) => {
+    timer = setTimeout(() => resolve(deadlineReached(input)), left);
+  });
+  try {
+    return await Promise.race([p, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function deliverPinnedPost(input: DeliveryInput): Promise<DeliveryResult> {
+  const deadline = { at: Date.now() + input.timeoutMs, budgetMs: input.timeoutMs };
   let current: DeliveryInput = input;
+  deadlines.set(current, deadline);
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const res = await sendWithIpFailover(current);
     if (res.error || res.statusCode === null) return res;
@@ -183,7 +219,9 @@ export async function deliverPinnedPost(input: DeliveryInput): Promise<DeliveryR
         error: `invalid Location header "${location}": ${err instanceof Error ? err.message : String(err)}`,
       };
     }
-    const safety = await validateWebhookUrl(nextUrl);
+    const checked = await withinDeadline(current, validateWebhookUrl(nextUrl));
+    if ("bodyText" in checked) return checked; // the deadline came first
+    const safety = checked;
     if (!safety.ok) {
       return {
         statusCode: null,
@@ -215,6 +253,7 @@ export async function deliverPinnedPost(input: DeliveryInput): Promise<DeliveryR
       body: current.body,
       timeoutMs: current.timeoutMs,
     };
+    deadlines.set(current, deadline);
   }
   // Unreachable — the loop always returns or hits the MAX_REDIRECTS guard.
   return { statusCode: null, bodyText: "", error: "redirect loop exceeded guard (internal)" };

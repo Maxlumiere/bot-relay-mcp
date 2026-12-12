@@ -18,6 +18,10 @@
  *                             the files are linted from the working tree. Exit 1 on any finding, and on any changed
  *                             file whose added lines cannot be mapped or that ESLint did not lint.
  *   --all                     REPORT ONLY: every finding in LINT_SCOPE across the tree, counted by rule. Exit 0.
+ *   --whole <rule> <prefix>   BLOCKING: every tracked file in the lint scope under <prefix> (e.g. `src/`), the WHOLE
+ *                             file, for ONE rule; exit 1 on any finding of it. In the same run the rule must fire on
+ *                             its own canary (tools/lint/canary), so the check never passes blind; a prefix that
+ *                             matches no file, or a file ESLint returns no result for, also fails.
  *   --plant-check             CI ONLY (refuses elsewhere: it commits into the checkout): commit the floating-promise
  *                             canary under a hostile name (a space, a tab, non-ASCII) and marked `-diff`, run --push on
  *                             that commit, and REQUIRE it to block with no-floating-promises on that file; then reset.
@@ -119,6 +123,38 @@ async function all() {
   summary(["### Lint debt (report only, whole tree)", `${names.length} files, ${found.length} finding(s)`, ...Object.entries(byRule).map(([k, v]) => `- ${k}: ${v}`)]);
 }
 
+async function whole(rule, prefix) {
+  const names = execFileSync("git", ["ls-files"], { cwd: ROOT, encoding: "utf8" }).split("\n").filter((f) => inLintScope(f) && f.startsWith(prefix));
+  const canaryDir = path.join(TOOLS, "canary");
+  const canaries = fs
+    .readdirSync(canaryDir)
+    .filter((f) => f.endsWith(".ts"))
+    .map((f) => path.join(canaryDir, f))
+    .filter((f) => canaryExpectations(path.relative(ROOT, f), fs.readFileSync(f, "utf8")).some((e) => e.rule === rule));
+  const fail = (why) => {
+    console.log(ghData(`lint --whole ${rule} ${prefix}: FAIL: ${why}`));
+    summary([`### Lint (${rule}, whole files under ${prefix})`, `FAIL: ${ghData(why)}`]);
+    process.exit(1);
+  };
+  if (names.length === 0) fail("no tracked file in the lint scope under this prefix (the check would pass having linted nothing)");
+  if (canaries.length === 0) fail("no canary expects this rule, so nothing proves it is live");
+  const results = await (await eslint()).lintFiles([...names.map((f) => path.join(ROOT, f)), ...canaries]);
+  const rel = (r) => path.relative(ROOT, r.filePath).split(path.sep).join("/");
+  const canarySet = new Set(canaries.map((f) => path.relative(ROOT, f).split(path.sep).join("/")));
+  const live = results.some((r) => canarySet.has(rel(r)) && r.messages.some((m) => m.ruleId === rule));
+  if (!live) fail("the rule did not fire on its canary in this run (switched off or broken): the check would run blind");
+  const linted = new Set(results.map(rel));
+  const notLinted = names.filter((f) => !linted.has(f));
+  const found = results
+    .filter((r) => !canarySet.has(rel(r)))
+    .flatMap((r) => r.messages.filter((m) => m.ruleId === rule).map((m) => ({ file: rel(r), line: m.line, rule, message: m.message })));
+  for (const f of notLinted) found.push({ file: f, line: 1, rule: "not-linted", message: "ESLint returned no result for this file" });
+  console.log(ghData(`lint --whole ${rule} ${prefix}: ${names.length} file(s), ${found.length} finding(s) (the rule fired on its canary)`));
+  found.forEach((f) => annotate(f));
+  summary([`### Lint (${rule}, whole files under ${prefix})`, `${names.length} file(s): **${found.length} finding(s)**`, ...found.map((f) => `- \`${f.file}:${f.line}\` ${f.rule}: ${f.message}`)]);
+  if (found.length) process.exit(1);
+}
+
 function plantCheck() {
   if (process.env.GITHUB_ACTIONS !== "true") {
     console.error("--plant-check runs only in GitHub Actions: it commits into the checkout");
@@ -159,5 +195,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   else if (mode === "--plant-check") plantCheck();
   else if ((mode === "--pr" || mode === "--push") && b) await changed(mode.slice(2), a, b);
   else if (mode === "--all") await all();
-  else { console.error("usage: lint-changed.mjs --canary | --pr <base> <head> | --push <before> <after> | --all | --plant-check"); process.exit(2); }
+  else if (mode === "--whole" && a && b) await whole(a, b);
+  else { console.error("usage: lint-changed.mjs --canary | --pr <base> <head> | --push <before> <after> | --all | --whole <rule> <prefix> | --plant-check"); process.exit(2); }
 }
