@@ -48,6 +48,9 @@ delete process.env.RELAY_ALLOW_LEGACY;
 process.env.RELAY_ENCRYPTION_KEY = crypto.randomBytes(32).toString("base64");
 process.env.RELAY_ALLOW_PRIVATE_WEBHOOKS = "1";
 process.env.RELAY_DASHBOARD_SECRET = OPERATOR_SECRET;
+// Every row here runs against one in-process server from one IP, within a minute: the per-IP request rate (not under
+// test in this file) would otherwise refuse the later rows with 429 as rows are added.
+process.env.RELAY_HTTP_RATE_LIMIT_PER_MINUTE = "100000";
 
 const { startHttpServer } = await import("../src/transport/http.js");
 const dbm = await import("../src/db.js");
@@ -282,6 +285,35 @@ describe("a retry with the same key and the same payload is a duplicate: same id
     expect(messageRows(p.from)).toHaveLength(1);
     expect(wakeRows(p.to)).toBe(1);
     expect(hooksForContent("rest body")).toBe(1);
+  });
+});
+
+// Review R3 (P2-1): `relay send` clears an uncertain outcome only on a reply that names ITS key, so a keyed reply echoes
+// the key it was answered for (first send and duplicate, both surfaces). An unkeyed send's reply carries no key field.
+describe("review R3: a keyed reply echoes its idempotency_key", () => {
+  it("MCP: the first send and the duplicate both carry idempotency_key; an unkeyed send has none", async () => {
+    const p = await pair();
+    const first = await send(p, { idempotency_key: "k-echo-mcp" });
+    expect(first.idempotency_key).toBe("k-echo-mcp");
+    const again = await send(p, { idempotency_key: "k-echo-mcp" });
+    expect(again.duplicate).toBe(true);
+    expect(again.idempotency_key).toBe("k-echo-mcp");
+    const unkeyed = await send(p, {});
+    expect(unkeyed.success).toBe(true);
+    expect(unkeyed).not.toHaveProperty("idempotency_key");
+  });
+  it("REST: the first send and the duplicate both carry idempotency_key; an unkeyed send has none", async () => {
+    const p = await pair();
+    const body = { from: p.from, to: p.to, content: "echo body", from_agent_token: p.tok, idempotency_key: "k-echo-rest" };
+    const first = await operatorPost(port, "/api/send-message", body);
+    expect(first.status).toBe(200);
+    expect(first.json.idempotency_key).toBe("k-echo-rest");
+    const again = await operatorPost(port, "/api/send-message", body);
+    expect(again.json.duplicate).toBe(true);
+    expect(again.json.idempotency_key).toBe("k-echo-rest");
+    const unkeyed = await operatorPost(port, "/api/send-message", { from: p.from, to: p.to, content: "echo body 2", from_agent_token: p.tok });
+    expect(unkeyed.status).toBe(200);
+    expect(unkeyed.json).not.toHaveProperty("idempotency_key");
   });
 });
 
@@ -760,6 +792,54 @@ describe("key lifetime follows the agent row and the message row", () => {
     const retry = await send({ ...p, tok: rot.new_token }, { idempotency_key: "k-rot" });
     expect(retry.duplicate).toBe(true);
     expect(retry.message_id).toBe(first.message_id);
+  });
+
+  // Review (F1): a key belongs to the agent ROW. The FK (send_idempotency.from_agent -> agents.name ON DELETE
+  // CASCADE) makes every delete path clear it, including one written later that forgets the explicit clear. Each row:
+  // a re-registered name starts clean (its old key neither dedupes onto the old message nor conflicts with it).
+  async function reRegistered(p: { from: string; to: string; tok: string }) {
+    return { ...p, tok: await register(p.from) };
+  }
+  it("F1: the key's sender references the agent row, ON DELETE CASCADE", () => {
+    const fks = getDb().prepare("PRAGMA foreign_key_list(send_idempotency)").all() as Array<{ table: string; from: string; to: string; on_delete: string }>;
+    expect(fks).toEqual(expect.arrayContaining([expect.objectContaining({ table: "agents", from: "from_agent", to: "name", on_delete: "CASCADE" })]));
+  });
+  it("F1: relay purge-agents (deleteAgentIfAbandoned) clears the keys: the same key after re-register is a NEW message, not the old id", async () => {
+    const p = await pair();
+    const first = await send(p, { idempotency_key: "k-purge-agent" });
+    expect(dbm.deleteAgentIfAbandoned(p.from, new Date(Date.now() + 60_000).toISOString())).toBe(true);
+    expect(keyRows(p.from)).toHaveLength(0);
+    const again = await send(await reRegistered(p), { idempotency_key: "k-purge-agent" });
+    expect(again.success).toBe(true);
+    expect(again.duplicate).toBeUndefined();
+    expect(again.message_id).not.toBe(first.message_id);
+    expect(messageRows(p.from)).toHaveLength(2);
+  });
+  it("F1: after relay purge-agents, the same key with DIFFERENT content is stored, never IDEMPOTENCY_CONFLICT (no trace of the old holder)", async () => {
+    const p = await pair();
+    await send(p, { idempotency_key: "k-purge-agent-2" });
+    expect(dbm.deleteAgentIfAbandoned(p.from, new Date(Date.now() + 60_000).toISOString())).toBe(true);
+    const again = await send(await reRegistered(p), { idempotency_key: "k-purge-agent-2", content: "a different message" });
+    expect(again.error_code).toBeUndefined();
+    expect(again.success).toBe(true);
+    expect(again.duplicate).toBeUndefined();
+  });
+  it("F1: teardownAgent (relay recover) clears the keys: the same key after re-register is a new message", async () => {
+    const p = await pair();
+    const first = await send(p, { idempotency_key: "k-teardown" });
+    dbm.teardownAgent(p.from, "recover");
+    expect(keyRows(p.from)).toHaveLength(0);
+    const again = await send(await reRegistered(p), { idempotency_key: "k-teardown" });
+    expect(again.success).toBe(true);
+    expect(again.duplicate).toBeUndefined();
+    expect(again.message_id).not.toBe(first.message_id);
+  });
+  it("F1: ANY delete of the agent row clears its keys (a raw DELETE that calls no helper: the FK, not the belt)", async () => {
+    const p = await pair();
+    await send(p, { idempotency_key: "k-raw-delete" });
+    expect(keyRows(p.from)).toHaveLength(1);
+    getDb().prepare("DELETE FROM agents WHERE name = ?").run(p.from);
+    expect(keyRows(p.from)).toHaveLength(0);
   });
 
   it("deleting the message cascades its key away; the same key then sends a new message", async () => {

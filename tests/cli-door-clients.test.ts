@@ -1425,6 +1425,7 @@ describe("ADR-0052 PR1: relay send, LOCAL path: an owner door that took the requ
     const daemonPort = readRecord(c).port;
     // a door in front of the daemon: the first connection reads the request and is reset; the later ones are piped through
     let conns = 0;
+    let repliedBytes = 0; // review R3 nit: what the daemon sent back on the later connections (an answer, not a reset)
     const proxy = net.createServer((sock) => {
       conns += 1;
       sock.on("error", () => {});
@@ -1434,6 +1435,7 @@ describe("ADR-0052 PR1: relay send, LOCAL path: an owner door that took the requ
       }
       const up = net.connect(daemonPort, "127.0.0.1");
       up.on("error", () => sock.destroy());
+      up.on("data", (d: Buffer) => (repliedBytes += d.length));
       sock.pipe(up);
       up.pipe(sock);
     });
@@ -1446,6 +1448,10 @@ describe("ADR-0052 PR1: relay send, LOCAL path: an owner door that took the requ
     await new Promise<void>((res) => proxy.close(() => res()));
     await stopDaemon(d.child);
     expect(conns, "attempt 2 reached the daemon").toBeGreaterThanOrEqual(2);
+    // Review R3 nit: a reset on every connection would also pass the lines above. The daemon ANSWERED attempt 2 (bytes
+    // came back through the proxy), and that answer, the token refusal it authenticated, is what relay send reports.
+    expect(repliedBytes, "the daemon answered attempt 2").toBeGreaterThan(0);
+    expect(r.stderr).toMatch(/AUTH_FAILED/);
     expect(r.status, r.stderr).toBe(3);
     expect(r.stderr).toContain("pr1-k-lrr");
   }, 120_000);
@@ -1462,6 +1468,134 @@ describe("ADR-0052 PR1: relay send, LOCAL path: an owner door that took the requ
     await stopDaemon(d.child);
     expect(r.status, r.stderr).toBe(2);
     expect(r.stderr).not.toMatch(/\bunknown\b/);
+  }, 120_000);
+});
+
+// Review R3: `relay send` clears an uncertain outcome only on a VALIDATED reply (success:true, a usable message_id, and
+// the key it sent), checked before --json; a mismatched key is never a success; an answered door refusal is exit 1 (3
+// once an earlier attempt was lost), never "could not reach". A fake owner door that HOLDS the instance key answers
+// sealed replies the CLI must authenticate: every request it opens is relay send's own (`opened` counts them).
+describe("review R3: relay send trusts only a validated reply (a fake owner door holding the instance key)", () => {
+  type Step = "reset" | { status: number; payload: Record<string, unknown> };
+  /** The key relay send is given for a row (a scripted reply echoes it, or not). */
+  const keyOf = (tag: string) => `r3-${tag}`;
+  const toolOk = (body: unknown) => ({ status: 200, payload: { ok: true, result: { content: [{ type: "text", text: typeof body === "string" ? body : JSON.stringify(body) }] } } });
+  /** Answers request i with steps[i] (the last step repeats). */
+  async function scriptedDoor(rec: Rec, steps: Step[]) {
+    const seen: Array<{ opened: boolean; key: unknown; answered: Step }> = [];
+    const s = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const p = req.url ?? "";
+        let env: { ts?: number; client_nonce?: string; iv?: string; ct?: string; tag?: string } = {};
+        try {
+          env = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+        } catch {
+          /* not JSON: not opened */
+        }
+        const ts = Number(env.ts);
+        const nonce = String(env.client_nonce);
+        const opened = openSealed(hkdf(rec.key, "req"), reqAad(rec, p, ts, nonce), env) as { args?: { rpc?: { params?: { arguments?: { idempotency_key?: unknown } } } } } | null;
+        const step = steps[Math.min(seen.length, steps.length - 1)]!;
+        seen.push({ opened: opened !== null, key: opened?.args?.rpc?.params?.arguments?.idempotency_key, answered: step });
+        if (step === "reset") {
+          req.socket.resetAndDestroy();
+          return;
+        }
+        res.writeHead(step.status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(seal(hkdf(rec.key, "resp"), respAad(rec, p, ts, nonce, step.status), step.payload)));
+      });
+    });
+    servers.push(s);
+    await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
+    return { port: (s.address() as AddressInfo).port, seen };
+  }
+  /** One `relay send` against the scripted door (a real daemon holds the lock; the record points at the fake door). */
+  async function sendVia(tag: string, steps: Step[], extraArgs: string[] = []) {
+    const c = newCase(tag);
+    const token = seedNativeDb(c);
+    registerExtra(c, "pr1-peer");
+    const d = await startDaemon(c);
+    const rec = readRecord(c);
+    const door = await scriptedDoor(rec, steps);
+    fs.writeFileSync(c.record, JSON.stringify({ ...rec, port: door.port }), { mode: 0o600 });
+    const key = keyOf(tag);
+    const env = { RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(door.port), RELAY_AGENT_TOKEN: token };
+    const r = await relayAsync(c, ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", key, "--timeout-ms", "5000", ...extraArgs], env);
+    await stopDaemon(d.child);
+    // Every request the door saw was relay send's own, sealed with the instance key and carrying ITS key.
+    expect(door.seen.length, r.stderr).toBeGreaterThanOrEqual(1);
+    for (const x of door.seen) {
+      expect(x.opened, "the door opened the request (relay send's own)").toBe(true);
+      expect(x.key).toBe(key);
+    }
+    return { r, key, seen: door.seen };
+  }
+  const expectUnknown = (r: { status: number | null; stdout: string; stderr: string }, key: string) => {
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toMatch(/\bunknown\b/);
+    expect(r.stderr).toContain(`--idempotency-key ${key}`);
+    expect(r.stdout).toBe("");
+  };
+
+  it("P2-1: attempt 1 lost, attempt 2 a 200 success carrying a DIFFERENT key: `unknown` (exit 3) with the key, never exit 0", async () => {
+    const { r, key } = await sendVia("mismatch-after-lost", ["reset", toolOk({ success: true, message_id: "m-other", idempotency_key: "some-other-key" })]);
+    expectUnknown(r, key);
+  }, 120_000);
+
+  it("P2-1: attempt 1 lost, attempt 2 a 200 success with NO message_id, --json: `unknown` (exit 3), nothing on stdout", async () => {
+    const { r, key } = await sendVia("noid-json-after-lost", ["reset", toolOk({ success: true, idempotency_key: keyOf("noid-json-after-lost") })], ["--json"]);
+    expectUnknown(r, key);
+  }, 120_000);
+
+  it("P2-1: attempt 1 lost, attempt 2 a 200 whose tool text is not JSON: `unknown` (exit 3) with the key, never exit 1", async () => {
+    const { r, key } = await sendVia("garbled-after-lost", ["reset", toolOk("this is not json")]);
+    expectUnknown(r, key);
+  }, 120_000);
+
+  it("P2-1: attempt 1 lost, attempt 2 duplicate:true that names NO key: `unknown` (exit 3), never exit 0", async () => {
+    const { r, key } = await sendVia("dup-nokey-after-lost", ["reset", toolOk({ success: true, message_id: "m-dup", duplicate: true })]);
+    expectUnknown(r, key);
+  }, 120_000);
+
+  it("P2-1: a FIRST-attempt 200 success carrying a different key: `unknown` (exit 3), never exit 0 (the reply is not for this key)", async () => {
+    const { r, key } = await sendVia("mismatch-first", [toolOk({ success: true, message_id: "m-other", idempotency_key: "some-other-key" })]);
+    expectUnknown(r, key);
+  }, 120_000);
+
+  it("control: attempt 1 lost, attempt 2 a same-key success: stored (exit 0), the id on stdout", async () => {
+    const { r } = await sendVia("same-after-lost", ["reset", toolOk({ success: true, message_id: "m-ok-1", idempotency_key: keyOf("same-after-lost") })]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("m-ok-1");
+  }, 120_000);
+
+  it("control: attempt 1 lost, attempt 2 a same-key duplicate: stored (exit 0), the original id on stdout", async () => {
+    const { r } = await sendVia("dup-after-lost", ["reset", toolOk({ success: true, message_id: "m-ok-2", duplicate: true, idempotency_key: keyOf("dup-after-lost") })]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("m-ok-2");
+  }, 120_000);
+
+  it("control: a first-attempt success that names no key (a relay older than the echo) is still stored (exit 0)", async () => {
+    const { r } = await sendVia("nokey-first", [toolOk({ success: true, message_id: "m-ok-3" })]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("m-ok-3");
+  }, 120_000);
+
+  it("P2-2: a FIRST-attempt authenticated door refusal is a refusal (exit 1) naming it, never \"could not reach\" (exit 2), no retry", async () => {
+    const { r, seen } = await sendVia("refused-first", [{ status: 403, payload: { ok: false, error: "r3 door says no" } }]);
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stderr).toContain("r3 door says no");
+    expect(r.stderr).not.toMatch(/could not reach/);
+    expect(r.stderr).not.toMatch(/\bunknown\b/);
+    expect(r.stdout).toBe("");
+    expect(seen).toHaveLength(1);
+  }, 120_000);
+
+  it("control: attempt 1 lost, attempt 2 an authenticated door refusal: still `unknown` (exit 3) with the key", async () => {
+    const { r, key, seen } = await sendVia("refused-after-lost", ["reset", { status: 403, payload: { ok: false, error: "r3 door says no" } }]);
+    expectUnknown(r, key);
+    expect(seen.map((x) => (x.answered === "reset" ? "reset" : x.answered.status))).toEqual(["reset", 403]);
   }, 120_000);
 });
 

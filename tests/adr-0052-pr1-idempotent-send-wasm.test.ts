@@ -65,6 +65,15 @@ describe("ADR-0052 PR1 (wasm): the idempotent send on sql.js", () => {
     expect((getDb().prepare("SELECT COUNT(*) AS n FROM messages WHERE from_agent = 'alice'").get() as { n: number }).n).toBe(1);
   });
 
+  it("F1: deleting the agent row cascades its keys on this connection, after a write-back reopened it", () => {
+    registerAgent("alice", "r", []);
+    registerAgent("bob", "r", []);
+    send("k-wasm-3"); // a write: the wasm image is written back, which reopens the connection (its pragmas re-applied)
+    expect((getDb().prepare("SELECT COUNT(*) AS n FROM send_idempotency WHERE from_agent = 'alice'").get() as { n: number }).n).toBe(1);
+    getDb().prepare("DELETE FROM agents WHERE name = 'alice'").run();
+    expect((getDb().prepare("SELECT COUNT(*) AS n FROM send_idempotency WHERE from_agent = 'alice'").get() as { n: number }).n).toBe(0);
+  });
+
   it("deleting the message cascades its key on this connection", () => {
     registerAgent("alice", "r", []);
     registerAgent("bob", "r", []);
