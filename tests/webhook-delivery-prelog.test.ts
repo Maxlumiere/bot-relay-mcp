@@ -1,0 +1,286 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * A webhook delivery's row is written BEFORE the POST as an already-scheduled retry (the ruling's option b), so any write
+ * that fails after the POST leaves the delivery due again: at-least-once, and receivers dedupe on delivery_id.
+ *   1. The pre-log INSERT itself busy → NO POST; one warn with a ref naming the delivery_id and the webhook; the
+ *      `webhook_prelog_failures` count goes up (health_check's authenticated detail).
+ *   2. No overlapping attempts: next_retry_at = now + max(60 s, 2 × the HTTP timeout), and the in-flight row counts as
+ *      claimed. A slow receiver gets exactly ONE POST before the outcome is recorded.
+ *   3. The attempt budget is unchanged: 4 POSTs (the first + 3 retries) before the terminal failure.
+ *   4. "In flight / first attempt" (scheduled, no error) is distinct from "failed once, retry scheduled" (scheduled + an
+ *      error); purge never deletes a non-terminal row of a live subscription.
+ *   Deleting a webhook deletes its non-terminal rows in the same transaction; an outcome for a deleted row is a no-op;
+ *   purge drops a non-terminal row whose subscription is gone.
+ * In process (the source), against a real receiver; the busy rows hold the lock from another PROCESS.
+ */
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import http from "http";
+import { spawn, type ChildProcess } from "child_process";
+import { createRequire } from "module";
+import type { AddressInfo } from "net";
+
+const require = createRequire(import.meta.url);
+const DIR = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wh-prelog-")));
+const DB_PATH = path.join(DIR, "relay.db");
+const CFG_PATH = path.join(DIR, "config.json");
+/** The HTTP timeout here: next_retry_at must then be at least max(60 s, 2 × this) after the pre-log. */
+const TIMEOUT_MS = 1500;
+fs.writeFileSync(CFG_PATH, JSON.stringify({ webhook_timeout_ms: TIMEOUT_MS }), { mode: 0o600 });
+process.env.RELAY_DB_PATH = DB_PATH;
+process.env.RELAY_CONFIG_PATH = CFG_PATH;
+process.env.RELAY_ALLOW_PRIVATE_WEBHOOKS = "1";
+delete process.env.RELAY_ENCRYPTION_KEY;
+
+// The rows wait for real POSTs, retries and (row 1) busy_timeout: past vitest's 5 s default.
+vi.setConfig({ testTimeout: 30_000 });
+const db = await import("../src/db.js");
+const webhooks = await import("../src/webhooks.js");
+const { log } = await import("../src/logger.js");
+
+beforeAll(async () => {
+  await db.initializeDb();
+});
+afterAll(() => {
+  db.closeDb();
+  fs.rmSync(DIR, { recursive: true, force: true });
+});
+
+const servers: http.Server[] = [];
+const procs: ChildProcess[] = [];
+afterEach(async () => {
+  for (const p of procs.splice(0)) if (p.exitCode === null) p.kill("SIGKILL");
+  for (const s of servers.splice(0)) await new Promise<void>((r) => s.close(() => r()));
+  vi.restoreAllMocks();
+});
+beforeEach(() => {
+  db.getDb().prepare("DELETE FROM webhook_delivery_log").run();
+  db.getDb().prepare("DELETE FROM webhook_subscriptions").run();
+});
+
+interface Hit {
+  at: number;
+  retry: boolean;
+  deliveryId: string | undefined;
+}
+/** A receiver; `answer(n)` decides the status of POST n (1-based), after `delayMs(n)`. */
+async function receiver(answer: (n: number) => number, delayMs: (n: number) => number = () => 0) {
+  const hits: Hit[] = [];
+  const s = http.createServer((req, res) => {
+    req.on("data", () => {});
+    req.on("end", () => {
+      hits.push({ at: Date.now(), retry: req.headers["x-relay-retry"] === "1", deliveryId: req.headers["x-relay-delivery-id"] as string | undefined });
+      const n = hits.length;
+      setTimeout(() => res.writeHead(answer(n)).end("ok"), delayMs(n));
+    });
+  });
+  servers.push(s);
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
+  return { url: `http://127.0.0.1:${(s.address() as AddressInfo).port}/hook`, hits };
+}
+type Row = {
+  id: string;
+  webhook_id: string;
+  status_code: number | null;
+  error: string | null;
+  attempted_at: string;
+  retry_count: number;
+  next_retry_at: string | null;
+  terminal_status: string | null;
+  claimed_at: string | null;
+  claim_expires_at: string | null;
+};
+const rows = (webhookId?: string): Row[] =>
+  (webhookId
+    ? db.getDb().prepare("SELECT * FROM webhook_delivery_log WHERE webhook_id = ? ORDER BY attempted_at").all(webhookId)
+    : db.getDb().prepare("SELECT * FROM webhook_delivery_log ORDER BY attempted_at").all()) as Row[];
+const until = async (cond: () => boolean, ms = 8000) => {
+  const end = Date.now() + ms;
+  while (!cond() && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  return cond();
+};
+const fire = () => webhooks.fireWebhooks("message.sent", "wh-a", "wh-b", { message_id: "m1", content: "hi" });
+/** Make every scheduled row due now (the clock moved), then run the piggyback retry scan. */
+const makeDueAndScan = () => {
+  db.getDb().prepare("UPDATE webhook_delivery_log SET next_retry_at = '2000-01-01T00:00:00.000Z' WHERE terminal_status IS NULL AND next_retry_at IS NOT NULL").run();
+  webhooks.processDueWebhookRetries();
+};
+
+describe("condition 4: the pre-log row is an already-scheduled retry; 'in flight' and 'failed once' are distinct", () => {
+  it("in flight (the POST is out): ONE row, scheduled (retry_count 1, next_retry_at >= max(60 s, 2 x timeout) ahead), no error, claimed", async () => {
+    const rx = await receiver(() => 200, () => 800);
+    const hook = db.registerWebhook(rx.url, "message.sent");
+    fire();
+    expect(await until(() => rx.hits.length === 1)).toBe(true);
+    const r = rows(hook.id);
+    expect(r).toHaveLength(1);
+    expect(r[0]!.retry_count).toBe(1);
+    expect(r[0]!.error).toBeNull();
+    expect(r[0]!.terminal_status).toBeNull();
+    expect(r[0]!.status_code).toBeNull();
+    const ahead = Date.parse(r[0]!.next_retry_at!) - Date.parse(r[0]!.attempted_at);
+    expect(ahead).toBeGreaterThanOrEqual(Math.max(60_000, 2 * TIMEOUT_MS));
+    expect(r[0]!.claim_expires_at, "the in-flight row counts as claimed").not.toBeNull();
+    await until(() => rows(hook.id)[0]?.terminal_status === "delivered");
+  });
+
+  it("delivered (2xx): the SAME single row becomes terminal 'delivered' with the status, the claim cleared", async () => {
+    const rx = await receiver(() => 204);
+    const hook = db.registerWebhook(rx.url, "message.sent");
+    fire();
+    expect(await until(() => rows(hook.id)[0]?.terminal_status === "delivered")).toBe(true);
+    const r = rows(hook.id);
+    expect(r).toHaveLength(1);
+    expect(r[0]!.status_code).toBe(204);
+    expect(r[0]!.error).toBeNull();
+    expect(r[0]!.claimed_at).toBeNull();
+    expect(rx.hits).toHaveLength(1);
+  });
+
+  it("failed once (a 500): the SAME single row stays scheduled WITH the error, due about 60 s later, the claim cleared", async () => {
+    const rx = await receiver(() => 500);
+    const hook = db.registerWebhook(rx.url, "message.sent");
+    const t0 = Date.now();
+    fire();
+    expect(await until(() => rows(hook.id)[0]?.error != null)).toBe(true);
+    const r = rows(hook.id);
+    expect(r).toHaveLength(1);
+    expect(r[0]!.error).toBe("HTTP 500");
+    expect(r[0]!.retry_count).toBe(1);
+    expect(r[0]!.terminal_status).toBeNull();
+    expect(r[0]!.claimed_at).toBeNull();
+    expect(Date.parse(r[0]!.next_retry_at!) - t0).toBeGreaterThanOrEqual(59_000);
+  });
+});
+
+describe("condition 2: no overlapping attempts", () => {
+  it("a slow receiver (just under the timeout): the row due meanwhile is NOT claimed again: exactly ONE POST before the outcome", async () => {
+    const rx = await receiver(() => 200, () => TIMEOUT_MS - 300);
+    const hook = db.registerWebhook(rx.url, "message.sent");
+    fire();
+    expect(await until(() => rx.hits.length === 1)).toBe(true);
+    // the clock jumps past next_retry_at while the POST is still out, and the piggyback scan runs
+    db.getDb().prepare("UPDATE webhook_delivery_log SET next_retry_at = '2000-01-01T00:00:00.000Z' WHERE webhook_id = ?").run(hook.id);
+    webhooks.processDueWebhookRetries();
+    expect(await until(() => rows(hook.id)[0]?.terminal_status === "delivered", TIMEOUT_MS * 3)).toBe(true);
+    expect(rx.hits, "one POST, not two").toHaveLength(1);
+  });
+});
+
+describe("condition 3: the attempt budget is unchanged", () => {
+  it("a receiver that always fails: 4 POSTs in all (the first + 3 retries), then terminal 'failed'; no fifth", async () => {
+    const rx = await receiver(() => 500);
+    const hook = db.registerWebhook(rx.url, "message.sent");
+    fire();
+    expect(await until(() => rx.hits.length === 1 && rows(hook.id).some((r) => r.error != null && r.claimed_at === null))).toBe(true);
+    for (let i = 2; i <= 6; i++) {
+      makeDueAndScan();
+      await until(() => rx.hits.length >= i && rows(hook.id).every((r) => r.claimed_at === null), 3000);
+    }
+    expect(rx.hits).toHaveLength(4);
+    const terminal = rows(hook.id).filter((r) => r.terminal_status === "failed");
+    expect(terminal).toHaveLength(1);
+    expect(rows(hook.id).filter((r) => r.terminal_status === null && r.retry_count > 0)).toHaveLength(0);
+  });
+});
+
+describe("condition 1: the pre-log INSERT itself busy → no POST, a warn with a ref, the count", () => {
+  it("another process holds the write lock through the pre-log: nothing is POSTed, one warn names the delivery_id and the webhook with a ref, webhook_prelog_failures + 1", async () => {
+    const rx = await receiver(() => 200);
+    const hook = db.registerWebhook(rx.url, "message.sent");
+    const warns: string[] = [];
+    vi.spyOn(log, "warn").mockImplementation((...a: unknown[]) => void warns.push(a.map(String).join(" ")));
+    const before = webhooks.getWebhookPrelogFailures();
+    const holder = spawn(
+      process.execPath,
+      ["-e", `const D = require(${JSON.stringify(require.resolve("better-sqlite3"))}); const d = new D(process.argv[1]); d.exec("BEGIN IMMEDIATE"); process.stdout.write("held\\n"); setTimeout(() => { d.exec("ROLLBACK"); d.close(); process.exit(0); }, 7000);`, DB_PATH],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    procs.push(holder);
+    await new Promise<void>((r) => holder.stdout!.once("data", () => r()));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      fire();
+      // the pre-log waits busy_timeout (5000 ms, synchronously), then fails
+      expect(await until(() => warns.some((w) => w.includes("webhook")), 9000), warns.join("\n")).toBe(true);
+      await new Promise((r) => setTimeout(r, 300));
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+    await new Promise<void>((r) => (holder.exitCode !== null ? r() : holder.once("exit", () => r())));
+    expect(unhandled, "no unhandled rejection").toEqual([]);
+    expect(rx.hits, "no POST without its pre-log row").toEqual([]);
+    const w = warns.filter((x) => x.includes(hook.id));
+    expect(w, warns.join("\n")).toHaveLength(1);
+    expect(w[0]).toMatch(/ref [0-9a-f]{8}/);
+    expect(w[0]).toMatch(/delivery[_ ]id[= ][0-9a-f-]{36}/);
+    expect(webhooks.getWebhookPrelogFailures()).toBe(before + 1);
+    expect(rows(hook.id)).toEqual([]);
+  }, 30_000);
+
+  it("health_check's detail carries webhook_prelog_failures (a number)", async () => {
+    const { handleHealthCheck } = await import("../src/tools/status.js");
+    const r = (await handleHealthCheck({} as never)) as { content: Array<{ text: string }> };
+    const body = JSON.parse(r.content[0]!.text) as Record<string, unknown>;
+    expect(typeof body.webhook_prelog_failures).toBe("number");
+    expect(body.webhook_prelog_failures).toBe(webhooks.getWebhookPrelogFailures());
+  });
+});
+
+describe("deleting a webhook, and purge", () => {
+  it("deleteWebhook deletes its NON-terminal rows (the claim never sees them) and keeps its terminal history", async () => {
+    const rx = await receiver(() => 500);
+    const hook = db.registerWebhook(rx.url, "message.sent");
+    fire();
+    expect(await until(() => rows(hook.id).some((r) => r.error != null && r.claimed_at === null))).toBe(true);
+    db.getDb()
+      .prepare("INSERT INTO webhook_delivery_log (id, webhook_id, event, payload, status_code, error, attempted_at, retry_count, terminal_status) VALUES ('hist-1', ?, 'message.sent', '{}', 200, NULL, ?, 1, 'delivered')")
+      .run(hook.id, new Date().toISOString());
+    expect(db.deleteWebhook(hook.id)).toBe(true);
+    expect(rows(hook.id).map((r) => r.id)).toEqual(["hist-1"]);
+    db.getDb().prepare("UPDATE webhook_delivery_log SET next_retry_at = '2000-01-01T00:00:00.000Z'").run();
+    expect(db.claimDueWebhookRetries()).toEqual([]);
+  });
+
+  it("deleting the webhook DURING a slow POST: no crash, and its outcome is a no-op (no row comes back)", async () => {
+    const rx = await receiver(() => 200, () => 600);
+    const hook = db.registerWebhook(rx.url, "message.sent");
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      fire();
+      expect(await until(() => rx.hits.length === 1)).toBe(true);
+      expect(db.deleteWebhook(hook.id)).toBe(true);
+      await new Promise((r) => setTimeout(r, 1200));
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+    expect(unhandled).toEqual([]);
+    expect(rows(hook.id)).toEqual([]);
+  });
+
+  it("purge: a non-terminal row of a LIVE subscription is never purged, however old; a terminal one is; a non-terminal ORPHAN is purged at any age", async () => {
+    const hook = db.registerWebhook("http://127.0.0.1:9/hook", "message.sent");
+    const old = new Date(Date.now() - 30 * 24 * 3600_000).toISOString();
+    const now = new Date().toISOString();
+    const ins = db.getDb().prepare(
+      "INSERT INTO webhook_delivery_log (id, webhook_id, event, payload, status_code, error, attempted_at, retry_count, next_retry_at, terminal_status) VALUES (?, ?, 'message.sent', '{}', NULL, ?, ?, ?, ?, ?)",
+    );
+    ins.run("live-scheduled-old", hook.id, null, old, 1, now, null);
+    ins.run("live-failed-once-old", hook.id, "HTTP 500", old, 2, now, null);
+    ins.run("terminal-old", hook.id, null, old, 1, null, "delivered");
+    ins.run("orphan-scheduled-new", "no-such-webhook", null, now, 1, now, null);
+    db.purgeOldRecords(db.getDb());
+    const left = rows().map((r) => r.id).sort();
+    expect(left).toEqual(["live-failed-once-old", "live-scheduled-old"]);
+  });
+});
