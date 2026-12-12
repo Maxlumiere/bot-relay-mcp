@@ -4,7 +4,7 @@
 
 ### stdio answers the requests it used to drop
 
-- **Fixed (stdio):** stdio now answers `-32600` to requests it used to drop. A request the stdio transport refuses at its JSON-RPC check (for example a `params` that is an array, a string, a number, a boolean or `null`, or a `jsonrpc` other than `"2.0"`) got no answer, so its client waited forever. It is now answered once with JSON-RPC `-32600` `{"message": "invalid request"}` and its own `id` (`null` when the id is not a string or a number). A notification, and a line that is not JSON, stay unanswered. The HTTP doors already answered these (400 `-32600`) and are unchanged.
+- **Fixed (stdio):** stdio now answers `-32600` to requests it used to drop. A request the stdio transport refuses at its JSON-RPC check (for example a `params` that is an array, a string, a number, a boolean or `null`, or a `jsonrpc` other than `"2.0"`) got no answer, so its client waited forever. It is now answered once with JSON-RPC `-32600` `{"message": "invalid request"}` and its own `id` (`null` when the id is not a string or a number). A notification, and a line that is not JSON, stay unanswered. The HTTP doors already answered these (400 `-32600`) and are unchanged. Known limit: a numeric `id` beyond 2^53 cannot be echoed exactly (JSON parsing rounds it; the SDK has the same limit).
 
 ### One answer for a `tools/call` whose `arguments` is not an object
 

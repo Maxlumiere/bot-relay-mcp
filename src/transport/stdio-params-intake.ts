@@ -90,6 +90,43 @@ export class StdioLineSplitter {
  * before it pauses stdin still sees only itself).
  */
 export function answerDroppedRequests(stdin: Readable, send: (message: unknown) => Promise<void>): () => void {
+  return attachIntake(stdin, send, false);
+}
+
+/**
+ * Review R1 P2-1: connect `server` to `transport` with the intake ALREADY reading `stdin`, ahead of the transport.
+ * - `stdin` is paused first, so nothing flows while the readers are added: the intake (the FIRST `data` listener),
+ *   then the transport's own (connect starts it).
+ * - Then `stdin` resumes: a started transport reads, including on a stream a previous transport paused at its close
+ *   (the transport's own `on("data")` does not resume an explicitly paused stream). From the first byte both readers
+ *   see every chunk, in the same framing.
+ * - A connect that fails detaches the intake and rethrows. The transport's close detaches it first, so the transport
+ *   still counts only itself before it pauses stdin.
+ * Returns the detach.
+ */
+export async function connectWithDroppedRequestAnswers(
+  server: { connect(transport: never): Promise<void> },
+  transport: { send(message: never): Promise<void>; close(): Promise<void> },
+  stdin: Readable,
+): Promise<() => void> {
+  stdin.pause();
+  const detach = attachIntake(stdin, (m) => transport.send(m as never), true);
+  try {
+    await server.connect(transport as never);
+  } catch (err) {
+    detach();
+    throw err;
+  }
+  const closeTransport = transport.close.bind(transport);
+  transport.close = async () => {
+    detach();
+    return closeTransport();
+  };
+  stdin.resume();
+  return detach;
+}
+
+function attachIntake(stdin: Readable, send: (message: unknown) => Promise<void>, first: boolean): () => void {
   const splitter = new StdioLineSplitter();
   const ondata = (chunk: Buffer | string): void => {
     for (const line of splitter.push(chunk).lines) {
@@ -101,8 +138,12 @@ export function answerDroppedRequests(stdin: Readable, send: (message: unknown) 
       }
     }
   };
-  stdin.on("data", ondata);
+  if (first) stdin.prependListener("data", ondata);
+  else stdin.on("data", ondata);
+  let detached = false;
   return () => {
+    if (detached) return;
+    detached = true;
     stdin.off("data", ondata);
     splitter.clear();
   };
