@@ -314,8 +314,16 @@ export async function run(argv: string[]): Promise<number> {
     const parsedResult = toolJson(result);
     return { status: result.isError ? 400 : 200, text: parsedResult ? JSON.stringify(parsedResult) : JSON.stringify(result) };
   };
-  /** Written but unanswered (a timeout, a reset): the message may be stored, so only a same-key retry is safe. */
-  const writtenUnanswered = (why: string) => /did not answer within|ECONNRESET|EPIPE|socket hang up|aborted/i.test(why);
+  /**
+   * Where a failed attempt stood (review R2): the error's STRUCTURED phase (relay-client.ts SendPhase). "sent" = written
+   * and not answered readably (the message may be stored: only a same-key retry is safe); "unsent" = nothing written;
+   * "refused" = an answered refusal of this attempt. The message text is read only for an error that names no phase.
+   */
+  const phaseOf = (err: unknown, why: string): "unsent" | "sent" | "refused" => {
+    const p = (err as { phase?: unknown } | null)?.phase;
+    if (p === "unsent" || p === "sent" || p === "refused") return p;
+    return /did not answer within|ECONNRESET|EPIPE|socket hang up|aborted/i.test(why) ? "sent" : "unsent";
+  };
 
   let status = 0;
   let text = "";
@@ -348,7 +356,7 @@ export async function run(argv: string[]): Promise<number> {
       }
     } catch (err) {
       const why = err instanceof RelayClientError || err instanceof Error ? err.message : String(err);
-      if (!writtenUnanswered(why)) {
+      if (phaseOf(err, why) !== "sent") {
         if (uncertain) {
           lastWhy = `${lastWhy}; then ${why}`;
           break;
@@ -377,6 +385,16 @@ export async function run(argv: string[]): Promise<number> {
   }
 
   if (status < 200 || status >= 300 || (parsed && parsed.success === false)) {
+    if (uncertain) {
+      // Review R2: an earlier attempt was written and not answered, so the message MAY be stored; this later refusal
+      // answers only its own attempt. Only a same-key SUCCESS clears the uncertainty, so this is still `unknown`.
+      process.stderr.write(
+        `relay send: unknown: an earlier attempt was sent but not answered (${lastWhy}), and a retry was then refused ` +
+          `(${route.kind === "remote" ? remoteRefusal(status, parsed) : `daemon returned ${status}`}), so the message may or may not be stored. ` +
+          `Re-run with --idempotency-key ${key} to retry safely: the relay stores it at most once.\n`,
+      );
+      return SEND_EXIT.unknown;
+    }
     process.stderr.write(
       route.kind === "remote"
         ? `relay send: ${remoteRefusal(status, parsed)}\n`

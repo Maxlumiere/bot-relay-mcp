@@ -118,6 +118,10 @@ const isAnchor = (a: unknown): a is { agent_pid: number | null; agent_pid_start:
 };
 /** The ONE address the owner door is reached at (the self-pair guard compares a hub's checked address with it). */
 export const OWNER_DOOR_HOST = "127.0.0.1";
+/** An Error that names where its request stood (review R2): "unsent" (nothing written) or "sent" (outcome unknown). */
+function phased(message: string, phase: "unsent" | "sent"): Error & { phase: "unsent" | "sent" } {
+  return Object.assign(new Error(message), { phase });
+}
 /** ONE sealed exchange; resolves to the OPENED reply, or rejects with a named reason. */
 export function doorExchange(
   port: number,
@@ -153,7 +157,7 @@ export function doorExchange(
         let size = 0;
         m.on("data", (c: Buffer) => {
           size += c.length;
-          if (size > 8 * 1024 * 1024) finish(new Error("the owner's reply is too large"));
+          if (size > 8 * 1024 * 1024) finish(phased("the owner's reply is too large", "sent"));
           else chunks.push(c);
         });
         m.on("end", () => {
@@ -168,15 +172,15 @@ export function doorExchange(
             }
             const opened = doorOpen(doorKey(key, "resp"), doorResponseAad(binding, doorPath, ts, nonce, status), env);
             if (opened === null || typeof opened !== "object" || Array.isArray(opened)) {
-              finish(new Error("the owner's reply failed its authentication (a forged or altered reply, or no owner): nothing from it is shown"));
+              finish(phased("the owner's reply failed its authentication (a forged or altered reply, or no owner): nothing from it is shown", "sent"));
               return;
             }
             finish(null, { status, payload: opened as Record<string, unknown> });
           } catch (err) {
-            finish(new Error(`the owner's reply could not be read (${(err as Error).message})`));
+            finish(phased(`the owner's reply could not be read (${(err as Error).message})`, "sent"));
           }
         });
-        m.on("error", (e) => finish(e));
+        m.on("error", (e) => finish(Object.assign(e, { phase: "sent" as const })));
       },
     );
     // The deadline names its PHASE (as relay-client's pinnedRequest): before the connection is up nothing was written ("could
@@ -193,11 +197,15 @@ export function doorExchange(
     const timer = setTimeout(
       () =>
         finish(
-          new Error(connected ? `the owner did not answer within ${waitMs}ms (timed out)` : `the owner door could not be reached (no connection within ${waitMs}ms)`),
+          connected
+            ? phased(`the owner did not answer within ${waitMs}ms (timed out)`, "sent")
+            : phased(`the owner door could not be reached (no connection within ${waitMs}ms)`, "unsent"),
         ),
       waitMs,
     );
-    req.on("error", (e) => finish(new Error(`the owner door could not be reached (${(e as NodeJS.ErrnoException).code ?? e.message})`)));
+    req.on("error", (e) =>
+      finish(phased(`the owner door could not be reached (${(e as NodeJS.ErrnoException).code ?? e.message})`, connected ? "sent" : "unsent")),
+    );
     req.end(body);
   });
 }

@@ -88,7 +88,7 @@
 - **Schema v29:** a new `send_idempotency` table. The migration is additive.
 - **Changed:** when the database stays busy before anything is done, the call is the retryable `CONCURRENT_UPDATE` and nothing was stored. That covers a keyed send's write, and the first-auth stamp of any authenticated call: REST answers 503 with `Retry-After: 1`, and every MCP tool returns a tool error. Before, a busy stamp was a generic internal error.
 - **Security:** a retry whose stored message cannot be read back (for example, its decryption fails) gets a fixed message with a reference; the cause is logged under that reference and never returned.
-- **Fixed:** `relay send`: once an attempt was sent but not answered, a later failure to reach the daemon still ends as `unknown` (exit 3) and prints the key to retry with. It used to exit 2.
+- **Fixed:** `relay send`: once an attempt was sent but not answered, the outcome stays `unknown` (exit 3, with the key to retry with) until a retry with that key succeeds. A later failure to reach the daemon, or a later refusal (for example a 403 or a 500), no longer turns it into exit 2 or exit 1. Whether an attempt was sent is now decided from where the request stood (no connection, connected, answered), not from the error's text: a reset before the TLS handshake is a plain failure, and an unreadable reply after the request was sent is `unknown`.
 
 ### Node 24.23 in the fleet classifier's option table
 

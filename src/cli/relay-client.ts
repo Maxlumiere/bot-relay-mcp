@@ -28,9 +28,18 @@ import { remoteScope } from "./remote.js";
 import { sameFileIdentity } from "../file-identity.js";
 import { privacyFaults } from "../fs-perms.js";
 
+/**
+ * Where a request stood when it failed (review R2: structured, never read from the message text):
+ *   - "unsent": nothing of it was written (no connection, no TLS handshake, no local door): a retry is safe and the
+ *     outcome is certain (nothing stored);
+ *   - "sent": it may have been written and was not answered readably (a deadline or a reset after the connection,
+ *     an unreadable, forged or oversized reply, a redirect): the outcome is UNKNOWN;
+ *   - "refused": an answered refusal of THIS request (nothing stored by it).
+ */
+export type SendPhase = "unsent" | "sent" | "refused";
 export class RelayClientError extends Error {
   /** The socket error code when the relay could not be reached (e.g. ECONNREFUSED), for callers that branch on it. */
-  constructor(message: string, readonly code?: string) {
+  constructor(message: string, readonly code?: string, readonly phase?: SendPhase) {
     super(message);
   }
 }
@@ -76,10 +85,10 @@ export async function localTool(
   // owner door is bound to it, so present that resolution, not the explicit kind the pin now reads as.
   const { pinnedResolution } = await import("./_instance-db.js");
   const r = opts.dbPath ? resolveInstance({ dbPath: opts.dbPath }) : (pinnedResolution() ?? resolveInstance({}));
-  if (r.kind === "error") throw new RelayClientError(`no local relay instance (${r.reason})`);
+  if (r.kind === "error") throw new RelayClientError(`no local relay instance (${r.reason})`, undefined, "unsent");
   const instanceId = r.kind === "instance" ? r.id : "";
   const v = ownerEndpointVerdict(r.dbPath, instanceId);
-  if (!v.ok) throw new RelayClientError(`no trusted owner door for ${r.dbPath} (${v.reason}): restart the relay daemon if it is running`);
+  if (!v.ok) throw new RelayClientError(`no trusted owner door for ${r.dbPath} (${v.reason}): restart the relay daemon if it is running`, undefined, "unsent");
   const binding = { instance_id: instanceId, db_path: fs.realpathSync.native(r.dbPath) };
   const caller = opts.agentName ?? (typeof args.from === "string" ? args.from : typeof args.agent_name === "string" ? args.agent_name : typeof args.name === "string" ? args.name : "cli");
   let reply: { status: number; payload: Record<string, unknown> };
@@ -100,10 +109,14 @@ export async function localTool(
       Date.now() + (opts.timeoutMs ?? 10_000),
     );
   } catch (err) {
-    throw new RelayClientError((err as Error).message);
+    // doorExchange names where it stood (owner.ts): carried as is. An error without one is treated as possibly sent.
+    const phase = (err as { phase?: SendPhase }).phase ?? "sent";
+    throw new RelayClientError((err as Error).message, undefined, phase);
   }
   const p = reply.payload;
-  if (reply.status !== 200 || p.ok !== true) throw new RelayClientError(`the owner refused (${reply.status}): ${typeof p.error === "string" ? p.error : "no reason given"}`);
+  if (reply.status !== 200 || p.ok !== true) {
+    throw new RelayClientError(`the owner refused (${reply.status}): ${typeof p.error === "string" ? p.error : "no reason given"}`, undefined, "refused");
+  }
   return (p.result ?? {}) as { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
 }
 /** A tool result's text parsed as JSON (null when it is not). */
@@ -189,12 +202,12 @@ function pinnedRequest(
       () =>
         finish(
           connected
-            ? new RelayClientError(`the relay did not answer within ${within}`)
-            : new RelayClientError(`the relay could not be reached (no connection within ${within})`, "ECONNTIMEOUT"),
+            ? new RelayClientError(`the relay did not answer within ${within}`, undefined, "sent")
+            : new RelayClientError(`the relay could not be reached (no connection within ${within})`, "ECONNTIMEOUT", "unsent"),
         ),
       timeoutMs,
     );
-    const onAbort = () => finish(new RelayClientError("the request was cancelled (its caller's deadline)"));
+    const onAbort = () => finish(new RelayClientError("the request was cancelled (its caller's deadline)", undefined, connected ? "sent" : "unsent"));
     if (signal?.aborted) {
       onAbort();
       return;
@@ -215,23 +228,23 @@ function pinnedRequest(
       if (refuseRedirect && status >= 300 && status < 400) {
         // Only the target's ORIGIN (scheme://host[:port]): a Location's userinfo, path, query or fragment can carry the
         // request's secrets (#444 R1 ruling c4454ae5), so they are never printed.
-        finish(new RelayClientError(`the relay answered with a redirect (${status}${m.headers.location ? ` to ${locationOrigin(String(m.headers.location), r)}` : ""}): not followed`));
+        finish(new RelayClientError(`the relay answered with a redirect (${status}${m.headers.location ? ` to ${locationOrigin(String(m.headers.location), r)}` : ""}): not followed`, undefined, "sent"));
         return;
       }
       const chunks: Buffer[] = [];
       let n = 0;
       m.on("data", (c: Buffer) => {
         n += c.length;
-        if (n > 8 * 1024 * 1024) finish(new RelayClientError("the relay's reply is too large"));
+        if (n > 8 * 1024 * 1024) finish(new RelayClientError("the relay's reply is too large", undefined, "sent"));
         else chunks.push(c);
       });
       m.on("end", () => finish(null, { status, text: Buffer.concat(chunks).toString("utf-8") }));
-      m.on("error", (e) => finish(new RelayClientError(e.message)));
+      m.on("error", (e) => finish(new RelayClientError(e.message, undefined, "sent")));
     };
     try {
       req = r.secure ? https.request(opts, onRes) : http.request(opts, onRes);
     } catch (e) {
-      finish(new RelayClientError(`the relay could not be reached (${(e as Error).message})`));
+      finish(new RelayClientError(`the relay could not be reached (${(e as Error).message})`, undefined, "unsent"));
       return;
     }
     // agent: false gives every request a FRESH socket, so the phase event always lies ahead of it.
@@ -242,7 +255,9 @@ function pinnedRequest(
     });
     req.on("error", (e) => {
       const code = (e as NodeJS.ErrnoException).code;
-      finish(new RelayClientError(`the relay could not be reached (${code ?? e.message})`, code));
+      // Before the transport was up nothing was written (a reset before the TLS handshake included); after it, the
+      // request may have been.
+      finish(new RelayClientError(`the relay could not be reached (${code ?? e.message})`, code, connected ? "sent" : "unsent"));
     });
     req.end(body ?? undefined);
   });
