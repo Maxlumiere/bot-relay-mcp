@@ -15,6 +15,7 @@ import os from "os";
 import path from "path";
 import type http from "http";
 import net, { type AddressInfo } from "net";
+import { fileURLToPath } from "url";
 
 const TEST_DB_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "bot-relay-mcp-origin-"));
 process.env.RELAY_DB_PATH = path.join(TEST_DB_DIR, "relay.db");
@@ -234,6 +235,25 @@ describe("one origin rule for /mcp and the dashboard (origin-canon.ts)", () => {
         expect(startError({ [key]: [entry] }), `${key} ${entry}`).not.toContain("write ");
       }
     }
+  });
+
+  it("review delta R1: a host that only LOOKS like a DNS name but parses as IPv4 (hex, octal-ish, dotted hex) is refused in both settings, with the dotted form suggested", () => {
+    for (const key of ["allowed_dashboard_origins", "allowed_mcp_origins"]) {
+      for (const entry of ["http://0x7f000001", "http://0x7f.0.0.1", "http://0x7f.1"]) {
+        const msg = startError({ [key]: [entry] });
+        expect(msg, `${key} ${entry}`).toContain(`${key} entry ${JSON.stringify(entry)} is not an exact origin`);
+        expect(msg, `${key} ${entry}`).toContain('write "http://127.0.0.1"');
+      }
+      // controls: a real DNS name and a dotted-quad stay valid; an uppercase name is the same host
+      expect(startError({ [key]: ["http://example.com", "http://127.0.0.1", "HTTP://Example.COM:8080"] }), key).toBe("");
+    }
+  });
+
+  it("review delta R1: ONE exact-origin matcher (origin-canon.ts exactOriginAllowed); boundary-checks.ts has no comparison of its own", async () => {
+    const canon = (await import("../src/transport/origin-canon.js")) as Record<string, unknown>;
+    expect(typeof canon.exactOriginAllowed, "origin-canon.ts exports exactOriginAllowed").toBe("function");
+    const src = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "transport", "boundary-checks.ts"), "utf-8");
+    expect(src, "boundary-checks.ts never canonicalises an origin itself").not.toMatch(/\bcanonicalOrigin\s*\(/);
   });
 
   it("the pattern helpers are gone (no glob matcher is left to reach): matchesOrigin, checkOrigin, normalizeExactOrigin, isValidMcpOriginEntry", async () => {
