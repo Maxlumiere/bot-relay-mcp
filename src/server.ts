@@ -71,6 +71,7 @@ import { handleSpawnAgent } from "./tools/spawn.js";
 import { runAuthorized } from "./authorization-scope.js";
 import { defaultTokenStore } from "./token-store.js";
 import { getDb, logAudit, getAuthGeneration, abandonPrecondition, checkAndRecordRateLimit, getAgentAuthData, getAgents, resolveAgentByTokenVerdict, explicitCallerCacheGetVerdict, explicitCallerCachePut, markAgentAuthenticated } from "./db.js";
+import { AuthStampBusyError } from "./db.js";
 import { loadConfig } from "./config.js";
 import { log } from "./logger.js";
 import { currentContext, requestContext } from "./request-context.js";
@@ -1459,7 +1460,22 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     // paths equivalent for handler-layer consumers.
     const existingStore = requestContext.getStore();
     const callStore = existingStore ?? { transport: opts.transport ?? ("stdio" as const) };
-    return requestContext.run(callStore, () => runCall(request));
+    try {
+      return await requestContext.run(callStore, () => runCall(request));
+    } catch (err) {
+      // Review round 1 (as ruled): the first-auth stamp stayed busy. It ran before any handler, in one transaction, so
+      // nothing was done: the retryable CONCURRENT_UPDATE, for every tool. Classified by TYPE (only the stamp throws
+      // it), never by a SQLite error code alone.
+      if (err instanceof AuthStampBusyError) {
+        return {
+          content: [
+            { type: "text" as const, text: JSON.stringify({ success: false, error: err.message, error_code: ERROR_CODES.CONCURRENT_UPDATE }, null, 2) },
+          ],
+          isError: true,
+        };
+      }
+      throw err;
+    }
   });
   server.setRequestHandler(CallToolRequestSchema, guarded("tools/call", (request) => callTool(request)));
 

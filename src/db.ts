@@ -7,7 +7,7 @@ import { v4 as uuidv4 } from "uuid";
 import path from "path";
 import fs from "fs";
 import os from "os";
-import { createHash } from "crypto";
+import { createHash, randomBytes } from "crypto";
 // ESM-safe synchronous require for the native driver. The package is
 // "type":"module", so a bare `require(...)` is undefined at runtime — importing
 import {
@@ -519,6 +519,7 @@ function applySchemaSetup(db: CompatDatabase): void {
   migrateSchemaToV2_26(db);
   migrateSchemaToV2_27(db);
   migrateSchemaToV2_28(db);
+  migrateSchemaToV2_29(db);
   seedBuiltinTaskSchemas(db);
   finalizeSchemaVersion(db);
   purgeOldRecords(db);
@@ -835,7 +836,7 @@ function initSchema(db: CompatDatabase): void {
  * Migrations are idempotent and run unconditionally at init; the version
  * bump is the semantic marker visible to backup/restore.
  */
-export const CURRENT_SCHEMA_VERSION = 28;
+export const CURRENT_SCHEMA_VERSION = 29;
 
 /**
  * Read the live DB's recorded schema version. Throws if the table is
@@ -2221,6 +2222,30 @@ function migrateSchemaToV2_25(db: CompatDatabase): void {
  * agent re-registers (NULL reads as UNCOVERED: the safe side).
  */
 /**
+ * ADR-0052 PR1 (schema v29): the idempotent send. One row per (authenticated sender, key), pointing at the message it
+ * stored; a deleted message takes its key with it (ON DELETE CASCADE). created_at is the DB's own clock, and a key is
+ * absent once it is STRICTLY older than 72 h. Additive: existing databases gain an empty table.
+ *
+ * A key belongs to the agent ROW (review F1): from_agent references agents(name) ON DELETE CASCADE, so EVERY delete of
+ * the row clears its keys, a delete path added later included, and a re-registered name starts clean. (relay
+ * purge-agents used to delete the row and leave the keys: the new holder's send with an old key was a silent duplicate
+ * of the old message, or a conflict that told it the old holder used the key.) The explicit clearIdempotencyKeys calls
+ * stay as a belt. A future migration that REBUILDS the agents table must keep this in mind: with foreign_keys ON, its
+ * DROP TABLE agents deletes every key.
+ */
+function migrateSchemaToV2_29(db: CompatDatabase): void {
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS send_idempotency (" +
+      "from_agent TEXT NOT NULL REFERENCES agents(name) ON DELETE CASCADE, " +
+      "idempotency_key TEXT NOT NULL, " +
+      "message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE, " +
+      "created_at TEXT NOT NULL, " +
+      "UNIQUE (from_agent, idempotency_key))"
+  );
+  db.exec("CREATE INDEX IF NOT EXISTS idx_send_idempotency_message ON send_idempotency(message_id)");
+}
+
+/**
  * Schema v28: schema_info.fk_audit_completed_at, the marker of the one-time foreign key audit (runForeignKeyAuditOnce).
  * NULL until a COMPLETE audit run; additive, so every existing database starts unaudited and is audited once.
  */
@@ -2999,10 +3024,37 @@ export function markAgentAuthenticated(name: string, evidence: { basis: "current
   // registration recovery handle (which markEstablished retires). No evidence, no stamp (nothing was proven).
   // At the WRITE, not the dispatch, so every caller is guarded (dispatch, health_check, the dashboard send).
   if (!credentialStillOnRow(name, evidence)) return;
-  getDb()
-    .prepare("UPDATE agents SET first_authed_at = ? WHERE name = ? AND first_authed_at IS NULL")
-    .run(now(), name);
-  markEstablished(name);
+  // Review round 1 (as ruled): the two stamp writes commit together or not at all, and a database that stays busy
+  // (or locked) for the whole wait is the TYPED AuthStampBusyError: nothing was done, so every caller can answer the
+  // retryable CONCURRENT_UPDATE. Only this wrapper throws that type: a busy inside a tool handler keeps its own path.
+  const db = getDb();
+  try {
+    db.transaction(() => {
+      db.prepare("UPDATE agents SET first_authed_at = ? WHERE name = ? AND first_authed_at IS NULL").run(now(), name);
+      markEstablished(name);
+    })();
+  } catch (err) {
+    if (isBusyOrLocked(err)) throw new AuthStampBusyError();
+    throw err;
+  }
+}
+
+/** SQLITE_BUSY / SQLITE_LOCKED, extended codes included (better-sqlite3's `code`). */
+function isBusyOrLocked(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(code);
+}
+
+/**
+ * Review round 1 (as ruled): the first-auth stamp could not take the write lock within busy_timeout. It runs before
+ * any handler, in one transaction, so NOTHING was done: the call is the retryable CONCURRENT_UPDATE (REST 503 with
+ * Retry-After; an MCP tool error).
+ */
+export class AuthStampBusyError extends Error {
+  constructor() {
+    super("the relay's database was busy; nothing was done; retry");
+    this.name = "AuthStampBusyError";
+  }
 }
 
 /** ADR-0005 — orphan TTL (handle expiry + GC threshold). Default 30min (> any legit register→first-auth gap). Env: RELAY_ORPHAN_TTL_MINUTES. */
@@ -3043,6 +3095,7 @@ const REAPABLE_ORPHAN_WHERE = "established_at IS NULL AND session_id IS NULL";
  */
 function deleteReapableOrphan(db: CompatDatabase, name: string): boolean {
   const r = db.prepare(`DELETE FROM agents WHERE name = ? AND ${REAPABLE_ORPHAN_WHERE}`).run(name);
+  if (r.changes > 0) clearIdempotencyKeys(db, name);
   // v2.23.x #140 — an orphan-reap DELETE ends the name's liveness identity, so
   // evict both probe caches unconditionally: a stale entry must not outlive the
   // binding it described and mislabel a re-used name.
@@ -3305,6 +3358,8 @@ export async function explicitCallerCachePut(
 let undeliveredGraceWarned = false;
 
 export function purgeOldRecords(db: CompatDatabase): void {
+  // ADR-0052: idempotency keys STRICTLY older than 72 h, on the DB's own clock (the same rule as the lookup).
+  db.prepare(`DELETE FROM send_idempotency WHERE ${IDEMPOTENCY_EXPIRED_SQL}`).run();
   const now = Date.now();
   const sevenDaysAgo = new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString();
   const thirtyDaysAgo = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -3698,6 +3753,7 @@ export function teardownAgent(
   const tx = db.transaction(() => {
     db.prepare("DELETE FROM agents WHERE name = ?").run(name);
     db.prepare("DELETE FROM agent_capabilities WHERE agent_name = ?").run(name);
+    clearIdempotencyKeys(db, name);
   });
   tx();
   // v2.23.x #140 — a teardown DELETE ends the name's liveness identity, so evict
@@ -5910,14 +5966,18 @@ export function getDashboardAgentSnapshots(
 
 export function unregisterAgent(name: string, expectedSessionId?: string): boolean {
   const db = getDb();
-  let result: { changes: number };
-  if (expectedSessionId) {
-    result = db.prepare(
-      "DELETE FROM agents WHERE name = ? AND session_id = ?"
-    ).run(name, expectedSessionId);
-  } else {
-    result = db.prepare("DELETE FROM agents WHERE name = ?").run(name);
-  }
+  let result: { changes: number } = { changes: 0 };
+  // ADR-0052: the agent's idempotency keys go in the SAME transaction as its row.
+  db.transaction(() => {
+    if (expectedSessionId) {
+      result = db.prepare(
+        "DELETE FROM agents WHERE name = ? AND session_id = ?"
+      ).run(name, expectedSessionId);
+    } else {
+      result = db.prepare("DELETE FROM agents WHERE name = ?").run(name);
+    }
+    if (result.changes > 0) clearIdempotencyKeys(db, name);
+  })();
   // v2.23.x #140 — deleting a row ENDS the name's liveness identity, so evict
   // both probe caches unconditionally. This is not a false-`dead` source (a
   // re-registered name has no anchor yet → computeLivenessVerdict returns
@@ -6553,6 +6613,177 @@ export function getOutstanding(
 }
 
 // --- Message operations ---
+
+let idempotencyBeforeWriteHook: (() => void) | null = null;
+/** Test-only: runs at the start of the keyed send, before its first write (after the caller's own auth and audit). */
+export function _setIdempotencyBeforeWriteHookForTests(fn: (() => void) | null): void {
+  idempotencyBeforeWriteHook = fn;
+}
+let idempotencyAfterLookupHook: (() => void) | null = null;
+/** Test-only: runs inside the idempotent send's transaction, between the key lookup and the insert. */
+export function _setIdempotencyAfterLookupHookForTests(fn: (() => void) | null): void {
+  idempotencyAfterLookupHook = fn;
+}
+
+/** ADR-0052: a key older than this (strictly) on the DB's own clock is absent. 72 h = 3 days of julianday. */
+const IDEMPOTENCY_EXPIRED_SQL = "julianday('now') - julianday(created_at) > 3.0";
+
+/** ADR-0052: delete a sender's idempotency keys (every path that deletes the agent row calls this in its transaction). */
+function clearIdempotencyKeys(db: CompatDatabase, name: string): void {
+  db.prepare("DELETE FROM send_idempotency WHERE from_agent = ?").run(name);
+}
+
+/** ADR-0052: the key was already used by this sender with a different message. Carries no stored field. */
+export class IdempotencyConflictError extends Error {
+  constructor() {
+    super("idempotency_key was already used by this sender with a different message; nothing was sent");
+    this.name = "IdempotencyConflictError";
+  }
+}
+
+/**
+ * ADR-0052: the write lock could not be taken within busy_timeout (another writer held it). The transaction never
+ * began, so NOTHING was stored: a retry with the same key is safe. Reported as the retryable CONCURRENT_UPDATE.
+ */
+export class IdempotencyBusyError extends Error {
+  constructor() {
+    super("the database stayed busy for the whole wait, so nothing was stored; retry with the same idempotency_key");
+    this.name = "IdempotencyBusyError";
+  }
+}
+
+/**
+ * ADR-0052: the stored message a retry must be compared with cannot be read (e.g. its decryption failed): fail closed.
+ * The caller gets a FIXED message with a correlation ref; the cause (the decryption's own error) is logged under that
+ * ref and never returned (review round 1: the inner message is not the caller's to read).
+ */
+export class IdempotencyUnverifiableError extends Error {
+  constructor(cause: unknown) {
+    const ref = randomBytes(4).toString("hex");
+    log.error(`[send] idempotent send: the stored message for this key cannot be read back (ref ${ref}): ${cause instanceof Error ? cause.message : String(cause)}`);
+    super(`idempotency_key matches a stored message that cannot be read back to compare; nothing was sent (ref ${ref})`);
+    this.name = "IdempotencyUnverifiableError";
+  }
+}
+
+/** Two deadlines are the same when both are absent, or they parse to the same instant (else the same string). */
+function sameDeadline(a: string | null, b: string | null): boolean {
+  if (a === null || b === null) return a === b;
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (Number.isNaN(ta) || Number.isNaN(tb)) return a === b;
+  return ta === tb;
+}
+
+/**
+ * ADR-0052 PR1: send_message with an idempotency key. `from` MUST be the authenticated sender (the dispatcher and the
+ * REST gate bind it to the token). In ONE transaction: a live key (not strictly older than 72 h on the DB clock) with
+ * the same EFFECTIVE payload (to, exact decrypted content, priority, disposition, the deadline as an instant) returns
+ * the original message with duplicate:true and writes nothing; a different payload is IdempotencyConflictError; an
+ * expired key is replaced; otherwise the message, its key and its inbox event are inserted together. A UNIQUE
+ * violation means a concurrent send with the same key won: after the rollback the winner is re-read and judged the same
+ * way, and the loser fires NO side effect. Side effects (the in-process inbox signal, the dispatch stamp) run only for
+ * the one stored message; the caller fires the webhook only when duplicate is false.
+ */
+export function sendMessageIdempotent(
+  from: string,
+  to: string,
+  content: string,
+  priority: string,
+  disposition: string,
+  deadline: string | null,
+  key: string
+): { message: MessageRecord; duplicate: boolean } {
+  const db = getDb();
+  if (!db.prepare("SELECT 1 FROM agents WHERE name = ?").get(from)) throw new SenderNotRegisteredError(from);
+  idempotencyBeforeWriteHook?.();
+  const isBusy = (err: unknown) => (err as { code?: string }).code === "SQLITE_BUSY" || /database is locked/i.test((err as Error).message);
+  try {
+    touchAgent(from); // an autocommit write: it can wait out busy_timeout too, with nothing stored
+  } catch (err) {
+    if (isBusy(err)) throw new IdempotencyBusyError();
+    throw err;
+  }
+
+  type KeyRow = { message_id: string; expired: number };
+  type MsgRow = { id: string; from_agent: string; to_agent: string; content: string; priority: string; status: string; created_at: string; disposition: string; deadline: string | null; read_at: string | null };
+  const readKey = (): KeyRow | undefined =>
+    db
+      .prepare(`SELECT message_id, (${IDEMPOTENCY_EXPIRED_SQL}) AS expired FROM send_idempotency WHERE from_agent = ? AND idempotency_key = ?`)
+      .get(from, key) as KeyRow | undefined;
+  /** The duplicate's record, or a throw (conflict / unverifiable); null when the key's message is gone. */
+  const judge = (k: KeyRow): MessageRecord | null => {
+    const m = db
+      .prepare("SELECT id, from_agent, to_agent, content, priority, status, created_at, disposition, deadline, read_at FROM messages WHERE id = ?")
+      .get(k.message_id) as MsgRow | undefined;
+    if (!m) return null;
+    let stored: string;
+    try {
+      stored = decryptContent(m.content) ?? "";
+    } catch (err) {
+      throw new IdempotencyUnverifiableError(err);
+    }
+    const same =
+      m.to_agent === to && stored === content && m.priority === priority && m.disposition === disposition && sameDeadline(m.deadline, deadline);
+    if (!same) throw new IdempotencyConflictError();
+    return { ...m, content: stored } as unknown as MessageRecord;
+  };
+
+  const id = uuidv4();
+  const timestamp = now();
+  const encContent = encryptContent(content);
+  let duplicate: MessageRecord | null = null;
+  let outboxId = 0;
+  const tx = db.transaction(() => {
+    const k = readKey();
+    if (k && !k.expired) {
+      duplicate = judge(k);
+      if (duplicate) return;
+    }
+    idempotencyAfterLookupHook?.();
+    if (k) db.prepare("DELETE FROM send_idempotency WHERE from_agent = ? AND idempotency_key = ?").run(from, key);
+    db.prepare(
+      "INSERT INTO messages (id, from_agent, to_agent, content, priority, status, created_at, disposition, deadline) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)"
+    ).run(id, from, to, encContent, priority, timestamp, disposition, deadline);
+    db.prepare(
+      "INSERT INTO send_idempotency (from_agent, idempotency_key, message_id, created_at) VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+    ).run(from, key, id);
+    const r = db.prepare("INSERT INTO inbox_events (agent_name, reason, created_at, source_pid) VALUES (?, ?, ?, ?)").run(
+      to,
+      "message_received",
+      timestamp,
+      process.pid
+    );
+    outboxId = Number(r.lastInsertRowid);
+  });
+  try {
+    // IMMEDIATE (native): take the write lock BEFORE the key lookup. A deferred transaction that read first cannot
+    // upgrade once another connection has committed: it fails SQLITE_BUSY at once, busy_timeout never consulted
+    // (MEASURED, 16 Sep), so the loser of a race would get an error instead of the duplicate. With the lock taken
+    // first, the loser WAITS (busy_timeout) for the winner's commit and then reads its key. The wasm driver has one
+    // connection (no concurrent writer), and its transaction() is the plain one.
+    const immediate = (tx as unknown as { immediate?: () => void }).immediate;
+    if (typeof immediate === "function") immediate();
+    else tx();
+  } catch (err) {
+    // The write lock never came (busy_timeout exhausted): nothing was stored. Retryable, with the same key.
+    if (isBusy(err)) throw new IdempotencyBusyError();
+    if (/UNIQUE constraint failed: send_idempotency/.test((err as Error).message)) {
+      // Lost a race to a concurrent send with the same key: the winner is committed; judge it, fire nothing.
+      const k = readKey();
+      const winner = k && !k.expired ? judge(k) : null;
+      if (winner) return { message: winner, duplicate: true };
+    }
+    throw err;
+  }
+  if (duplicate) return { message: duplicate, duplicate: true };
+  emitInboxChanged({ agent_name: to, reason: "message_received", id: outboxId });
+  markRecipientDispatched(to, priority);
+  return {
+    message: { id, from_agent: from, to_agent: to, content, priority, status: "pending", created_at: timestamp, disposition, deadline, read_at: null } as MessageRecord,
+    duplicate: false,
+  };
+}
 
 export function sendMessage(
   from: string,
@@ -7655,9 +7886,13 @@ export function listAgentsOlderThan(cutoffIso: string): AgentRecord[] {
  */
 export function deleteAgentIfAbandoned(name: string, cutoffIso: string): boolean {
   const db = getDb();
-  const r = db
-    .prepare("DELETE FROM agents WHERE name = ? AND last_seen < ?")
-    .run(name, cutoffIso);
+  const r = db.transaction(() => {
+    const d = db.prepare("DELETE FROM agents WHERE name = ? AND last_seen < ?").run(name, cutoffIso);
+    // ADR-0052 (review F1): the FK cascade already cleared the keys; the explicit clear is the same belt as every other
+    // delete path.
+    if (d.changes > 0) clearIdempotencyKeys(db, name);
+    return d;
+  })();
   // v2.23.x #140 — a purge DELETE ends the name's liveness identity; evict both
   // probe caches unconditionally, applied uniformly to every delete-of-identity
   // path. A row this stale (last_seen past the cutoff) has no live ~5s cache entry

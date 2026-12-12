@@ -76,6 +76,24 @@
   - **Repair:** where the entry has a canonical form, the error prints it, e.g. `(write "http://127.0.0.1")`: put that in the config instead. A malformed DNS name has none: correct the name.
 - **Changed:** both settings follow one rule (an exact `http(s)://host[:port]`, no wildcard), and both compare a request's `Origin` with one matcher.
 
+### Idempotent send and a capability endpoint
+
+- **Added:** `send_message` and `POST /api/send-message` accept an optional `idempotency_key` (1 to 128 printable ASCII characters without spaces), scoped to the authenticated sender and kept 72 hours.
+  - A retry with the same key and the same message returns the original `message_id` with `duplicate: true`, and stores, wakes and notifies nothing new.
+  - The same key with a different message is `IDEMPOTENCY_CONFLICT` (REST 409), and the reply echoes nothing that was stored.
+  - A key is not a secret: put nothing secret in it.
+- **Changed:** a send's reply now carries `status: "stored"` and `created_at`.
+- **Added:** `relay send` sends a key on every run (a fresh UUIDv4, or `--idempotency-key K`). If a request is sent but no answer comes, it retries with the same key, at most twice, inside `--timeout-ms` (default 10000). It then exits 3 (`unknown`), with the key on stderr. Exit codes: 0 stored, 1 refused, 2 local or unreachable, 3 unknown.
+- **Added:** `GET /v1/meta` returns `{ protocol_version, capabilities }` (today `["idempotent-send"]`). It needs no credential but is behind the Host check.
+- **Added:** a keyed send's reply names the key it answers (`idempotency_key`, on the first send and on a duplicate, both surfaces). An unkeyed send's reply has no such field.
+- **Fixed:** `relay send` counts a reply as this send's success only when it says `success: true`, has a usable `message_id`, and names this send's key. A reply that names another key, or a duplicate that names no key, is never a success. After an attempt that was sent but not answered, any reply that does not pass this check is `unknown` (exit 3, with the key), also with `--json`. **Compatibility with a relay older than this change** (its replies name no key): a first-attempt success that names no key is still accepted; after an attempt that was sent but not answered, a reply that names no key cannot confirm this send, so it is `unknown` (exit 3, with the key to retry with).
+- **Fixed:** `relay send`: an answered refusal from the owner door is exit 1 (3 after an attempt that was sent but not answered), never "could not reach" (exit 2). A failure that does not say whether the request was sent counts as possibly sent (exit 3, never 2); only the steps known to come before anything is sent (no instance, no door, preparing the request, no connection) are exit 2.
+- **Fixed:** deleting an agent always deletes its idempotency keys (a foreign key from `send_idempotency.from_agent` to `agents.name`, `ON DELETE CASCADE`). Before, `relay purge-agents` left them: a new agent registered under the same name and sending with an old key got the old message back as a duplicate and nothing was stored, or a conflict that showed the old agent had used the key.
+- **Schema v29:** a new `send_idempotency` table. The migration is additive.
+- **Changed:** when the database stays busy before anything is done, the call is the retryable `CONCURRENT_UPDATE` and nothing was stored. That covers a keyed send's write, and the first-auth stamp of any authenticated call: REST answers 503 with `Retry-After: 1`, and every MCP tool returns a tool error. Before, a busy stamp was a generic internal error.
+- **Security:** a retry whose stored message cannot be read back (for example, its decryption fails) gets a fixed message with a reference; the cause is logged under that reference and never returned.
+- **Fixed:** `relay send`: once an attempt was sent but not answered, the outcome stays `unknown` (exit 3, with the key to retry with) until a retry with that key succeeds. A later failure to reach the daemon, or a later refusal (for example a 403 or a 500), no longer turns it into exit 2 or exit 1. Whether an attempt was sent is now decided from where the request stood (no connection, connected, answered), not from the error's text: a reset before the TLS handshake is a plain failure, and an unreadable reply after the request was sent is `unknown`.
+
 ### Node 24.23 in the fleet classifier's option table
 
 - **Fixed:** `relay fleet` knows the options node 24.23 adds (3 that take a value, 9 flags, and `--config-file`, a flag), and reads `--experimental-config-file` both ways because it takes the next argument on some node versions and not on others (readings that disagree make the process UNKNOWN).

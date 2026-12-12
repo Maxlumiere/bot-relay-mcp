@@ -19,7 +19,7 @@ import {
   payloadMaxBytes,
 } from "../types.js";
 import { touchMarker, markerPath, markersEnabled } from "../filesystem-marker.js";
-import { getDb, scheduleForeignKeyAudit, sendMessage, unregisterAgent, setAgentStatus, SenderNotRegisteredError, logAudit, getAgentAuthData, getAuthGeneration, setDashboardPrefs, getDashboardAgentSnapshots, markAgentAuthenticated, purgeDeadConnectors, pendingMetadata, getDbPath } from "../db.js";
+import { getDb, scheduleForeignKeyAudit, sendMessage, sendMessageIdempotent, IdempotencyConflictError, IdempotencyUnverifiableError, IdempotencyBusyError, AuthStampBusyError, unregisterAgent, setAgentStatus, SenderNotRegisteredError, logAudit, getAgentAuthData, getAuthGeneration, setDashboardPrefs, getDashboardAgentSnapshots, markAgentAuthenticated, purgeDeadConnectors, pendingMetadata, getDbPath } from "../db.js";
 import { ownedDbPath } from "../sqlite-compat.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
@@ -71,6 +71,7 @@ import { log } from "../logger.js";
 import { errorMessageOf, internalErrorMessage, publicError } from "../public-error.js";
 import { prepareMintSecret } from "../mint-gate.js";
 import { publicHealthFields } from "../public-health.js";
+import { PROTOCOL_VERSION } from "../protocol.js";
 import { pushKanbanSnapshotOnce } from "../dashboard-push.js";
 import { hasForwardingHeader, isPureLoopback, remotePrivilegeOptIn, REMOTE_PRIVILEGE_OPT_IN } from "../remote-privilege.js";
 import { requestContext } from "../request-context.js";
@@ -1013,6 +1014,12 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // regardless of HTTP secret state — 421 is distinct from 401/403 so
   // browsers/curl do not retry an auth handshake against a wrong Host.
   app.use(httpHostCheck);
+
+  // ADR-0052 §3.5: the capability endpoint. Unauthenticated, but AFTER the Host check (unlike /health) and the
+  // per-IP rate limit. Names only: no paths, counts or agent names. Each later PR adds its own name, with a row.
+  app.get("/v1/meta", (_req: Request, res: Response) => {
+    res.json({ protocol_version: PROTOCOL_VERSION, capabilities: ["idempotent-send"] });
+  });
   // Hook PR 1 (as ruled after Codex #418 R1): THE OWNER DOOR. No bearer credential: the request and the reply are
   // MAC'd with this owner's key (src/owner-endpoint.ts verifyDoorRequest / signDoorResponse), so a process on the port
   // without the key learns nothing it can reuse and cannot forge a reply. Only a wasm OWNER answers (else 404). AFTER
@@ -1631,6 +1638,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
           ? headerFromToken
           : null);
     let fromAuthenticated = false;
+    let stampEvidence: { basis: "current" | "previous"; hash: string | null | undefined } | null = null;
     // PR-B (architect 07fe7cfc): the send below is a write AUTHORIZED by an awaited verify. The
     // generation is read WITH the row; if it moved while the token was being verified (a revoke, rotate
     // or recovery landed), the verdict may be stale, so the send is refused with "retry", never made.
@@ -1723,10 +1731,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         return;
       }
       fromAuthenticated = true;
-      // ADR-0005 (codex #115): a verified from_agent_token IS a successful token
-      // verification — stamp first_authed_at so this agent (incl. `relay send`
-      // callers, which POST here) can never be reaped by the orphan-GC.
-      markAgentAuthenticated(parsed.data.from, { basis: fromAuth.verdict.basis, hash: fromAuth.verdict.hash });
+      stampEvidence = { basis: fromAuth.verdict.basis, hash: fromAuth.verdict.hash };
     } else if (fromAgentToken) {
       // No registered row OR row has no token_hash, but caller supplied
       // a token anyway. Pre-v2.7.1 this returned 403 with a confusing
@@ -1750,11 +1755,23 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       return;
     }
     try {
-      const msg = sendMessage(parsed.data.from, parsed.data.to, parsed.data.content, parsed.data.priority);
-      fireWebhooks("message.sent", parsed.data.from, parsed.data.to, {
-        content: parsed.data.content,
-        message_id: msg.id,
-      });
+      // ADR-0005 (codex #115): a verified from_agent_token IS a successful token verification — stamp first_authed_at
+      // so this agent (incl. `relay send` callers, which POST here) can never be reaped by the orphan-GC. Inside this
+      // try (review round 1): a stamp that stays busy is the typed AuthStampBusyError, answered below by the ONE 503.
+      if (stampEvidence) markAgentAuthenticated(parsed.data.from, stampEvidence);
+      // ADR-0052: with a key, the idempotent path. `from` was verified against from_agent_token above.
+      const key = (parsed.data as { idempotency_key?: string }).idempotency_key;
+      const sent =
+        key !== undefined
+          ? sendMessageIdempotent(parsed.data.from, parsed.data.to, parsed.data.content, parsed.data.priority, "log", null, key)
+          : { message: sendMessage(parsed.data.from, parsed.data.to, parsed.data.content, parsed.data.priority), duplicate: false };
+      const msg = sent.message;
+      if (!sent.duplicate) {
+        fireWebhooks("message.sent", parsed.data.from, parsed.data.to, {
+          content: parsed.data.content,
+          message_id: msg.id,
+        });
+      }
       logDashboardAudit(
         req,
         "send_message",
@@ -1767,11 +1784,34 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       res.status(200).json({
         success: true,
         message_id: msg.id,
+        status: "stored",
+        created_at: msg.created_at,
         from: msg.from_agent,
         to: msg.to_agent,
         priority: msg.priority,
+        ...(sent.duplicate ? { duplicate: true } : {}),
+        // Review R3: a keyed reply names the key it answers (relay send accepts only its own key's reply).
+        ...(key !== undefined ? { idempotency_key: key } : {}),
       });
     } catch (err) {
+      if (err instanceof IdempotencyBusyError || err instanceof AuthStampBusyError) {
+        // Nothing stored: the retryable CONCURRENT_UPDATE, as a 503 with Retry-After (retry the same key). This is the
+        // ONLY REST route that emits CONCURRENT_UPDATE (a row pins it), and here it always means "nothing committed":
+        // the keyed send's lock wait, or (any send) the first-auth stamp's, which runs before anything else.
+        res.setHeader("Retry-After", "1");
+        res.status(503).json({ success: false, error: err.message, error_code: "CONCURRENT_UPDATE" });
+        return;
+      }
+      if (err instanceof IdempotencyConflictError || err instanceof IdempotencyUnverifiableError) {
+        const conflict = err instanceof IdempotencyConflictError;
+        logDashboardAudit(req, "send_message", parsed.data.from, `from=${parsed.data.from} to=${parsed.data.to}`, false, err.message, {
+          from_agent: parsed.data.from,
+          to_agent: parsed.data.to,
+          error_code: conflict ? "IDEMPOTENCY_CONFLICT" : "INTERNAL",
+        });
+        res.status(conflict ? 409 : 500).json({ success: false, error: err.message, error_code: conflict ? "IDEMPOTENCY_CONFLICT" : "INTERNAL" });
+        return;
+      }
       if (err instanceof SenderNotRegisteredError) {
         logDashboardAudit(
           req,

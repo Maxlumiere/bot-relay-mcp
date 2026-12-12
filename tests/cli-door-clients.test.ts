@@ -22,6 +22,7 @@ import { getFreePort } from "./_helpers/port.js";
 import { sandboxEnv } from "./_helpers/sandbox-env.js";
 import ts from "typescript-legacy";
 import type { AddressInfo } from "node:net";
+import net from "node:net";
 import { closedIdentity, safeRefusal, transportDiagnostic } from "../src/cli/whoami.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -154,6 +155,16 @@ function shapeOf(result: unknown): { outcome: "success" | "error" | "unparsed"; 
 async function dbDump(c: Case): Promise<Record<string, unknown[][]>> {
   const copy = path.join(c.home, `copy-${crypto.randomBytes(4).toString("hex")}.db`);
   fs.copyFileSync(c.db, copy);
+  // A daemon stopped without a graceful close (Windows: kill() is TerminateProcess) leaves its last writes in the -wal
+  // (MEASURED: the POSIX twin, SIGKILL, makes the PR1 LOCAL rows read nothing). Copy it too and fold it into the COPY
+  // (never the live database) before reading: sql.js reads only the main file.
+  if (fs.existsSync(`${c.db}-wal`)) {
+    fs.copyFileSync(`${c.db}-wal`, `${copy}-wal`);
+    const Native = (await import("better-sqlite3")).default;
+    const w = new Native(copy);
+    w.pragma("wal_checkpoint(TRUNCATE)");
+    w.close();
+  }
   const initSqlJs = (await import("sql.js")).default;
   const SQL = await initSqlJs();
   const db = new SQL.Database(fs.readFileSync(copy));
@@ -1295,3 +1306,511 @@ describe.skipIf(!REMOTE_IP)("#444 R1, black box against a FAKE REMOTE relay (sec
   }, 60_000);
 });
 
+
+// ADR-0052 PR1 (the ruling's Q6): `relay send` carries an idempotency key on BOTH paths and retries only with it.
+// A fresh UUIDv4 per invocation unless --idempotency-key K is given. A retry happens ONLY after the request was
+// written (a timeout, a reset), at most 2 more attempts, inside the command's overall --timeout-ms. No answer at
+// all: `unknown` with the key on stderr, exit 3 (0 sent, 1 refused, 2 local / unreachable). A refused connection
+// BEFORE the write is a plain failure (exit 2), never `unknown`.
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+describe("ADR-0052 PR1: relay send, LOCAL path (the owner door) carries the key", () => {
+  it("--idempotency-key K twice: one message; the second reply is the duplicate with the same id", async () => {
+    const c = newCase("pr1-local-key");
+    const token = seedNativeDb(c);
+    registerExtra(c, "pr1-peer");
+    const d = await startDaemon(c);
+    const spy = await recorder();
+    const env = { RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(spy.port), RELAY_AGENT_TOKEN: token };
+    const a = await relayAsync(c, ["send", "pr1-peer", "pr1 local", "--from", AGENT, "--idempotency-key", "pr1-local-k", "--json"], env);
+    expect(a.status, a.stderr).toBe(0);
+    const b = await relayAsync(c, ["send", "pr1-peer", "pr1 local", "--from", AGENT, "--idempotency-key", "pr1-local-k", "--json"], env);
+    expect(b.status, b.stderr).toBe(0);
+    const ja = JSON.parse(a.stdout.trim());
+    const jb = JSON.parse(b.stdout.trim());
+    expect(jb.duplicate).toBe(true);
+    expect(jb.message_id).toBe(ja.message_id);
+    await stopDaemon(d.child);
+    const dump = await dbDump(c);
+    const msgs = dump.messages.slice(1).filter((r) => r.includes(AGENT));
+    expect(msgs).toHaveLength(1);
+  }, 120_000);
+
+  it("without the flag, each invocation stores a fresh UUIDv4 key for the sender", async () => {
+    const c = newCase("pr1-local-auto");
+    const token = seedNativeDb(c);
+    registerExtra(c, "pr1-peer");
+    const d = await startDaemon(c);
+    const spy = await recorder();
+    const env = { RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(spy.port), RELAY_AGENT_TOKEN: token };
+    for (let i = 0; i < 2; i++) {
+      const s = await relayAsync(c, ["send", "pr1-peer", "same text", "--from", AGENT, "--json"], env);
+      expect(s.status, s.stderr).toBe(0);
+    }
+    await stopDaemon(d.child);
+    const dump = await dbDump(c);
+    const [cols, ...rows] = dump.send_idempotency ?? [[]];
+    const ki = (cols as string[]).indexOf("idempotency_key");
+    const fi = (cols as string[]).indexOf("from_agent");
+    const keys = rows.filter((r) => r[fi] === AGENT).map((r) => String(r[ki]));
+    expect(keys).toHaveLength(2);
+    for (const k of keys) expect(k).toMatch(UUID_V4);
+    expect(keys[0]).not.toBe(keys[1]);
+  }, 120_000);
+});
+
+describe("ADR-0052 PR1: relay send, LOCAL path: an owner door that took the request and never answered is `unknown`", () => {
+  /** A server that reads each request to its end and never answers (the owner door held, or a thief on its port). */
+  async function silentDoor(): Promise<{ port: number; posts: () => number }> {
+    let n = 0;
+    const s = http.createServer((req) => {
+      req.on("data", () => {});
+      req.on("end", () => {
+        n += 1;
+      });
+    });
+    servers.push(s);
+    await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
+    return { port: (s.address() as AddressInfo).port, posts: () => n };
+  }
+
+  it("written, never answered: retried with ONE key, then `unknown` (exit 3) with the key, never exit 2", async () => {
+    const c = newCase("pr1-local-hang");
+    const token = seedNativeDb(c);
+    registerExtra(c, "pr1-peer");
+    const d = await startDaemon(c);
+    const door = await silentDoor();
+    // the record now names the silent door's port: each attempt is written there and never answered
+    fs.writeFileSync(c.record, JSON.stringify({ ...readRecord(c), port: door.port }), { mode: 0o600 });
+    const env = { RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(door.port), RELAY_AGENT_TOKEN: token };
+    const r = await relayAsync(c, ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-lh", "--timeout-ms", "3000"], env);
+    await stopDaemon(d.child);
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toMatch(/unknown/);
+    expect(r.stderr).toContain("pr1-k-lh");
+    expect(door.posts(), "every attempt reached the door").toBeGreaterThanOrEqual(2);
+  }, 120_000);
+
+  it("review R2: a door that took the request and answered with an UNREADABLE reply is `unknown` (exit 3) with the key, never exit 2", async () => {
+    const c = newCase("pr1-local-garbage");
+    const token = seedNativeDb(c);
+    registerExtra(c, "pr1-peer");
+    const d = await startDaemon(c);
+    let n = 0;
+    const s = http.createServer((req, res) => {
+      req.on("data", () => {});
+      req.on("end", () => {
+        n += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("{\"not\":\"a sealed envelope\"}");
+      });
+    });
+    servers.push(s);
+    await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
+    const port = (s.address() as AddressInfo).port;
+    fs.writeFileSync(c.record, JSON.stringify({ ...readRecord(c), port }), { mode: 0o600 });
+    const env = { RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(port), RELAY_AGENT_TOKEN: token };
+    const r = await relayAsync(c, ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-lg", "--timeout-ms", "3000"], env);
+    await stopDaemon(d.child);
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain("pr1-k-lg");
+    expect(n, "the door read every attempt").toBeGreaterThanOrEqual(1);
+  }, 120_000);
+
+  it("review R2: attempt 1 written and reset, attempt 2 ANSWERED with a refusal by the real daemon: still `unknown` (exit 3) with the key", async () => {
+    const c = newCase("pr1-local-reset-refused");
+    seedNativeDb(c);
+    registerExtra(c, "pr1-peer");
+    const d = await startDaemon(c);
+    const daemonPort = readRecord(c).port;
+    // a door in front of the daemon: the first connection reads the request and is reset; the later ones are piped through
+    let conns = 0;
+    let repliedBytes = 0; // review R3 nit: what the daemon sent back on the later connections (an answer, not a reset)
+    const proxy = net.createServer((sock) => {
+      conns += 1;
+      sock.on("error", () => {});
+      if (conns === 1) {
+        sock.once("data", () => sock.resetAndDestroy());
+        return;
+      }
+      const up = net.connect(daemonPort, "127.0.0.1");
+      up.on("error", () => sock.destroy());
+      up.on("data", (d: Buffer) => (repliedBytes += d.length));
+      sock.pipe(up);
+      up.pipe(sock);
+    });
+    await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", () => r()));
+    const pport = (proxy.address() as AddressInfo).port;
+    fs.writeFileSync(c.record, JSON.stringify({ ...readRecord(c), port: pport }), { mode: 0o600 });
+    // a token the daemon refuses: attempt 2 is a real, answered refusal (nothing stored by IT; attempt 1 is unknown)
+    const env = { RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(pport), RELAY_AGENT_TOKEN: `bad-${crypto.randomBytes(8).toString("hex")}` };
+    const r = await relayAsync(c, ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-lrr", "--timeout-ms", "5000"], env);
+    await new Promise<void>((res) => proxy.close(() => res()));
+    await stopDaemon(d.child);
+    expect(conns, "attempt 2 reached the daemon").toBeGreaterThanOrEqual(2);
+    // Review R3 nit: a reset on every connection would also pass the lines above. The daemon ANSWERED attempt 2 (bytes
+    // came back through the proxy), and that answer, the token refusal it authenticated, is what relay send reports.
+    expect(repliedBytes, "the daemon answered attempt 2").toBeGreaterThan(0);
+    expect(r.stderr).toMatch(/AUTH_FAILED/);
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain("pr1-k-lrr");
+  }, 120_000);
+
+  it("twin: an owner door that refuses the connection (nothing written) is a plain failure, exit 2, never `unknown`", async () => {
+    const c = newCase("pr1-local-refused");
+    const token = seedNativeDb(c);
+    registerExtra(c, "pr1-peer");
+    const d = await startDaemon(c);
+    const closed = await getFreePort();
+    fs.writeFileSync(c.record, JSON.stringify({ ...readRecord(c), port: closed }), { mode: 0o600 });
+    const env = { RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(closed), RELAY_AGENT_TOKEN: token };
+    const r = await relayAsync(c, ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-lr", "--timeout-ms", "3000"], env);
+    await stopDaemon(d.child);
+    expect(r.status, r.stderr).toBe(2);
+    expect(r.stderr).not.toMatch(/\bunknown\b/);
+  }, 120_000);
+});
+
+// Review R3: `relay send` clears an uncertain outcome only on a VALIDATED reply (success:true, a usable message_id, and
+// the key it sent), checked before --json; a mismatched key is never a success; an answered door refusal is exit 1 (3
+// once an earlier attempt was lost), never "could not reach". A fake owner door that HOLDS the instance key answers
+// sealed replies the CLI must authenticate: every request it opens is relay send's own (`opened` counts them).
+describe("review R3: relay send trusts only a validated reply (a fake owner door holding the instance key)", () => {
+  type Step = "reset" | { status: number; payload: Record<string, unknown> };
+  /** The key relay send is given for a row (a scripted reply echoes it, or not). */
+  const keyOf = (tag: string) => `r3-${tag}`;
+  const toolOk = (body: unknown) => ({ status: 200, payload: { ok: true, result: { content: [{ type: "text", text: typeof body === "string" ? body : JSON.stringify(body) }] } } });
+  /** Answers request i with steps[i] (the last step repeats). */
+  async function scriptedDoor(rec: Rec, steps: Step[]) {
+    const seen: Array<{ opened: boolean; key: unknown; answered: Step }> = [];
+    const s = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const p = req.url ?? "";
+        let env: { ts?: number; client_nonce?: string; iv?: string; ct?: string; tag?: string } = {};
+        try {
+          env = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+        } catch {
+          /* not JSON: not opened */
+        }
+        const ts = Number(env.ts);
+        const nonce = String(env.client_nonce);
+        const opened = openSealed(hkdf(rec.key, "req"), reqAad(rec, p, ts, nonce), env) as { args?: { rpc?: { params?: { arguments?: { idempotency_key?: unknown } } } } } | null;
+        const step = steps[Math.min(seen.length, steps.length - 1)]!;
+        seen.push({ opened: opened !== null, key: opened?.args?.rpc?.params?.arguments?.idempotency_key, answered: step });
+        if (step === "reset") {
+          req.socket.resetAndDestroy();
+          return;
+        }
+        res.writeHead(step.status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(seal(hkdf(rec.key, "resp"), respAad(rec, p, ts, nonce, step.status), step.payload)));
+      });
+    });
+    servers.push(s);
+    await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
+    return { port: (s.address() as AddressInfo).port, seen };
+  }
+  /** One `relay send` against the scripted door (a real daemon holds the lock; the record points at the fake door). */
+  async function sendVia(tag: string, steps: Step[], extraArgs: string[] = []) {
+    const c = newCase(tag);
+    const token = seedNativeDb(c);
+    registerExtra(c, "pr1-peer");
+    const d = await startDaemon(c);
+    const rec = readRecord(c);
+    const door = await scriptedDoor(rec, steps);
+    fs.writeFileSync(c.record, JSON.stringify({ ...rec, port: door.port }), { mode: 0o600 });
+    const key = keyOf(tag);
+    const env = { RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(door.port), RELAY_AGENT_TOKEN: token };
+    const r = await relayAsync(c, ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", key, "--timeout-ms", "5000", ...extraArgs], env);
+    await stopDaemon(d.child);
+    // Every request the door saw was relay send's own, sealed with the instance key and carrying ITS key.
+    expect(door.seen.length, r.stderr).toBeGreaterThanOrEqual(1);
+    for (const x of door.seen) {
+      expect(x.opened, "the door opened the request (relay send's own)").toBe(true);
+      expect(x.key).toBe(key);
+    }
+    return { r, key, seen: door.seen };
+  }
+  const expectUnknown = (r: { status: number | null; stdout: string; stderr: string }, key: string) => {
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toMatch(/\bunknown\b/);
+    expect(r.stderr).toContain(`--idempotency-key ${key}`);
+    expect(r.stdout).toBe("");
+  };
+
+  it("P2-1: attempt 1 lost, attempt 2 a 200 success carrying a DIFFERENT key: `unknown` (exit 3) with the key, never exit 0", async () => {
+    const { r, key } = await sendVia("mismatch-after-lost", ["reset", toolOk({ success: true, message_id: "m-other", idempotency_key: "some-other-key" })]);
+    expectUnknown(r, key);
+  }, 120_000);
+
+  it("P2-1: attempt 1 lost, attempt 2 a 200 success with NO message_id, --json: `unknown` (exit 3), nothing on stdout", async () => {
+    const { r, key } = await sendVia("noid-json-after-lost", ["reset", toolOk({ success: true, idempotency_key: keyOf("noid-json-after-lost") })], ["--json"]);
+    expectUnknown(r, key);
+  }, 120_000);
+
+  it("P2-1: attempt 1 lost, attempt 2 a 200 whose tool text is not JSON: `unknown` (exit 3) with the key, never exit 1", async () => {
+    const { r, key } = await sendVia("garbled-after-lost", ["reset", toolOk("this is not json")]);
+    expectUnknown(r, key);
+  }, 120_000);
+
+  it("P2-1: attempt 1 lost, attempt 2 duplicate:true that names NO key: `unknown` (exit 3), never exit 0", async () => {
+    const { r, key } = await sendVia("dup-nokey-after-lost", ["reset", toolOk({ success: true, message_id: "m-dup", duplicate: true })]);
+    expectUnknown(r, key);
+  }, 120_000);
+
+  it("compatibility rule: attempt 1 lost, attempt 2 a 200 success that names NO key (a relay older than the echo): `unknown` (exit 3) with the key, never exit 0", async () => {
+    const { r, key } = await sendVia("nokey-after-lost", ["reset", toolOk({ success: true, message_id: "m-old-relay" })]);
+    expectUnknown(r, key);
+  }, 120_000);
+
+  it("P2-1: a FIRST-attempt 200 success carrying a different key: `unknown` (exit 3), never exit 0 (the reply is not for this key)", async () => {
+    const { r, key } = await sendVia("mismatch-first", [toolOk({ success: true, message_id: "m-other", idempotency_key: "some-other-key" })]);
+    expectUnknown(r, key);
+  }, 120_000);
+
+  it("control: attempt 1 lost, attempt 2 a same-key success: stored (exit 0), the id on stdout", async () => {
+    const { r } = await sendVia("same-after-lost", ["reset", toolOk({ success: true, message_id: "m-ok-1", idempotency_key: keyOf("same-after-lost") })]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("m-ok-1");
+  }, 120_000);
+
+  it("control: attempt 1 lost, attempt 2 a same-key duplicate: stored (exit 0), the original id on stdout", async () => {
+    const { r } = await sendVia("dup-after-lost", ["reset", toolOk({ success: true, message_id: "m-ok-2", duplicate: true, idempotency_key: keyOf("dup-after-lost") })]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("m-ok-2");
+  }, 120_000);
+
+  it("control: a first-attempt success that names no key (a relay older than the echo) is still stored (exit 0)", async () => {
+    const { r } = await sendVia("nokey-first", [toolOk({ success: true, message_id: "m-ok-3" })]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("m-ok-3");
+  }, 120_000);
+
+  it("P2-2: a FIRST-attempt authenticated door refusal is a refusal (exit 1) naming it, never \"could not reach\" (exit 2), no retry", async () => {
+    const { r, seen } = await sendVia("refused-first", [{ status: 403, payload: { ok: false, error: "r3 door says no" } }]);
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stderr).toContain("r3 door says no");
+    expect(r.stderr).not.toMatch(/could not reach/);
+    expect(r.stderr).not.toMatch(/\bunknown\b/);
+    expect(r.stdout).toBe("");
+    expect(seen).toHaveLength(1);
+  }, 120_000);
+
+  it("control: attempt 1 lost, attempt 2 an authenticated door refusal: still `unknown` (exit 3) with the key", async () => {
+    const { r, key, seen } = await sendVia("refused-after-lost", ["reset", { status: 403, payload: { ok: false, error: "r3 door says no" } }]);
+    expectUnknown(r, key);
+    expect(seen.map((x) => (x.answered === "reset" ? "reset" : x.answered.status))).toEqual(["reset", 403]);
+  }, 120_000);
+});
+
+describe.skipIf(!REMOTE_IP)("ADR-0052 PR1: relay send, REMOTE path (/api/send-message) carries the key and retries only with it", () => {
+  const LOCAL_TOKEN = "pr1-remote-launcher-token-aaaaaaaa";
+  type Sock = import("node:net").Socket;
+  type Mode = "hang" | "reset" | "refuse-409" | ((n: number, res: http.ServerResponse, sock: Sock, body: string) => void);
+  async function fakeRemote(mode: Mode) {
+    const reqs: Array<{ url?: string; body: string; at: number }> = [];
+    const socks = new Set<Sock>();
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (d) => (body += d));
+      req.on("end", () => {
+        reqs.push({ url: req.url, body, at: Date.now() });
+        const n = reqs.length;
+        if (mode === "hang") return; // written, never answered
+        if (mode === "reset") return void req.socket.destroy();
+        if (mode === "refuse-409") {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          return void res.end(JSON.stringify({ success: false, error: "idempotency key reused with a different payload", error_code: "IDEMPOTENCY_CONFLICT" }));
+        }
+        mode(n, res, req.socket, body);
+      });
+    });
+    server.on("connection", (s) => {
+      socks.add(s);
+      s.on("close", () => socks.delete(s));
+    });
+    const port = await new Promise<number>((resolve) => server.listen(0, "0.0.0.0", () => resolve((server.address() as AddressInfo).port)));
+    const keys = () =>
+      reqs
+        .filter((q) => q.url === "/api/send-message")
+        .map((q) => {
+          try {
+            return JSON.parse(q.body).idempotency_key as string;
+          } catch {
+            return "unparseable";
+          }
+        });
+    return {
+      port,
+      reqs,
+      keys,
+      close: () =>
+        new Promise<void>((r) => {
+          for (const s of socks) s.destroy();
+          server.close(() => r());
+        }),
+    };
+  }
+  function remoteCase(tag: string, port: number): Case {
+    const c = newCase(tag);
+    seedNativeDb(c);
+    fs.writeFileSync(c.cfg, JSON.stringify({ http_host: REMOTE_IP, http_port: port }), { mode: 0o600 });
+    return c;
+  }
+  const remoteEnv = (c: Case, port: number) => baseEnv(c, { RELAY_HTTP_PORT: String(port), RELAY_AGENT_TOKEN: LOCAL_TOKEN, RELAY_HTTP_HOST: REMOTE_IP! });
+  /** A success like the real relay's: it names the key it answers (review R3), read from the request it got. */
+  const ok = (id: string) => (_n: number, res: http.ServerResponse, _sock?: Sock, body = "") => {
+    let echoed: unknown;
+    try {
+      echoed = JSON.parse(body).idempotency_key;
+    } catch {
+      echoed = undefined;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ success: true, message_id: id, status: "stored", ...(typeof echoed === "string" ? { idempotency_key: echoed } : {}) }));
+  };
+
+  it("the body carries a fresh UUIDv4 key by default, and K with --idempotency-key K", async () => {
+    const f = await fakeRemote(ok("pr1-remote-id-1"));
+    const c = remoteCase("pr1-remote-key", f.port);
+    const a = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT]);
+    expect(a.status, a.stderr).toBe(0);
+    const b = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-given"]);
+    expect(b.status, b.stderr).toBe(0);
+    const keys = f.keys();
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toMatch(UUID_V4);
+    expect(keys[1]).toBe("pr1-k-given");
+    await f.close();
+  }, 60_000);
+
+  it("a remote that takes the request and never answers: 3 attempts, ONE key, then `unknown` with the key, exit 3, inside --timeout-ms", async () => {
+    const f = await fakeRemote("hang");
+    const c = remoteCase("pr1-remote-hang", f.port);
+    const t0 = Date.now();
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-hang", "--timeout-ms", "3000"]);
+    const took = Date.now() - t0;
+    expect(r.status, r.stderr).toBe(3);
+    expect(f.keys()).toEqual(["pr1-k-hang", "pr1-k-hang", "pr1-k-hang"]);
+    expect(r.stderr).toMatch(/unknown/);
+    expect(r.stderr).toContain("pr1-k-hang");
+    expect(r.stdout.trim()).toBe("");
+    expect(took, "bounded by the overall timeout (plus process start)").toBeLessThan(3000 + 5000);
+    expect(r.stdout + r.stderr).not.toContain(LOCAL_TOKEN);
+    await f.close();
+  }, 60_000);
+
+  it("a reset after the write is retried with the SAME key; a later success is a plain success (exit 0, the id)", async () => {
+    const f = await fakeRemote((n, res, sock, body) => {
+      if (n === 1) return void sock.destroy();
+      ok("pr1-remote-id-2")(n, res, sock, body);
+    });
+    const c = remoteCase("pr1-remote-reset", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--timeout-ms", "5000"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("pr1-remote-id-2");
+    const keys = f.keys();
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toMatch(UUID_V4);
+    expect(keys[1]).toBe(keys[0]);
+    await f.close();
+  }, 60_000);
+
+  it("every attempt reset: `unknown`, exit 3, three attempts with one key", async () => {
+    const f = await fakeRemote("reset");
+    const c = remoteCase("pr1-remote-reset-all", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-reset", "--timeout-ms", "5000"]);
+    expect(r.status, r.stderr).toBe(3);
+    expect(f.keys()).toEqual(["pr1-k-reset", "pr1-k-reset", "pr1-k-reset"]);
+    expect(r.stderr).toContain("pr1-k-reset");
+    await f.close();
+  }, 60_000);
+
+  it("review round 1: a reset after the write, THEN a refused connection: still `unknown` (exit 3, the key), never exit 2", async () => {
+    let f: Awaited<ReturnType<typeof fakeRemote>> | null = null;
+    f = await fakeRemote((n, _res, sock) => {
+      if (n === 1) {
+        sock.destroy(); // written, unanswered: the message may be stored
+        void f!.close(); // the daemon goes away: the next attempt is refused
+      }
+    });
+    const c = remoteCase("pr1-remote-reset-then-refused", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-unc", "--timeout-ms", "5000"]);
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toMatch(/unknown/);
+    expect(r.stderr).toContain("pr1-k-unc");
+    expect(f.keys()).toEqual(["pr1-k-unc"]);
+  }, 60_000);
+
+  for (const [label, status, body] of [
+    ["403", 403, { success: false, error: "token revoked", error_code: "AUTH_FAILED" }],
+    ["500", 500, { success: false, error: "internal error (ref 00000000)", error_code: "INTERNAL" }],
+  ] as const) {
+    it(`review R2: attempt 1 written and reset, attempt 2 answered ${label}: still \`unknown\` (exit 3) with the key, never a plain refusal`, async () => {
+      const f = await fakeRemote((n, res, sock) => {
+        if (n === 1) return void sock.destroy();
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(body));
+      });
+      const c = remoteCase(`pr1-remote-reset-${label}`, f.port);
+      const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", `pr1-k-${label}`, "--timeout-ms", "5000"]);
+      expect(r.status, r.stderr).toBe(3);
+      expect(r.stderr).toMatch(/unknown/);
+      expect(r.stderr).toContain(`pr1-k-${label}`);
+      expect(f.keys()).toEqual([`pr1-k-${label}`, `pr1-k-${label}`]);
+      await f.close();
+    }, 60_000);
+  }
+
+  it("a refused connection BEFORE the write is a plain failure: exit 2, never `unknown`", async () => {
+    const port = await getFreePort();
+    const c = remoteCase("pr1-remote-refused", port);
+    const r = await relayWithEnv(remoteEnv(c, port), ["send", "pr1-peer", "hi", "--from", AGENT, "--timeout-ms", "3000"]);
+    expect(r.status, r.stderr).toBe(2);
+    expect(r.stderr).not.toMatch(/\bunknown\b/);
+  }, 60_000);
+
+  it("review R3: a reset after the write, then a 200 success naming ANOTHER key: `unknown` (exit 3) with the key, never exit 0", async () => {
+    const f = await fakeRemote((n, res, sock) => {
+      if (n === 1) return void sock.destroy();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: true, message_id: "pr1-remote-other", status: "stored", idempotency_key: "not-this-send" }));
+    });
+    const c = remoteCase("pr1-remote-mismatch", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-rm", "--timeout-ms", "5000"]);
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain("--idempotency-key pr1-k-rm");
+    expect(r.stdout.trim()).toBe("");
+    expect(f.keys()).toEqual(["pr1-k-rm", "pr1-k-rm"]);
+    expect(r.stdout + r.stderr).not.toContain(LOCAL_TOKEN);
+    await f.close();
+  }, 60_000);
+
+  it("a 503 CONCURRENT_UPDATE (nothing stored) is retried like no answer, with the SAME key; a later success is exit 0", async () => {
+    const f = await fakeRemote((n, res, sock, body) => {
+      if (n === 1) {
+        res.writeHead(503, { "Content-Type": "application/json" });
+        return void res.end(JSON.stringify({ success: false, error: "busy", error_code: "CONCURRENT_UPDATE" }));
+      }
+      ok("pr1-remote-id-busy")(n, res, sock, body);
+    });
+    const c = remoteCase("pr1-remote-busy", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--timeout-ms", "5000"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("pr1-remote-id-busy");
+    const keys = f.keys();
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).toBe(keys[0]);
+    await f.close();
+  }, 60_000);
+
+  it("an answered refusal (409 IDEMPOTENCY_CONFLICT) is final: exit 1, ONE attempt, no retry", async () => {
+    const f = await fakeRemote("refuse-409");
+    const c = remoteCase("pr1-remote-409", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-409"]);
+    expect(r.status, r.stderr).toBe(1);
+    expect(f.keys()).toEqual(["pr1-k-409"]);
+    await f.close();
+  }, 60_000);
+});

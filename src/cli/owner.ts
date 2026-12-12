@@ -118,6 +118,10 @@ const isAnchor = (a: unknown): a is { agent_pid: number | null; agent_pid_start:
 };
 /** The ONE address the owner door is reached at (the self-pair guard compares a hub's checked address with it). */
 export const OWNER_DOOR_HOST = "127.0.0.1";
+/** An Error that names where its request stood (review R2): "unsent" (nothing written) or "sent" (outcome unknown). */
+function phased(message: string, phase: "unsent" | "sent"): Error & { phase: "unsent" | "sent" } {
+  return Object.assign(new Error(message), { phase });
+}
 /** ONE sealed exchange; resolves to the OPENED reply, or rejects with a named reason. */
 export function doorExchange(
   port: number,
@@ -129,7 +133,13 @@ export function doorExchange(
 ): Promise<{ status: number; payload: Record<string, unknown> }> {
   const ts = Math.floor(Date.now() / 1000);
   const nonce = crypto.randomBytes(16).toString("hex");
-  const body = JSON.stringify({ ts, client_nonce: nonce, ...doorSeal(doorKey(key, "req"), doorRequestAad(binding, doorPath, ts, nonce), plain) });
+  // Review R3: sealing the request is a KNOWN pre-send step (nothing written): its failure is "unsent".
+  let body: string;
+  try {
+    body = JSON.stringify({ ts, client_nonce: nonce, ...doorSeal(doorKey(key, "req"), doorRequestAad(binding, doorPath, ts, nonce), plain) });
+  } catch (err) {
+    return Promise.reject(phased(`the request to the owner could not be sealed (${err instanceof Error ? err.message : String(err)})`, "unsent"));
+  }
   // #434 R2 P2-2: an ABSOLUTE deadline (as relay-client's pinnedRequest): the timer starts before the request and, on
   // expiry, destroys the request and its response, however the reply trickles; every path settles once and clears it.
   return new Promise((resolve, reject) => {
@@ -145,43 +155,76 @@ export function doorExchange(
         reject(err);
       } else resolve(value!);
     };
-    const req = http.request(
-      { host: OWNER_DOOR_HOST, port, path: doorPath, method: "POST", agent: false, headers: { "Content-Type": "text/plain", "Content-Length": Buffer.byteLength(body) } },
-      (m) => {
-        res = m;
-        const chunks: Buffer[] = [];
-        let size = 0;
-        m.on("data", (c: Buffer) => {
-          size += c.length;
-          if (size > 8 * 1024 * 1024) finish(new Error("the owner's reply is too large"));
-          else chunks.push(c);
-        });
-        m.on("end", () => {
-          // A callback failure REJECTS (never an uncaught exception, never an unsettled promise).
-          try {
-            const status = m.statusCode ?? 0;
-            let env: unknown = null;
+    let req: http.ClientRequest;
+    try {
+      req = http.request(
+        { host: OWNER_DOOR_HOST, port, path: doorPath, method: "POST", agent: false, headers: { "Content-Type": "text/plain", "Content-Length": Buffer.byteLength(body) } },
+        (m) => {
+          res = m;
+          const chunks: Buffer[] = [];
+          let size = 0;
+          m.on("data", (c: Buffer) => {
+            size += c.length;
+            if (size > 8 * 1024 * 1024) finish(phased("the owner's reply is too large", "sent"));
+            else chunks.push(c);
+          });
+          m.on("end", () => {
+            // A callback failure REJECTS (never an uncaught exception, never an unsettled promise).
             try {
-              env = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
-            } catch {
-              /* not JSON: not an envelope */
+              const status = m.statusCode ?? 0;
+              let env: unknown = null;
+              try {
+                env = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+              } catch {
+                /* not JSON: not an envelope */
+              }
+              const opened = doorOpen(doorKey(key, "resp"), doorResponseAad(binding, doorPath, ts, nonce, status), env);
+              if (opened === null || typeof opened !== "object" || Array.isArray(opened)) {
+                finish(phased("the owner's reply failed its authentication (a forged or altered reply, or no owner): nothing from it is shown", "sent"));
+                return;
+              }
+              finish(null, { status, payload: opened as Record<string, unknown> });
+            } catch (err) {
+              finish(phased(`the owner's reply could not be read (${(err as Error).message})`, "sent"));
             }
-            const opened = doorOpen(doorKey(key, "resp"), doorResponseAad(binding, doorPath, ts, nonce, status), env);
-            if (opened === null || typeof opened !== "object" || Array.isArray(opened)) {
-              finish(new Error("the owner's reply failed its authentication (a forged or altered reply, or no owner): nothing from it is shown"));
-              return;
-            }
-            finish(null, { status, payload: opened as Record<string, unknown> });
-          } catch (err) {
-            finish(new Error(`the owner's reply could not be read (${(err as Error).message})`));
-          }
-        });
-        m.on("error", (e) => finish(e));
-      },
+          });
+          m.on("error", (e) => finish(Object.assign(e, { phase: "sent" as const })));
+        },
+      );
+    } catch (err) {
+      // Creating the request is a known pre-send step (no connection yet): "unsent". No timer runs yet.
+      done = true;
+      reject(phased(`the owner door could not be reached (${err instanceof Error ? err.message : String(err)})`, "unsent"));
+      return;
+    }
+    // The deadline names its PHASE (as relay-client's pinnedRequest): before the connection is up nothing was written ("could
+    // not be reached", a plain failure); after it the request may have been written ("did not answer within", which
+    // `relay send` retries only with its key, then ends as `unknown`). MEASURED: a door that took the request and never
+    // answered used to end as "did not answer in time", which relay send did not read as written (exit 2, not 3).
+    let connected = false;
+    req.on("socket", (sock) => {
+      sock.once("connect", () => {
+        connected = true;
+      });
+    });
+    const waitMs = Math.max(1, deadlineMs - Date.now());
+    const timer = setTimeout(
+      () =>
+        finish(
+          connected
+            ? phased(`the owner did not answer within ${waitMs}ms (timed out)`, "sent")
+            : phased(`the owner door could not be reached (no connection within ${waitMs}ms)`, "unsent"),
+        ),
+      waitMs,
     );
-    const timer = setTimeout(() => finish(new Error("the owner did not answer in time (timed out)")), Math.max(1, deadlineMs - Date.now()));
-    req.on("error", (e) => finish(new Error(`the owner door could not be reached (${(e as NodeJS.ErrnoException).code ?? e.message})`)));
-    req.end(body);
+    req.on("error", (e) =>
+      finish(phased(`the owner door could not be reached (${(e as NodeJS.ErrnoException).code ?? e.message})`, connected ? "sent" : "unsent")),
+    );
+    try {
+      req.end(body);
+    } catch (err) {
+      finish(phased(`the request to the owner could not be written (${err instanceof Error ? err.message : String(err)})`, "sent"));
+    }
   });
 }
 

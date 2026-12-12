@@ -111,6 +111,9 @@ export const ERROR_CODES = {
    */
   TOOL_NOT_AVAILABLE: "TOOL_NOT_AVAILABLE",
 
+  /** ADR-0052: an idempotency_key the sender already used, with a different message. Nothing stored is echoed. */
+  IDEMPOTENCY_CONFLICT: "IDEMPOTENCY_CONFLICT",
+
   // Fallback ----------------------------------------------------------------
   /** Unexpected failure. Should be rare; indicates an actual bug. */
   INTERNAL: "INTERNAL",

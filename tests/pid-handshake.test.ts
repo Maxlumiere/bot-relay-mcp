@@ -59,8 +59,8 @@ describe("PID-handshake — DB layer (schema v19)", () => {
 
   it("schema is at the current version (27) with host_shell_pids + host_id columns", () => {
     registerAgent("seed", "role", []); // triggers init
-    expect(CURRENT_SCHEMA_VERSION).toBe(28);
-    expect(getSchemaVersion()).toBe(28);
+    expect(CURRENT_SCHEMA_VERSION).toBe(29);
+    expect(getSchemaVersion()).toBe(29);
     const cols = (getDb().prepare("PRAGMA table_info(agents)").all() as Array<{ name: string }>).map(
       (c) => c.name,
     );

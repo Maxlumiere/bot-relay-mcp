@@ -696,6 +696,17 @@ relay mint-token NAME --description "human-readable"  # discoverable in dashboar
 
 Caps are locked at first mint (caps are immutable after first registration); `--force` rotates the token but preserves both caps and role. The CLI emits a daemon-running advisory to stderr and writes an `audit_log` entry (`tool='agent.token_minted'`) with the operator's OS username, the `--force` flag state, and whether the row was created or rotated. Full setup walkthrough including platform-specific token-storage best practices: [`docs/agents/external-cli-setup.md`](./docs/agents/external-cli-setup.md).
 
+## One-Line Send and Safe Retries
+
+`relay send <to> <content>` sends one message as `--from` (or `$RELAY_AGENT_NAME`), using that agent's own token. Every send carries an idempotency key: a fresh UUIDv4 per run, or `--idempotency-key K`. If a request was written but no answer came (a timeout or a reset), the CLI retries with the SAME key, at most twice, inside `--timeout-ms` (default 10000). The relay stores a message at most once per key, and a retry with the same key and message returns the original `message_id`. A key is not a secret: put nothing secret in it.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | stored (stdout is the `message_id`) |
+| 1 | the relay refused, or answered with an error (for example `IDEMPOTENCY_CONFLICT`: the key was used with a different message) |
+| 2 | a local refusal (no token, bad arguments), or the relay could not be reached before the request was written |
+| 3 | unknown: the request was written but no answer came, so the message may or may not be stored. stderr names the key; re-run with `--idempotency-key` and that key to retry safely |
+
 ## Cross-Platform Spawn (v1.9)
 
 `spawn_agent` opens a new Claude Code terminal on macOS, Linux, and Windows via a driver abstraction:
