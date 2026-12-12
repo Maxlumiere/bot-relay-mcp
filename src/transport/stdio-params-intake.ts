@@ -102,6 +102,9 @@ export function answerDroppedRequests(stdin: Readable, send: (message: unknown) 
  *   see every chunk, in the same framing.
  * - A connect that fails detaches the intake and rethrows. The transport's close detaches it first, so the transport
  *   still counts only itself before it pauses stdin.
+ * - Review R2 P2: that close wrapper is installed BEFORE connect, so a close while connect is still pending (from
+ *   inside it, or from anything that runs meanwhile) also detaches the intake; and a stream whose transport closed is
+ *   NOT resumed afterwards (the transport paused it as it closed: resuming would leave it flowing with no reader).
  * Returns the detach.
  */
 export async function connectWithDroppedRequestAnswers(
@@ -111,18 +114,20 @@ export async function connectWithDroppedRequestAnswers(
 ): Promise<() => void> {
   stdin.pause();
   const detach = attachIntake(stdin, (m) => transport.send(m as never), true);
+  let closed = false;
+  const closeTransport = transport.close.bind(transport);
+  transport.close = async () => {
+    closed = true;
+    detach();
+    return closeTransport();
+  };
   try {
     await server.connect(transport as never);
   } catch (err) {
     detach();
     throw err;
   }
-  const closeTransport = transport.close.bind(transport);
-  transport.close = async () => {
-    detach();
-    return closeTransport();
-  };
-  stdin.resume();
+  if (!closed) stdin.resume();
   return detach;
 }
 
