@@ -23,7 +23,7 @@
  * endpoints. If a third transport lands (SSE, gRPC-web, etc.) it MUST
  * import from here — no reimplementing the allowlist logic.
  */
-import { canonicalOrigin } from "./origin-canon.js";
+import { exactOriginAllowed } from "./origin-canon.js";
 
 /**
  * Default loopback hostnames accepted by the Host-header check when no
@@ -110,12 +110,7 @@ export function checkHostHeader(
   };
 }
 
-/**
- * Whether a request's Origin is on the /mcp allowlist: an exact match of canonical forms (origin-canon.ts
- * canonicalOrigin, the dashboard's comparison too), never a pattern.
- */
+/** Whether a request's Origin is on the /mcp allowlist: origin-canon.ts exactOriginAllowed (the dashboard's matcher too), no self origins. */
 export function mcpOriginAllowed(origin: string, entries: readonly string[]): boolean {
-  const o = canonicalOrigin(origin);
-  if (o === null) return false;
-  return entries.some((e) => canonicalOrigin(e) === o);
+  return exactOriginAllowed(origin, entries);
 }

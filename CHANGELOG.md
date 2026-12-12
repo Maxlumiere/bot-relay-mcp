@@ -70,7 +70,11 @@
 
 ### BREAKING: one exact-origin rule for `allowed_dashboard_origins` and `allowed_mcp_origins`
 
-- **Changed (BREAKING):** a dashboard or `/mcp` origin entry in a non-canonical or ambiguous form now fails start; the error names the canonical form. For example `http://127.1` fails with `(write "http://127.0.0.1")`. The same holds for an IPv4 address that is not four decimal numbers (`http://01.02.03.04`, `http://1.2.3`), an empty DNS label (`http://a..b`), a label longer than 63 characters or one that starts or ends with a hyphen, and a name longer than 253 characters. Both settings now follow one rule (an exact `http(s)://host[:port]`, no wildcard), and both compare a request's `Origin` the same way.
+- **Changed (BREAKING):** a dashboard or `/mcp` origin entry in a non-canonical or ambiguous form now fails start, naming the entry. These used to be accepted:
+  - an IPv4 address that is not four decimal numbers: short (`http://127.1`, `http://1.2.3`), with leading zeros (`http://01.02.03.04`), or hex (`http://0x7f000001`, `http://0x7f.0.0.1`);
+  - a DNS name with an empty label (`http://a..b`), a label longer than 63 characters or one that starts or ends with a hyphen, or longer than 253 characters.
+  - **Repair:** where the entry has a canonical form, the error prints it, e.g. `(write "http://127.0.0.1")`: put that in the config instead. A malformed DNS name has none: correct the name.
+- **Changed:** both settings follow one rule (an exact `http(s)://host[:port]`, no wildcard), and both compare a request's `Origin` with one matcher.
 
 ### Node 24.23 in the fleet classifier's option table
 

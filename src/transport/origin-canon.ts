@@ -46,7 +46,7 @@ export function canonicalOrigin(raw: unknown): string | null {
  * (requests are compared in canonical form). The host is a bracketed IPv6 literal (net.isIPv6, no zone id), a
  * dotted-quad IPv4 literal (net.isIPv4: "127.1" and "01.02.03.04" are refused, since a browser would send another
  * form), or an ASCII DNS name (labels 1-63 chars of letters, digits and inner hyphens; 253 chars at most; unicode must
- * be punycode). The port is an integer 1-65535. No path, query, fragment, trailing slash or userinfo.
+ * be punycode) that the URL parser leaves as it is (a hex or dotted-hex IPv4 such as "0x7f000001" is refused). The port is an integer 1-65535. No path, query, fragment, trailing slash or userinfo.
  */
 export function isValidExactOriginEntry(entry: unknown): boolean {
   if (typeof entry !== "string") return false;
@@ -72,6 +72,16 @@ export function isValidExactOriginEntry(entry: unknown): boolean {
       const label = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
       if (!host.split(".").every((l) => label.test(l))) return false;
     }
+    // The host must be what a browser will send for it. A name that only LOOKS like DNS but parses as IPv4 ("0x7f000001",
+    // "0x7f.0.0.1": WHATWG URL turns them into 127.0.0.1) is refused, as is any host the URL parser rewrites beyond
+    // lowercasing (review delta R1). The start error then suggests the parsed form.
+    let parsed: string;
+    try {
+      parsed = new URL(`http://${host}`).hostname;
+    } catch {
+      return false;
+    }
+    if (parsed !== host.toLowerCase()) return false;
   }
   if (rest === "") return canonicalOrigin(entry) !== null;
   if (!/^:\d{1,5}$/.test(rest)) return false;
@@ -123,9 +133,18 @@ export function relaySelfOrigins(port: number, hostnames: Iterable<string>, tls:
   return out;
 }
 
-/** Whether a PRESENT Origin is the relay's own origin or one of the operator's exact entries. */
-export function dashboardOriginAllowed(origin: string, self: Set<string>, operatorEntries: readonly string[]): boolean {
+/**
+ * THE exact-origin matcher (one for the dashboard and /mcp, as ruled): a PRESENT Origin is allowed when its canonical
+ * form is one of `self` (the relay's own origins; the dashboard passes them, /mcp passes none) or equals an entry's
+ * canonical form. Never a pattern.
+ */
+export function exactOriginAllowed(origin: string, entries: readonly string[], self: ReadonlySet<string> = new Set()): boolean {
   const c = canonicalOrigin(origin);
   if (c === null) return false;
-  return self.has(c) || operatorEntries.some((e) => canonicalOrigin(e) === c);
+  return self.has(c) || entries.some((e) => canonicalOrigin(e) === c);
+}
+
+/** Whether a PRESENT Origin is the relay's own origin or one of the operator's exact entries. */
+export function dashboardOriginAllowed(origin: string, self: Set<string>, operatorEntries: readonly string[]): boolean {
+  return exactOriginAllowed(origin, operatorEntries, self);
 }
