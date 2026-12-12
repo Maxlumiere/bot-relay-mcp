@@ -48,7 +48,9 @@ function startStdioLines(lines: unknown[], quietMs = 1500, first: unknown[] = []
   const got: Array<Record<string, unknown>> = [];
   let buf = "";
   let sawInit = false;
-  const replies = new Promise<Array<Record<string, unknown>>>((resolve) => {
+  // Review R2 P3: what was collected counts (silence included) only once initialize's SUCCESS reply was seen. A child
+  // that never answers, answers initialize with an error, or exits first REJECTS, so no row can pass on silence alone.
+  const replies = new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
     let quiet: NodeJS.Timeout | undefined;
     const settle = () => {
       if (quiet) clearTimeout(quiet);
@@ -57,7 +59,13 @@ function startStdioLines(lines: unknown[], quietMs = 1500, first: unknown[] = []
         resolve(got);
       }, quietMs);
     };
-    const cap = setTimeout(() => resolve(got), 15_000);
+    const cap = setTimeout(() => (sawInit ? resolve(got) : reject(new Error("no successful initialize reply within 15 s"))), 15_000);
+    child.once("exit", (code, signal) => {
+      if (!sawInit) {
+        clearTimeout(cap);
+        reject(new Error(`the relay exited (${code ?? signal}) before a successful initialize reply`));
+      }
+    });
     child.stdout!.setEncoding("utf8");
     child.stdout!.on("data", (c: string) => {
       buf += c;
@@ -67,8 +75,14 @@ function startStdioLines(lines: unknown[], quietMs = 1500, first: unknown[] = []
         buf = buf.slice(k + 1);
         if (!line) continue;
         const m = JSON.parse(line) as Record<string, unknown>;
-        if (m.id === 9000) sawInit = true;
-        else got.push(m);
+        if (m.id === 9000) {
+          if (!m.result || m.error) {
+            clearTimeout(cap);
+            reject(new Error(`initialize failed: ${line.slice(0, 300)}`));
+            return;
+          }
+          sawInit = true;
+        } else got.push(m);
         if (sawInit) settle();
       }
     });
@@ -188,14 +202,15 @@ describe("the stdio line reader (unit)", () => {
       return shell.replace('"pad":""', `"pad":"${"a".repeat(n - shell.length)}"`) + "\n";
     };
     /** Feed `text` in random chunks of 1..maxChunk bytes through both; overflow is an event in both sequences. */
-    const feed = (text: string | Buffer, maxChunk: number) => {
+    /** `maxChunk` = random chunks of 1..maxChunk bytes; "whole" = the WHOLE text in ONE chunk (review R2 P3). */
+    const feed = (text: string | Buffer, maxChunk: number | "whole") => {
       const bytes = typeof text === "string" ? Buffer.from(text, "utf8") : text;
       const mine = new StdioLineSplitter();
       const sdk = new ReadBuffer();
       const a: unknown[] = [];
       const b: unknown[] = [];
       for (let at = 0; at < bytes.length; ) {
-        const size = 1 + rand(maxChunk);
+        const size = maxChunk === "whole" ? bytes.length : 1 + rand(maxChunk);
         const chunk = bytes.subarray(at, at + size);
         at += size;
         const got = mine.push(chunk);
@@ -255,7 +270,7 @@ describe("the stdio line reader (unit)", () => {
       ];
       for (const [label, b] of bad) {
         const text = Buffer.concat([v(first), b, v(last)]);
-        for (const max of [1, 3, 7, text.length]) {
+        for (const max of [1, 3, 7, "whole"] as const) {
           const { a, b: sdk } = feed(text, max);
           expect(a, `${label}, chunks <= ${max}`).toEqual(sdk);
           expect(a[0], `${label}: the first valid message`).toEqual(first);
@@ -265,7 +280,7 @@ describe("the stdio line reader (unit)", () => {
       }
       // all of them together, between valid lines, in one chunk and split
       const together = Buffer.concat([v(first), ...bad.map(([, b]) => b), v(first), ...bad.map(([, b]) => b), v(last)]);
-      for (const max of [1, 5, together.length]) {
+      for (const max of [1, 5, "whole"] as const) {
         const { a, b: sdk } = feed(together, max);
         expect(a).toEqual(sdk);
         expect(a[a.length - 1]).toEqual(last);
@@ -415,6 +430,53 @@ describe("review R1 P2-1: the intake is installed before the transport starts (u
     expect(linesOf(out).filter((m) => m.id === 21)).toEqual([{ jsonrpc: "2.0", id: 21, error: INVALID_REQUEST }]);
     expect(linesOf(out).filter((m) => m.id === 22), "the transport read the held ping").toEqual([{ jsonrpc: "2.0", id: 22, result: {} }]);
     await transport.close();
+  });
+
+  it("review R2 P2: the transport CLOSES while connect is still pending: the intake leaves with it and stdin is not resumed; a reconnect answers ONCE", async () => {
+    const w = await wire();
+    const stdin = new w.PassThrough();
+    const stdout = new w.PassThrough();
+    const out: string[] = [];
+    stdout.on("data", (c: Buffer) => out.push(c.toString("utf8")));
+    const before = stdin.listenerCount("data");
+    const t1 = new w.StdioServerTransport(stdin, stdout);
+    const real = new w.Server({ name: "t", version: "0" }, { capabilities: {} });
+    const closesDuringConnect = {
+      connect: async (t: unknown) => {
+        await real.connect(t as never);
+        await t1.close(); // e.g. the client went away while the connect was still settling
+      },
+    };
+    await w.connectWithDroppedRequestAnswers(closesDuringConnect, t1, stdin);
+    expect(stdin.listenerCount("data"), "no reader left behind").toBe(before);
+    expect(stdin.readableFlowing, "a closed transport's stream is not resumed").not.toBe(true);
+    const t2 = new w.StdioServerTransport(stdin, stdout);
+    await w.connectWithDroppedRequestAnswers(new w.Server({ name: "t", version: "0" }, { capabilities: {} }), t2, stdin);
+    stdin.write(BAD(31));
+    await settle();
+    expect(linesOf(out).filter((m) => m.id === 31), "one answer, not two").toEqual([{ jsonrpc: "2.0", id: 31, error: INVALID_REQUEST }]);
+    await t2.close();
+    expect(stdin.listenerCount("data")).toBe(before);
+  });
+
+  it("a connect that fails AFTER the transport started: no intake left behind, and its error reaches the caller", async () => {
+    const w = await wire();
+    const stdin = new w.PassThrough();
+    const transport = new w.StdioServerTransport(stdin, new w.PassThrough());
+    const before = stdin.listenerCount("data");
+    const real = new w.Server({ name: "t", version: "0" }, { capabilities: {} });
+    const failsLate = {
+      connect: async (t: unknown) => {
+        await real.connect(t as never);
+        throw new Error("r2 connect failed late");
+      },
+    };
+    await expect(w.connectWithDroppedRequestAnswers(failsLate, transport, stdin)).rejects.toThrow("r2 connect failed late");
+    // the transport's own listener is the transport's (it started); the intake's is gone
+    expect(stdin.listenerCount("data")).toBe(before + 1);
+    expect(stdin.listeners("data")[0]).toBe((transport as unknown as { _ondata: unknown })._ondata);
+    await transport.close();
+    expect(stdin.listenerCount("data")).toBe(before);
   });
 
   it("close, then a new transport on the same stream: no listener left behind, and a refused request gets ONE answer, not two", async () => {
