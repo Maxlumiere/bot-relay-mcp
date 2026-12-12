@@ -603,15 +603,20 @@ export async function runUntilWake(agent: string, opts: { intervalMs?: number; d
     void check();
     timer = setInterval(() => void check(), intervalMs);
     // The daemon's delivery marker, when markers are on: a prompt wake without waiting for the poll.
-    void import("../filesystem-marker.js").then((mk) => {
-      if (settled || !mk.markersEnabled()) return;
-      const mp = mk.markerPath(agent);
-      if (!mp) return;
-      void import("./watch.js").then(({ watchMarkerDir }) => {
+    // A failure here (an import, or the watcher's setup) leaves the poll running: it is reported, never an unhandled
+    // rejection (webhook review R1: no floating promise in src/).
+    import("../filesystem-marker.js")
+      .then(async (mk) => {
+        if (settled || !mk.markersEnabled()) return;
+        const mp = mk.markerPath(agent);
+        if (!mp) return;
+        const { watchMarkerDir } = await import("./watch.js");
         if (settled) return;
         watcher = watchMarkerDir({ agent, dir: path.dirname(mp), onEvent: () => void check(), onFallback: () => {}, write: (l) => process.stderr.write(l) });
+      })
+      .catch((err: unknown) => {
+        say(`[sentinel] the prompt marker wake for ${agent} is unavailable (${err instanceof Error ? err.message : String(err)}): polling only`);
       });
-    });
   });
   if (outcome.kind === "exit") {
     if (outcome.line) emitLine(outcome.line);

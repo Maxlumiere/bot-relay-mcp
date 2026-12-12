@@ -69,6 +69,11 @@ export interface DeliveryInput {
   headers: Record<string, string>;
   body: string;
   timeoutMs: number;
+  /**
+   * Webhook review R1: the delivery's absolute deadline (ms since the epoch), set by the caller BEFORE its own DNS
+   * check, so the whole attempt (DNS, every hop, every failover attempt) fits in `timeoutMs`. Default: now + timeoutMs.
+   */
+  deadlineAt?: number;
 }
 
 /**
@@ -168,23 +173,8 @@ function deadlineReached(input: DeliveryInput): SingleResult {
   const budget = deadlines.get(input)?.budgetMs ?? input.timeoutMs;
   return { statusCode: null, bodyText: "", error: `request timed out after ${budget}ms (the delivery's deadline)` };
 }
-/** `p`, or the deadline's timeout result if the time left runs out first. */
-async function withinDeadline<T>(input: DeliveryInput, p: Promise<T>): Promise<T | SingleResult> {
-  const left = timeLeft(input);
-  if (left <= 0) return deadlineReached(input);
-  let timer: NodeJS.Timeout | undefined;
-  const expired = new Promise<SingleResult>((resolve) => {
-    timer = setTimeout(() => resolve(deadlineReached(input)), left);
-  });
-  try {
-    return await Promise.race([p, expired]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 export async function deliverPinnedPost(input: DeliveryInput): Promise<DeliveryResult> {
-  const deadline = { at: Date.now() + input.timeoutMs, budgetMs: input.timeoutMs };
+  const deadline = { at: input.deadlineAt ?? Date.now() + input.timeoutMs, budgetMs: input.timeoutMs };
   let current: DeliveryInput = input;
   deadlines.set(current, deadline);
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
@@ -219,9 +209,9 @@ export async function deliverPinnedPost(input: DeliveryInput): Promise<DeliveryR
         error: `invalid Location header "${location}": ${err instanceof Error ? err.message : String(err)}`,
       };
     }
-    const checked = await withinDeadline(current, validateWebhookUrl(nextUrl));
-    if ("bodyText" in checked) return checked; // the deadline came first
-    const safety = checked;
+    // the redirect target's DNS check runs within the same deadline; its expiry is the delivery's timeout
+    const safety = await validateWebhookUrl(nextUrl, { deadlineAt: deadline.at });
+    if (safety.timedOut) return deadlineReached(current);
     if (!safety.ok) {
       return {
         statusCode: null,

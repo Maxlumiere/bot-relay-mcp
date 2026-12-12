@@ -46,7 +46,8 @@ it (`webhook_prelog_failures` in `health_check`'s authenticated detail and in `r
 names the `delivery_id` and the webhook.
 
 Attempts: the first, then up to 3 retries (after about 60 s, 5 min and 15 min). `webhook_timeout_ms` (default 5000)
-bounds a WHOLE delivery attempt, its redirects and IP failover included.
+bounds a WHOLE delivery attempt: its DNS check, redirects and IP failover included. One attempt is never started
+while another for the same delivery is still out.
 
 ### delivery_id
 

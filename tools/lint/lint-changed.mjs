@@ -22,6 +22,8 @@
  *                             file, for ONE rule; exit 1 on any finding of it. In the same run the rule must fire on
  *                             its own canary (tools/lint/canary), so the check never passes blind; a prefix that
  *                             matches no file, or a file ESLint returns no result for, also fails.
+ *   --plant-check-whole       CI ONLY, as --plant-check but for --whole: a floating promise planted under src/ in a
+ *                             hostile file name must BLOCK `--whole @typescript-eslint/no-floating-promises src/`.
  *   --plant-check             CI ONLY (refuses elsewhere: it commits into the checkout): commit the floating-promise
  *                             canary under a hostile name (a space, a tab, non-ASCII) and marked `-diff`, run --push on
  *                             that commit, and REQUIRE it to block with no-floating-promises on that file; then reset.
@@ -35,7 +37,7 @@ import { fileURLToPath } from "url";
 // A STATIC import, resolved from tools/lint/node_modules (the pinned toolchain). This file lives here, outside the
 // scripts/ and tests/ the parser-pin guard scans, because loading ESLint from scripts/ needs a computed import.
 import { ESLint } from "eslint";
-import { inLintScope, changeRange, changedFiles, addedLinesBetween, onAddedLines, canaryExpectations, gateGit, ghData, ghProperty } from "../../scripts/ci-lint-lib.mjs";
+import { inLintScope, trackedFiles, changeRange, changedFiles, addedLinesBetween, onAddedLines, canaryExpectations, gateGit, ghData, ghProperty } from "../../scripts/ci-lint-lib.mjs";
 
 const TOOLS = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(TOOLS, "..", "..");
@@ -113,7 +115,7 @@ async function changed(kind, a, b) {
 }
 
 async function all() {
-  const names = execFileSync("git", ["ls-files"], { cwd: ROOT, encoding: "utf8" }).split("\n").filter(inLintScope);
+  const names = trackedFiles(ROOT).filter(inLintScope);
   const results = await (await eslint()).lintFiles(names.map((f) => path.join(ROOT, f)));
   const found = results.flatMap((r) => r.messages.map((m) => ({ file: path.relative(ROOT, r.filePath), line: m.line, rule: m.ruleId ?? "not-linted", message: m.message })));
   const byRule = {};
@@ -124,7 +126,7 @@ async function all() {
 }
 
 async function whole(rule, prefix) {
-  const names = execFileSync("git", ["ls-files"], { cwd: ROOT, encoding: "utf8" }).split("\n").filter((f) => inLintScope(f) && f.startsWith(prefix));
+  const names = trackedFiles(ROOT).filter((f) => inLintScope(f) && f.startsWith(prefix));
   const canaryDir = path.join(TOOLS, "canary");
   const canaries = fs
     .readdirSync(canaryDir)
@@ -189,12 +191,48 @@ function plantCheck() {
   console.log("OK: the planted floating promise in a hostile file (space, tab, non-ASCII, newline, U+2028 in its name; -diff) blocked the lint gate (exit 1)");
 }
 
+/**
+ * Webhook review R1: the --whole gate must see a file whatever its name. Plant the floating-promise canary under src/
+ * in a hostile name (a space, a tab, non-ASCII, a newline, U+2028, a quote: plain `git ls-files` quotes such names),
+ * commit it, run --whole, REQUIRE it to block with no-floating-promises on that file; then reset.
+ */
+function plantCheckWhole() {
+  if (process.env.GITHUB_ACTIONS !== "true") {
+    console.error("--plant-check-whole runs only in GitHub Actions: it commits into the checkout");
+    process.exit(2);
+  }
+  const git = (...args) => execFileSync("git", ["-c", "user.email=ci@example.invalid", "-c", "user.name=ci", "-c", "commit.gpgsign=false", ...args], { cwd: ROOT, encoding: "utf8" });
+  const planted = 'src/zz-planted "floating"\tpromise \u00fc\nline\u2028sep.ts';
+  const start = git("rev-parse", "HEAD").trim();
+  fs.copyFileSync(path.join(TOOLS, "canary", "floating-promise.ts"), path.join(ROOT, planted));
+  git("add", "--", planted);
+  git("commit", "-q", "-m", "planted: a floating promise under src/ in a hostile file name");
+  let out = "";
+  let blocked = false;
+  try {
+    out = execFileSync(process.execPath, [fileURLToPath(import.meta.url), "--whole", "@typescript-eslint/no-floating-promises", "src/"], { cwd: ROOT, encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "" } });
+  } catch (e) {
+    blocked = e.status === 1;
+    out = String(e.stdout ?? "");
+  } finally {
+    git("reset", "-q", "--hard", start);
+  }
+  process.stdout.write(out);
+  const onPlanted = out.split("\n").some((l) => l.includes(`file=${ghProperty(planted)},`) && l.includes("@typescript-eslint/no-floating-promises"));
+  if (!blocked || !onPlanted) {
+    console.log("FAIL: the floating promise planted under src/ in a hostile file name did NOT block the whole-tree gate on that file");
+    process.exit(1);
+  }
+  console.log("OK: the floating promise planted under src/ in a hostile file name blocked the whole-tree gate (exit 1)");
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [mode, a, b] = process.argv.slice(2);
   if (mode === "--canary") await canary();
   else if (mode === "--plant-check") plantCheck();
+  else if (mode === "--plant-check-whole") plantCheckWhole();
   else if ((mode === "--pr" || mode === "--push") && b) await changed(mode.slice(2), a, b);
   else if (mode === "--all") await all();
   else if (mode === "--whole" && a && b) await whole(a, b);
-  else { console.error("usage: lint-changed.mjs --canary | --pr <base> <head> | --push <before> <after> | --all | --whole <rule> <prefix> | --plant-check"); process.exit(2); }
+  else { console.error("usage: lint-changed.mjs --canary | --pr <base> <head> | --push <before> <after> | --all | --whole <rule> <prefix> | --plant-check | --plant-check-whole"); process.exit(2); }
 }
