@@ -49,6 +49,38 @@ describe("an attempt that never connected wrote nothing", () => {
     expect(err?.message).not.toMatch(/did not answer/);
   });
 
+  it("review R2: a TLS connection reset BEFORE its handshake carries phase 'unsent' (nothing written: retry-safe, not uncertain)", async () => {
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((s) => {
+      s.on("error", () => {});
+      s.resetAndDestroy(); // an RST before any TLS byte is answered
+    });
+    open.push({ server, sockets });
+    const port = await new Promise<number>((resolve) => server.listen(0, "127.0.0.1", () => resolve((server.address() as AddressInfo).port)));
+    const err = (await remotePost({ host: "relay.example", port, ip: "127.0.0.1", secure: true }, "/api/send-message", {}, "{}", 2000).then(
+      () => null,
+      (e: Error) => e,
+    )) as (Error & { phase?: string }) | null;
+    expect(err, "the request failed").not.toBeNull();
+    expect(err!.phase).toBe("unsent");
+  });
+
+  it("review R2 twin: a plain TCP request that was written and then reset carries phase 'sent' (uncertain)", async () => {
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((s) => {
+      s.on("error", () => {});
+      s.once("data", () => s.resetAndDestroy()); // the request reached it, then the connection died
+    });
+    open.push({ server, sockets });
+    const port = await new Promise<number>((resolve) => server.listen(0, "127.0.0.1", () => resolve((server.address() as AddressInfo).port)));
+    const err = (await remotePost({ host: "127.0.0.1", port, ip: "127.0.0.1", secure: false }, "/api/send-message", {}, "{}", 2000).then(
+      () => null,
+      (e: Error) => e,
+    )) as (Error & { phase?: string }) | null;
+    expect(err, "the request failed").not.toBeNull();
+    expect(err!.phase).toBe("sent");
+  });
+
   it("twin: a plain TCP connection that is accepted and never answered IS 'did not answer' (written, unanswered)", async () => {
     const port = await silentServer();
     const err = await remotePost({ host: "127.0.0.1", port, ip: "127.0.0.1", secure: false }, "/api/send-message", {}, "{}", 400).then(
