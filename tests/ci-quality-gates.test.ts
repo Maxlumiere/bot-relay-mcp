@@ -307,6 +307,18 @@ describe("the gates' pins and wiring", () => {
     expect(() => narrowConfig(upstream + "\n[[allowlists]]\n", [])).toThrow(/exactly one global/);
     expect(() => narrowConfig(upstream.replace(globalPaths, "files = []"), [])).toThrow(/one paths array/);
   });
+  it("the lint job gates src/ WHOLE-TREE for no-floating-promises (blocking, after the canary), and the mode proves the rule live in-run", () => {
+    const lint = job("lint");
+    const step = "node tools/lint/lint-changed.mjs --whole @typescript-eslint/no-floating-promises src/";
+    expect(lint).toContain(step);
+    expect(lint.indexOf("--canary")).toBeLessThan(lint.indexOf(step));
+    expect(lint.slice(lint.indexOf(step) - 400, lint.indexOf(step))).not.toMatch(/continue-on-error/);
+    const src = read("tools/lint/lint-changed.mjs");
+    // the whole-tree mode: an empty prefix, a silent canary and an unlinted file each fail it
+    expect(src).toMatch(/no tracked file in the lint scope under this prefix/);
+    expect(src).toMatch(/the rule did not fire on its canary in this run/);
+    expect(src).toMatch(/ESLint returned no result for this file/);
+  });
   it("the lint toolchain: exact versions only (no ranges) and a lockfile", () => {
     const pkg = JSON.parse(read("tools/lint/package.json"));
     for (const [name, v] of Object.entries(pkg.devDependencies as Record<string, string>)) expect(v, name).toMatch(/^\d+\.\d+\.\d+$/);
