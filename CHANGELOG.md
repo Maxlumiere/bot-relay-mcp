@@ -62,6 +62,20 @@
 - **Changed:** the cause (the secret's path, and the account or mode of a folder that is not private) is reported only by `relay doctor`, which runs as the same user on the same machine, and in the daemon's own log. Before, a caller on the same machine got it from `/health`.
 - **Changed:** `/health` returns exactly `status`, `version`, `protocol_version`, `resolver_revision`, `build`, `transport`, `auth_required`, `mint`, `uptime_seconds` and `filesystem_markers`.
 
+### /mcp checks Origin
+
+- **Changed (security):** every method on `/mcp` checks the `Origin` header, before the Host check and before the body is parsed. No `Origin` = served, as before. An `Origin` that is not on the new `allowed_mcp_origins` setting (default empty, so any `Origin`, `"null"` included) gets 403, and the response names the setting. Override: `RELAY_MCP_ALLOWED_ORIGINS` (comma-separated); a malformed value refuses to start. Every client checked sends no `Origin`: the hooks, the relay CLI, the MCP SDK client, Tether and Claude Code; Codex uses stdio. A third-party HTTP client set up with `relay pair` was not measured.
+- **Changed:** each `allowed_mcp_origins` entry must be an exact origin, `http(s)://host[:port]` (a valid IPv6 literal in brackets, a valid IPv4 literal, or an ASCII DNS name; port 1-65535), with no wildcard: `host:*` and `*.host` are refused. A bad entry refuses startup and names the entry. Origins are compared normalised: the scheme and host in any case, and the default port (80 for http, 443 for https) folded, so `HTTP://Example:80` matches `http://example`. A different port is a different origin, so a page on `localhost:8080` is refused when only `localhost:3777` is listed.
+- **Tested:** today `/mcp`'s CSRF safety also rests on the MCP SDK refusing every body a browser can send without a CORS preflight (text/plain, form-urlencoded, multipart, or no Content-Type) with 415, before any tool runs. A test pins that, so an SDK update that relaxed it would fail CI.
+
+### BREAKING: one exact-origin rule for `allowed_dashboard_origins` and `allowed_mcp_origins`
+
+- **Changed (BREAKING):** a dashboard or `/mcp` origin entry in a non-canonical or ambiguous form now fails start, naming the entry. These used to be accepted:
+  - an IPv4 address that is not four decimal numbers: short (`http://127.1`, `http://1.2.3`), with leading zeros (`http://01.02.03.04`), or hex (`http://0x7f000001`, `http://0x7f.0.0.1`);
+  - a DNS name with an empty label (`http://a..b`), a label longer than 63 characters or one that starts or ends with a hyphen, or longer than 253 characters.
+  - **Repair:** where the entry has a canonical form, the error prints it, e.g. `(write "http://127.0.0.1")`: put that in the config instead. A malformed DNS name has none: correct the name.
+- **Changed:** both settings follow one rule (an exact `http(s)://host[:port]`, no wildcard), and both compare a request's `Origin` with one matcher.
+
 ### Node 24.23 in the fleet classifier's option table
 
 - **Fixed:** `relay fleet` knows the options node 24.23 adds (3 that take a value, 9 flags, and `--config-file`, a flag), and reads `--experimental-config-file` both ways because it takes the next argument on some node versions and not on others (readings that disagree make the process UNKNOWN).

@@ -12,16 +12,18 @@
  * DNS-rebinding + cross-origin attack surfaces that the HTTP routes
  * already closed.
  *
- * This module is the single source of truth for both checks. Pure
+ * This module holds the Host check; the Origin rule (the dashboard's and
+ * /mcp's) lives in origin-canon.ts, and mcpOriginAllowed here applies it. Pure
  * functions — no Express types, no IncomingMessage globbing, no response
  * writes. Callers (the HTTP middleware chain + the WS upgrade handler)
  * wrap the result into their own transport's error response.
  *
- * Invariant the drift-grep should eventually enforce: these two checks
+ * Invariant the drift-grep should eventually enforce: the Host and Origin checks
  * are called from EVERY transport surface that exposes dashboard-shaped
  * endpoints. If a third transport lands (SSE, gRPC-web, etc.) it MUST
  * import from here — no reimplementing the allowlist logic.
  */
+import { exactOriginAllowed } from "./origin-canon.js";
 
 /**
  * Default loopback hostnames accepted by the Host-header check when no
@@ -108,45 +110,7 @@ export function checkHostHeader(
   };
 }
 
-export interface OriginCheckResult {
-  ok: boolean;
-  /** Set to the incoming Origin when ok=true; callers echo back in Access-Control-Allow-Origin. */
-  origin?: string;
-  reason?: string;
-}
-
-/**
- * Match an Origin header against an allowlist pattern.
- * Supported forms (same as the pre-v2.2.0 `matchesOrigin` in http.ts):
- *   - exact: "http://localhost" matches only that exact origin
- *   - port glob: "http://localhost:*" matches any port
- *   - host glob (future): "https://*.example.com" — NOT supported yet
- */
-export function matchesOrigin(origin: string, pattern: string): boolean {
-  if (pattern === origin) return true;
-  if (pattern.endsWith(":*")) {
-    const prefix = pattern.slice(0, -1); // drop the trailing *
-    const remainder = origin.slice(prefix.length);
-    return origin.startsWith(prefix) && /^\d+(\/.*)?$/.test(remainder);
-  }
-  return false;
-}
-
-/**
- * Pure Origin check. Requests with no Origin header (curl, server-to-
- * server, etc.) pass through unchanged — browsers always send Origin on
- * cross-origin fetches, so this is the distinguishing signal. Caller is
- * responsible for echoing `origin` in `Access-Control-Allow-Origin` when
- * ok=true (the HTTP middleware does that; WS upgrade doesn't need it).
- */
-export function checkOrigin(
-  originRaw: string | undefined,
-  allowedPatterns: string[]
-): OriginCheckResult {
-  if (!originRaw) return { ok: true }; // non-browser caller
-  const allowed = allowedPatterns.some((pattern) => matchesOrigin(originRaw, pattern));
-  if (!allowed) {
-    return { ok: false, origin: originRaw, reason: "origin not on allowlist" };
-  }
-  return { ok: true, origin: originRaw };
+/** Whether a request's Origin is on the /mcp allowlist: origin-canon.ts exactOriginAllowed (the dashboard's matcher too), no self origins. */
+export function mcpOriginAllowed(origin: string, entries: readonly string[]): boolean {
+  return exactOriginAllowed(origin, entries);
 }

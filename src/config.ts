@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE for full terms.
 
-import { isValidExactOriginEntry } from "./transport/origin-canon.js";
+import { canonicalEntrySuggestion, isValidExactOriginEntry } from "./transport/origin-canon.js";
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -79,6 +79,15 @@ export interface RelayConfig {
    * needs a present trusted Origin (or Sec-Fetch-Site: same-origin). /health is exempt.
    */
   allowed_dashboard_origins: string[];
+  /**
+   * Origins allowed to reach /mcp (every method, both MCP eras). Default EMPTY: a request that carries ANY Origin
+   * header (including "null") is refused with 403, which names this setting; a request with no Origin header is
+   * served. Every MCP client the relay runs sends none (the hooks' curl, the relay CLI, the MCP SDK client, Tether,
+   * Claude Code; Codex uses stdio). Exact origins only, the same rule as allowed_dashboard_origins
+   * (src/transport/origin-canon.ts). Env override:
+   * RELAY_MCP_ALLOWED_ORIGINS (comma-separated).
+   */
+  allowed_mcp_origins: string[];
 }
 
 export const DEFAULT_CONFIG: RelayConfig = {
@@ -97,6 +106,7 @@ export const DEFAULT_CONFIG: RelayConfig = {
   rate_limit_spawns_per_hour: 50,
   trusted_proxies: [],
   allowed_dashboard_origins: [],
+  allowed_mcp_origins: [],
 };
 
 export function getConfigPath(): string {
@@ -250,6 +260,11 @@ export function loadConfig(): RelayConfig {
   const envProxies = process.env.RELAY_TRUSTED_PROXIES
     ? process.env.RELAY_TRUSTED_PROXIES.split(",").map((s) => s.trim()).filter(Boolean)
     : undefined;
+  // Empty entries are KEPT (not filtered), so "a,,b" or a trailing comma fails validation by name instead of
+  // silently shrinking the list.
+  const envMcpOrigins = process.env.RELAY_MCP_ALLOWED_ORIGINS
+    ? process.env.RELAY_MCP_ALLOWED_ORIGINS.split(",").map((s) => s.trim())
+    : undefined;
   // v1 Kanban dashboard — outbound snapshot push (off unless a URL is set).
   const envPushUrl = process.env.RELAY_DASHBOARD_PUSH_URL;
   const envPushSecret = process.env.RELAY_DASHBOARD_PUSH_SECRET;
@@ -266,6 +281,7 @@ export function loadConfig(): RelayConfig {
     ...(envPushSecret ? { dashboard_push_secret: envPushSecret } : {}),
     ...(envPrevSecrets ? { http_secrets_previous: envPrevSecrets } : {}),
     ...(envProxies ? { trusted_proxies: envProxies } : {}),
+    ...(envMcpOrigins ? { allowed_mcp_origins: envMcpOrigins } : {}),
   };
 }
 
@@ -308,6 +324,16 @@ function parseStrictInt(raw: string): { value: number } | { invalid: string } {
   const n = parseInt(trimmed, 10);
   if (!Number.isFinite(n)) return { invalid: raw };
   return { value: n };
+}
+
+/** The exact-origin entry rule, as a start error states it (both origin settings; src/transport/origin-canon.ts). */
+const EXACT_ORIGIN_RULE =
+  "use scheme://host[:port] (http or https; an ASCII host, punycode for unicode; an IPv4 address as four decimal numbers; no path, query, trailing slash, userinfo or IPv6 zone id), with no wildcard (no :* and no *.).";
+
+/** ` (write "<canonical>")` when a refused entry has a canonical form, else "". */
+function suggestWrite(entry: unknown): string {
+  const c = canonicalEntrySuggestion(entry);
+  return c === null ? "" : ` (write ${JSON.stringify(c)})`;
 }
 
 export function validateConfigAndEnv(config: RelayConfig): void {
@@ -449,7 +475,7 @@ export function validateConfigAndEnv(config: RelayConfig): void {
     for (const entry of config.allowed_dashboard_origins as unknown[]) {
       if (!isValidExactOriginEntry(entry)) {
         errors.push(
-          `allowed_dashboard_origins entry ${JSON.stringify(entry)} is not an exact origin: use scheme://host[:port] (http or https, no path, query, userinfo or IPv6 zone id), with no wildcard (no :* and no *.). The dashboard always trusts its own origin; list only OTHER exact origins.`,
+          `allowed_dashboard_origins entry ${JSON.stringify(entry)} is not an exact origin${suggestWrite(entry)}: ${EXACT_ORIGIN_RULE} The dashboard always trusts its own origin; list only OTHER exact origins.`,
         );
       }
     }
@@ -459,6 +485,15 @@ export function validateConfigAndEnv(config: RelayConfig): void {
   if (config.rate_limit_messages_per_hour < 0) errors.push(`rate_limit_messages_per_hour must be >= 0`);
   if (config.rate_limit_tasks_per_hour < 0) errors.push(`rate_limit_tasks_per_hour must be >= 0`);
   if (config.rate_limit_spawns_per_hour < 0) errors.push(`rate_limit_spawns_per_hour must be >= 0`);
+  if (!Array.isArray(config.allowed_mcp_origins)) {
+    errors.push(`allowed_mcp_origins must be an array of origin strings (got ${JSON.stringify(config.allowed_mcp_origins)})`);
+  } else {
+    for (const entry of config.allowed_mcp_origins as unknown[]) {
+      if (!isValidExactOriginEntry(entry)) {
+        errors.push(`allowed_mcp_origins entry ${JSON.stringify(entry)} is not an exact origin${suggestWrite(entry)}: ${EXACT_ORIGIN_RULE}`);
+      }
+    }
+  }
 
   if (errors.length > 0) {
     throw new InvalidConfigError(

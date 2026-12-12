@@ -215,11 +215,13 @@ describe("legacy requests: the existing wiring, unchanged", () => {
 });
 
 describe("the same refusals and budgets in both eras", () => {
-  it("a foreign Origin is treated exactly as the legacy path treats it (MEASURED: /mcp serves it in both eras today)", async () => {
+  it("a foreign Origin is treated exactly as the legacy path treats it (both get the /mcp Origin gate's 403)", async () => {
+    // Before the /mcp Origin gate this row MEASURED that /mcp served a foreign Origin in both eras. The gate refuses it
+    // in both, identically (tests/mcp-origin-gate.test.ts holds the gate's own rows).
     const legacy = await post({ Origin: "http://evil.example" }, callBody(12, "health_check", {}, false));
     const modern = await post({ ...modernHeaders("tools/call", "health_check"), Origin: "http://evil.example" }, callBody(12, "health_check", {}));
-    expect(modern.status).toBe(legacy.status);
-    expect(toolText(modern).status).toBe(toolText(legacy).status);
+    expect(legacy.status).toBe(403);
+    expect({ status: modern.status, text: modern.text }).toEqual({ status: legacy.status, text: legacy.text });
   });
   it("an oversized body is refused exactly as a legacy request is", async () => {
     const big = "x".repeat(2 * 1024 * 1024);
