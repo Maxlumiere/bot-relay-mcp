@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Webhook delivery: a busy database no longer stops the daemon; delivery is at-least-once
+
+- **Fixed:** a webhook delivery or retry whose database write stayed busy past `busy_timeout` (another process holding the write lock) ended the daemon (exit 1, an uncaught `database is locked`). Each delivery and retry now catches its own failure, logs one warning with a ref, and the daemon keeps running. There is no process-wide handler.
+- **Changed (BEHAVIOUR):** delivery is at-least-once. A delivery's row is written BEFORE it is posted, as an already-scheduled retry, and is marked delivered after a 2xx. If the outcome cannot be recorded (the process dies, the database stays busy), the delivery stays due and is posted again later, so a receiver can see the same delivery twice: dedupe on `delivery_id` (docs/webhooks.md). The attempt budget is unchanged: the first attempt plus up to 3 retries.
+- **Changed (BEHAVIOUR):** `webhook_timeout_ms` now bounds a whole delivery attempt, its redirects and IP failover included. Before, each redirect hop and each failover attempt had the full timeout, so one delivery could take up to 18 times it. A slow redirect chain or a set of stalling addresses now ends as a timeout (retried as before).
+- **Added:** if even a delivery's first row cannot be written, nothing is posted; the warning names the `delivery_id` and the webhook, and `webhook_prelog_failures` (a count since the process started) is in `health_check`'s authenticated detail and in `relay doctor`. `/health` is unchanged.
+- **Fixed:** `delete_webhook` now does what it said: it removes the webhook's pending delivery rows in the same transaction (its delivered and failed history stays until purged). Purge never deletes a pending delivery row whose webhook still exists, and does delete one whose webhook is gone.
+- **Changed (CI):** no floating promise anywhere in `src/` (blocking, whole files, with the rule proven live on its canary in the same run).
+
 ### One answer for a `tools/call` whose `arguments` is not an object
 
 - **Changed (both MCP doors and stdio):** a `tools/call` whose `params.arguments` is present but is not a JSON object (an array, a string, a number, `null`, `true`) is answered with JSON-RPC `-32602` `{"message": "invalid params", "data": {"fields": ["params.arguments"]}}` on every transport. Before, stdio and the legacy HTTP door answered `-32603`, with the validation library's raw issue list as the message, and the 2026-07-28 door answered `-32602` with `Invalid tools/call request:` and the same list. A request whose `id` is not a string or a number is answered with `id: null`. The same call sent as a notification (no `id`) never reaches a tool and gets no answer, including inside a batch on the 2026-07-28 door. A client that matched on the old text, or on `-32603`, sees the new answer. Absent `arguments` is unchanged.

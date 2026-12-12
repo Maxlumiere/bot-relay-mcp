@@ -19,6 +19,7 @@ import { loadConfig } from "../config.js";
 import { authorizeAgentToken } from "../authorize-token.js";
 import { revalidate } from "../auth-verdict.js";
 import { broadcastDashboardEvent } from "../transport/websocket.js";
+import { getWebhookPrelogFailures } from "../webhooks.js";
 
 /** Process-start wall clock — captured at module load so health_check can report uptime. */
 const PROCESS_STARTED_AT = Date.now();
@@ -319,6 +320,9 @@ export async function handleHealthCheck(input: HealthCheckInput) {
             // absent from the inventory) from "not connected" (no health_check response at all). Always
             // reachable — health_check is visible in every profile.
             surface: resolveSurfaceSummary(),
+            // Webhook ruling (b), condition 1: deliveries not attempted since this process started because their
+            // pre-log row could not be written (no POST). Detail only: /health's key set is pinned.
+            webhook_prelog_failures: getWebhookPrelogFailures(),
             ...tokenFields,
           },
           null,

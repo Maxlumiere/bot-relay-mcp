@@ -601,7 +601,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
         description:
           "Tear down a webhook subscription by id.\n\n" +
           "When to use: cleanup when an integration is being retired, when the receiver URL is dead and you do not want delivery-log noise, or when rotating a webhook secret (delete + register fresh).\n\n" +
-          "Behavior: removes the subscription row and any pending entries in `webhook_delivery_log`. Auth: the registrant's token, OR an authenticated agent with `webhooks` capability for cross-owner cleanup.\n\n" +
+          "Behavior: removes the subscription row and its pending entries in `webhook_delivery_log` (deliveries still owed an attempt), in one transaction; its delivered and failed entries stay as history until purged. Auth: the registrant's token, OR an authenticated agent with `webhooks` capability for cross-owner cleanup.\n\n" +
           "Returns on success: `{ success: true, webhook_id, note: 'Webhook deleted' }`. Returns on missing-id: `{ success: false, webhook_id, note: 'Webhook not found' }` with `isError: true` — this surfaces as a tool error so callers know the id was already gone (NOT a soft-success).\n\n" +
           "Errors: `AUTH_FAILED`, `INVALID_INPUT`. Missing-id is reported via the `success: false + isError: true` envelope above, not a separate error_code.",
         inputSchema: zodToJsonSchema(DeleteWebhookSchema),

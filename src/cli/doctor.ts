@@ -405,6 +405,36 @@ async function checkDaemon(): Promise<CheckResult> {
   }
 }
 
+/**
+ * Webhook ruling (b), condition 1: the deliveries the local daemon did NOT attempt since it started, because their
+ * pre-log row could not be written (the database stayed busy; nothing was posted). The count lives in health_check's
+ * AUTHENTICATED detail (never /health), so this needs RELAY_AGENT_TOKEN; it asks through the owner door. A row that
+ * cannot check says so (WARN), never PASS.
+ */
+async function checkWebhookPrelogFailures(daemonUp: boolean): Promise<CheckResult> {
+  const name = "webhook pre-log failures";
+  if (!daemonUp) return { name, status: "WARN", detail: "not checked: the daemon is not responding" };
+  const token = process.env.RELAY_AGENT_TOKEN;
+  if (!token) return { name, status: "WARN", detail: "not checked: health_check's detail needs an agent token (set RELAY_AGENT_TOKEN)" };
+  try {
+    const { localTool, toolJson } = await import("./relay-client.js");
+    const body = toolJson(await localTool("health_check", {}, { agentToken: token }, { timeoutMs: 5000 }));
+    if (body?.auth_error === true) return { name, status: "WARN", detail: "not checked: the daemon refused RELAY_AGENT_TOKEN" };
+    const n = body?.webhook_prelog_failures;
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 0) {
+      return { name, status: "WARN", detail: "not reported by the daemon (a build older than this check)" };
+    }
+    if (n === 0) return { name, status: "PASS", detail: "0 since the daemon started" };
+    return {
+      name,
+      status: "WARN",
+      detail: `${n} webhook deliver${n === 1 ? "y was" : "ies were"} NOT attempted since the daemon started: the database stayed busy when ${n === 1 ? "its" : "their"} delivery row was written, so nothing was posted (the daemon's log names each delivery_id and webhook, with a ref)`,
+    };
+  } catch (err) {
+    return { name, status: "WARN", detail: `not checked: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
 function checkHooks(): CheckResult {
   const p = path.join(os.homedir(), ".claude", "settings.json");
   if (!fs.existsSync(p)) {
@@ -727,7 +757,9 @@ export async function run(argv: string[]): Promise<number> {
       else process.env.RELAY_CONFIG_PATH = pinned.config;
     }
   }
-  results.push(await checkDaemon());
+  const daemon = await checkDaemon();
+  results.push(daemon);
+  results.push(await checkWebhookPrelogFailures(daemon.status === "PASS"));
   results.push(checkHooks());
   results.push(checkMcpServerPath());
 

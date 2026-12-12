@@ -162,7 +162,9 @@ const ASYNC_HANDLERS: Record<string, { writesAfterAwait: string[]; bodySha256: s
     writesAfterAwait: [],
     // Re-reviewed for ADR-0052 PR2 (G1): the new early return after `await checkToken` (HTTP, no valid token) only READS
     // (publicHealthFields: the mint secret file, an env flag; loadConfig): no write after the await.
-    bodySha256: "21231e52b62fabbe0167c110c3ba16c7358537ebc49dbb55bdf229d3ecfb4ca6",
+    // Re-reviewed for the webhook delivery fix: the authenticated detail gains webhook_prelog_failures, a READ of an
+    // in-memory counter (getWebhookPrelogFailures): no write, no new await.
+    bodySha256: "91c5dae1251b40a95658cb8fc8f82fdcdfc4bedc15bc30b197627e8c73e12067",
     why: "a no-auth tool: its optional token diagnostic goes through authorizeAgentToken + revalidate (status.ts checkToken)",
   },
 };

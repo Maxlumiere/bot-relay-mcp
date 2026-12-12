@@ -342,6 +342,11 @@ jobs:
           else
             echo "lint: no change range on a $EVENT event"
           fi
+      # BLOCKING, the WHOLE file: no floating promise anywhere in src/ (an unawaited promise that rejects is an unhandled
+      # rejection, which ends the daemon: MEASURED on the webhook delivery). The rule must fire on its canary in the same
+      # run, so this never passes blind. tests/ is not gated whole-tree (6 known hits, listed in the PR that added this).
+      - name: No floating promise anywhere in src/ (blocking, whole files)
+        run: node tools/lint/lint-changed.mjs --whole @typescript-eslint/no-floating-promises src/
 
   # REPORT ONLY (never blocks, never part of ci-ok): the bug rules over the WHOLE tree, counted by rule, so the
   # existing debt is visible without gating anyone on it. Complexity, duplication, unused exports and coverage are
