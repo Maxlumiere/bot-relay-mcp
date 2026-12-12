@@ -107,6 +107,8 @@ export function handleSendMessage(input: SendMessageInput) {
               priority: message.priority,
               disposition: message.disposition,
               ...(sent.duplicate ? { duplicate: true } : {}),
+              // Review R3: a keyed reply names the key it answers, so a client can tell it from another send's reply.
+              ...(key !== undefined ? { idempotency_key: key } : {}),
               note: sent.duplicate ? `Already stored for this idempotency_key (no new message)` : `Message sent to "${message.to_agent}"`,
             },
             null,

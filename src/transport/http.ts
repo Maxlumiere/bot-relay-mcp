@@ -1790,6 +1790,8 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         to: msg.to_agent,
         priority: msg.priority,
         ...(sent.duplicate ? { duplicate: true } : {}),
+        // Review R3: a keyed reply names the key it answers (relay send accepts only its own key's reply).
+        ...(key !== undefined ? { idempotency_key: key } : {}),
       });
     } catch (err) {
       if (err instanceof IdempotencyBusyError || err instanceof AuthStampBusyError) {

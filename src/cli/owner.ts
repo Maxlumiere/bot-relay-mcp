@@ -133,7 +133,13 @@ export function doorExchange(
 ): Promise<{ status: number; payload: Record<string, unknown> }> {
   const ts = Math.floor(Date.now() / 1000);
   const nonce = crypto.randomBytes(16).toString("hex");
-  const body = JSON.stringify({ ts, client_nonce: nonce, ...doorSeal(doorKey(key, "req"), doorRequestAad(binding, doorPath, ts, nonce), plain) });
+  // Review R3: sealing the request is a KNOWN pre-send step (nothing written): its failure is "unsent".
+  let body: string;
+  try {
+    body = JSON.stringify({ ts, client_nonce: nonce, ...doorSeal(doorKey(key, "req"), doorRequestAad(binding, doorPath, ts, nonce), plain) });
+  } catch (err) {
+    return Promise.reject(phased(`the request to the owner could not be sealed (${err instanceof Error ? err.message : String(err)})`, "unsent"));
+  }
   // #434 R2 P2-2: an ABSOLUTE deadline (as relay-client's pinnedRequest): the timer starts before the request and, on
   // expiry, destroys the request and its response, however the reply trickles; every path settles once and clears it.
   return new Promise((resolve, reject) => {
@@ -149,40 +155,48 @@ export function doorExchange(
         reject(err);
       } else resolve(value!);
     };
-    const req = http.request(
-      { host: OWNER_DOOR_HOST, port, path: doorPath, method: "POST", agent: false, headers: { "Content-Type": "text/plain", "Content-Length": Buffer.byteLength(body) } },
-      (m) => {
-        res = m;
-        const chunks: Buffer[] = [];
-        let size = 0;
-        m.on("data", (c: Buffer) => {
-          size += c.length;
-          if (size > 8 * 1024 * 1024) finish(phased("the owner's reply is too large", "sent"));
-          else chunks.push(c);
-        });
-        m.on("end", () => {
-          // A callback failure REJECTS (never an uncaught exception, never an unsettled promise).
-          try {
-            const status = m.statusCode ?? 0;
-            let env: unknown = null;
+    let req: http.ClientRequest;
+    try {
+      req = http.request(
+        { host: OWNER_DOOR_HOST, port, path: doorPath, method: "POST", agent: false, headers: { "Content-Type": "text/plain", "Content-Length": Buffer.byteLength(body) } },
+        (m) => {
+          res = m;
+          const chunks: Buffer[] = [];
+          let size = 0;
+          m.on("data", (c: Buffer) => {
+            size += c.length;
+            if (size > 8 * 1024 * 1024) finish(phased("the owner's reply is too large", "sent"));
+            else chunks.push(c);
+          });
+          m.on("end", () => {
+            // A callback failure REJECTS (never an uncaught exception, never an unsettled promise).
             try {
-              env = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
-            } catch {
-              /* not JSON: not an envelope */
+              const status = m.statusCode ?? 0;
+              let env: unknown = null;
+              try {
+                env = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+              } catch {
+                /* not JSON: not an envelope */
+              }
+              const opened = doorOpen(doorKey(key, "resp"), doorResponseAad(binding, doorPath, ts, nonce, status), env);
+              if (opened === null || typeof opened !== "object" || Array.isArray(opened)) {
+                finish(phased("the owner's reply failed its authentication (a forged or altered reply, or no owner): nothing from it is shown", "sent"));
+                return;
+              }
+              finish(null, { status, payload: opened as Record<string, unknown> });
+            } catch (err) {
+              finish(phased(`the owner's reply could not be read (${(err as Error).message})`, "sent"));
             }
-            const opened = doorOpen(doorKey(key, "resp"), doorResponseAad(binding, doorPath, ts, nonce, status), env);
-            if (opened === null || typeof opened !== "object" || Array.isArray(opened)) {
-              finish(phased("the owner's reply failed its authentication (a forged or altered reply, or no owner): nothing from it is shown", "sent"));
-              return;
-            }
-            finish(null, { status, payload: opened as Record<string, unknown> });
-          } catch (err) {
-            finish(phased(`the owner's reply could not be read (${(err as Error).message})`, "sent"));
-          }
-        });
-        m.on("error", (e) => finish(Object.assign(e, { phase: "sent" as const })));
-      },
-    );
+          });
+          m.on("error", (e) => finish(Object.assign(e, { phase: "sent" as const })));
+        },
+      );
+    } catch (err) {
+      // Creating the request is a known pre-send step (no connection yet): "unsent". No timer runs yet.
+      done = true;
+      reject(phased(`the owner door could not be reached (${err instanceof Error ? err.message : String(err)})`, "unsent"));
+      return;
+    }
     // The deadline names its PHASE (as relay-client's pinnedRequest): before the connection is up nothing was written ("could
     // not be reached", a plain failure); after it the request may have been written ("did not answer within", which
     // `relay send` retries only with its key, then ends as `unknown`). MEASURED: a door that took the request and never
@@ -206,7 +220,11 @@ export function doorExchange(
     req.on("error", (e) =>
       finish(phased(`the owner door could not be reached (${(e as NodeJS.ErrnoException).code ?? e.message})`, connected ? "sent" : "unsent")),
     );
-    req.end(body);
+    try {
+      req.end(body);
+    } catch (err) {
+      finish(phased(`the request to the owner could not be written (${err instanceof Error ? err.message : String(err)})`, "sent"));
+    }
   });
 }
 

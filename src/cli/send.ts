@@ -299,9 +299,15 @@ export async function run(argv: string[]): Promise<number> {
       // /api/send-message is operator-authed (ADR-0006): a remote's operator secret is ITS OWN (relay remote
       // set-dashboard-secret) or RELAY_DASHBOARD_SECRET, never this machine's config.
       const headers: Record<string, string> = { "Content-Type": "application/json" };
-      const secret = await remoteSecret(route.host, route.port, "dashboard");
-      if (secret) headers["Authorization"] = `Bearer ${secret}`;
-      const payload = JSON.stringify({ from, to: args.to, content: args.content, priority: args.priority, from_agent_token: token, idempotency_key: key });
+      let payload: string;
+      try {
+        // Review R3: everything before the request exists is a KNOWN pre-send step: its failure is "unsent".
+        const secret = await remoteSecret(route.host, route.port, "dashboard");
+        if (secret) headers["Authorization"] = `Bearer ${secret}`;
+        payload = JSON.stringify({ from, to: args.to, content: args.content, priority: args.priority, from_agent_token: token, idempotency_key: key });
+      } catch (err) {
+        throw new RelayClientError(`the request could not be prepared (${err instanceof Error ? err.message : String(err)})`, undefined, "unsent");
+      }
       return remotePost(route, "/api/send-message", headers, payload, attemptTimeoutMs);
     }
     // LOCAL: send_message through the owner door (the sender's token inside the ciphertext; the tool's own auth).
@@ -317,13 +323,18 @@ export async function run(argv: string[]): Promise<number> {
   /**
    * Where a failed attempt stood (review R2): the error's STRUCTURED phase (relay-client.ts SendPhase). "sent" = written
    * and not answered readably (the message may be stored: only a same-key retry is safe); "unsent" = nothing written;
-   * "refused" = an answered refusal of this attempt. The message text is read only for an error that names no phase.
+   * "refused" = an answered refusal of this attempt. Review R3: when in doubt, it may have been sent. An error that
+   * names no phase, or an unknown one, is "sent" (never read from its text); "unsent" is set only at the known pre-send
+   * failures (relay-client.ts, owner.ts, the remote preparation above).
    */
-  const phaseOf = (err: unknown, why: string): "unsent" | "sent" | "refused" => {
+  const phaseOf = (err: unknown): "unsent" | "sent" | "refused" => {
     const p = (err as { phase?: unknown } | null)?.phase;
-    if (p === "unsent" || p === "sent" || p === "refused") return p;
-    return /did not answer within|ECONNRESET|EPIPE|socket hang up|aborted/i.test(why) ? "sent" : "unsent";
+    return p === "unsent" || p === "refused" ? p : "sent";
   };
+  /** A fixed, closed-set "it may be stored" line: never the reply's own text (a remote's reply can carry credentials). */
+  const unknownLine = (what: string) =>
+    `relay send: unknown: ${what}, so the message may or may not be stored. Re-run with --idempotency-key ${key} to retry ` +
+    `safely: the relay stores it at most once.\n`;
 
   let status = 0;
   let text = "";
@@ -356,25 +367,30 @@ export async function run(argv: string[]): Promise<number> {
       }
     } catch (err) {
       const why = err instanceof RelayClientError || err instanceof Error ? err.message : String(err);
-      if (phaseOf(err, why) !== "sent") {
-        if (uncertain) {
-          lastWhy = `${lastWhy}; then ${why}`;
-          break;
-        }
-        process.stderr.write(`relay send: could not reach the daemon at ${host}:${port} — is it running? (${why})\n`);
-        return SEND_EXIT.local;
+      const phase = phaseOf(err);
+      if (phase === "sent") {
+        uncertain = true;
+        lastWhy = why;
+        const backoff = Math.min(200 * attempt, Math.max(0, deadline - Date.now()));
+        if (attempt < SEND_ATTEMPTS && backoff > 0) await new Promise((r) => setTimeout(r, backoff));
+        continue;
       }
-      uncertain = true;
-      lastWhy = why;
-      const backoff = Math.min(200 * attempt, Math.max(0, deadline - Date.now()));
-      if (attempt < SEND_ATTEMPTS && backoff > 0) await new Promise((r) => setTimeout(r, backoff));
+      if (uncertain) {
+        // An earlier attempt may be stored; neither a refusal nor an unreachable daemon now makes that certain.
+        lastWhy = `${lastWhy}; then ${why}`;
+        break;
+      }
+      if (phase === "refused") {
+        // Review R3: an ANSWERED refusal of this (first) attempt: the relay was reached and said no. Nothing is stored.
+        process.stderr.write(`relay send: the relay refused it (${why})\n`);
+        return SEND_EXIT.refused;
+      }
+      process.stderr.write(`relay send: could not reach the daemon at ${host}:${port} — is it running? (${why})\n`);
+      return SEND_EXIT.local;
     }
   }
   if (!answered) {
-    process.stderr.write(
-      `relay send: unknown: the request was sent but no answer came (${lastWhy || "out of time"}), so the message may or ` +
-        `may not be stored. Re-run with --idempotency-key ${key} to retry safely: the relay stores it at most once.\n`
-    );
+    process.stderr.write(unknownLine(`the request was sent but no answer came (${lastWhy || "out of time"})`));
     return SEND_EXIT.unknown;
   }
   let parsed: any = null;
@@ -383,16 +399,17 @@ export async function run(argv: string[]): Promise<number> {
   } catch {
     /* non-JSON error body */
   }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) parsed = null;
 
   if (status < 200 || status >= 300 || (parsed && parsed.success === false)) {
     if (uncertain) {
       // Review R2: an earlier attempt was written and not answered, so the message MAY be stored; this later refusal
-      // answers only its own attempt. Only a same-key SUCCESS clears the uncertainty, so this is still `unknown`.
-      process.stderr.write(
-        `relay send: unknown: an earlier attempt was sent but not answered (${lastWhy}), and a retry was then refused ` +
-          `(${route.kind === "remote" ? remoteRefusal(status, parsed) : `daemon returned ${status}`}), so the message may or may not be stored. ` +
-          `Re-run with --idempotency-key ${key} to retry safely: the relay stores it at most once.\n`,
-      );
+      // answers only its own attempt. Only a validated same-key SUCCESS clears the uncertainty, so this is `unknown`.
+      const refusal =
+        route.kind === "remote"
+          ? remoteRefusal(status, parsed)
+          : `daemon returned ${status}${typeof parsed?.error_code === "string" ? ` ${parsed.error_code}` : ""}`;
+      process.stderr.write(unknownLine(`an earlier attempt was sent but not answered (${lastWhy}), and a retry was then refused (${refusal})`));
       return SEND_EXIT.unknown;
     }
     process.stderr.write(
@@ -400,41 +417,64 @@ export async function run(argv: string[]): Promise<number> {
         ? `relay send: ${remoteRefusal(status, parsed)}\n`
         : `relay send: daemon returned ${status} — ${parsed?.error ?? text.slice(0, 300)}\n`
     );
-    return 1;
+    return SEND_EXIT.refused;
   }
 
-  if (args.json) {
-    process.stdout.write((parsed ? JSON.stringify(parsed) : text.trim()) + "\n");
-    return 0;
-  }
-
-  // Default path — STDOUT carries ONLY the real result, the message id, so
-  // `$(relay send TO MSG)` captures a clean, parseable value. A success response
-  // that carries NO usable message_id must NOT print an empty stdout and still
-  // exit 0: that is a SILENT CAPTURE of the empty string — the exact failure this
-  // id-only contract exists to prevent (the caller cannot tell "" from a real id,
-  // and an id-only stdout that can be empty at exit 0 is worthless). Require a
-  // non-empty string id; otherwise diagnose to STDERR and exit non-zero so the
-  // capture fails loudly instead of silently binding "".
-  // A REMOTE reply that is not a real success:true renders through the ONE closed-set helper (ruling d559d33f); the
-  // "no usable message_id" line below is only for a reply that really says success:true.
-  if (route.kind === "remote" && parsed?.success !== true) {
-    process.stderr.write(`relay send: ${remoteRefusal(status, parsed)}\n`);
-    return 1;
-  }
+  // Review R3: a reply clears the outcome only when it is VALIDATED as this send's success, and this is checked before
+  // --json (which used to print any 2xx at exit 0):
+  //   - success:true and a usable (non-empty string) message_id;
+  //   - the key: a reply that names ANOTHER key is never this send's. After a lost attempt the reply must name THIS
+  //     key (a relay that does not echo it cannot confirm which send it answers); on a first, certain attempt a reply
+  //     with no key is accepted (a relay older than the echo);
+  //   - duplicate:true is a claim about the key, so it must name this key; any other duplicate value than a boolean is
+  //     not a valid reply.
   const id = typeof parsed?.message_id === "string" ? parsed.message_id.trim() : "";
-  if (!id) {
+  const echoed = parsed?.idempotency_key;
+  const otherKey = echoed !== undefined && echoed !== key;
+  const keyOk = echoed === key || (echoed === undefined && !uncertain);
+  const dup = parsed?.duplicate;
+  const dupOk = dup === undefined || dup === false || (dup === true && echoed === key);
+  const validated = parsed?.success === true && id !== "" && keyOk && dupOk;
+  if (!validated) {
+    if (uncertain || otherKey || (dup !== undefined && !dupOk)) {
+      // The reply cannot confirm THIS send: a fixed reason, never the reply's text.
+      const reason = otherKey
+        ? "the reply names another idempotency key"
+        : dup !== undefined && !dupOk
+          ? "the reply claims a duplicate without naming this key"
+          : parsed?.success !== true
+            ? "the reply is not a success reply"
+            : id === ""
+              ? "the reply has no usable message_id"
+              : "the reply does not name this send's key";
+      process.stderr.write(unknownLine(`${uncertain ? `an earlier attempt was sent but not answered (${lastWhy}), and ` : ""}${reason}`));
+      return SEND_EXIT.unknown;
+    }
+    // A first, certain attempt answered with a reply that is not a usable success: nothing on stdout (never a silent
+    // empty capture, never a --json success), and a non-zero exit.
+    // A REMOTE reply that is not a real success:true renders through the ONE closed-set helper (ruling d559d33f); the
+    // "no usable message_id" line below is only for a reply that really says success:true.
+    if (route.kind === "remote" && parsed?.success !== true) {
+      process.stderr.write(`relay send: ${remoteRefusal(status, parsed)}\n`);
+      return SEND_EXIT.refused;
+    }
     process.stderr.write(
       `relay send: daemon returned success but no usable message_id — refusing to emit an empty capture. ` +
         (route.kind === "remote" ? "(the remote's reply text is withheld: it can carry credentials)\n" : `Response: ${text.slice(0, 300)}\n`)
     );
-    return 1;
+    return SEND_EXIT.refused;
   }
-  // The human-friendly confirmation is DIAGNOSTIC → STDERR (visible interactively,
-  // never pollutes a capture); the bare id is the only thing on STDOUT.
+
+  if (args.json) {
+    process.stdout.write(JSON.stringify(parsed) + "\n");
+    return SEND_EXIT.stored;
+  }
+  // Default path — STDOUT carries ONLY the real result, the message id, so `$(relay send TO MSG)` captures a clean,
+  // parseable value (validated above: never empty). The human-friendly confirmation is DIAGNOSTIC → STDERR (visible
+  // interactively, never pollutes a capture).
   process.stderr.write(
     `✓ sent ${args.priority} message from "${from}" to "${args.to}" (id ${id})\n`
   );
   process.stdout.write(`${id}\n`);
-  return 0;
+  return SEND_EXIT.stored;
 }

@@ -1602,7 +1602,7 @@ describe("review R3: relay send trusts only a validated reply (a fake owner door
 describe.skipIf(!REMOTE_IP)("ADR-0052 PR1: relay send, REMOTE path (/api/send-message) carries the key and retries only with it", () => {
   const LOCAL_TOKEN = "pr1-remote-launcher-token-aaaaaaaa";
   type Sock = import("node:net").Socket;
-  type Mode = "hang" | "reset" | "refuse-409" | ((n: number, res: http.ServerResponse, sock: Sock) => void);
+  type Mode = "hang" | "reset" | "refuse-409" | ((n: number, res: http.ServerResponse, sock: Sock, body: string) => void);
   async function fakeRemote(mode: Mode) {
     const reqs: Array<{ url?: string; body: string; at: number }> = [];
     const socks = new Set<Sock>();
@@ -1618,7 +1618,7 @@ describe.skipIf(!REMOTE_IP)("ADR-0052 PR1: relay send, REMOTE path (/api/send-me
           res.writeHead(409, { "Content-Type": "application/json" });
           return void res.end(JSON.stringify({ success: false, error: "idempotency key reused with a different payload", error_code: "IDEMPOTENCY_CONFLICT" }));
         }
-        mode(n, res, req.socket);
+        mode(n, res, req.socket, body);
       });
     });
     server.on("connection", (s) => {
@@ -1654,9 +1654,16 @@ describe.skipIf(!REMOTE_IP)("ADR-0052 PR1: relay send, REMOTE path (/api/send-me
     return c;
   }
   const remoteEnv = (c: Case, port: number) => baseEnv(c, { RELAY_HTTP_PORT: String(port), RELAY_AGENT_TOKEN: LOCAL_TOKEN, RELAY_HTTP_HOST: REMOTE_IP! });
-  const ok = (id: string) => (_n: number, res: http.ServerResponse) => {
+  /** A success like the real relay's: it names the key it answers (review R3), read from the request it got. */
+  const ok = (id: string) => (_n: number, res: http.ServerResponse, _sock?: Sock, body = "") => {
+    let echoed: unknown;
+    try {
+      echoed = JSON.parse(body).idempotency_key;
+    } catch {
+      echoed = undefined;
+    }
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ success: true, message_id: id, status: "stored" }));
+    res.end(JSON.stringify({ success: true, message_id: id, status: "stored", ...(typeof echoed === "string" ? { idempotency_key: echoed } : {}) }));
   };
 
   it("the body carries a fresh UUIDv4 key by default, and K with --idempotency-key K", async () => {
@@ -1690,9 +1697,9 @@ describe.skipIf(!REMOTE_IP)("ADR-0052 PR1: relay send, REMOTE path (/api/send-me
   }, 60_000);
 
   it("a reset after the write is retried with the SAME key; a later success is a plain success (exit 0, the id)", async () => {
-    const f = await fakeRemote((n, res, sock) => {
+    const f = await fakeRemote((n, res, sock, body) => {
       if (n === 1) return void sock.destroy();
-      ok("pr1-remote-id-2")(n, res);
+      ok("pr1-remote-id-2")(n, res, sock, body);
     });
     const c = remoteCase("pr1-remote-reset", f.port);
     const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--timeout-ms", "5000"]);
@@ -1759,13 +1766,29 @@ describe.skipIf(!REMOTE_IP)("ADR-0052 PR1: relay send, REMOTE path (/api/send-me
     expect(r.stderr).not.toMatch(/\bunknown\b/);
   }, 60_000);
 
+  it("review R3: a reset after the write, then a 200 success naming ANOTHER key: `unknown` (exit 3) with the key, never exit 0", async () => {
+    const f = await fakeRemote((n, res, sock) => {
+      if (n === 1) return void sock.destroy();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: true, message_id: "pr1-remote-other", status: "stored", idempotency_key: "not-this-send" }));
+    });
+    const c = remoteCase("pr1-remote-mismatch", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-rm", "--timeout-ms", "5000"]);
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain("--idempotency-key pr1-k-rm");
+    expect(r.stdout.trim()).toBe("");
+    expect(f.keys()).toEqual(["pr1-k-rm", "pr1-k-rm"]);
+    expect(r.stdout + r.stderr).not.toContain(LOCAL_TOKEN);
+    await f.close();
+  }, 60_000);
+
   it("a 503 CONCURRENT_UPDATE (nothing stored) is retried like no answer, with the SAME key; a later success is exit 0", async () => {
-    const f = await fakeRemote((n, res) => {
+    const f = await fakeRemote((n, res, sock, body) => {
       if (n === 1) {
         res.writeHead(503, { "Content-Type": "application/json" });
         return void res.end(JSON.stringify({ success: false, error: "busy", error_code: "CONCURRENT_UPDATE" }));
       }
-      ok("pr1-remote-id-busy")(n, res);
+      ok("pr1-remote-id-busy")(n, res, sock, body);
     });
     const c = remoteCase("pr1-remote-busy", f.port);
     const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--timeout-ms", "5000"]);

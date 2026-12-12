@@ -78,24 +78,33 @@ export async function localTool(
   creds: { agentToken?: string; mintSecret?: string },
   opts: { timeoutMs?: number; dbPath?: string; agentName?: string } = {},
 ): Promise<{ content?: Array<{ type?: string; text?: string }>; isError?: boolean }> {
-  const { resolveInstance } = await import("../instance.js");
-  const { ownerEndpointVerdict, OWNER_DOOR_TOOL } = await import("../owner-endpoint.js");
-  const { doorExchange } = await import("./owner.js");
-  // A verb that pinned RELAY_DB_PATH (the vault branch of send/resolve) resolved an INSTANCE before the pin; the
-  // owner door is bound to it, so present that resolution, not the explicit kind the pin now reads as.
-  const { pinnedResolution } = await import("./_instance-db.js");
-  const r = opts.dbPath ? resolveInstance({ dbPath: opts.dbPath }) : (pinnedResolution() ?? resolveInstance({}));
-  if (r.kind === "error") throw new RelayClientError(`no local relay instance (${r.reason})`, undefined, "unsent");
-  const instanceId = r.kind === "instance" ? r.id : "";
-  const v = ownerEndpointVerdict(r.dbPath, instanceId);
-  if (!v.ok) throw new RelayClientError(`no trusted owner door for ${r.dbPath} (${v.reason}): restart the relay daemon if it is running`, undefined, "unsent");
-  const binding = { instance_id: instanceId, db_path: fs.realpathSync.native(r.dbPath) };
+  // Review R3: everything up to the door exchange is a KNOWN pre-send step (nothing is written before doorExchange), so
+  // its failure, named or not, is "unsent". Past this block an error that names no phase counts as possibly sent.
+  let prepared: { port: number; key: string; binding: { instance_id: string; db_path: string }; doorExchange: typeof import("./owner.js").doorExchange; toolPath: string };
+  try {
+    const { resolveInstance } = await import("../instance.js");
+    const { ownerEndpointVerdict, OWNER_DOOR_TOOL } = await import("../owner-endpoint.js");
+    const { doorExchange } = await import("./owner.js");
+    // A verb that pinned RELAY_DB_PATH (the vault branch of send/resolve) resolved an INSTANCE before the pin; the
+    // owner door is bound to it, so present that resolution, not the explicit kind the pin now reads as.
+    const { pinnedResolution } = await import("./_instance-db.js");
+    const r = opts.dbPath ? resolveInstance({ dbPath: opts.dbPath }) : (pinnedResolution() ?? resolveInstance({}));
+    if (r.kind === "error") throw new RelayClientError(`no local relay instance (${r.reason})`, undefined, "unsent");
+    const instanceId = r.kind === "instance" ? r.id : "";
+    const v = ownerEndpointVerdict(r.dbPath, instanceId);
+    if (!v.ok) throw new RelayClientError(`no trusted owner door for ${r.dbPath} (${v.reason}): restart the relay daemon if it is running`, undefined, "unsent");
+    prepared = { port: v.port, key: v.key, binding: { instance_id: instanceId, db_path: fs.realpathSync.native(r.dbPath) }, doorExchange, toolPath: OWNER_DOOR_TOOL };
+  } catch (err) {
+    if (err instanceof RelayClientError) throw err;
+    throw new RelayClientError(`the owner door could not be prepared (${err instanceof Error ? err.message : String(err)})`, undefined, "unsent");
+  }
+  const { port: doorPort, key: doorKeyHex, binding, doorExchange, toolPath: OWNER_DOOR_TOOL } = prepared;
   const caller = opts.agentName ?? (typeof args.from === "string" ? args.from : typeof args.agent_name === "string" ? args.agent_name : typeof args.name === "string" ? args.name : "cli");
   let reply: { status: number; payload: Record<string, unknown> };
   try {
     reply = await doorExchange(
-      v.port,
-      v.key,
+      doorPort,
+      doorKeyHex,
       binding,
       OWNER_DOOR_TOOL,
       {
@@ -109,9 +118,11 @@ export async function localTool(
       Date.now() + (opts.timeoutMs ?? 10_000),
     );
   } catch (err) {
-    // doorExchange names where it stood (owner.ts): carried as is. An error without one is treated as possibly sent.
-    const phase = (err as { phase?: SendPhase }).phase ?? "sent";
-    throw new RelayClientError((err as Error).message, undefined, phase);
+    // doorExchange names where it stood (owner.ts): carried as is. An error without one, or with an unknown one, is
+    // treated as possibly sent (review R3: when in doubt, sent).
+    const named = (err as { phase?: unknown } | null)?.phase;
+    const phase: SendPhase = named === "unsent" || named === "refused" ? named : "sent";
+    throw new RelayClientError(err instanceof Error ? err.message : String(err), undefined, phase);
   }
   const p = reply.payload;
   if (reply.status !== 200 || p.ok !== true) {
@@ -213,15 +224,6 @@ function pinnedRequest(
       return;
     }
     signal?.addEventListener("abort", onAbort, { once: true });
-    const opts: https.RequestOptions = {
-      host: r.ip,
-      port: r.port,
-      path: reqPath,
-      method,
-      agent: false, // a fresh agent: no keep-alive pool, and no proxy from the environment
-      headers: { ...headers, Host: hostHeader(r), ...(body !== null ? { "Content-Length": Buffer.byteLength(body) } : {}) },
-      ...(r.secure ? { servername: r.host.includes(":") ? undefined : r.host } : {}),
-    };
     const onRes = (m: http.IncomingMessage) => {
       res = m;
       const status = m.statusCode ?? 0;
@@ -241,7 +243,17 @@ function pinnedRequest(
       m.on("end", () => finish(null, { status, text: Buffer.concat(chunks).toString("utf-8") }));
       m.on("error", (e) => finish(new RelayClientError(e.message, undefined, "sent")));
     };
+    // Review R3: building the request and creating it are KNOWN pre-send steps (nothing written yet): "unsent".
     try {
+      const opts: https.RequestOptions = {
+        host: r.ip,
+        port: r.port,
+        path: reqPath,
+        method,
+        agent: false, // a fresh agent: no keep-alive pool, and no proxy from the environment
+        headers: { ...headers, Host: hostHeader(r), ...(body !== null ? { "Content-Length": Buffer.byteLength(body) } : {}) },
+        ...(r.secure ? { servername: r.host.includes(":") ? undefined : r.host } : {}),
+      };
       req = r.secure ? https.request(opts, onRes) : http.request(opts, onRes);
     } catch (e) {
       finish(new RelayClientError(`the relay could not be reached (${(e as Error).message})`, undefined, "unsent"));
@@ -259,7 +271,12 @@ function pinnedRequest(
       // request may have been.
       finish(new RelayClientError(`the relay could not be reached (${code ?? e.message})`, code, connected ? "sent" : "unsent"));
     });
-    req.end(body ?? undefined);
+    try {
+      req.end(body ?? undefined);
+    } catch (e) {
+      // Part of the body may already be on its way: possibly sent.
+      finish(new RelayClientError(`the request could not be written (${(e as Error).message})`, undefined, "sent"));
+    }
   });
 }
 /** A hardened POST to a REMOTE relay (or a trusted tunnel): pinned, no redirect, no proxy, an absolute deadline. */

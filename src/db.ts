@@ -2225,11 +2225,18 @@ function migrateSchemaToV2_25(db: CompatDatabase): void {
  * ADR-0052 PR1 (schema v29): the idempotent send. One row per (authenticated sender, key), pointing at the message it
  * stored; a deleted message takes its key with it (ON DELETE CASCADE). created_at is the DB's own clock, and a key is
  * absent once it is STRICTLY older than 72 h. Additive: existing databases gain an empty table.
+ *
+ * A key belongs to the agent ROW (review F1): from_agent references agents(name) ON DELETE CASCADE, so EVERY delete of
+ * the row clears its keys, a delete path added later included, and a re-registered name starts clean. (relay
+ * purge-agents used to delete the row and leave the keys: the new holder's send with an old key was a silent duplicate
+ * of the old message, or a conflict that told it the old holder used the key.) The explicit clearIdempotencyKeys calls
+ * stay as a belt. A future migration that REBUILDS the agents table must keep this in mind: with foreign_keys ON, its
+ * DROP TABLE agents deletes every key.
  */
 function migrateSchemaToV2_29(db: CompatDatabase): void {
   db.exec(
     "CREATE TABLE IF NOT EXISTS send_idempotency (" +
-      "from_agent TEXT NOT NULL, " +
+      "from_agent TEXT NOT NULL REFERENCES agents(name) ON DELETE CASCADE, " +
       "idempotency_key TEXT NOT NULL, " +
       "message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE, " +
       "created_at TEXT NOT NULL, " +
@@ -7879,9 +7886,13 @@ export function listAgentsOlderThan(cutoffIso: string): AgentRecord[] {
  */
 export function deleteAgentIfAbandoned(name: string, cutoffIso: string): boolean {
   const db = getDb();
-  const r = db
-    .prepare("DELETE FROM agents WHERE name = ? AND last_seen < ?")
-    .run(name, cutoffIso);
+  const r = db.transaction(() => {
+    const d = db.prepare("DELETE FROM agents WHERE name = ? AND last_seen < ?").run(name, cutoffIso);
+    // ADR-0052 (review F1): the FK cascade already cleared the keys; the explicit clear is the same belt as every other
+    // delete path.
+    if (d.changes > 0) clearIdempotencyKeys(db, name);
+    return d;
+  })();
   // v2.23.x #140 — a purge DELETE ends the name's liveness identity; evict both
   // probe caches unconditionally, applied uniformly to every delete-of-identity
   // path. A row this stale (last_seen past the cutoff) has no live ~5s cache entry
