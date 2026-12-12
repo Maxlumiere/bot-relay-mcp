@@ -8,7 +8,8 @@ import { v4 as uuidv4 } from "uuid";
 import {
   getWebhooksForEvent,
   logWebhookDelivery,
-  scheduleWebhookRetry,
+  prelogWebhookDelivery,
+  recordFirstWebhookAttempt,
   claimDueWebhookRetries,
   recordWebhookRetryOutcome,
   terminateWebhookRetry,
@@ -149,8 +150,30 @@ function emitDashboardBroadcast(
 }
 
 /**
- * Fire webhooks matching the event. Fire-and-forget with timeout.
- * Never throws — errors are logged to webhook_delivery_log.
+ * Ruling (b), condition 1: deliveries NOT attempted because their pre-log row could not be written (the database stayed
+ * busy): no row, no POST. The one remaining loss, made visible: counted since this process started, and reported by
+ * health_check's authenticated detail and `relay doctor` (never /health).
+ */
+let webhookPrelogFailures = 0;
+export function getWebhookPrelogFailures(): number {
+  return webhookPrelogFailures;
+}
+
+/**
+ * Ruling (b), condition 5: a delivery or retry runs unawaited, so a failure inside it (a database write that stayed busy
+ * past busy_timeout) would otherwise be an unhandled rejection, which ends the process. Each call site catches its own:
+ * ONE warn with a ref, the detail in the same line. There is no process-wide handler. The delivery's row is already a
+ * scheduled retry (or, for a retry, its claim lease runs out), so it is attempted again later: nothing is lost.
+ */
+function warnWebhookFailure(what: string, err: unknown): void {
+  const ref = crypto.randomBytes(4).toString("hex");
+  const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  log.warn(`[webhook] ${what} failed (ref ${ref}): ${detail}`);
+}
+
+/**
+ * Fire webhooks matching the event. Fire-and-forget with timeout. Never throws, and never leaves a rejection unhandled:
+ * each delivery's failure is caught where it starts (warnWebhookFailure).
  */
 export function fireWebhooks(
   event: WebhookEvent,
@@ -185,7 +208,9 @@ export function fireWebhooks(
 
   for (const hook of webhooks) {
     log.debug(`[webhook] fire event=${event} → ${hook.url} delivery_id=${deliveryId}`);
-    deliverWebhook(hook.id, hook.url, hook.secret, event, payloadStr, deliveryId, config.webhook_timeout_ms);
+    deliverWebhook(hook.id, hook.url, hook.secret, event, payloadStr, deliveryId, config.webhook_timeout_ms).catch((err: unknown) =>
+      warnWebhookFailure(`delivery delivery_id=${deliveryId} webhook=${hook.id}`, err),
+    );
   }
   // v2.0 final: piggyback retry scan. CAS in claimDueWebhookRetries keeps
   // concurrent callers from double-dispatching the same job.
@@ -246,9 +271,18 @@ async function deliverWebhook(
     headers["X-Relay-Signature"] = hmac(payloadStr, secret);
   }
 
-  // Pre-log: record the attempt BEFORE the delivery fires so a process crash
-  // mid-delivery still leaves a trail. Status starts as "in-flight" (-1).
-  logWebhookDelivery(webhookId, event, payloadStr, -1, "in-flight (process exited?)");
+  // Ruling (b): the delivery's row is written BEFORE the POST, as an already-scheduled retry (claimed while in flight).
+  // Any failure after the POST then leaves it due: at-least-once. If this INSERT itself fails, NOTHING is posted
+  // (condition 1): the one remaining loss, counted and warned with a ref. (A transactional outbox, the intent written
+  // in the same transaction as the event, is parked with ADR-0056.)
+  let logId: string;
+  try {
+    logId = prelogWebhookDelivery(webhookId, event, payloadStr, timeoutMs);
+  } catch (err) {
+    webhookPrelogFailures += 1;
+    warnWebhookFailure(`pre-log of delivery delivery_id=${deliveryId} webhook=${webhookId} (NOT posted)`, err);
+    return;
+  }
 
   const res = await deliverPinnedPost({
     url,
@@ -260,15 +294,12 @@ async function deliverWebhook(
   });
   if (res.error) {
     log.warn(`[webhook] delivery error url=${url} pinned=${pinnedIp}: ${res.error}`);
-    scheduleWebhookRetry(webhookId, event, payloadStr, res.error);
+    recordFirstWebhookAttempt(logId, false, null, res.error);
     return;
   }
   const status = res.statusCode ?? 0;
-  if (status < 200 || status >= 300) {
-    scheduleWebhookRetry(webhookId, event, payloadStr, `HTTP ${status}`);
-  } else {
-    logWebhookDelivery(webhookId, event, payloadStr, status, null);
-  }
+  const ok = status >= 200 && status < 300;
+  recordFirstWebhookAttempt(logId, ok, status, ok ? null : `HTTP ${status}`);
 }
 
 /**
@@ -287,7 +318,9 @@ export function processDueWebhookRetries(): void {
     if (jobs.length === 0) return;
     log.debug(`[webhook-retry] claimed ${jobs.length} due job(s)`);
     for (const job of jobs) {
-      retryOne(job.log_id, job.url, job.secret, job.event, job.payload, job.webhook_id, config.webhook_timeout_ms);
+      retryOne(job.log_id, job.url, job.secret, job.event, job.payload, job.webhook_id, config.webhook_timeout_ms).catch((err: unknown) =>
+        warnWebhookFailure(`retry of log row ${job.log_id} webhook=${job.webhook_id}`, err),
+      );
     }
   } catch (err) {
     log.warn("[webhook-retry] piggyback failed:", err);

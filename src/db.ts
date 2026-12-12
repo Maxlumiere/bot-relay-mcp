@@ -3420,7 +3420,12 @@ export function purgeOldRecords(db: CompatDatabase): void {
     );
   }
   db.prepare("DELETE FROM tasks WHERE status IN ('completed', 'rejected', 'cancelled') AND updated_at < ?").run(thirtyDaysAgo);
-  db.prepare("DELETE FROM webhook_delivery_log WHERE attempted_at < ?").run(sevenDaysAgo);
+  // Ruling (b): a PENDING delivery row is never purged by age (it is still owed an attempt), except an orphan whose
+  // subscription is gone (it can never be claimed again: the retry scan JOINs the subscription).
+  db.prepare(`DELETE FROM webhook_delivery_log WHERE attempted_at < ? AND NOT ${WEBHOOK_PENDING_SQL}`).run(sevenDaysAgo);
+  db.prepare(
+    `DELETE FROM webhook_delivery_log WHERE ${WEBHOOK_PENDING_SQL} AND webhook_id NOT IN (SELECT id FROM webhook_subscriptions)`
+  ).run();
   // ADR-0005 final ruling: NO automatic orphan GC here — deliberately. Agent
   // rows are identities, not records with a retention window; abandonment is
   // undecidable from row state, so nothing on this tick may delete one. See
@@ -8807,8 +8812,13 @@ export function listWebhooks(): WebhookRecord[] {
 
 export function deleteWebhook(webhookId: string): boolean {
   const db = getDb();
-  const result = db.prepare("DELETE FROM webhook_subscriptions WHERE id = ?").run(webhookId);
-  return result.changes > 0;
+  // Ruling (b), Q1: the webhook's PENDING delivery rows go with it, in the same transaction (the retry scan JOINs the
+  // subscription, so they could never be claimed again, and purge keeps pending rows). Its terminal rows stay as
+  // history and age out under purge.
+  return db.transaction(() => {
+    db.prepare(`DELETE FROM webhook_delivery_log WHERE webhook_id = ? AND ${WEBHOOK_PENDING_SQL}`).run(webhookId);
+    return db.prepare("DELETE FROM webhook_subscriptions WHERE id = ?").run(webhookId).changes > 0;
+  })();
 }
 
 export function getWebhooksForEvent(event: string, fromAgent: string, toAgent: string): WebhookRecord[] {
@@ -8870,6 +8880,60 @@ export function logWebhookDelivery(
 // --- v2.0 final: webhook retry with CAS ---
 
 /**
+ * Ruling (b): a delivery row that is still owed an attempt (the retry scan may claim it once due). Every other row is
+ * history: terminal (delivered, failed) or a legacy row that was never scheduled (retry_count 0: a pre-(b) "in-flight"
+ * pre-log, a pre-(b) success row, a DNS refusal at fire time).
+ */
+const WEBHOOK_PENDING_SQL = "(terminal_status IS NULL AND retry_count >= 1)";
+
+/**
+ * Ruling (b): how long the in-flight row of a first attempt is held (claimed) and how far ahead it is scheduled: at
+ * least 60 s (the first backoff), and longer than one whole delivery can take, so the retry scan never starts a second
+ * attempt while the first is still out.
+ */
+export function webhookInFlightLeaseMs(timeoutMs: number): number {
+  return Math.max(WEBHOOK_RETRY_BACKOFF_SECONDS[0]! * 1000, 2 * timeoutMs);
+}
+
+/**
+ * Ruling (b): the delivery's row, written BEFORE its first POST as an already-scheduled retry (retry_count 1, due after
+ * the in-flight lease, and claimed until then). Whatever happens after the POST (the process dies, an outcome write
+ * fails), the row stays due, so the delivery is retried: at-least-once (receivers dedupe on delivery_id). An
+ * unrecorded success is re-sent at most once more. Returns the row id. Throws when the INSERT fails (the caller must
+ * then NOT POST).
+ */
+export function prelogWebhookDelivery(webhookId: string, event: string, payload: string, timeoutMs: number): string {
+  const db = getDb();
+  const id = uuidv4();
+  const at = now();
+  const until = new Date(Date.parse(at) + webhookInFlightLeaseMs(timeoutMs)).toISOString();
+  db.prepare(
+    `INSERT INTO webhook_delivery_log
+       (id, webhook_id, event, payload, status_code, error, attempted_at, retry_count, next_retry_at, terminal_status, claimed_at, claim_expires_at)
+     VALUES (?, ?, ?, ?, NULL, NULL, ?, 1, ?, NULL, ?, ?)`
+  ).run(id, webhookId, event, payload, at, until, at, until);
+  return id;
+}
+
+/**
+ * Ruling (b): the outcome of a delivery's FIRST attempt, on its pre-log row. Success → terminal 'delivered'. Failure →
+ * the row stays scheduled (retry_count 1: the first attempt costs no retry, so the budget is unchanged), now WITH the
+ * error, due after the first backoff. The claim is released either way. A row that is gone (its webhook was deleted
+ * meanwhile) makes this a no-op.
+ */
+export function recordFirstWebhookAttempt(logId: string, succeeded: boolean, statusCode: number | null, error: string | null): void {
+  const db = getDb();
+  const r = succeeded
+    ? db.prepare(
+        "UPDATE webhook_delivery_log SET status_code = ?, error = NULL, terminal_status = 'delivered', claimed_at = NULL, claim_expires_at = NULL WHERE id = ?"
+      ).run(statusCode, logId)
+    : db.prepare(
+        "UPDATE webhook_delivery_log SET status_code = ?, error = ?, next_retry_at = ?, claimed_at = NULL, claim_expires_at = NULL WHERE id = ? AND terminal_status IS NULL"
+      ).run(statusCode, redactErrorMessage(error), new Date(Date.now() + WEBHOOK_RETRY_BACKOFF_SECONDS[0]! * 1000).toISOString(), logId);
+  if (r.changes === 0) log.debug(`[webhook] the outcome of delivery row ${logId} found no row (its webhook was deleted): nothing recorded`);
+}
+
+/**
  * Returned to the webhook-firing caller so the retry attempt can POST the
  * URL without a schema lookup. terminal_status distinguishes "still pending
  * retries" (NULL) from "delivered" / "failed".
@@ -8912,17 +8976,6 @@ export function terminateWebhookRetry(logId: string, reason: string): void {
   db.prepare(
     "UPDATE webhook_delivery_log SET terminal_status = 'failed', error = ?, claimed_at = NULL, claim_expires_at = NULL WHERE id = ?"
   ).run(redactErrorMessage(reason), logId);
-}
-
-/**
- * Record a successful terminal delivery — short-circuits further retries
- * of the same attempt row.
- */
-export function markWebhookDelivered(logId: string): void {
-  const db = getDb();
-  db.prepare(
-    "UPDATE webhook_delivery_log SET terminal_status = 'delivered' WHERE id = ?"
-  ).run(logId);
 }
 
 /**

@@ -203,7 +203,7 @@ describe("v2.4.4 — tool description quality", () => {
       abandon_registration: "sha256:662bb7435196f3e0fffc02505fd9bc43cba39474fdf789cffd797494b0d0fac9",
       broadcast: "sha256:0745f040a35264b317b13c72a24f2cc57f12d741c67b100f978b377806fc49e0",
       create_channel: "sha256:fe2f8015af0266fb60327c65619542a0be390fbde2f283bb19b7073fc7caef90",
-      delete_webhook: "sha256:1077b27565205f2d900437db5afafc37889d7424b45dad55f8999e56c50436d7",
+      delete_webhook: "sha256:fdb70382bd26fc18a36907423bfc27e6e3108efab1ce32e52f1d52761f46e5c7",
       discover_agents: "sha256:1cc22950fa7478fee94c7549a0b8c46d76c59165b0f128aa07b0461b4c8d18a4",
       expand_capabilities: "sha256:f68e3c05bc1779d8bef11669895c21e14a2f1844c3e01ae1f57e39f48ebb8d09",
       get_channel_messages: "sha256:06592f4a9f58da0d111640ff64829ae49f3e388c00c9ffa9c9c7230b81f1c522",
