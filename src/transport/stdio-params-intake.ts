@@ -113,14 +113,26 @@ export async function connectWithDroppedRequestAnswers(
   stdin: Readable,
 ): Promise<() => void> {
   stdin.pause();
-  const detach = attachIntake(stdin, (m) => transport.send(m as never), true);
+  const detachIntake = attachIntake(stdin, (m) => transport.send(m as never), true);
   let closed = false;
-  const closeTransport = transport.close.bind(transport);
-  transport.close = async () => {
+  // Review R3 P3: the wrapper leaves with the intake (on a close, the returned detach, or a failed connect), so retrying
+  // a connect on the same transport never stacks wrappers. What was there before comes back: the transport's own
+  // `close` if it had one, else none (its class's method shows through again). The identity guard: only while
+  // `transport.close` is still OUR wrapper, so a newer one installed over it is never overwritten.
+  const hadOwnClose = Object.prototype.hasOwnProperty.call(transport, "close");
+  const previousClose = transport.close;
+  const wrapper = async (): Promise<void> => {
     closed = true;
     detach();
-    return closeTransport();
+    return previousClose.call(transport);
   };
+  const detach = (): void => {
+    detachIntake();
+    if (transport.close !== wrapper) return;
+    if (hadOwnClose) transport.close = previousClose;
+    else delete (transport as { close?: unknown }).close;
+  };
+  transport.close = wrapper;
   try {
     await server.connect(transport as never);
   } catch (err) {
