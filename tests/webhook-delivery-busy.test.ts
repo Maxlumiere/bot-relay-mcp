@@ -14,7 +14,9 @@
  * The rows run the BUILT daemon over HTTP on a sandboxed HOME. Another PROCESS holds the write lock (better-sqlite3's
  * busy wait is synchronous, so an in-process holder could never release mid-wait). The webhook receiver takes the lock
  * through that process BEFORE it answers, so the daemon's next write (the delivery log after the POST) waits
- * busy_timeout (5000 ms) and fails. The holder keeps the lock past that, then releases it.
+ * busy_timeout (5000 ms) and fails. The holder keeps the lock until the test has SEEN that failure (the daemon's warn),
+ * then releases it: busy_timeout counts nominal sleeps, not wall time, and on a loaded macOS runner it ran past a fixed
+ * 8 s hold, so the write waited the hold out and succeeded (main, cbd27d5b).
  */
 import { describe, it, expect, afterEach, afterAll } from "vitest";
 import fs from "fs";
@@ -37,8 +39,15 @@ const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wh-busy-")))
 afterAll(() => fs.rmSync(ROOT, { recursive: true, force: true }));
 const SENDER = "wh-sender";
 const PEER = "wh-peer";
-/** Longer than the daemon's busy_timeout (5000 ms), so its write fails while the lock is held. */
-const HOLD_MS = 8000;
+/** A safety cap only: the holder releases when the test has seen the busy failure (or this long at most). */
+const HOLD_CAP_MS = 45_000;
+/** The daemon's busy failure: a webhook warn with a ref (the one expectDaemonUp counts). */
+const isBusyWarn = (l: string) => /\[warn\]/.test(l) && /webhook/.test(l) && /ref [0-9a-f]{8}/.test(l);
+/** Wait until the daemon has logged its busy failure (it fails whenever its busy wait ends, however long that is). */
+async function untilBusyFailure(d: { stderr: () => string }): Promise<void> {
+  const end = Date.now() + 40_000;
+  while (!d.stderr().split("\n").some(isBusyWarn) && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+}
 
 const procs: ChildProcess[] = [];
 const servers: http.Server[] = [];
@@ -100,24 +109,29 @@ async function startDaemon(c: Case): Promise<{ child: ChildProcess; port: number
   }
   throw new Error(`the daemon did not come up (exit ${child.exitCode}):\n${err}`);
 }
-/** Another PROCESS takes the write lock (BEGIN IMMEDIATE) and keeps it HOLD_MS. Resolves once it holds it. */
-function holdLock(db: string): Promise<{ child: ChildProcess; released: Promise<void> }> {
+type Holder = { child: ChildProcess; released: Promise<void>; release: () => void };
+/**
+ * Another PROCESS takes the write lock (BEGIN IMMEDIATE) and keeps it until `release()` (its stdin closes), or
+ * HOLD_CAP_MS at most. Resolves once it holds it.
+ */
+function holdLock(db: string): Promise<Holder> {
   const src =
     `const D = require(${JSON.stringify(require.resolve("better-sqlite3"))}); const db = new D(process.argv[1]); ` +
     `db.exec("BEGIN IMMEDIATE"); process.stdout.write("held\\n"); ` +
-    `setTimeout(() => { db.exec("ROLLBACK"); db.close(); process.exit(0); }, ${HOLD_MS});`;
-  const child = spawn(process.execPath, ["-e", src, db], { stdio: ["ignore", "pipe", "pipe"] });
+    `let done = false; const end = () => { if (done) return; done = true; db.exec("ROLLBACK"); db.close(); process.exit(0); }; ` +
+    `process.stdin.on("end", end); process.stdin.on("close", end); process.stdin.resume(); setTimeout(end, ${HOLD_CAP_MS});`;
+  const child = spawn(process.execPath, ["-e", src, db], { stdio: ["pipe", "pipe", "pipe"] });
   procs.push(child);
   const released = new Promise<void>((r) => child.once("exit", () => r()));
   return new Promise((resolve, reject) => {
-    child.stdout!.once("data", () => resolve({ child, released }));
+    child.stdout!.once("data", () => resolve({ child, released, release: () => child.stdin!.end() }));
     child.once("exit", (code) => reject(new Error(`the lock holder exited early (${code})`)));
   });
 }
 /** A receiver that, on each POST, has the lock taken and then answers `status` (or resets the connection). */
 async function lockingReceiver(db: string, answer: (n: number) => number | "reset") {
   const hits: Array<{ n: number; retry: boolean }> = [];
-  let holder: Promise<{ child: ChildProcess; released: Promise<void> }> | null = null;
+  let holder: Promise<Holder> | null = null;
   const s = http.createServer((req, res) => {
     req.on("data", () => {});
     req.on("end", () => {
@@ -138,7 +152,13 @@ async function lockingReceiver(db: string, answer: (n: number) => number | "rese
   return {
     url: `http://127.0.0.1:${(s.address() as AddressInfo).port}/hook`,
     hits,
-    released: async () => (holder ? (await holder).released : undefined),
+    /** Release the lock (once the test has seen the busy failure) and wait until the holder is gone. */
+    release: async () => {
+      if (!holder) return;
+      const h = await holder;
+      h.release();
+      await h.released;
+    },
   };
 }
 function relaySend(c: Case, token: string, port: number): Promise<{ status: number | null; stderr: string }> {
@@ -228,7 +248,8 @@ describe("a webhook delivery whose log write stays busy past busy_timeout", () =
     const end = Date.now() + 10_000;
     while (rx.hits.length === 0 && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
     expect(rx.hits.length, "the webhook was delivered").toBeGreaterThanOrEqual(1);
-    await rx.released();
+    await untilBusyFailure(d);
+    await rx.release();
     await expectDaemonUp(d);
     // ends right: the single row is delivered, or (its outcome write failed) still due, so at worst delivered once more
     const r = logRows(c);
@@ -246,7 +267,8 @@ describe("a webhook delivery whose log write stays busy past busy_timeout", () =
     const end = Date.now() + 10_000;
     while (rx.hits.length === 0 && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
     expect(rx.hits.length).toBeGreaterThanOrEqual(1);
-    await rx.released();
+    await untilBusyFailure(d);
+    await rx.release();
     await expectDaemonUp(d);
     // ends right: the failed delivery is still due (its pre-log row was already a scheduled retry)
     const r = logRows(c);
@@ -277,7 +299,8 @@ describe("a webhook delivery whose log write stays busy past busy_timeout", () =
     const end = Date.now() + 10_000;
     while (!rx.hits.some((h) => h.retry) && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
     expect(rx.hits.some((h) => h.retry), "the due retry was attempted").toBe(true);
-    await rx.released();
+    await untilBusyFailure(d);
+    await rx.release();
     await expectDaemonUp(d);
     // ends right: the claimed retry row is still non-terminal and claimed, so it is due again once its lease ends
     const retryRows = logRows(c).filter((x) => x.terminal_status === null && x.claim_expires_at !== null && x.retry_count >= 1);

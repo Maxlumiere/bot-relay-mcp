@@ -201,8 +201,10 @@ describe("condition 1: the pre-log INSERT itself busy → no POST, a warn with a
     const before = webhooks.getWebhookPrelogFailures();
     const holder = spawn(
       process.execPath,
-      ["-e", `const D = require(${JSON.stringify(require.resolve("better-sqlite3"))}); const d = new D(process.argv[1]); d.exec("BEGIN IMMEDIATE"); process.stdout.write("held\\n"); setTimeout(() => { d.exec("ROLLBACK"); d.close(); process.exit(0); }, 7000);`, DB_PATH],
-      { stdio: ["ignore", "pipe", "pipe"] },
+      ["-e", `const D = require(${JSON.stringify(require.resolve("better-sqlite3"))}); const d = new D(process.argv[1]); d.exec("BEGIN IMMEDIATE"); process.stdout.write("held\\n"); let done = false; const end = () => { if (done) return; done = true; d.exec("ROLLBACK"); d.close(); process.exit(0); }; process.stdin.on("end", end); process.stdin.on("close", end); process.stdin.resume(); setTimeout(end, 45000);`, DB_PATH],
+      // held until the test has SEEN the pre-log fail (busy_timeout counts nominal sleeps, not wall time: on a loaded
+      // macOS runner it outlasted a fixed 7 s hold, and the pre-log succeeded late), 45 s at most
+      { stdio: ["pipe", "pipe", "pipe"] },
     );
     procs.push(holder);
     await new Promise<void>((r) => holder.stdout!.once("data", () => r()));
@@ -211,11 +213,12 @@ describe("condition 1: the pre-log INSERT itself busy → no POST, a warn with a
     process.on("unhandledRejection", onUnhandled);
     try {
       fire();
-      // the pre-log waits busy_timeout (5000 ms, synchronously), then fails
-      expect(await until(() => warns.some((w) => w.includes("webhook")), 9000), warns.join("\n")).toBe(true);
+      // the pre-log waits busy_timeout (5000 ms nominal, synchronously), then fails
+      expect(await until(() => warns.some((w) => w.includes("webhook")), 40_000), warns.join("\n")).toBe(true);
       await new Promise((r) => setTimeout(r, 300));
     } finally {
       process.off("unhandledRejection", onUnhandled);
+      holder.stdin!.end(); // release the lock only now
     }
     await new Promise<void>((r) => (holder.exitCode !== null ? r() : holder.once("exit", () => r())));
     expect(unhandled, "no unhandled rejection").toEqual([]);
@@ -226,7 +229,7 @@ describe("condition 1: the pre-log INSERT itself busy → no POST, a warn with a
     expect(w[0]).toMatch(/delivery[_ ]id[= ][0-9a-f-]{36}/);
     expect(webhooks.getWebhookPrelogFailures()).toBe(before + 1);
     expect(rows(hook.id)).toEqual([]);
-  }, 30_000);
+  }, 60_000);
 
   it("health_check's detail carries webhook_prelog_failures (a number)", async () => {
     const { handleHealthCheck } = await import("../src/tools/status.js");
