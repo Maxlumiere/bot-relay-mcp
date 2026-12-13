@@ -13,6 +13,7 @@ import { detectAgentProcess, setOwnDetectedAgent, type AgentProcess } from "../l
 import { LOADED_BUILD } from "../loaded-build.js";
 import { log } from "../logger.js";
 import { broadcastDashboardEvent } from "./websocket.js";
+import { connectWithDroppedRequestAnswers } from "./stdio-params-intake.js";
 
 /**
  * v2.0 final (#1) + v2.0.1 (Codex HIGH 1) + v2.0.2: auto-offline on terminal
@@ -309,7 +310,12 @@ export async function startStdioServer(
     stampDetectedAgentLiveness(name);
   }
   installAutoUnregister();
-  await server.connect(transport);
+  // A request the transport drops (it fails the JSON-RPC schema, e.g. a params that is not an object): the intake answers
+  // it once (src/transport/stdio-params-intake.ts). Review R1 P2-1: it is installed BEFORE the transport starts, with
+  // stdin paused until both readers are in, so it sees every line the transport sees from the first byte, whatever
+  // connect awaits. It is detached if connect fails, and as the transport closes (before the transport counts stdin's
+  // readers to decide whether to pause it).
+  await connectWithDroppedRequestAnswers(server, transport, stdin ?? process.stdin);
   // The one-time foreign key audit runs after the server is connected, never delaying it (src/db.ts).
   setImmediate(() => scheduleForeignKeyAudit());
   trackInFlight(transport);
