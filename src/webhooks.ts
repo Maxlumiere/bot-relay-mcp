@@ -12,6 +12,7 @@ import {
   claimDueWebhookRetries,
   recordWebhookRetryOutcome,
   terminateWebhookRetry,
+  type WebhookRetryJob,
 } from "./db.js";
 import { loadConfig } from "./config.js";
 import { log } from "./logger.js";
@@ -327,13 +328,21 @@ export function processDueWebhookRetries(): void {
     const jobs = claimDueWebhookRetries(config.webhook_timeout_ms);
     if (jobs.length === 0) return;
     log.debug(`[webhook-retry] claimed ${jobs.length} due job(s)`);
-    for (const job of jobs) {
-      retryOne(job.log_id, job.claim_token!, job.url, job.secret, job.event, job.payload, job.webhook_id, config.webhook_timeout_ms).catch((err: unknown) =>
-        warnWebhookFailure(`retry of log row ${job.log_id} webhook=${job.webhook_id}`, err),
-      );
-    }
+    dispatchClaimedWebhookRetries(jobs, config.webhook_timeout_ms);
   } catch (err) {
     warnWebhookFailure("the retry scan (piggyback)", err);
+  }
+}
+
+/**
+ * Start each claimed retry, fire-and-forget, each ending in its own catch. Separate from the scan so a test can
+ * dispatch a batch that was claimed earlier (review R2 P1: a claim gone stale before its dispatch).
+ */
+export function dispatchClaimedWebhookRetries(jobs: WebhookRetryJob[], timeoutMs: number): void {
+  for (const job of jobs) {
+    retryOne(job.log_id, job.claim_token!, job.url, job.secret, job.event, job.payload, job.webhook_id, timeoutMs).catch((err: unknown) =>
+      warnWebhookFailure(`retry of log row ${job.log_id} webhook=${job.webhook_id}`, err),
+    );
   }
 }
 

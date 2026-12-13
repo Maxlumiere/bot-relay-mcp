@@ -394,3 +394,58 @@ describe("review R1 P2: the deadline covers the DNS check; a DNS expiry is the r
     expect(rx.hits).toEqual([]);
   });
 });
+
+describe("review R2 P1: a retry whose claim went stale before its dispatch sends NOTHING", () => {
+  afterEach(() => vi.useRealTimers());
+  it("worker A claims, then its dispatch is delayed past the lease; worker B reclaims and POSTs; A's late dispatch POSTs nothing", async () => {
+    const rx = await receiver(() => 200);
+    const hook = db.registerWebhook(rx.url, "message.sent");
+    db.scheduleWebhookRetry(hook.id, "message.sent", "{}", "seed");
+    db.getDb().prepare("UPDATE webhook_delivery_log SET next_retry_at = '2000-01-01T00:00:00.000Z' WHERE webhook_id = ?").run(hook.id);
+    vi.useFakeTimers({ toFake: ["Date"] }); // the clock only moves when the row moves it
+    const t0 = Date.now();
+    vi.setSystemTime(t0);
+    const jobsA = db.claimDueWebhookRetries(TIMEOUT_MS); // worker A's batch
+    expect(jobsA).toHaveLength(1);
+    vi.setSystemTime(t0 + 10 * 60_000); // A's batch building stalls past its claim's lease
+    webhooks.processDueWebhookRetries(); // worker B: the claim expired, so it reclaims the row and POSTs
+    expect(await until(() => rx.hits.length === 1 && rows(hook.id)[0]?.terminal_status === "delivered")).toBe(true);
+    webhooks.dispatchClaimedWebhookRetries(jobsA, TIMEOUT_MS); // A finally dispatches its stale job
+    await new Promise((r) => setTimeout(r, 600));
+    expect(rx.hits, "A sent nothing: one POST in all").toHaveLength(1);
+    expect(rows(hook.id)[0]!.terminal_status, "B's outcome stands").toBe("delivered");
+  });
+
+  it("a stale claim with no other worker: nothing sent AND nothing recorded (no attempt used up); the row is due again once the claim expires", async () => {
+    const rx = await receiver(() => 200);
+    const hook = db.registerWebhook(rx.url, "message.sent");
+    db.scheduleWebhookRetry(hook.id, "message.sent", "{}", "seed");
+    db.getDb().prepare("UPDATE webhook_delivery_log SET next_retry_at = '2000-01-01T00:00:00.000Z' WHERE webhook_id = ?").run(hook.id);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = Date.now();
+    vi.setSystemTime(t0);
+    const jobs = db.claimDueWebhookRetries(TIMEOUT_MS);
+    expect(jobs).toHaveLength(1);
+    vi.setSystemTime(t0 + TIMEOUT_MS + 10_000); // past claim + timeout, still inside the claim's lease (>= 60 s)
+    webhooks.dispatchClaimedWebhookRetries(jobs, TIMEOUT_MS);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(rx.hits).toHaveLength(0);
+    const r = rows(hook.id)[0]!;
+    expect(r.retry_count, "no attempt used up").toBe(1);
+    expect(r.error, "nothing recorded").toBe("seed");
+    expect(r.claimed_at, "the claim stays until it expires").toBe(jobs[0]!.claim_token);
+    vi.setSystemTime(t0 + 10 * 60_000);
+    expect(db.claimDueWebhookRetries(TIMEOUT_MS), "due again after the lease").toHaveLength(1);
+  });
+
+  it("control: a batch dispatched at once (its claim fresh) still POSTs once and records its outcome", async () => {
+    const rx = await receiver(() => 200);
+    const hook = db.registerWebhook(rx.url, "message.sent");
+    db.scheduleWebhookRetry(hook.id, "message.sent", "{}", "seed");
+    db.getDb().prepare("UPDATE webhook_delivery_log SET next_retry_at = '2000-01-01T00:00:00.000Z' WHERE webhook_id = ?").run(hook.id);
+    const jobs = db.claimDueWebhookRetries(TIMEOUT_MS);
+    webhooks.dispatchClaimedWebhookRetries(jobs, TIMEOUT_MS);
+    expect(await until(() => rows(hook.id)[0]?.terminal_status === "delivered")).toBe(true);
+    expect(rx.hits).toHaveLength(1);
+  });
+});
