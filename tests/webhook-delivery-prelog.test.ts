@@ -140,6 +140,7 @@ describe("condition 4: the pre-log row is an already-scheduled retry; 'in flight
     expect(r[0]!.status_code).toBe(204);
     expect(r[0]!.error).toBeNull();
     expect(r[0]!.claimed_at).toBeNull();
+    expect(r[0]!.next_retry_at, "a terminal row has no next retry (the pre-log's is cleared)").toBeNull();
     expect(rx.hits).toHaveLength(1);
   });
 
@@ -186,6 +187,7 @@ describe("condition 3: the attempt budget is unchanged", () => {
     expect(rx.hits).toHaveLength(4);
     const terminal = rows(hook.id).filter((r) => r.terminal_status === "failed");
     expect(terminal).toHaveLength(1);
+    expect(terminal[0]!.next_retry_at, "a terminal row has no next retry").toBeNull();
     expect(rows(hook.id).filter((r) => r.terminal_status === null && r.retry_count > 0)).toHaveLength(0);
   });
 });
