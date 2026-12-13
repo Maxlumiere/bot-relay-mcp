@@ -49,6 +49,11 @@ Attempts: the first, then up to 3 retries (after about 60 s, 5 min and 15 min). 
 bounds a WHOLE delivery attempt: its DNS check, redirects and IP failover included. One attempt is never started
 while another for the same delivery is still out.
 
+When the host resolves to several addresses, the attempt moves to the next address only while it has not connected
+(the TCP connect for http, the TLS handshake for https). Each connect gets a share of the time left: that time divided
+by the addresses still untried. Once connected, the attempt never moves to another address, because the receiver may
+already have the POST: a failure from then on ends the attempt, and the delivery goes to its next scheduled retry.
+
 ### delivery_id
 
 `delivery_id` is a UUIDv4 assigned at the initial fire. **It's stable across retries** because the payload body is stored verbatim and re-POSTed on each retry. That's the right semantic for correlation: same underlying event = same delivery_id = same HMAC.
