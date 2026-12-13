@@ -124,11 +124,18 @@ describe("every delete of the agent row clears its capabilities", () => {
     expect(queuedFor("gone")).toBe(0);
   });
 
-  it("row 6: re-registering an EXISTING agent keeps its capabilities (no implicit delete of the row)", () => {
+  it("row 6: re-registering an EXISTING agent deletes nothing of it: its capabilities AND its idempotency keys survive (review R1 P2-2)", () => {
+    // The re-register declares NO capability: a REPLACE (delete the row, insert it again) would cascade the old
+    // capability away and could not put it back from the arguments; so would the keys.
     registerAgent("keeper", "r", ["c"]);
-    registerAgent("keeper", "r2", ["c"]);
-    expect(capRows("keeper")).toEqual(["c"]);
+    registerAgent("peer", "r", []);
+    dbm.sendMessageIdempotent("keeper", "peer", "hello", "normal", "log", null, "k-row6");
+    const keys = () => (getDb().prepare("SELECT COUNT(*) AS n FROM send_idempotency WHERE from_agent = ?").get("keeper") as { n: number }).n;
+    expect(keys()).toBe(1);
+    registerAgent("keeper", "r2", []);
+    expect(capRows("keeper"), "the declared-before capability survives").toEqual(["c"]);
     expect(findCapabilityOwners("c")).toEqual(["keeper"]);
+    expect(keys(), "the idempotency key survives").toBe(1);
   });
 });
 
@@ -137,18 +144,25 @@ describe("the migration (v29 → v30): rebuild the child table, sweep the orphan
   const rootpage = (): number =>
     (getDb().prepare("SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'agent_capabilities'").get() as { rootpage: number }).rootpage;
 
-  /** A database left by v29 code: agent_capabilities without the foreign key, holding one orphaned row (or none). */
-  function seedV29WithOrphan(orphan = true) {
+  const V29_NO_KEY = "agent_name TEXT NOT NULL";
+  /**
+   * A database left by v29 code: agent_capabilities with `agentNameColumn` (no key by default; a WRONG key for the
+   * review R1 P2-1 rows), holding one orphaned row (or none). Foreign keys are off while it is seeded, so a wrong key
+   * does not refuse the rows.
+   */
+  function seedV29WithOrphan(orphan = true, agentNameColumn = V29_NO_KEY) {
     registerAgent("live", "r", ["c1", "c2"]);
     const db = getDb();
+    db.pragma("foreign_keys = OFF");
     db.exec(`
       DROP TABLE agent_capabilities;
-      CREATE TABLE agent_capabilities (agent_name TEXT NOT NULL, capability TEXT NOT NULL, PRIMARY KEY (agent_name, capability));
+      CREATE TABLE agent_capabilities (${agentNameColumn}, capability TEXT NOT NULL, PRIMARY KEY (agent_name, capability));
       CREATE INDEX IF NOT EXISTS idx_agent_caps ON agent_capabilities(capability, agent_name);
       INSERT INTO agent_capabilities (agent_name, capability) VALUES ('live', 'c1'), ('live', 'c2');
     `);
     if (orphan) db.prepare("INSERT INTO agent_capabilities (agent_name, capability) VALUES ('ghost', 'deploy')").run();
     db.prepare("UPDATE schema_info SET version = 29 WHERE id = 1").run();
+    db.pragma("foreign_keys = ON");
     closeDb();
   }
 
@@ -179,6 +193,24 @@ describe("the migration (v29 → v30): rebuild the child table, sweep the orphan
     expect(capRows("live")).toEqual(["c1", "c2"]);
     expect(lines.filter((l) => l.includes("agent_capabilities"))).toEqual([]);
   });
+
+  // Review R1 P2-1: a key that is there but WRONG is no key: the table is rebuilt with the right one.
+  const wrongKeys: Array<[string, string]> = [
+    ["ON DELETE NO ACTION (a delete of the agent would FAIL, not cascade)", "agent_name TEXT NOT NULL REFERENCES agents(name) ON DELETE NO ACTION"],
+    ["to the wrong parent column (agents.id)", "agent_name TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE"],
+  ];
+  for (const [label, column] of wrongKeys) {
+    it(`row 5c: an existing key ${label} is rebuilt into the right one; the orphan is swept; a delete then cascades`, () => {
+      seedV29WithOrphan(true, column);
+      getDb();
+      const fks = getDb().prepare("PRAGMA foreign_key_list(agent_capabilities)").all() as Array<{ table: string; from: string; to: string; on_delete: string }>;
+      expect(fks).toEqual([expect.objectContaining({ table: "agents", from: "agent_name", to: "name", on_delete: "CASCADE" })]);
+      expect(capRows("live")).toEqual(["c1", "c2"]);
+      expect(capRows("ghost")).toEqual([]);
+      getDb().prepare("DELETE FROM agents WHERE name = ?").run("live");
+      expect(capRows("live"), "the delete cascaded (a NO ACTION key would have refused it)").toEqual([]);
+    });
+  }
 
   it("row 7b: a v29 database with ZERO orphans migrates (the foreign key, v30) and logs nothing", () => {
     seedV29WithOrphan(false);
