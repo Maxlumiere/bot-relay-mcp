@@ -38,6 +38,8 @@
 import http, { type IncomingMessage, type RequestOptions as HttpRequestOptions } from "http";
 import https, { type RequestOptions as HttpsRequestOptions } from "https";
 import { URL } from "url";
+import type { Socket } from "net";
+import type { Duplex } from "stream";
 import { validateWebhookUrl } from "./url-safety.js";
 
 export interface DeliveryResult {
@@ -69,6 +71,11 @@ export interface DeliveryInput {
   headers: Record<string, string>;
   body: string;
   timeoutMs: number;
+  /**
+   * Webhook review R1: the delivery's absolute deadline (ms since the epoch), set by the caller BEFORE its own DNS
+   * check, so the whole attempt (DNS, every hop, every failover attempt) fits in `timeoutMs`. Default: now + timeoutMs.
+   */
+  deadlineAt?: number;
 }
 
 /**
@@ -100,10 +107,11 @@ const MAX_IP_ATTEMPTS = 3;
 
 /**
  * v2.2.1 B5: try the current hop against a list of IPs in order. Returns
- * on the first non-error, non-connect-failure response. Connect-failure
- * and timeout errors trigger failover to the next IP; other errors (TLS
- * cert rejection, server-side 5xx, etc.) return immediately because they
- * aren't fixed by connecting to a sibling replica.
+ * on the first non-error, non-connect-failure response. A pre-connect
+ * failure (refused, unreachable, the connect slice running out) moves on
+ * to the next IP; other errors (TLS cert rejection, server-side 5xx, etc.)
+ * return immediately because they aren't fixed by connecting to a sibling
+ * replica. Ruling (S'): an attempt that CONNECTED never moves on (see below).
  */
 async function sendWithIpFailover(input: DeliveryInput): Promise<SingleResult> {
   const ips =
@@ -117,16 +125,22 @@ async function sendWithIpFailover(input: DeliveryInput): Promise<SingleResult> {
     error: "no IPs supplied for delivery",
   };
   for (let i = 0; i < attempts; i++) {
-    const attempt = await sendOnce({
-      ...input,
-      pinnedIp: ips[i],
-    });
+    const left = timeLeft(input);
+    if (left <= 0) return deadlineReached(input);
+    // Ruling (S'): the CONNECT phase of attempt i gets a slice of what is left, shared with the untried IPs of this
+    // hop and recomputed at every attempt (a fast refusal's unused time flows on). Once connected, the attempt may use
+    // all that is left of the delivery's deadline for the request + response.
+    const connectBudgetMs = Math.max(1, Math.floor(Math.min(input.timeoutMs, left / (attempts - i))));
+    const attempt = await sendOnce({ ...input, pinnedIp: ips[i] }, connectBudgetMs, left);
     lastResult = attempt;
     if (!attempt.error && attempt.statusCode !== null) {
       // Got a real HTTP response — success OR server-side error. Either
       // way, no point trying sibling replicas; the server heard us.
       return attempt;
     }
+    // Ruling (S'): never fail over once the socket connected. The body may have reached the peer, and a second IP
+    // would get a second POST. Only an attempt that never connected (the peer saw no byte) moves on.
+    if (attempt.connected) return attempt;
     // v2.2.1 post-audit (Codex): ONLY retry on clearly pre-connect
     // failures. ECONNRESET used to be on this list but is ambiguous for
     // POST — the peer may have accepted the request body before
@@ -149,8 +163,26 @@ async function sendWithIpFailover(input: DeliveryInput): Promise<SingleResult> {
   return lastResult;
 }
 
+/**
+ * Webhook ruling (b), condition 2 (as ruled, option A): ONE absolute deadline per delivery, `timeoutMs` from its start,
+ * across every hop, every IP failover attempt and every redirect's DNS check. Before it, a 5 s timeout applied to each
+ * attempt, so one delivery could run up to (MAX_REDIRECTS + 1) x MAX_IP_ATTEMPTS = 18 timeouts. Bounding the delivery is
+ * what makes the in-flight lease (max(60 s, 2 x timeout), src/db.ts) a true bound, so the retry scan never starts a
+ * second attempt while the first is still out. Reaching the deadline is the same retryable timeout failure as before.
+ */
+const deadlines = new WeakMap<DeliveryInput, { at: number; budgetMs: number }>();
+function timeLeft(input: DeliveryInput): number {
+  const d = deadlines.get(input);
+  return d ? d.at - Date.now() : input.timeoutMs;
+}
+function deadlineReached(input: DeliveryInput): SingleResult {
+  const budget = deadlines.get(input)?.budgetMs ?? input.timeoutMs;
+  return { statusCode: null, bodyText: "", error: `request timed out after ${budget}ms (the delivery's deadline)` };
+}
 export async function deliverPinnedPost(input: DeliveryInput): Promise<DeliveryResult> {
+  const deadline = { at: input.deadlineAt ?? Date.now() + input.timeoutMs, budgetMs: input.timeoutMs };
   let current: DeliveryInput = input;
+  deadlines.set(current, deadline);
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const res = await sendWithIpFailover(current);
     if (res.error || res.statusCode === null) return res;
@@ -183,7 +215,9 @@ export async function deliverPinnedPost(input: DeliveryInput): Promise<DeliveryR
         error: `invalid Location header "${location}": ${err instanceof Error ? err.message : String(err)}`,
       };
     }
-    const safety = await validateWebhookUrl(nextUrl);
+    // the redirect target's DNS check runs within the same deadline; its expiry is the delivery's timeout
+    const safety = await validateWebhookUrl(nextUrl, { deadlineAt: deadline.at });
+    if (safety.timedOut) return deadlineReached(current);
     if (!safety.ok) {
       return {
         statusCode: null,
@@ -215,6 +249,7 @@ export async function deliverPinnedPost(input: DeliveryInput): Promise<DeliveryR
       body: current.body,
       timeoutMs: current.timeoutMs,
     };
+    deadlines.set(current, deadline);
   }
   // Unreachable — the loop always returns or hits the MAX_REDIRECTS guard.
   return { statusCode: null, bodyText: "", error: "redirect loop exceeded guard (internal)" };
@@ -223,9 +258,31 @@ export async function deliverPinnedPost(input: DeliveryInput): Promise<DeliveryR
 interface SingleResult extends DeliveryResult {
   /** Present only when the server returned a Location header (for redirect handling). */
   locationHeader?: string | null;
+  /**
+   * Ruling (S'): whether the attempt's socket finished connecting ('connect', or 'secureConnect' for https; a reused
+   * keep-alive socket already has). The body is written before that but waits in the socket until it connects, so an
+   * attempt that never connected sent the peer nothing: only those may fail over to the next IP.
+   */
+  connected?: boolean;
 }
 
-function sendOnce(input: DeliveryInput): Promise<SingleResult> {
+/**
+ * Test seam (ruling S' INSTRUMENT): the socket factory for an attempt, passed to http(s).request as createConnection.
+ * A test returns a socket that never connects (a deterministic stall on every OS), one that fails, or a real
+ * connection to a local server under a fake IP. Null (production): Node's agent connects to the pinned IP as before.
+ */
+export type WebhookConnectForTests = (target: { ip: string; port: number; https: boolean }) => Duplex;
+let connectForTests: WebhookConnectForTests | null = null;
+export function _setWebhookConnectForTests(fn: WebhookConnectForTests | null): void {
+  connectForTests = fn;
+}
+
+/**
+ * One attempt against one pinned IP. Two clocks: the CONNECT budget (this attempt's slice) runs until the socket
+ * connects; from then on the attempt may use all of `leftMs` (what is left of the delivery's deadline) for the
+ * request + response. Never throws.
+ */
+function sendOnce(input: DeliveryInput, connectBudgetMs: number, leftMs: number): Promise<SingleResult> {
   return new Promise((resolve) => {
     let parsed: URL;
     try {
@@ -263,83 +320,60 @@ function sendOnce(input: DeliveryInput): Promise<SingleResult> {
       // would serve the wrong cert and the client would reject (or be
       // fooled by a default vhost cert).
       ...(isHttps ? { servername: parsed.hostname } : {}),
+      ...(connectForTests
+        ? { createConnection: () => (connectForTests as WebhookConnectForTests)({ ip: input.pinnedIp, port, https: isHttps }) as Socket }
+        : {}),
     };
     const requester = isHttps ? https.request : http.request;
+    const startedAt = Date.now();
     let settled = false;
-    // v2.2.3 hotfix (Node 18): req.setTimeout is a SOCKET-level timer —
-    // it only fires once a TCP socket exists. On Node 18, pinning to an
-    // invalid-route address (e.g. 0.0.0.1 in the B5 test fixture) leaves
-    // the kernel in EINPROGRESS indefinitely, the socket never
-    // materializes, req.setTimeout never fires, req.on("error") never
-    // fires, and sendOnce hangs until GC. Real webhook delivery to a
-    // misrouted load-balanced target would block the whole failover loop.
-    // Fix: hard JS timer that fires regardless of socket state. Belt +
-    // suspenders alongside req.setTimeout (the socket-level timer is
-    // still useful when a socket DID connect but then stalled). Every
-    // settled-path clears this hard timer so we don't double-resolve.
-    const hardTimer = setTimeout(() => {
+    let connected = false;
+    const finish = (r: SingleResult): void => {
       if (settled) return;
       settled = true;
+      clearTimeout(hardTimer);
+      resolve({ ...r, connected });
+    };
+    const timedOut = (what: string, ms: number): void => {
+      if (settled) return;
       try { req.destroy(new Error("timeout")); } catch { /* ignore */ }
-      resolve({
-        statusCode: null,
-        bodyText: "",
-        error: `request timed out after ${input.timeoutMs}ms`,
-      });
-    }, input.timeoutMs);
+      finish({ statusCode: null, bodyText: "", error: `${what} timed out after ${ms}ms` });
+    };
+    // v2.2.3 hotfix (Node 18): a hard JS timer, not req.setTimeout (a SOCKET-level timer that never fires while the
+    // kernel holds the connect in EINPROGRESS, e.g. an invalid-route address). Every settled path clears it.
+    // Ruling (S'): it first counts the CONNECT budget; when the socket connects it is re-armed with what is left of the
+    // delivery's deadline, for the request + response.
+    let hardTimer = setTimeout(() => timedOut("connect", connectBudgetMs), connectBudgetMs);
+    const onConnected = (): void => {
+      if (settled || connected) return;
+      connected = true;
+      clearTimeout(hardTimer);
+      const rest = Math.max(1, leftMs - (Date.now() - startedAt));
+      hardTimer = setTimeout(() => timedOut("request", leftMs), rest);
+    };
     const req = requester(opts, (res: IncomingMessage) => {
       const chunks: Buffer[] = [];
       const loc = res.headers.location;
       const locationHeader = typeof loc === "string" ? loc : Array.isArray(loc) ? loc[0] : null;
       res.on("data", (c: Buffer) => chunks.push(c));
       res.on("end", () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(hardTimer);
-        resolve({
+        finish({
           statusCode: res.statusCode ?? null,
           bodyText: Buffer.concat(chunks).toString("utf8"),
           locationHeader,
         });
       });
       res.on("error", (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(hardTimer);
-        resolve({
-          statusCode: null,
-          bodyText: "",
-          error: err.message,
-        });
+        finish({ statusCode: null, bodyText: "", error: err.message });
       });
+    });
+    req.on("socket", (socket: Socket) => {
+      // a keep-alive socket the agent reuses is already connected; a fresh one connects (TCP, then TLS for https)
+      if (req.reusedSocket) onConnected();
+      else socket.once(isHttps ? "secureConnect" : "connect", onConnected);
     });
     req.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(hardTimer);
-      resolve({
-        statusCode: null,
-        bodyText: "",
-        error: err.message,
-      });
-    });
-    // Spec §Phase 4 socket-level timeout parity with the prior
-    // AbortController path. Kept alongside the v2.2.3 hard JS timer for
-    // the "socket connected but stalled mid-stream" case.
-    req.setTimeout(input.timeoutMs, () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(hardTimer);
-      try {
-        req.destroy(new Error("timeout"));
-      } catch {
-        /* ignore */
-      }
-      resolve({
-        statusCode: null,
-        bodyText: "",
-        error: `request timed out after ${input.timeoutMs}ms`,
-      });
+      finish({ statusCode: null, bodyText: "", error: err.message });
     });
     req.write(bodyBuf);
     req.end();

@@ -7,11 +7,12 @@ import crypto from "crypto";
 import { v4 as uuidv4 } from "uuid";
 import {
   getWebhooksForEvent,
-  logWebhookDelivery,
-  scheduleWebhookRetry,
+  prelogWebhookDelivery,
+  recordFirstWebhookAttempt,
   claimDueWebhookRetries,
   recordWebhookRetryOutcome,
   terminateWebhookRetry,
+  type WebhookRetryJob,
 } from "./db.js";
 import { loadConfig } from "./config.js";
 import { log } from "./logger.js";
@@ -149,8 +150,30 @@ function emitDashboardBroadcast(
 }
 
 /**
- * Fire webhooks matching the event. Fire-and-forget with timeout.
- * Never throws — errors are logged to webhook_delivery_log.
+ * Ruling (b), condition 1: deliveries NOT attempted because their pre-log row could not be written (the database stayed
+ * busy): no row, no POST. The one remaining loss, made visible: counted since this process started, and reported by
+ * health_check's authenticated detail and `relay doctor` (never /health).
+ */
+let webhookPrelogFailures = 0;
+export function getWebhookPrelogFailures(): number {
+  return webhookPrelogFailures;
+}
+
+/**
+ * Ruling (b), condition 5: a delivery or retry runs unawaited, so a failure inside it (a database write that stayed busy
+ * past busy_timeout) would otherwise be an unhandled rejection, which ends the process. Each call site catches its own:
+ * ONE warn with a ref, the detail in the same line. There is no process-wide handler. The delivery's row is already a
+ * scheduled retry (or, for a retry, its claim lease runs out), so it is attempted again later: nothing is lost.
+ */
+function warnWebhookFailure(what: string, err: unknown): void {
+  const ref = crypto.randomBytes(4).toString("hex");
+  const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  log.warn(`[webhook] ${what} failed (ref ${ref}): ${detail}`);
+}
+
+/**
+ * Fire webhooks matching the event. Fire-and-forget with timeout. Never throws, and never leaves a rejection unhandled:
+ * each delivery's failure is caught where it starts (warnWebhookFailure).
  */
 export function fireWebhooks(
   event: WebhookEvent,
@@ -185,7 +208,9 @@ export function fireWebhooks(
 
   for (const hook of webhooks) {
     log.debug(`[webhook] fire event=${event} → ${hook.url} delivery_id=${deliveryId}`);
-    deliverWebhook(hook.id, hook.url, hook.secret, event, payloadStr, deliveryId, config.webhook_timeout_ms);
+    deliverWebhook(hook.id, hook.url, hook.secret, event, payloadStr, deliveryId, config.webhook_timeout_ms).catch((err: unknown) =>
+      warnWebhookFailure(`delivery delivery_id=${deliveryId} webhook=${hook.id}`, err),
+    );
   }
   // v2.0 final: piggyback retry scan. CAS in claimDueWebhookRetries keeps
   // concurrent callers from double-dispatching the same job.
@@ -201,6 +226,23 @@ async function deliverWebhook(
   deliveryId: string,
   timeoutMs: number
 ): Promise<void> {
+  // Review R1 (P2): ONE deadline for the whole first attempt, set BEFORE anything else: the DNS check, every hop and
+  // every failover attempt fit in `timeoutMs`, so the in-flight lease (max(60 s, 2 x timeout)) is a true bound.
+  const deadlineAt = Date.now() + timeoutMs;
+
+  // Ruling (b): the delivery's row is written FIRST, as an already-scheduled retry (claimed while in flight): any
+  // failure after this point (a DNS timeout, the POST, an outcome write that stays busy) leaves it due: at-least-once.
+  // If this INSERT itself fails, NOTHING is posted (condition 1): the one remaining loss, counted and warned with a
+  // ref. (A transactional outbox, the intent written in the same transaction as the event, is parked with ADR-0056.)
+  let row: { id: string; claim: string };
+  try {
+    row = prelogWebhookDelivery(webhookId, event, payloadStr, timeoutMs);
+  } catch (err) {
+    webhookPrelogFailures += 1;
+    warnWebhookFailure(`pre-log of delivery delivery_id=${deliveryId} webhook=${webhookId} (NOT posted)`, err);
+    return;
+  }
+
   // v2.1 Phase 4e (A): DNS-rebinding defense at fire time. Re-resolve the
   // hostname and re-run the all-IPs SSRF check. Register-time validation is
   // not enough — an attacker controlling DNS can flip the record between
@@ -213,12 +255,17 @@ async function deliverWebhook(
   // previously exploit between validation and socket open. TLS SNI +
   // certificate validation still anchor on the URL hostname via the
   // `servername` option on https.request (see src/webhook-delivery.ts).
-  const safety = await validateWebhookUrl(url);
+  const safety = await validateWebhookUrl(url, { deadlineAt });
+  if (safety.timedOut) {
+    // Review R1 (P2): the lookup outlived the deadline: the attempt's existing, retryable timeout, not a refusal.
+    recordFirstWebhookAttempt(row.id, row.claim, false, null, `request timed out after ${timeoutMs}ms (DNS)`);
+    return;
+  }
   if (!safety.ok) {
     const reason = `DNS rebinding refusal at fire time: ${safety.reason}`;
     log.warn(`[webhook] ${reason} url=${url}`); // stderr keeps the full detail
-    // Terminal log entry — no retry, attacker controls DNS so retrying feeds them.
-    logWebhookDelivery(webhookId, event, payloadStr, null, reason);
+    // Terminal — no retry, attacker controls DNS so retrying feeds them.
+    terminateWebhookRetry(row.id, reason, row.claim);
     return;
   }
   const validatedIps = safety.resolvedIps ?? [];
@@ -227,7 +274,7 @@ async function deliverWebhook(
     // at least one IP. Defensive belt-and-suspenders.
     const reason = "no validated IP to pin for delivery (internal error)";
     log.warn(`[webhook] ${reason} url=${url}`);
-    logWebhookDelivery(webhookId, event, payloadStr, null, reason);
+    terminateWebhookRetry(row.id, reason, row.claim);
     return;
   }
   const pinnedIp = validatedIps[0];
@@ -246,10 +293,6 @@ async function deliverWebhook(
     headers["X-Relay-Signature"] = hmac(payloadStr, secret);
   }
 
-  // Pre-log: record the attempt BEFORE the delivery fires so a process crash
-  // mid-delivery still leaves a trail. Status starts as "in-flight" (-1).
-  logWebhookDelivery(webhookId, event, payloadStr, -1, "in-flight (process exited?)");
-
   const res = await deliverPinnedPost({
     url,
     pinnedIp,
@@ -257,18 +300,16 @@ async function deliverWebhook(
     headers,
     body: payloadStr,
     timeoutMs,
+    deadlineAt,
   });
   if (res.error) {
     log.warn(`[webhook] delivery error url=${url} pinned=${pinnedIp}: ${res.error}`);
-    scheduleWebhookRetry(webhookId, event, payloadStr, res.error);
+    recordFirstWebhookAttempt(row.id, row.claim, false, null, res.error);
     return;
   }
   const status = res.statusCode ?? 0;
-  if (status < 200 || status >= 300) {
-    scheduleWebhookRetry(webhookId, event, payloadStr, `HTTP ${status}`);
-  } else {
-    logWebhookDelivery(webhookId, event, payloadStr, status, null);
-  }
+  const ok = status >= 200 && status < 300;
+  recordFirstWebhookAttempt(row.id, row.claim, ok, status, ok ? null : `HTTP ${status}`);
 }
 
 /**
@@ -277,25 +318,37 @@ async function deliverWebhook(
  * update_task, register_webhook). Bounded — each piggyback processes up to
  * RELAY_WEBHOOK_RETRY_BATCH_SIZE (default 10) jobs.
  *
- * Fire-and-forget. Any error inside is swallowed (logged only) — the main
- * tool call must not fail because a retry failed.
+ * Fire-and-forget. Any error inside is caught and logged with a ref — the main tool call must not fail because a
+ * retry failed.
  */
 export function processDueWebhookRetries(): void {
   try {
     const config = loadConfig();
-    const jobs = claimDueWebhookRetries();
+    // Review R1 (P1): the claim lease is derived from the timeout (never shorter than one whole attempt).
+    const jobs = claimDueWebhookRetries(config.webhook_timeout_ms);
     if (jobs.length === 0) return;
     log.debug(`[webhook-retry] claimed ${jobs.length} due job(s)`);
-    for (const job of jobs) {
-      retryOne(job.log_id, job.url, job.secret, job.event, job.payload, job.webhook_id, config.webhook_timeout_ms);
-    }
+    dispatchClaimedWebhookRetries(jobs, config.webhook_timeout_ms);
   } catch (err) {
-    log.warn("[webhook-retry] piggyback failed:", err);
+    warnWebhookFailure("the retry scan (piggyback)", err);
+  }
+}
+
+/**
+ * Start each claimed retry, fire-and-forget, each ending in its own catch. Separate from the scan so a test can
+ * dispatch a batch that was claimed earlier (review R2 P1: a claim gone stale before its dispatch).
+ */
+export function dispatchClaimedWebhookRetries(jobs: WebhookRetryJob[], timeoutMs: number): void {
+  for (const job of jobs) {
+    retryOne(job.log_id, job.claim_token!, job.url, job.secret, job.event, job.payload, job.webhook_id, timeoutMs).catch((err: unknown) =>
+      warnWebhookFailure(`retry of log row ${job.log_id} webhook=${job.webhook_id}`, err),
+    );
   }
 }
 
 async function retryOne(
   logId: string,
+  claim: string,
   url: string,
   secret: string | null,
   event: string,
@@ -303,22 +356,38 @@ async function retryOne(
   webhookId: string,
   timeoutMs: number
 ): Promise<void> {
+  // Review R1 (P2): one deadline for the whole retry attempt, DNS included (inside the claim's lease).
+  // Review R2 (P1): counted from the CLAIM, not from this dispatch. The claim lasts at least max(60 s, 2 x timeout),
+  // so an attempt that ends by claim + timeout always ends while its claim still holds: no other worker can have
+  // reclaimed the row and posted it meanwhile. A dispatch that starts after that deadline (a slow batch, a stalled
+  // loop) sends nothing and writes nothing: the row is due again once its claim expires.
+  const claimedAt = Date.parse(claim);
+  const deadlineAt = (Number.isFinite(claimedAt) ? claimedAt : 0) + timeoutMs;
+  if (Date.now() >= deadlineAt) {
+    log.debug(`[webhook-retry] log=${logId}: its claim (${claim}) is too old to start an attempt; nothing sent`);
+    return;
+  }
   // v2.1 Phase 4e (A) + v2.2.0 Phase 4: re-validate DNS on every retry
   // (attacker-controlled nameserver could flip between attempts) AND pin
   // the TCP connection to the re-validated IP so native fetch can't
   // silently re-resolve at socket open.
-  const safety = await validateWebhookUrl(url);
+  const safety = await validateWebhookUrl(url, { deadlineAt });
+  if (safety.timedOut) {
+    // the lookup outlived the deadline: this attempt's retryable timeout (the budget counts it like any failure)
+    recordWebhookRetryOutcome(logId, false, null, `request timed out after ${timeoutMs}ms (DNS)`, claim);
+    return;
+  }
   if (!safety.ok) {
     const reason = `DNS rebinding refusal on retry: ${safety.reason}`;
     log.warn(`[webhook-retry] ${reason} url=${url}`); // stderr keeps the full detail
-    terminateWebhookRetry(logId, reason);
+    terminateWebhookRetry(logId, reason, claim);
     return;
   }
   const retryValidatedIps = safety.resolvedIps ?? [];
   if (retryValidatedIps.length === 0) {
     const reason = "no validated IP to pin for retry (internal error)";
     log.warn(`[webhook-retry] ${reason} url=${url}`);
-    terminateWebhookRetry(logId, reason);
+    terminateWebhookRetry(logId, reason, claim);
     return;
   }
   const pinnedIp = retryValidatedIps[0];
@@ -352,14 +421,15 @@ async function retryOne(
     headers,
     body: payloadStr,
     timeoutMs,
+    deadlineAt,
   });
   if (res.error) {
-    recordWebhookRetryOutcome(logId, false, null, res.error);
+    recordWebhookRetryOutcome(logId, false, null, res.error, claim);
     log.debug(`[webhook-retry] log=${logId} url=${url} pinned=${pinnedIp} → error: ${res.error}`);
     return;
   }
   const status = res.statusCode ?? 0;
   const ok = status >= 200 && status < 300;
-  recordWebhookRetryOutcome(logId, ok, status, ok ? null : `HTTP ${status}`);
+  recordWebhookRetryOutcome(logId, ok, status, ok ? null : `HTTP ${status}`, claim);
   log.debug(`[webhook-retry] log=${logId} url=${url} pinned=${pinnedIp} → ${status} ${ok ? "(delivered)" : "(will retry or terminal)"}`);
 }

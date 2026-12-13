@@ -3475,7 +3475,12 @@ export function purgeOldRecords(db: CompatDatabase): void {
     );
   }
   db.prepare("DELETE FROM tasks WHERE status IN ('completed', 'rejected', 'cancelled') AND updated_at < ?").run(thirtyDaysAgo);
-  db.prepare("DELETE FROM webhook_delivery_log WHERE attempted_at < ?").run(sevenDaysAgo);
+  // Ruling (b): a PENDING delivery row is never purged by age (it is still owed an attempt), except an orphan whose
+  // subscription is gone (it can never be claimed again: the retry scan JOINs the subscription).
+  db.prepare(`DELETE FROM webhook_delivery_log WHERE attempted_at < ? AND NOT ${WEBHOOK_PENDING_SQL}`).run(sevenDaysAgo);
+  db.prepare(
+    `DELETE FROM webhook_delivery_log WHERE ${WEBHOOK_PENDING_SQL} AND webhook_id NOT IN (SELECT id FROM webhook_subscriptions)`
+  ).run();
   // ADR-0005 final ruling: NO automatic orphan GC here — deliberately. Agent
   // rows are identities, not records with a retention window; abandonment is
   // undecidable from row state, so nothing on this tick may delete one. See
@@ -9042,8 +9047,13 @@ export function listWebhooks(): WebhookRecord[] {
 
 export function deleteWebhook(webhookId: string): boolean {
   const db = getDb();
-  const result = db.prepare("DELETE FROM webhook_subscriptions WHERE id = ?").run(webhookId);
-  return result.changes > 0;
+  // Ruling (b), Q1: the webhook's PENDING delivery rows go with it, in the same transaction (the retry scan JOINs the
+  // subscription, so they could never be claimed again, and purge keeps pending rows). Its terminal rows stay as
+  // history and age out under purge.
+  return db.transaction(() => {
+    db.prepare(`DELETE FROM webhook_delivery_log WHERE webhook_id = ? AND ${WEBHOOK_PENDING_SQL}`).run(webhookId);
+    return db.prepare("DELETE FROM webhook_subscriptions WHERE id = ?").run(webhookId).changes > 0;
+  })();
 }
 
 export function getWebhooksForEvent(event: string, fromAgent: string, toAgent: string): WebhookRecord[] {
@@ -9089,20 +9099,62 @@ export function redactErrorMessage(raw: string | null): string | null {
   return s;
 }
 
-export function logWebhookDelivery(
-  webhookId: string,
-  event: string,
-  payload: string,
-  statusCode: number | null,
-  error: string | null
-): void {
-  const db = getDb();
-  db.prepare(
-    "INSERT INTO webhook_delivery_log (id, webhook_id, event, payload, status_code, error, attempted_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
-  ).run(uuidv4(), webhookId, event, payload, statusCode, redactErrorMessage(error), now());
+// --- v2.0 final: webhook retry with CAS ---
+
+/**
+ * Ruling (b): a delivery row that is still owed an attempt (the retry scan may claim it once due). Every other row is
+ * history: terminal (delivered, failed) or a legacy row that was never scheduled (retry_count 0: a pre-(b) "in-flight"
+ * pre-log, a pre-(b) success row, a DNS refusal at fire time).
+ */
+const WEBHOOK_PENDING_SQL = "(terminal_status IS NULL AND retry_count >= 1)";
+
+/**
+ * Ruling (b): how long the in-flight row of a first attempt is held (claimed) and how far ahead it is scheduled: at
+ * least 60 s (the first backoff), and longer than one whole delivery can take, so the retry scan never starts a second
+ * attempt while the first is still out.
+ */
+export function webhookInFlightLeaseMs(timeoutMs: number): number {
+  return Math.max(WEBHOOK_RETRY_BACKOFF_SECONDS[0]! * 1000, 2 * timeoutMs);
 }
 
-// --- v2.0 final: webhook retry with CAS ---
+/**
+ * Ruling (b): the delivery's row, written BEFORE its first POST as an already-scheduled retry (retry_count 1, due after
+ * the in-flight lease, and claimed until then). Whatever happens after the POST (the process dies, an outcome write
+ * fails), the row stays due, so the delivery is retried: at-least-once (receivers dedupe on delivery_id). An
+ * unrecorded success is re-sent at most once more. Returns the row id and its claim token (the claimed_at it wrote:
+ * the outcome must present it). Throws when the INSERT fails (the caller must then NOT POST).
+ */
+export function prelogWebhookDelivery(webhookId: string, event: string, payload: string, timeoutMs: number): { id: string; claim: string } {
+  const db = getDb();
+  const id = uuidv4();
+  const at = now();
+  const until = new Date(Date.parse(at) + webhookInFlightLeaseMs(timeoutMs)).toISOString();
+  db.prepare(
+    `INSERT INTO webhook_delivery_log
+       (id, webhook_id, event, payload, status_code, error, attempted_at, retry_count, next_retry_at, terminal_status, claimed_at, claim_expires_at)
+     VALUES (?, ?, ?, ?, NULL, NULL, ?, 1, ?, NULL, ?, ?)`
+  ).run(id, webhookId, event, payload, at, until, at, until);
+  return { id, claim: at };
+}
+
+/**
+ * Ruling (b): the outcome of a delivery's FIRST attempt, on its pre-log row. Success → terminal 'delivered'. Failure →
+ * the row stays scheduled (retry_count 1: the first attempt costs no retry, so the budget is unchanged), now WITH the
+ * error, due after the first backoff. The claim is released either way. Review R1 (P1): the UPDATE is FENCED by the
+ * attempt's claim (`claim`, the claimed_at its pre-log wrote): if the row was claimed again since (its lease ran out),
+ * or is gone (its webhook was deleted), this older attempt records nothing (a debug no-op).
+ */
+export function recordFirstWebhookAttempt(logId: string, claim: string, succeeded: boolean, statusCode: number | null, error: string | null): void {
+  const db = getDb();
+  const r = succeeded
+    ? db.prepare(
+        "UPDATE webhook_delivery_log SET status_code = ?, error = NULL, terminal_status = 'delivered', next_retry_at = NULL, claimed_at = NULL, claim_expires_at = NULL WHERE id = ? AND claimed_at = ?"
+      ).run(statusCode, logId, claim)
+    : db.prepare(
+        "UPDATE webhook_delivery_log SET status_code = ?, error = ?, next_retry_at = ?, claimed_at = NULL, claim_expires_at = NULL WHERE id = ? AND claimed_at = ? AND terminal_status IS NULL"
+      ).run(statusCode, redactErrorMessage(error), new Date(Date.now() + WEBHOOK_RETRY_BACKOFF_SECONDS[0]! * 1000).toISOString(), logId, claim);
+  if (r.changes === 0) log.debug(`[webhook] the outcome of delivery row ${logId} matched no row under its claim (claimed again, or its webhook was deleted): nothing recorded`);
+}
 
 /**
  * Returned to the webhook-firing caller so the retry attempt can POST the
@@ -9117,6 +9169,8 @@ export interface WebhookRetryJob {
   event: string;
   payload: string;
   retry_count: number;
+  /** Review R1 (P1): this claim's token (its claimed_at); recordWebhookRetryOutcome / terminateWebhookRetry fence on it. */
+  claim_token?: string;
 }
 
 /** Backoff ladder for retries (seconds). Three attempts then terminal. */
@@ -9142,22 +9196,18 @@ export function scheduleWebhookRetry(webhookId: string, event: string, payload: 
  * v2.1 Phase 4e: terminate a retry row immediately (skip backoff ladder).
  * Called on DNS-rebinding refusal — retry would just feed the attacker.
  */
-export function terminateWebhookRetry(logId: string, reason: string): void {
+export function terminateWebhookRetry(logId: string, reason: string, claim?: string): void {
   const db = getDb();
+  // Review R1 (P1): with the attempt's claim, fenced: an attempt whose claim was taken over records nothing.
+  if (claim !== undefined) {
+    db.prepare(
+      "UPDATE webhook_delivery_log SET terminal_status = 'failed', error = ?, next_retry_at = NULL, claimed_at = NULL, claim_expires_at = NULL WHERE id = ? AND claimed_at = ?"
+    ).run(redactErrorMessage(reason), logId, claim);
+    return;
+  }
   db.prepare(
-    "UPDATE webhook_delivery_log SET terminal_status = 'failed', error = ?, claimed_at = NULL, claim_expires_at = NULL WHERE id = ?"
+    "UPDATE webhook_delivery_log SET terminal_status = 'failed', error = ?, next_retry_at = NULL, claimed_at = NULL, claim_expires_at = NULL WHERE id = ?"
   ).run(redactErrorMessage(reason), logId);
-}
-
-/**
- * Record a successful terminal delivery — short-circuits further retries
- * of the same attempt row.
- */
-export function markWebhookDelivered(logId: string): void {
-  const db = getDb();
-  db.prepare(
-    "UPDATE webhook_delivery_log SET terminal_status = 'delivered' WHERE id = ?"
-  ).run(logId);
 }
 
 /**
@@ -9176,14 +9226,18 @@ export function markWebhookDelivered(logId: string): void {
  *     previous claim expired (crashed owner)
  *
  * Bounded by RELAY_WEBHOOK_RETRY_BATCH_SIZE (default 10) per call.
- * Lease duration: RELAY_WEBHOOK_CLAIM_LEASE_SECONDS (default 60).
+ * Lease duration: RELAY_WEBHOOK_CLAIM_LEASE_SECONDS (default 60), and never shorter than one whole attempt can take.
+ * Review R1 (P1): with `timeoutMs` (webhook_timeout_ms; one attempt, DNS included, ends within it), the lease is at
+ * least webhookInFlightLeaseMs(timeoutMs) = max(60 s, 2 x timeout), so a second scan never claims a row whose attempt
+ * is still out. Each job carries its claim token (the claimed_at stamped here; strictly increasing per row, since a
+ * new claim needs the old one expired): the outcome must present it.
  */
-export function claimDueWebhookRetries(): WebhookRetryJob[] {
+export function claimDueWebhookRetries(timeoutMs?: number): WebhookRetryJob[] {
   const db = getDb();
   const batch = parseInt(process.env.RELAY_WEBHOOK_RETRY_BATCH_SIZE || "10", 10);
   const limit = Math.max(1, Math.min(100, batch));
   const leaseSeconds = parseInt(process.env.RELAY_WEBHOOK_CLAIM_LEASE_SECONDS || "60", 10);
-  const leaseMs = Math.max(10, Math.min(600, leaseSeconds)) * 1000;
+  const leaseMs = Math.max(Math.max(10, Math.min(600, leaseSeconds)) * 1000, timeoutMs === undefined ? 0 : webhookInFlightLeaseMs(timeoutMs));
 
   const nowIso = now();
   const leaseExpiresAt = new Date(Date.now() + leaseMs).toISOString();
@@ -9224,6 +9278,7 @@ export function claimDueWebhookRetries(): WebhookRetryJob[] {
       const jobWithPlaintextSecret: WebhookRetryJob = {
         ...c,
         secret: c.secret ? decryptContent(c.secret) : null,
+        claim_token: nowIso,
       };
       claimed.push(jobWithPlaintextSecret);
     }
@@ -9236,33 +9291,37 @@ export function claimDueWebhookRetries(): WebhookRetryJob[] {
  * Failure with attempts remaining → schedule next backoff. Failure at max →
  * terminal failed.
  */
-export function recordWebhookRetryOutcome(logId: string, succeeded: boolean, statusCode: number | null, error: string | null): void {
+export function recordWebhookRetryOutcome(logId: string, succeeded: boolean, statusCode: number | null, error: string | null, claim?: string): void {
   const db = getDb();
   // v2.0.1: always clear the claim lease when recording an outcome.
   // v2.1 Phase 4e: redact error before persisting.
+  // Review R1 (P1): with the attempt's claim, every read and write is FENCED by it: an older attempt whose claim was
+  // taken over (its lease ran out and another scan claimed the row) records nothing and never clears the newer claim.
+  const fence = claim === undefined ? "" : " AND claimed_at = ?";
+  const fenceArgs = claim === undefined ? [] : [claim];
   if (succeeded) {
     db.prepare(
-      "UPDATE webhook_delivery_log SET status_code = ?, error = NULL, terminal_status = 'delivered', claimed_at = NULL, claim_expires_at = NULL WHERE id = ?"
-    ).run(statusCode, logId);
+      `UPDATE webhook_delivery_log SET status_code = ?, error = NULL, terminal_status = 'delivered', next_retry_at = NULL, claimed_at = NULL, claim_expires_at = NULL WHERE id = ?${fence}`
+    ).run(statusCode, logId, ...fenceArgs);
     return;
   }
   const redacted = redactErrorMessage(error);
   const row = db.prepare(
-    "SELECT retry_count FROM webhook_delivery_log WHERE id = ?"
-  ).get(logId) as { retry_count: number } | undefined;
+    `SELECT retry_count FROM webhook_delivery_log WHERE id = ?${fence}`
+  ).get(logId, ...fenceArgs) as { retry_count: number } | undefined;
   if (!row) return;
   const nextCount = row.retry_count + 1;
   if (nextCount > WEBHOOK_RETRY_BACKOFF_SECONDS.length) {
     db.prepare(
-      "UPDATE webhook_delivery_log SET status_code = ?, error = ?, terminal_status = 'failed', retry_count = ?, claimed_at = NULL, claim_expires_at = NULL WHERE id = ?"
-    ).run(statusCode, redacted, nextCount - 1, logId);
+      `UPDATE webhook_delivery_log SET status_code = ?, error = ?, terminal_status = 'failed', retry_count = ?, next_retry_at = NULL, claimed_at = NULL, claim_expires_at = NULL WHERE id = ?${fence}`
+    ).run(statusCode, redacted, nextCount - 1, logId, ...fenceArgs);
     return;
   }
   const delay = WEBHOOK_RETRY_BACKOFF_SECONDS[nextCount - 1];
   const nextAt = new Date(Date.now() + delay * 1000).toISOString();
   db.prepare(
-    "UPDATE webhook_delivery_log SET status_code = ?, error = ?, retry_count = ?, next_retry_at = ?, claimed_at = NULL, claim_expires_at = NULL WHERE id = ?"
-  ).run(statusCode, redacted, nextCount, nextAt, logId);
+    `UPDATE webhook_delivery_log SET status_code = ?, error = ?, retry_count = ?, next_retry_at = ?, claimed_at = NULL, claim_expires_at = NULL WHERE id = ?${fence}`
+  ).run(statusCode, redacted, nextCount, nextAt, logId, ...fenceArgs);
 }
 
 // --- Channel operations (v2.0) ---

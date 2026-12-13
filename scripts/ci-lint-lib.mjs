@@ -39,6 +39,15 @@ export function gateGit(root, args) {
 }
 
 /**
+ * Every tracked file, by its real name (`git ls-files -z`, split on NUL). Plain `git ls-files` QUOTES a name holding a
+ * tab, a newline, a quote or (by default) a non-ASCII character, so a newline split turned it into a string that is
+ * no file and fell out of the scope filter unseen (webhook review R1).
+ */
+export function trackedFiles(root) {
+  return gateGit(root, ["ls-files", "-z"]).split("\0").filter((f) => f.length > 0);
+}
+
+/**
  * The range a change is judged on, as a direct tree compare `from` -> `to`.
  *   pull request: from = the merge base of base and head (what the PR adds, as GitHub shows it);
  *   push: from = before, compared DIRECTLY (a force-push back to an ancestor still differs); a push that CREATES the

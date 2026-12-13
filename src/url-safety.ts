@@ -20,6 +20,19 @@ export interface UrlValidationResult {
   ok: boolean;
   reason?: string;
   resolvedIps?: string[];
+  /**
+   * Webhook review R1: the lookup did not finish before the caller's deadline (`deadlineAt`). This is NOT a refusal:
+   * the delivery ends as its existing, retryable timeout.
+   */
+  timedOut?: boolean;
+}
+
+type Lookup = (hostname: string) => Promise<Array<{ address: string }>>;
+const systemLookup: Lookup = (hostname) => dns.lookup(hostname, { all: true });
+let lookupImpl: Lookup = systemLookup;
+/** TEST ONLY: replace the hostname lookup (e.g. a delayed one); null restores the system resolver. */
+export function _setWebhookDnsLookupForTests(fn: Lookup | null): void {
+  lookupImpl = fn ?? systemLookup;
 }
 
 const ALLOWED_SCHEMES = new Set(["http:", "https:"]);
@@ -36,7 +49,7 @@ const ALLOWED_SCHEMES = new Set(["http:", "https:"]);
  * Set RELAY_ALLOW_PRIVATE_WEBHOOKS=1 to bypass private-IP checks
  * (e.g. for local n8n at http://127.0.0.1:5678).
  */
-export async function validateWebhookUrl(rawUrl: string): Promise<UrlValidationResult> {
+export async function validateWebhookUrl(rawUrl: string, opts: { deadlineAt?: number } = {}): Promise<UrlValidationResult> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -60,12 +73,28 @@ export async function validateWebhookUrl(rawUrl: string): Promise<UrlValidationR
   if (net.isIP(parsed.hostname)) {
     ips = [parsed.hostname];
   } else {
+    // Webhook review R1: within the delivery's deadline. getaddrinfo cannot be cancelled, so a lookup still running at the
+    // deadline is abandoned: its late result is discarded, and the delivery ends as its (retryable) timeout.
+    const timedOut = { ok: false as const, timedOut: true, reason: "DNS lookup did not finish before the delivery's deadline (timed out)" };
+    const left = opts.deadlineAt === undefined ? Infinity : opts.deadlineAt - Date.now();
+    if (left <= 0) return timedOut;
+    let timer: NodeJS.Timeout | undefined;
     try {
-      const records = await dns.lookup(parsed.hostname, { all: true });
-      ips = records.map((r) => r.address);
+      const lookup = lookupImpl(parsed.hostname);
+      lookup.catch(() => {
+        /* a lookup abandoned at the deadline may still fail later: nothing waits for it */
+      });
+      const raced =
+        left === Infinity
+          ? await lookup
+          : await Promise.race([lookup, new Promise<"deadline">((r) => (timer = setTimeout(() => r("deadline"), left)))]);
+      if (raced === "deadline") return timedOut;
+      ips = raced.map((r) => r.address);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return { ok: false, reason: `DNS lookup failed: ${msg}` };
+    } finally {
+      clearTimeout(timer);
     }
   }
 

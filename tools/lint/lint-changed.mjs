@@ -18,6 +18,12 @@
  *                             the files are linted from the working tree. Exit 1 on any finding, and on any changed
  *                             file whose added lines cannot be mapped or that ESLint did not lint.
  *   --all                     REPORT ONLY: every finding in LINT_SCOPE across the tree, counted by rule. Exit 0.
+ *   --whole <rule> <prefix>   BLOCKING: every tracked file in the lint scope under <prefix> (e.g. `src/`), the WHOLE
+ *                             file, for ONE rule; exit 1 on any finding of it. In the same run the rule must fire on
+ *                             its own canary (tools/lint/canary), so the check never passes blind; a prefix that
+ *                             matches no file, or a file ESLint returns no result for, also fails.
+ *   --plant-check-whole       CI ONLY, as --plant-check but for --whole: a floating promise planted under src/ in a
+ *                             hostile file name must BLOCK `--whole @typescript-eslint/no-floating-promises src/`.
  *   --plant-check             CI ONLY (refuses elsewhere: it commits into the checkout): commit the floating-promise
  *                             canary under a hostile name (a space, a tab, non-ASCII) and marked `-diff`, run --push on
  *                             that commit, and REQUIRE it to block with no-floating-promises on that file; then reset.
@@ -31,7 +37,7 @@ import { fileURLToPath } from "url";
 // A STATIC import, resolved from tools/lint/node_modules (the pinned toolchain). This file lives here, outside the
 // scripts/ and tests/ the parser-pin guard scans, because loading ESLint from scripts/ needs a computed import.
 import { ESLint } from "eslint";
-import { inLintScope, changeRange, changedFiles, addedLinesBetween, onAddedLines, canaryExpectations, gateGit, ghData, ghProperty } from "../../scripts/ci-lint-lib.mjs";
+import { inLintScope, trackedFiles, changeRange, changedFiles, addedLinesBetween, onAddedLines, canaryExpectations, gateGit, ghData, ghProperty } from "../../scripts/ci-lint-lib.mjs";
 
 const TOOLS = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(TOOLS, "..", "..");
@@ -109,7 +115,7 @@ async function changed(kind, a, b) {
 }
 
 async function all() {
-  const names = execFileSync("git", ["ls-files"], { cwd: ROOT, encoding: "utf8" }).split("\n").filter(inLintScope);
+  const names = trackedFiles(ROOT).filter(inLintScope);
   const results = await (await eslint()).lintFiles(names.map((f) => path.join(ROOT, f)));
   const found = results.flatMap((r) => r.messages.map((m) => ({ file: path.relative(ROOT, r.filePath), line: m.line, rule: m.ruleId ?? "not-linted", message: m.message })));
   const byRule = {};
@@ -117,6 +123,38 @@ async function all() {
   console.log(ghData(`lint (report only): ${names.length} files, ${found.length} finding(s): ${JSON.stringify(byRule)}`));
   for (const f of found) console.log(ghData(`${f.file}:${f.line} ${f.rule}: ${f.message}`));
   summary(["### Lint debt (report only, whole tree)", `${names.length} files, ${found.length} finding(s)`, ...Object.entries(byRule).map(([k, v]) => `- ${k}: ${v}`)]);
+}
+
+async function whole(rule, prefix) {
+  const names = trackedFiles(ROOT).filter((f) => inLintScope(f) && f.startsWith(prefix));
+  const canaryDir = path.join(TOOLS, "canary");
+  const canaries = fs
+    .readdirSync(canaryDir)
+    .filter((f) => f.endsWith(".ts"))
+    .map((f) => path.join(canaryDir, f))
+    .filter((f) => canaryExpectations(path.relative(ROOT, f), fs.readFileSync(f, "utf8")).some((e) => e.rule === rule));
+  const fail = (why) => {
+    console.log(ghData(`lint --whole ${rule} ${prefix}: FAIL: ${why}`));
+    summary([`### Lint (${rule}, whole files under ${prefix})`, `FAIL: ${ghData(why)}`]);
+    process.exit(1);
+  };
+  if (names.length === 0) fail("no tracked file in the lint scope under this prefix (the check would pass having linted nothing)");
+  if (canaries.length === 0) fail("no canary expects this rule, so nothing proves it is live");
+  const results = await (await eslint()).lintFiles([...names.map((f) => path.join(ROOT, f)), ...canaries]);
+  const rel = (r) => path.relative(ROOT, r.filePath).split(path.sep).join("/");
+  const canarySet = new Set(canaries.map((f) => path.relative(ROOT, f).split(path.sep).join("/")));
+  const live = results.some((r) => canarySet.has(rel(r)) && r.messages.some((m) => m.ruleId === rule));
+  if (!live) fail("the rule did not fire on its canary in this run (switched off or broken): the check would run blind");
+  const linted = new Set(results.map(rel));
+  const notLinted = names.filter((f) => !linted.has(f));
+  const found = results
+    .filter((r) => !canarySet.has(rel(r)))
+    .flatMap((r) => r.messages.filter((m) => m.ruleId === rule).map((m) => ({ file: rel(r), line: m.line, rule, message: m.message })));
+  for (const f of notLinted) found.push({ file: f, line: 1, rule: "not-linted", message: "ESLint returned no result for this file" });
+  console.log(ghData(`lint --whole ${rule} ${prefix}: ${names.length} file(s), ${found.length} finding(s) (the rule fired on its canary)`));
+  found.forEach((f) => annotate(f));
+  summary([`### Lint (${rule}, whole files under ${prefix})`, `${names.length} file(s): **${found.length} finding(s)**`, ...found.map((f) => `- \`${f.file}:${f.line}\` ${f.rule}: ${f.message}`)]);
+  if (found.length) process.exit(1);
 }
 
 function plantCheck() {
@@ -153,11 +191,48 @@ function plantCheck() {
   console.log("OK: the planted floating promise in a hostile file (space, tab, non-ASCII, newline, U+2028 in its name; -diff) blocked the lint gate (exit 1)");
 }
 
+/**
+ * Webhook review R1: the --whole gate must see a file whatever its name. Plant the floating-promise canary under src/
+ * in a hostile name (a space, a tab, non-ASCII, a newline, U+2028, a quote: plain `git ls-files` quotes such names),
+ * commit it, run --whole, REQUIRE it to block with no-floating-promises on that file; then reset.
+ */
+function plantCheckWhole() {
+  if (process.env.GITHUB_ACTIONS !== "true") {
+    console.error("--plant-check-whole runs only in GitHub Actions: it commits into the checkout");
+    process.exit(2);
+  }
+  const git = (...args) => execFileSync("git", ["-c", "user.email=ci@example.invalid", "-c", "user.name=ci", "-c", "commit.gpgsign=false", ...args], { cwd: ROOT, encoding: "utf8" });
+  const planted = 'src/zz-planted "floating"\tpromise \u00fc\nline\u2028sep.ts';
+  const start = git("rev-parse", "HEAD").trim();
+  fs.copyFileSync(path.join(TOOLS, "canary", "floating-promise.ts"), path.join(ROOT, planted));
+  git("add", "--", planted);
+  git("commit", "-q", "-m", "planted: a floating promise under src/ in a hostile file name");
+  let out = "";
+  let blocked = false;
+  try {
+    out = execFileSync(process.execPath, [fileURLToPath(import.meta.url), "--whole", "@typescript-eslint/no-floating-promises", "src/"], { cwd: ROOT, encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "" } });
+  } catch (e) {
+    blocked = e.status === 1;
+    out = String(e.stdout ?? "");
+  } finally {
+    git("reset", "-q", "--hard", start);
+  }
+  process.stdout.write(out);
+  const onPlanted = out.split("\n").some((l) => l.includes(`file=${ghProperty(planted)},`) && l.includes("@typescript-eslint/no-floating-promises"));
+  if (!blocked || !onPlanted) {
+    console.log("FAIL: the floating promise planted under src/ in a hostile file name did NOT block the whole-tree gate on that file");
+    process.exit(1);
+  }
+  console.log("OK: the floating promise planted under src/ in a hostile file name blocked the whole-tree gate (exit 1)");
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [mode, a, b] = process.argv.slice(2);
   if (mode === "--canary") await canary();
   else if (mode === "--plant-check") plantCheck();
+  else if (mode === "--plant-check-whole") plantCheckWhole();
   else if ((mode === "--pr" || mode === "--push") && b) await changed(mode.slice(2), a, b);
   else if (mode === "--all") await all();
-  else { console.error("usage: lint-changed.mjs --canary | --pr <base> <head> | --push <before> <after> | --all | --plant-check"); process.exit(2); }
+  else if (mode === "--whole" && a && b) await whole(a, b);
+  else { console.error("usage: lint-changed.mjs --canary | --pr <base> <head> | --push <before> <after> | --all | --whole <rule> <prefix> | --plant-check | --plant-check-whole"); process.exit(2); }
 }

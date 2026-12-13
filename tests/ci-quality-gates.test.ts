@@ -19,6 +19,7 @@ import { execFileSync } from "child_process";
 import { fileURLToPath } from "url";
 import {
   hunkAddedLines, onAddedLines, inLintScope, canaryExpectations, changedFiles, addedLinesBetween, changeRange, ghData, ghProperty,
+  trackedFiles,
 } from "../scripts/ci-lint-lib.mjs";
 import { narrowConfig, ALLOWED_PATHS, UPSTREAM, UPSTREAM_URL } from "../scripts/ci-gitleaks-config.mjs";
 import { verdict } from "../scripts/ci-verdict.mjs";
@@ -102,6 +103,20 @@ describe("the changed-lines reader, on real git repos", () => {
   afterAll(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); });
   const git = (d: string, ...args: string[]) =>
     execFileSync("git", ["-c", "user.email=t@example.invalid", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...args], { cwd: d, encoding: "utf8" }).trim();
+  it("webhook review R1: the whole-tree gate lists every tracked file by its REAL name (git ls-files -z), hostile names included", () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "lint-gate-ls-"));
+    dirs.push(d);
+    git(d, "init", "-q");
+    fs.mkdirSync(path.join(d, "src"));
+    const names = ["src/plain.ts", "src/a\tb.ts", "src/a\nb.ts", 'src/a"b.ts', "src/\u00fcn\u00ef.ts", "src/a\u2028b.ts", "src/has space.ts"];
+    for (const n of names) fs.writeFileSync(path.join(d, n), "export const x = 1;\n");
+    git(d, "add", "-A");
+    git(d, "commit", "-q", "-m", "hostile names");
+    const listed = trackedFiles(d);
+    expect([...listed].sort()).toEqual([...names].sort());
+    // every one of them is in the lint scope, so the gate cannot drop it before its "not linted" check
+    for (const n of names) expect(inLintScope(n), JSON.stringify(n)).toBe(true);
+  });
   const repo = () => {
     const d = fs.mkdtempSync(path.join(os.tmpdir(), "lint-gate-"));
     dirs.push(d);
@@ -306,6 +321,18 @@ describe("the gates' pins and wiring", () => {
     expect(out).toContain(`${q}^true$${q}`);
     expect(() => narrowConfig(upstream + "\n[[allowlists]]\n", [])).toThrow(/exactly one global/);
     expect(() => narrowConfig(upstream.replace(globalPaths, "files = []"), [])).toThrow(/one paths array/);
+  });
+  it("the lint job gates src/ WHOLE-TREE for no-floating-promises (blocking, after the canary), and the mode proves the rule live in-run", () => {
+    const lint = job("lint");
+    const step = "node tools/lint/lint-changed.mjs --whole @typescript-eslint/no-floating-promises src/";
+    expect(lint).toContain(step);
+    expect(lint.indexOf("--canary")).toBeLessThan(lint.indexOf(step));
+    expect(lint.slice(lint.indexOf(step) - 400, lint.indexOf(step))).not.toMatch(/continue-on-error/);
+    const src = read("tools/lint/lint-changed.mjs");
+    // the whole-tree mode: an empty prefix, a silent canary and an unlinted file each fail it
+    expect(src).toMatch(/no tracked file in the lint scope under this prefix/);
+    expect(src).toMatch(/the rule did not fire on its canary in this run/);
+    expect(src).toMatch(/ESLint returned no result for this file/);
   });
   it("the lint toolchain: exact versions only (no ranges) and a lockfile", () => {
     const pkg = JSON.parse(read("tools/lint/package.json"));
