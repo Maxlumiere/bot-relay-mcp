@@ -2255,12 +2255,23 @@ function migrateSchemaToV2_29(db: CompatDatabase): void {
  * SQLite cannot add a foreign key to an existing table, so the CHILD table is rebuilt (never agents: with foreign_keys
  * ON, a DROP TABLE agents would cascade). In ONE transaction: count the orphaned rows (no agents row), create the new
  * table, copy every row that has its agent, drop the old one, rename, index. The orphans are swept, and their count is
- * logged when there are any. Gated on the table LACKING the foreign key (not on the version), so it runs once: a later
+ * logged when there are any. Gated on the table LACKING the RIGHT foreign key (not on the version), so it runs once: a later
  * open finds the key and does nothing. A fresh database creates the table with the key (migrateSchemaToV2_0).
  */
 function migrateSchemaToV2_30(db: CompatDatabase): void {
-  const fks = db.prepare("PRAGMA foreign_key_list(agent_capabilities)").all() as Array<{ table: string; from: string }>;
-  if (fks.some((f) => f.table === "agents" && f.from === "agent_name")) return;
+  // Review R1 (P2): only the RIGHT key counts as done: exactly one constraint, agent_name -> agents(name), ON DELETE
+  // CASCADE. A key that is there but wrong (ON DELETE NO ACTION: a delete of the agent would fail; or to another parent
+  // column) is rebuilt like a missing one.
+  const fks = db.prepare("PRAGMA foreign_key_list(agent_capabilities)").all() as Array<{
+    id: number;
+    table: string;
+    from: string;
+    to: string;
+    on_delete: string;
+  }>;
+  const right =
+    fks.length === 1 && fks[0]!.table === "agents" && fks[0]!.from === "agent_name" && fks[0]!.to === "name" && fks[0]!.on_delete === "CASCADE";
+  if (right) return;
   const swept = db.transaction(() => {
     const orphans = (
       db.prepare("SELECT COUNT(*) AS n FROM agent_capabilities WHERE agent_name NOT IN (SELECT name FROM agents)").get() as { n: number }
