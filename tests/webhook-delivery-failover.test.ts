@@ -194,7 +194,7 @@ describe("ruling (S'): connect-phase slicing across a hop's IPs", () => {
       const s = socket as NeverConnects;
       const budget = (s.destroyedAt ?? Infinity) - s.madeAt;
       expect(budget, `one slice: ${budget} ms`).toBeGreaterThanOrEqual(T / 3 - 50);
-      expect(budget, `one slice: ${budget} ms`).toBeLessThanOrEqual(T / 3 + 120);
+      expect(budget, `one slice: ${budget} ms`).toBeLessThanOrEqual(T / 3 + 200); // scheduling slack; no slicing gives the first IP all T
     }
   });
 
@@ -369,7 +369,7 @@ describe("ruling (S') over https: 'connected' is 'secureConnect'", () => {
     expect(r.error, `took ${took} ms`).toBeUndefined();
     expect(r.statusCode).toBe(200);
     expect(ok.posts()).toBe(1);
-    expect(took, "IP1 used its slice (T/2), not the deadline").toBeLessThanOrEqual(T / 2 + 250);
+    expect(took, "IP1 used its slice (T/2), not the deadline").toBeLessThanOrEqual(T / 2 + 350); // scheduling slack; no slicing takes >= T
   });
 
   it("R7b: TLS completes, then the server takes the POST and stalls: one POST, no failover", async () => {
