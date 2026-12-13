@@ -357,7 +357,16 @@ async function retryOne(
   timeoutMs: number
 ): Promise<void> {
   // Review R1 (P2): one deadline for the whole retry attempt, DNS included (inside the claim's lease).
-  const deadlineAt = Date.now() + timeoutMs;
+  // Review R2 (P1): counted from the CLAIM, not from this dispatch. The claim lasts at least max(60 s, 2 x timeout),
+  // so an attempt that ends by claim + timeout always ends while its claim still holds: no other worker can have
+  // reclaimed the row and posted it meanwhile. A dispatch that starts after that deadline (a slow batch, a stalled
+  // loop) sends nothing and writes nothing: the row is due again once its claim expires.
+  const claimedAt = Date.parse(claim);
+  const deadlineAt = (Number.isFinite(claimedAt) ? claimedAt : 0) + timeoutMs;
+  if (Date.now() >= deadlineAt) {
+    log.debug(`[webhook-retry] log=${logId}: its claim (${claim}) is too old to start an attempt; nothing sent`);
+    return;
+  }
   // v2.1 Phase 4e (A) + v2.2.0 Phase 4: re-validate DNS on every retry
   // (attacker-controlled nameserver could flip between attempts) AND pin
   // the TCP connection to the re-validated IP so native fetch can't
