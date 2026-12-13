@@ -101,6 +101,11 @@ describe("the macOS pull-request subset", () => {
     // OS behaviour reached through a dependency (liveness.ts runs ioreg/ps on darwin), not named in the test.
     expect(subset).toContain("tests/doorbell-pr7-supervisor.test.ts");
   });
+  it("holds the webhook delivery rows (busy waits and deadlines are wall-clock-sensitive on the macOS runner)", () => {
+    for (const f of ["tests/webhook-delivery-busy.test.ts", "tests/webhook-delivery-prelog.test.ts", "tests/webhook-delivery-deadline.test.ts", "tests/webhook-delivery-failover.test.ts"]) {
+      expect(subset, f).toContain(f);
+    }
+  });
   it("every pattern selects at least one test (none is dead)", () => {
     const srcs = subset.map((f) => fs.readFileSync(path.join(ROOT, f), "utf8"));
     for (const re of MACOS_PR_PATTERNS) expect(srcs.some((s) => re.test(s)), String(re)).toBe(true);
