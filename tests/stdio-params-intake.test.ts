@@ -510,6 +510,78 @@ describe("review R1 P2-1: the intake is installed before the transport starts (u
     await expect(w.connectWithDroppedRequestAnswers(failing, transport, stdin)).rejects.toThrow("r1 connect failed");
     expect(stdin.listenerCount("data")).toBe(before);
   });
+
+  // Review R3 P3: the close wrapper must not outlive its connect. Restored = the transport has no own `close` again and
+  // reads its class's method (it had none of its own before).
+  const isRestored = (w: Awaited<ReturnType<typeof wire>>, t: object): boolean =>
+    !Object.prototype.hasOwnProperty.call(t, "close") && (t as { close: unknown }).close === w.StdioServerTransport.prototype.close;
+
+  it("review R3 P3: failed connect → retry → failed connect on the SAME transport: close is restored after each, no wrapper stacks", async () => {
+    const w = await wire();
+    const stdin = new w.PassThrough();
+    const transport = new w.StdioServerTransport(stdin, new w.PassThrough());
+    expect(isRestored(w, transport), "precondition: the transport starts with its class's close").toBe(true);
+    const failing = { connect: async () => Promise.reject(new Error("r3 connect failed")) };
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await expect(w.connectWithDroppedRequestAnswers(failing, transport, stdin)).rejects.toThrow("r3 connect failed");
+      expect(isRestored(w, transport), `close restored after failed attempt ${attempt}`).toBe(true);
+    }
+    expect(stdin.listenerCount("data")).toBe(0);
+  });
+
+  // (A retry on the same transport after a LATE failure is not reachable: the SDK refuses to start a transport twice.)
+  it("review R3 P3: a connect that fails AFTER the transport started: close restored, and the real close still works", async () => {
+    const w = await wire();
+    const stdin = new w.PassThrough();
+    const transport = new w.StdioServerTransport(stdin, new w.PassThrough());
+    const real = new w.Server({ name: "t", version: "0" }, { capabilities: {} });
+    const failsLate = {
+      connect: async (t: unknown) => {
+        await real.connect(t as never);
+        throw new Error("r3 failed late");
+      },
+    };
+    await expect(w.connectWithDroppedRequestAnswers(failsLate, transport, stdin)).rejects.toThrow("r3 failed late");
+    expect(isRestored(w, transport), "close restored after the late failure").toBe(true);
+    expect(stdin.listenerCount("data"), "the transport's own reader only").toBe(1);
+    await transport.close();
+    expect(stdin.listenerCount("data"), "no reader left after the real close").toBe(0);
+  });
+
+  it("review R3 P3: a normal close restores close; so does the returned detach", async () => {
+    const w = await wire();
+    const stdin = new w.PassThrough();
+    const t1 = new w.StdioServerTransport(stdin, new w.PassThrough());
+    await w.connectWithDroppedRequestAnswers(new w.Server({ name: "t", version: "0" }, { capabilities: {} }), t1, stdin);
+    expect(isRestored(w, t1), "while connected, the wrapper is in place").toBe(false);
+    await t1.close();
+    expect(isRestored(w, t1), "restored by the close").toBe(true);
+    const t2 = new w.StdioServerTransport(stdin, new w.PassThrough());
+    const detach = await w.connectWithDroppedRequestAnswers(new w.Server({ name: "t", version: "0" }, { capabilities: {} }), t2, stdin);
+    detach();
+    expect(isRestored(w, t2), "restored by the detach").toBe(true);
+    expect(stdin.listenerCount("data"), "only the transport's own reader is left").toBe(1);
+    await t2.close();
+    expect(stdin.listenerCount("data")).toBe(0);
+  });
+
+  it("review R3 P3, the identity guard: a NEWER close wrapper installed over ours is never overwritten by our cleanup", async () => {
+    const w = await wire();
+    const stdin = new w.PassThrough();
+    const transport = new w.StdioServerTransport(stdin, new w.PassThrough());
+    await w.connectWithDroppedRequestAnswers(new w.Server({ name: "t", version: "0" }, { capabilities: {} }), transport, stdin);
+    const ours = transport.close;
+    let newerRan = 0;
+    const newer = async (): Promise<void> => {
+      newerRan++;
+      return ours.call(transport);
+    };
+    transport.close = newer;
+    await transport.close();
+    expect(newerRan).toBe(1);
+    expect(transport.close, "the newer wrapper is still in place").toBe(newer);
+    expect(stdin.listenerCount("data"), "our cleanup still ran").toBe(0);
+  });
 });
 
 describe("never two replies (the built relay over stdio)", () => {
