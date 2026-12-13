@@ -9148,7 +9148,7 @@ export function recordFirstWebhookAttempt(logId: string, claim: string, succeede
   const db = getDb();
   const r = succeeded
     ? db.prepare(
-        "UPDATE webhook_delivery_log SET status_code = ?, error = NULL, terminal_status = 'delivered', claimed_at = NULL, claim_expires_at = NULL WHERE id = ? AND claimed_at = ?"
+        "UPDATE webhook_delivery_log SET status_code = ?, error = NULL, terminal_status = 'delivered', next_retry_at = NULL, claimed_at = NULL, claim_expires_at = NULL WHERE id = ? AND claimed_at = ?"
       ).run(statusCode, logId, claim)
     : db.prepare(
         "UPDATE webhook_delivery_log SET status_code = ?, error = ?, next_retry_at = ?, claimed_at = NULL, claim_expires_at = NULL WHERE id = ? AND claimed_at = ? AND terminal_status IS NULL"
@@ -9201,12 +9201,12 @@ export function terminateWebhookRetry(logId: string, reason: string, claim?: str
   // Review R1 (P1): with the attempt's claim, fenced: an attempt whose claim was taken over records nothing.
   if (claim !== undefined) {
     db.prepare(
-      "UPDATE webhook_delivery_log SET terminal_status = 'failed', error = ?, claimed_at = NULL, claim_expires_at = NULL WHERE id = ? AND claimed_at = ?"
+      "UPDATE webhook_delivery_log SET terminal_status = 'failed', error = ?, next_retry_at = NULL, claimed_at = NULL, claim_expires_at = NULL WHERE id = ? AND claimed_at = ?"
     ).run(redactErrorMessage(reason), logId, claim);
     return;
   }
   db.prepare(
-    "UPDATE webhook_delivery_log SET terminal_status = 'failed', error = ?, claimed_at = NULL, claim_expires_at = NULL WHERE id = ?"
+    "UPDATE webhook_delivery_log SET terminal_status = 'failed', error = ?, next_retry_at = NULL, claimed_at = NULL, claim_expires_at = NULL WHERE id = ?"
   ).run(redactErrorMessage(reason), logId);
 }
 
@@ -9301,7 +9301,7 @@ export function recordWebhookRetryOutcome(logId: string, succeeded: boolean, sta
   const fenceArgs = claim === undefined ? [] : [claim];
   if (succeeded) {
     db.prepare(
-      `UPDATE webhook_delivery_log SET status_code = ?, error = NULL, terminal_status = 'delivered', claimed_at = NULL, claim_expires_at = NULL WHERE id = ?${fence}`
+      `UPDATE webhook_delivery_log SET status_code = ?, error = NULL, terminal_status = 'delivered', next_retry_at = NULL, claimed_at = NULL, claim_expires_at = NULL WHERE id = ?${fence}`
     ).run(statusCode, logId, ...fenceArgs);
     return;
   }
@@ -9313,7 +9313,7 @@ export function recordWebhookRetryOutcome(logId: string, succeeded: boolean, sta
   const nextCount = row.retry_count + 1;
   if (nextCount > WEBHOOK_RETRY_BACKOFF_SECONDS.length) {
     db.prepare(
-      `UPDATE webhook_delivery_log SET status_code = ?, error = ?, terminal_status = 'failed', retry_count = ?, claimed_at = NULL, claim_expires_at = NULL WHERE id = ?${fence}`
+      `UPDATE webhook_delivery_log SET status_code = ?, error = ?, terminal_status = 'failed', retry_count = ?, next_retry_at = NULL, claimed_at = NULL, claim_expires_at = NULL WHERE id = ?${fence}`
     ).run(statusCode, redacted, nextCount - 1, logId, ...fenceArgs);
     return;
   }
