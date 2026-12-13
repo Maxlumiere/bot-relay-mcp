@@ -38,6 +38,8 @@
 import http, { type IncomingMessage, type RequestOptions as HttpRequestOptions } from "http";
 import https, { type RequestOptions as HttpsRequestOptions } from "https";
 import { URL } from "url";
+import type { Socket } from "net";
+import type { Duplex } from "stream";
 import { validateWebhookUrl } from "./url-safety.js";
 
 export interface DeliveryResult {
@@ -254,6 +256,17 @@ interface SingleResult extends DeliveryResult {
   locationHeader?: string | null;
 }
 
+/**
+ * Test seam (ruling S' INSTRUMENT): the socket factory for an attempt, passed to http(s).request as createConnection.
+ * A test returns a socket that never connects (a deterministic stall on every OS), one that fails, or a real
+ * connection to a local server under a fake IP. Null (production): Node's agent connects to the pinned IP as before.
+ */
+export type WebhookConnectForTests = (target: { ip: string; port: number; https: boolean }) => Duplex;
+let connectForTests: WebhookConnectForTests | null = null;
+export function _setWebhookConnectForTests(fn: WebhookConnectForTests | null): void {
+  connectForTests = fn;
+}
+
 function sendOnce(input: DeliveryInput): Promise<SingleResult> {
   return new Promise((resolve) => {
     let parsed: URL;
@@ -292,6 +305,9 @@ function sendOnce(input: DeliveryInput): Promise<SingleResult> {
       // would serve the wrong cert and the client would reject (or be
       // fooled by a default vhost cert).
       ...(isHttps ? { servername: parsed.hostname } : {}),
+      ...(connectForTests
+        ? { createConnection: () => (connectForTests as WebhookConnectForTests)({ ip: input.pinnedIp, port, https: isHttps }) as Socket }
+        : {}),
     };
     const requester = isHttps ? https.request : http.request;
     let settled = false;
