@@ -376,7 +376,92 @@ const absNow = () => performance.timeOrigin + performance.now();
  * recorder (tests/_helpers/sync-call-recorder.ts) times every sync SQLite call, transaction, fs *Sync and sync child
  * process at or over DIAG_THRESHOLD_MS, on this clock; each breach line is followed by the recorded calls it overlaps.
  */
-const DIAG_THRESHOLD_MS = 100;
+const DIAG_THRESHOLD_MS = diagThresholdMs(process.env);
+/** RELAY_TIMING_DIAG_MIN_MS (an integer 1..9999) lowers or raises the recorder's floor; unset: 100. Malformed: loud. */
+export function diagThresholdMs(env: NodeJS.ProcessEnv): number {
+  const v = env.RELAY_TIMING_DIAG_MIN_MS;
+  if (v === undefined || v === "") return 100;
+  if (!/^[1-9][0-9]{0,3}$/.test(v)) throw new Error(`RELAY_TIMING_DIAG_MIN_MS must be an integer 1..9999, got '${v}'`);
+  return Number(v);
+}
+/**
+ * ITEM 2 DIAG ARM (REPORT ONLY, test build only): every main-ticker gap at or over DIAG_STALL_MS that a window read
+ * saw, keyed by its start (a gap overlapping two windows is kept once). Filled only under RELAY_TIMING_DIAG=1, drained
+ * by diagStallLines at the end of each bar. Below the 500 ms ceiling on purpose: the freezes seen on CI ran 410-1919 ms.
+ */
+const DIAG_STALL_MS = 250;
+const diagStalls = new Map<number, Gap>();
+/** The manual-checkpoint arm's log (one entry per timed PASSIVE checkpoint), read by diagStallLines. */
+const ckptLog: Array<{ from: number; to: number; busy: number; log: number; checkpointed: number; err?: string }> = [];
+/**
+ * After a bar (RELAY_TIMING_DIAG=1): EVERY recorded sync call >= the threshold (capped), then every main-loop stall
+ * >= DIAG_STALL_MS with the recorded calls and the timed checkpoints that overlap it, or a line saying none did.
+ */
+export function diagStallLines(label: string, rec: Pick<SyncRecorder, "overlapping">, stalls: Map<number, Gap> = diagStalls, ckpts = ckptLog): string[] {
+  const out: string[] = [];
+  const all = rec.overlapping(-Infinity, Infinity);
+  const CAP = 200;
+  out.push(`SLOW ${label} | ${all.length} recorded sync call(s) >= ${DIAG_THRESHOLD_MS} ms in this bar${all.length > CAP ? ` (first ${CAP} shown)` : ""}`);
+  for (const c of all.slice(0, CAP)) out.push(`SLOW   - ${c.what} ${(c.to - c.from).toFixed(1)} ms at ${c.from.toFixed(1)} [${c.detail}]`);
+  const gaps = [...stalls.values()].sort((a, b) => a.from - b.from);
+  stalls.clear();
+  out.push(`STALL ${label} | ${gaps.length} main-loop gap(s) >= ${DIAG_STALL_MS} ms`);
+  for (const g of gaps) {
+    const calls = rec.overlapping(g.from, g.to);
+    const ck = ckpts.filter((c) => c.from < g.to && c.to > g.from);
+    out.push(`STALL ${label} | gap ${(g.to - g.from).toFixed(1)} ms at ${g.from.toFixed(1)} | ${calls.length} recorded call(s), ${ck.length} timed checkpoint(s) overlap it`);
+    for (const c of calls) out.push(`STALL   - ${c.what} ${(c.to - c.from).toFixed(1)} ms [${c.detail}]`);
+    for (const c of ck) out.push(`STALL   - CKPT wal_checkpoint(PASSIVE) ${(c.to - c.from).toFixed(1)} ms (busy ${c.busy}, log ${c.log}, checkpointed ${c.checkpointed}${c.err ? `, error ${c.err}` : ""})`);
+  }
+  return out;
+}
+/**
+ * ITEM 2 DIAG ARM (REPORT ONLY, test build only; RELAY_TIMING_CKPT_ARM unset: returns null and changes nothing).
+ * "control": the default auto-checkpoint (1000 pages; it runs inside the COMMIT of the writer that crosses it).
+ * "manual": wal_autocheckpoint=0 on the daemon's connection, plus a PASSIVE checkpoint every CKPT_INTERVAL_MS, each
+ * timed and logged as its own CKPT line. stop() restores the default and returns the arm's summary line.
+ */
+const CKPT_INTERVAL_MS = 1000;
+export function ckptArmStart(env: NodeJS.ProcessEnv): { arm: string; stop: () => string } | null {
+  const arm = env.RELAY_TIMING_CKPT_ARM;
+  if (arm === undefined || arm === "") return null;
+  if (arm !== "control" && arm !== "manual") throw new Error(`RELAY_TIMING_CKPT_ARM must be control or manual, got '${arm}'`);
+  const h = db.getDb() as unknown as { pragma(s: string, o?: { simple?: boolean }): unknown };
+  if (arm === "control") {
+    const v = h.pragma("wal_autocheckpoint", { simple: true });
+    if (v !== 1000) throw new Error(`INSTRUMENT FAULT: the control arm reads wal_autocheckpoint=${String(v)}, not the default 1000`);
+    announce(`CKPTARM control | wal_autocheckpoint=${String(v)} (default: a checkpoint runs inside the COMMIT that crosses 1000 pages)`);
+    return { arm, stop: () => `CKPTARM control | end` };
+  }
+  h.pragma("wal_autocheckpoint = 0");
+  const v = h.pragma("wal_autocheckpoint", { simple: true });
+  if (v !== 0) throw new Error(`INSTRUMENT FAULT: wal_autocheckpoint reads ${String(v)} after setting 0`);
+  announce(`CKPTARM manual | wal_autocheckpoint=0, a timed PASSIVE checkpoint every ${CKPT_INTERVAL_MS} ms`);
+  ckptLog.length = 0;
+  const timer = setInterval(() => {
+    const from = absNow();
+    let row = { busy: -1, log: -1, checkpointed: -1 };
+    let err: string | undefined;
+    try {
+      row = (h.pragma("wal_checkpoint(PASSIVE)") as Array<typeof row>)[0] ?? row;
+    } catch (e) {
+      err = e instanceof Error ? e.message : String(e);
+    }
+    const to = absNow();
+    ckptLog.push({ from, to, ...row, err });
+    announce(`CKPT manual | ${(to - from).toFixed(1)} ms at ${from.toFixed(1)} | busy ${row.busy} log ${row.log} checkpointed ${row.checkpointed}${err ? ` | error ${err}` : ""}`);
+  }, CKPT_INTERVAL_MS);
+  return {
+    arm,
+    stop: () => {
+      clearInterval(timer);
+      h.pragma("wal_autocheckpoint = 1000");
+      const ms = ckptLog.map((c) => c.to - c.from);
+      const errs = ckptLog.filter((c) => c.err).length;
+      return `CKPTARM manual | checkpoints ${ckptLog.length}, max ${ms.length ? Math.max(...ms).toFixed(1) : "-"} ms, >= ${DIAG_THRESHOLD_MS} ms: ${ms.filter((m) => m >= DIAG_THRESHOLD_MS).length}, errors ${errs}, frames checkpointed ${ckptLog.reduce((a, c) => a + Math.max(0, c.checkpointed), 0)}`;
+    },
+  };
+}
 /**
  * The recorder for ONE bar, or null: installed ONLY when RELAY_TIMING_DIAG=1, and runBar uninstalls it when the bar
  * ends (finally), so outside a DIAG bar nothing is patched and a normal run behaves exactly as without this code.
@@ -522,6 +607,7 @@ function openLoopWindow(ticker: Ticker): { from: number; close: () => void; read
     const fault = ticker.fault(from, to);
     if (fault !== null) throw new Error(`INSTRUMENT FAULT: LOOP's main-thread ticker: ${fault}`);
     const gaps = ticker.gaps(from, to);
+    if (process.env.RELAY_TIMING_DIAG === "1") for (const g of gaps) if (g.to - g.from >= DIAG_STALL_MS) diagStalls.set(g.from, g); // report only
     return {
       max: gaps.reduce((mx, g) => Math.max(mx, g.to - g.from), MAIN_GAP_FLOOR_MS),
       breaches: gaps.filter((g) => g.to - g.from >= CEILING_MS),
@@ -1402,6 +1488,7 @@ async function runBarMeasured(label: string, port: number, load: Load, opts: Bar
   );
   for (const line of breachDiagnostics(label, { auth, control, control2 })) announce(line); // T-A, report only
   if (rec) for (const line of diagLines(label, { auth, control, control2 }, rec)) announce(line); // RELAY_TIMING_DIAG, report only
+  if (rec) for (const line of diagStallLines(label, rec)) announce(line); // item 2 diag arm, report only
   return { label, control, control2, auth, compares: count, perRound, health, eld, pooled: opts.poolControl !== undefined };
 }
 
@@ -2132,12 +2219,23 @@ describe.runIf(process.env.RELAY_TIMING_BARS === "1")("BARS (serial CI step, REL
   });
 
   barIt("A/A CONTROL: control vs control under the same rule never FAILS (a noisy runner reads NOT_EVALUATED, not red)", async () => {
-    await withDaemon(async (port) => {
-      await fetch(`http://127.0.0.1:${port}/health`);
-      const aa = await gatedBar("A/A control vs control", () => runBar("A/A control vs control", port, controlLoad(20)));
-      if (process.env.RELAY_TIMING_DIAG === "1") announce(`DIAG A/A TERMINAL | every attempt finished (${aa.attempts} attempt(s))`); // the workflow's completion marker
-      expectGated(aa);
-    });
+    const ckpt = ckptArmStart(process.env); // item 2 diag arm: null (nothing changed) unless RELAY_TIMING_CKPT_ARM is set
+    const bars: BarStats[] = [];
+    try {
+      await withDaemon(async (port) => {
+        await fetch(`http://127.0.0.1:${port}/health`);
+        const aa = await gatedBar("A/A control vs control", () => runBar("A/A control vs control", port, controlLoad(20)).then((b) => (bars.push(b), b)));
+        if (ckpt) {
+          const rs = bars.flatMap((b) => [...b.auth, ...b.control, ...b.control2]);
+          const over = rs.filter((r) => r.eldMax >= CEILING_MS || r.healthMax >= CEILING_MS).length;
+          announce(`CKPTARM ${ckpt.arm} | RESULT | attempts ${bars.length} | worst loop delay ${Math.max(...rs.map((r) => r.eldMax)).toFixed(1)} ms | worst /health ${Math.max(...rs.map((r) => r.healthMax)).toFixed(1)} ms | readings >= ${CEILING_MS} ms: ${over}`);
+        }
+        if (process.env.RELAY_TIMING_DIAG === "1") announce(`DIAG A/A TERMINAL | every attempt finished (${aa.attempts} attempt(s))`); // the workflow's completion marker
+        expectGated(aa);
+      });
+    } finally {
+      if (ckpt) announce(ckpt.stop());
+    }
   }, 300_000);
 
   barIt("(b) 20 wrong-token register_agent, (c) 20 wrong-token get_messages, (d) 20 unknown tokens with 51 agents", async () => {
@@ -2523,4 +2621,44 @@ describe("Q4: rejections are audited BOUNDED, one row per (source, reason, windo
     expect(JSON.parse(decryptContent(rows[0].params_json)!).count).toBe(50);
     expect(db.getDb().prepare("SELECT COUNT(*) AS c FROM audit_log WHERE tool = 'discover_agents' AND success = 0").get()).toEqual({ c: 0 }); // never per request
   }, 60_000);
+});
+
+describe("ITEM 2 DIAG ARM self-test (instrument only, no load)", () => {
+  it("unset: ckptArmStart changes nothing; a malformed arm or threshold is loud", () => {
+    expect(ckptArmStart({})).toBeNull();
+    expect((db.getDb() as unknown as { pragma(s: string, o: object): unknown }).pragma("wal_autocheckpoint", { simple: true })).toBe(1000);
+    expect(() => ckptArmStart({ RELAY_TIMING_CKPT_ARM: "off" })).toThrow(/control or manual/);
+    expect(diagThresholdMs({})).toBe(100);
+    expect(diagThresholdMs({ RELAY_TIMING_DIAG_MIN_MS: "50" })).toBe(50);
+    expect(() => diagThresholdMs({ RELAY_TIMING_DIAG_MIN_MS: "0" })).toThrow();
+  });
+  it("manual: wal_autocheckpoint is 0 while the arm runs, each timed PASSIVE checkpoint is logged and moves frames; stop restores 1000", async () => {
+    const h = db.getDb() as unknown as { pragma(s: string, o?: object): unknown; prepare(s: string): { run(...a: unknown[]): unknown } };
+    const arm = ckptArmStart({ RELAY_TIMING_CKPT_ARM: "manual" })!;
+    expect(h.pragma("wal_autocheckpoint", { simple: true })).toBe(0);
+    h.prepare("CREATE TABLE IF NOT EXISTS ckpt_probe (x BLOB)").run();
+    for (let i = 0; i < 50; i++) h.prepare("INSERT INTO ckpt_probe VALUES (?)").run(Buffer.alloc(4096, i));
+    await new Promise((r) => setTimeout(r, 2_300));
+    const summary = arm.stop();
+    expect(h.pragma("wal_autocheckpoint", { simple: true })).toBe(1000);
+    const m = /checkpoints (\d+), .* errors (\d+), frames checkpointed (\d+)/.exec(summary)!;
+    expect(Number(m[1]), summary).toBeGreaterThanOrEqual(2);
+    expect(Number(m[2]), summary).toBe(0);
+    expect(Number(m[3]), summary).toBeGreaterThan(0);
+  });
+  it("diagStallLines: a stall is listed with the calls and checkpoints that overlap it, a call outside it is not; the stall map is drained", () => {
+    const calls = [
+      { what: "sqlite Statement#run", detail: "INSERT INTO audit_log", from: 1000, to: 1400, stack: "" },
+      { what: "fs.readFileSync", detail: "/x", from: 5000, to: 5060, stack: "" },
+    ];
+    const rec = { overlapping: (f: number, t: number) => calls.filter((c) => c.from < t && c.to > f) };
+    const stalls = new Map([[1100, { from: 1100, to: 1500 }]]);
+    const ck = [{ from: 1450, to: 1490, busy: 0, log: 10, checkpointed: 10 }, { from: 9000, to: 9010, busy: 0, log: 0, checkpointed: 0 }];
+    const out = diagStallLines("t", rec, stalls, ck);
+    expect(out.filter((l) => l.startsWith("SLOW   - "))).toHaveLength(2);
+    expect(out).toContain("STALL t | gap 400.0 ms at 1100.0 | 1 recorded call(s), 1 timed checkpoint(s) overlap it");
+    expect(out).toContain("STALL   - sqlite Statement#run 400.0 ms [INSERT INTO audit_log]");
+    expect(out.some((l) => l.includes("readFileSync") && l.startsWith("STALL"))).toBe(false);
+    expect(stalls.size).toBe(0);
+  });
 });
