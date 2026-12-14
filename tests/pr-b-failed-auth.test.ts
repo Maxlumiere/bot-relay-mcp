@@ -1518,6 +1518,17 @@ describe("the timing-bar decision rule (pure; always runs; not matched by the is
     }
     expect(logged.filter((l) => /BARS NOT_EVALUATED sysline bar \| .*uptime .*meminfo Dirty/.test(l)), logged.join("\n")).toHaveLength(1);
   });
+  it("item 6 timing-bars line (#513 review #5): the FINAL NOT_EVALUATED attempt prints its system line too: MAX_ATTEMPTS NOT_EVALUATED outcomes give MAX_ATTEMPTS lines", async () => {
+    const logged: string[] = [];
+    const real = console.log;
+    console.log = (...a: unknown[]) => void logged.push(a.map(String).join(" "));
+    try {
+      await untilEvaluated("sysline final", async (n) => n, () => ({ status: "NOT_EVALUATED" as const, why: ["host stall"] }));
+    } finally {
+      console.log = real;
+    }
+    expect(logged.filter((l) => /BARS NOT_EVALUATED sysline final \| .*uptime/.test(l)), logged.join("\n")).toHaveLength(MAX_ATTEMPTS);
+  });
   it("a regression of 80 ms per round → FAIL; of 20 ms → PASS (with resolution 50 ms stated, never finer)", () => {
     expect(judge(flat(130), flat(50), flat(52)).verdict).toBe("FAIL");
     expect(judge(flat(70), flat(50), flat(52)).verdict).toBe("PASS");

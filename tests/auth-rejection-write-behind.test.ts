@@ -399,4 +399,72 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
       }
     }, 60_000);
   }
+
+  it("(#513 review #2) SIGTERM while an HTTP request is IN FLIGHT (its body still arriving: admitted, not yet authenticated): the daemon drains it before the final flush, answers it AUTH_FAILED, and its refusal's row is in the DB after exit", async () => {
+    expect(fs.existsSync(DIST_INDEX), "run `npm run build` first").toBe(true);
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-drain-")));
+    const dbPath = path.join(root, "relay.db");
+    const p = await getFreePort();
+    const d = spawn(process.execPath, [DIST_INDEX], {
+      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HTTP_PORT: String(p), RELAY_HTTP_HOST: "127.0.0.1", RELAY_HOME: root, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    d.stderr!.on("data", (b) => (stderr += String(b)));
+    try {
+      const end = performance.now() + 10_000;
+      for (;;) {
+        const ok = await new Promise<boolean>((resolve) => {
+          const req = http.get({ host: "127.0.0.1", port: p, path: "/health" }, (r) => {
+            r.resume();
+            resolve(r.statusCode === 200);
+          });
+          req.on("error", () => resolve(false));
+          req.setTimeout(400, () => req.destroy());
+        });
+        if (ok) break;
+        if (performance.now() > end) throw new Error(`daemon not healthy in 10 s: ${stderr.slice(-2000)}`);
+        await sleep(100);
+      }
+      const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "discover_agents", arguments: {} } });
+      const req = http.request({
+        host: "127.0.0.1",
+        port: p,
+        path: "/mcp",
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "X-Agent-Token": `tok_${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`, "Content-Length": Buffer.byteLength(body) },
+      });
+      const reply = new Promise<{ status: number | null; text: string }>((resolve) => {
+        req.on("response", (r) => {
+          let t = "";
+          r.on("data", (b) => (t += String(b)));
+          r.on("end", () => resolve({ status: r.statusCode ?? null, text: t }));
+          r.on("error", (e) => resolve({ status: r.statusCode ?? null, text: `${t} (response error: ${e.message})` }));
+        });
+        req.on("error", (e) => resolve({ status: null, text: `request error: ${e.message}` }));
+      });
+      req.write(body.slice(0, 10)); // the headers and part of the body: the request is admitted, not yet dispatched
+      await sleep(300);
+      const exited = new Promise<number | null>((resolve) => d.once("exit", (c) => resolve(c)));
+      d.kill("SIGTERM");
+      await sleep(300); // the shutdown has begun
+      req.end(body.slice(10)); // the rest arrives: the request reaches auth and is refused
+      const r = await Promise.race([reply, sleep(10_000).then(() => ({ status: null, text: "no reply within 10 s" }))]);
+      const code = await Promise.race([exited, sleep(15_000).then(() => "timeout" as const)]);
+      expect(code, `the daemon did not exit within 15 s of SIGTERM: ${stderr.slice(-2000)}`).not.toBe("timeout");
+      expect(r.text, `the in-flight request was not answered: ${stderr.slice(-1500)}`).toMatch(/AUTH_FAILED/);
+      const out = await new Promise<string>((resolve, reject) => {
+        const c = spawn(process.execPath, ["-e", `const D=require(${JSON.stringify(BSQ)});const c=new D(${JSON.stringify(dbPath)},{readonly:true});process.stdout.write(JSON.stringify(c.prepare("SELECT params_summary FROM audit_log WHERE tool='auth_rejection'").all()));c.close();`], { stdio: ["ignore", "pipe", "pipe"] });
+        let s = "";
+        let e = "";
+        c.stdout!.on("data", (b) => (s += String(b)));
+        c.stderr!.on("data", (b) => (e += String(b)));
+        c.on("close", (k) => (k === 0 ? resolve(s) : reject(new Error(e))));
+      });
+      const got = JSON.parse(out) as Array<{ params_summary: string }>;
+      expect(got.map((x) => Number(/count=(\d+)/.exec(x.params_summary)?.[1])), `the drained refusal's row: ${stderr.slice(-1500)}`).toEqual([1]);
+    } finally {
+      await stopAndRemove([d], root);
+    }
+  }, 60_000);
 });
