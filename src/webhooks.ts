@@ -321,7 +321,7 @@ async function deliverWebhook(
  * Fire-and-forget. Any error inside is caught and logged with a ref — the main tool call must not fail because a
  * retry failed.
  */
-export function processDueWebhookRetries(): void {
+export function processDueWebhookRetries(opts: { quietBusy?: boolean } = {}): void {
   try {
     const config = loadConfig();
     // Review R1 (P1): the claim lease is derived from the timeout (never shorter than one whole attempt).
@@ -330,7 +330,11 @@ export function processDueWebhookRetries(): void {
     log.debug(`[webhook-retry] claimed ${jobs.length} due job(s)`);
     dispatchClaimedWebhookRetries(jobs, config.webhook_timeout_ms);
   } catch (err) {
-    warnWebhookFailure("the retry scan (piggyback)", err);
+    // Item 6, review R1 #6: the piggyback tick claims with busy_timeout 0, so a held lock is an expected SKIP (a later
+    // tick retries), not a failure to warn about at every tick.
+    const busy = /database is locked/i.test(String((err as { message?: unknown })?.message ?? "")) || String((err as { code?: unknown })?.code ?? "").startsWith("SQLITE_BUSY");
+    if (opts.quietBusy && busy) log.debug("[webhook-retry] the retry scan met a held lock: skipped, a later tick retries");
+    else warnWebhookFailure("the retry scan (piggyback)", err);
   }
 }
 

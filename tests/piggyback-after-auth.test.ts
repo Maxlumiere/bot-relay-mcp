@@ -136,6 +136,13 @@ describe("item 6, review R1 #6: the piggyback tick runs after authentication and
     expect(r.ms).toBeLessThan(100);
   }, 30_000);
 
+  it("unauthenticated traffic drives NO writes: refusals past the tick period leave an expired grace row unswept", async () => {
+    await expiredGraceAgent("graced-c");
+    _resetPiggybackCounterForTests();
+    for (let i = 0; i < 12; i++) expect((await call("discover_agents", {}, unknownToken())).code).toBe("AUTH_FAILED");
+    expect((db.getDb().prepare("SELECT auth_state FROM agents WHERE name = 'graced-c'").get() as { auth_state: string }).auth_state, "a refusal drove the sweep").toBe("rotation_grace");
+  }, 30_000);
+
   it("an EXPIRED grace token is refused while the sweep has not run (expiry is enforced at verify time)", async () => {
     const oldToken = await expiredGraceAgent("graced-b");
     _resetPiggybackCounterForTests();

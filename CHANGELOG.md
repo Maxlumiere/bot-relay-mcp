@@ -32,6 +32,11 @@
   - The guard's one final wait also reads the daemon's pending marker. If refusals from before the run's end are still
     pending after a bounded re-poll, that database reads NOT_EVALUATED, never CLEAN. This does not fail the run by
     itself; offenders found in the same read still do.
+- **Fixed:** a refused call could still wait on a held lock through the periodic maintenance tick (due webhook
+  retries and the expired rotation-grace sweep), which ran on every fifth call before authentication.
+  - The tick now runs only for token-verified calls, after authentication. Unauthenticated traffic drives no writes.
+  - Its statements never wait: a locked database skips the tick, and a later tick retries.
+  - Skipping the sweep extends no token: grace expiry is enforced when a token is verified.
 - **Changed (CI):** the timing bars print one system line, reported only, so a red can be read from its log alone.
   - It is printed at the start, on every red, and at every NOT_EVALUATED attempt.
   - It carries `/proc/uptime`, meminfo `Dirty` and `Writeback`, `loadavg` and `pressure`, and whether this is the
