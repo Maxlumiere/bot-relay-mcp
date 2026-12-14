@@ -302,15 +302,57 @@ describe("item 9 row 11: whole lines only, a listening line split across chunks"
 
 type Impl = (o: Parameters<typeof spawnDaemonReady>[0]) => ReturnType<typeof spawnDaemonReady>;
 
-/** Row 12's check: a ready child must outlive the deadline, and the call must leave no timer and no exit/error listener. */
+/**
+ * Counts the timers the HELPER creates (by the creating stack: tests/_helpers/spawn-daemon-ready.ts) that are still
+ * armed: neither fired nor cleared. It wraps the global setTimeout/clearTimeout for the duration of one call. Unlike
+ * process.getActiveResourcesInfo(), it also sees an unref()'d timer, and it ignores timers anyone else creates.
+ */
+function trackHelperTimers(): { outstanding: () => string[]; restore: () => void } {
+  const realSet = globalThis.setTimeout;
+  const realClear = globalThis.clearTimeout;
+  const live = new Map<unknown, string>();
+  globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...a: unknown[]) => {
+    const fromHelper = (new Error().stack ?? "").includes("_helpers/spawn-daemon-ready.ts");
+    const h: ReturnType<typeof realSet> = realSet(() => {
+      live.delete(h);
+      fn(...a);
+    }, ms);
+    if (fromHelper) live.set(h, `a ${ms} ms timer`);
+    return h;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((h: Parameters<typeof clearTimeout>[0]) => {
+    live.delete(h);
+    realClear(h);
+  }) as typeof clearTimeout;
+  return {
+    outstanding: () => [...live.values()],
+    restore: () => {
+      globalThis.setTimeout = realSet;
+      globalThis.clearTimeout = realClear;
+    },
+  };
+}
+
+/** A deadline far above any cold start (Codex #512 R1: 1 s was a #511-style race on a loaded runner). */
+const ROW12_DEADLINE_MS = 8_000;
+
+/**
+ * Row 12's check: the call leaves none of the helper's timers armed and no exit/error listener, and the ready child is
+ * still alive once the deadline has passed (waited for, past ROW12_DEADLINE_MS + 500 ms from the call).
+ */
 async function deadlineViolations(impl: Impl): Promise<string[]> {
-  const timers = () => process.getActiveResourcesInfo().filter((x) => x === "Timeout").length;
-  const before = timers();
-  const ok = await impl({ args: [FAKE], env: fakeEnv("ok"), timeoutMs: 1_000 });
+  const t0 = Date.now();
+  const tracker = trackHelperTimers();
+  let ok: Awaited<ReturnType<Impl>>;
+  try {
+    ok = await impl({ args: [FAKE], env: fakeEnv("ok"), timeoutMs: ROW12_DEADLINE_MS });
+  } finally {
+    tracker.restore();
+  }
   children.push(ok.child);
   const out: string[] = [];
-  const after = timers();
-  if (after > before) out.push(`${after - before} timer(s) outlive the call`);
+  const armed = tracker.outstanding();
+  if (armed.length > 0) out.push(`the helper left ${armed.length} timer(s) armed: ${armed.join(", ")}`);
   // The suite's own setup supervises every child it spawns (an exit listener of its own): count against a plain
   // child spawned here, the baseline, not against zero.
   const plain = spawn(process.execPath, ["-e", "0"], { stdio: "ignore" });
@@ -321,7 +363,7 @@ async function deadlineViolations(impl: Impl): Promise<string[]> {
     const src = [...ok.child.listeners("exit"), ...ok.child.listeners("error")].map((f) => String(f).replace(/\s+/g, " ").slice(0, 80));
     out.push(`${ls} exit/error listener(s) left on the child: ${src.join(" | ")}`);
   }
-  await new Promise((res) => setTimeout(res, 1_500));
+  await new Promise((res) => setTimeout(res, Math.max(0, t0 + ROW12_DEADLINE_MS + 500 - Date.now())));
   if (ok.child.exitCode !== null || ok.child.signalCode !== null || !alive(ok.child.pid)) out.push(`the ready child was ended after the deadline (${ok.child.signalCode ?? ok.child.exitCode})`);
   return out;
 }
@@ -337,10 +379,99 @@ const unclearedDeadline: Impl = async (o) => {
 describe("item 9 row 12: the deadline is cleared once the child is ready", () => {
   it("KNOWN-BAD CONTROL: a helper that leaves its deadline armed fails the check", async () => {
     expect(await deadlineViolations(unclearedDeadline)).not.toEqual([]);
+  }, 30_000);
+
+  it("a ready child is alive past timeoutMs + 500 ms, and the call leaves no timer and no exit/error listener behind", async () => {
+    expect(await deadlineViolations(spawnDaemonReady)).toEqual([]);
+  }, 30_000);
+});
+
+describe("item 9 (Codex #512 R1 P3): the FAILURE paths leave nothing armed either", () => {
+  it("a child that never reports listening: once the helper has thrown, none of its timers is still armed (fallbacks included)", async () => {
+    const tracker = trackHelperTimers();
+    let r: Awaited<ReturnType<typeof attempt>>;
+    try {
+      r = await attempt({ args: [FAKE], env: fakeEnv("silent"), timeoutMs: 1_500 });
+    } finally {
+      tracker.restore();
+    }
+    expect("ok" in r ? "resolved" : "threw").toBe("threw");
+    expect(tracker.outstanding(), "timers the helper armed and neither fired nor cleared").toEqual([]);
   }, 20_000);
 
-  it("a ready child is alive at timeoutMs + 500 ms, and the call leaves no timer and no exit/error listener behind", async () => {
-    expect(await deadlineViolations(spawnDaemonReady)).toEqual([]);
+  it("a child that exits at once: once the helper has thrown, none of its timers is still armed", async () => {
+    const tracker = trackHelperTimers();
+    let r: Awaited<ReturnType<typeof attempt>>;
+    try {
+      r = await attempt({ args: [FAKE], env: fakeEnv("exit"), timeoutMs: 10_000 });
+    } finally {
+      tracker.restore();
+    }
+    expect("ok" in r ? "resolved" : "threw").toBe("threw");
+    expect(tracker.outstanding()).toEqual([]);
+  }, 20_000);
+});
+
+describe("item 9 (Codex #512 R1 P2): only the MAIN listener's own EADDRINUSE exit is retried", () => {
+  function onceFile(): string {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "sdr-once-"));
+    dirs.push(d);
+    return path.join(d, "ran");
+  }
+
+  it("a SIDE listener's EADDRINUSE followed by an unrelated crash (exit 3) is a throw on the first attempt, never retried into a green", async () => {
+    const src = ports();
+    const r = await attempt({ args: [FAKE], env: { ...fakeEnv("aux-inuse-once"), FAKE_ONCE_FILE: onceFile() }, pickPort: src.pick, maxAttempts: 3, timeoutMs: 10_000 });
+    expect("ok" in r ? `resolved after ${r.ok.attempts} attempts (the crash was hidden)` : "threw").toBe("threw");
+    expect(src.calls()).toBe(1);
+    if ("err" in r) expect(r.err.message).toContain("UNRELATED-CRASH");
+  }, 20_000);
+
+  it("the main listener's exact EADDRINUSE line but an exit status other than the daemon's 1 is a throw, not a retry", async () => {
+    const src = ports();
+    const r = await attempt({ args: [FAKE], env: { ...fakeEnv("inuse-wrong-exit-once"), FAKE_ONCE_FILE: onceFile() }, pickPort: src.pick, maxAttempts: 3, timeoutMs: 10_000 });
+    expect("ok" in r ? `resolved after ${r.ok.attempts} attempts` : "threw").toBe("threw");
+    expect(src.calls()).toBe(1);
+    if ("err" in r) expect(r.err.message).toMatch(/code 2/);
+  }, 20_000);
+});
+
+describe("item 9 (Codex #512 R1 P2): an UNSPECIFIED address is no destination", () => {
+  it("the helper refuses 0.0.0.0, ::, ::0 and the long zero form as the host", async () => {
+    for (const host of ["0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0"]) {
+      const r = await attempt({ args: [FAKE], env: fakeEnv("ok"), host, timeoutMs: 5_000 });
+      expect("ok" in r ? `accepted ${host} (baseUrl ${(r.ok as unknown as { baseUrl?: string }).baseUrl})` : "threw", host).toBe("threw");
+      if ("err" in r) expect(r.err.message, host).toMatch(/unspecified/);
+    }
+  }, 30_000);
+
+  it("REVERSED CONTROL (measured, reported): our child on the WILDCARD, a stranger on 127.0.0.1 of the same port; who answers the wildcard URL", async () => {
+    const P = await getFreePort();
+    const child = spawn(process.execPath, [FAKE], { env: { ...fakeEnv("ok"), RELAY_HTTP_HOST: "0.0.0.0", RELAY_HTTP_PORT: String(P) }, stdio: ["ignore", "ignore", "pipe"] });
+    children.push(child);
+    const scan = (SDR as unknown as { readinessScanner?: (h: string, p: number) => { push(c: string): boolean } }).readinessScanner;
+    expect(typeof scan).toBe("function");
+    const sc = scan!("0.0.0.0", P);
+    await new Promise<void>((res, rej) => {
+      const t = setTimeout(() => rej(new Error("the wildcard child did not announce in 10 s")), 10_000);
+      child.stderr!.setEncoding("utf8");
+      child.stderr!.on("data", (c: string) => {
+        if (sc.push(c)) {
+          clearTimeout(t);
+          res();
+        }
+      });
+    });
+    let cobound = true;
+    try {
+      await decoy("127.0.0.1", P);
+    } catch {
+      cobound = false;
+    }
+    const wild = await who(`http://0.0.0.0:${P}`);
+    console.log(`[row 14 ${process.platform}] our child on 0.0.0.0:${P}; a stranger on 127.0.0.1:${P} ${cobound ? "CO-BOUND" : "was refused (EADDRINUSE)"}; http://0.0.0.0:${P} reaches ${wild}; our child is fake:${child.pid}`);
+    // Where the stranger can co-bind, the wildcard URL is not our child's identity: it must not be what a test uses.
+    if (cobound) expect(wild, "with a co-bound stranger, the wildcard URL reaches the stranger").toBe("decoy");
   }, 20_000);
 });
 
@@ -352,6 +483,16 @@ describe("item 9: the stderr capture is bounded (the tail is kept)", () => {
       const cap = (SDR as unknown as { STDERR_TAIL?: number }).STDERR_TAIL;
       expect(typeof cap).toBe("number");
       expect(r.ok.stderr().length).toBeLessThanOrEqual(Number(cap));
+      expect(r.ok.stderr()).toContain(`HTTP server listening on http://127.0.0.1:${r.ok.port}\n`);
+    }
+  }, 20_000);
+
+  it("the bound is in BYTES: 256 KiB of 2-byte characters before the line leave at most STDERR_TAIL bytes (Buffer.byteLength)", async () => {
+    const r = await attempt({ args: [FAKE], env: fakeEnv("flood-utf8"), timeoutMs: 10_000 });
+    expect("err" in r ? `threw: ${r.err.message.slice(0, 200)}` : "resolved").toBe("resolved");
+    if ("ok" in r) {
+      const cap = Number((SDR as unknown as { STDERR_TAIL?: number }).STDERR_TAIL);
+      expect(Buffer.byteLength(r.ok.stderr(), "utf8")).toBeLessThanOrEqual(cap);
       expect(r.ok.stderr()).toContain(`HTTP server listening on http://127.0.0.1:${r.ok.port}\n`);
     }
   }, 20_000);
