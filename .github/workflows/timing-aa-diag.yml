@@ -105,6 +105,13 @@ jobs:
     if: inputs.mode == 'offcpu-aa'
     runs-on: ubuntu-latest
     timeout-minutes: 240
+    # The verdict must fail the job: GitHub's DEFAULT run shell is `bash -e {0}` (no pipefail), under which
+    # `summary | tee` exited 0 on a summary exit 1 (MEASURED, run 49280737781). `shell: bash` is
+    # `bash --noprofile --norc -eo pipefail {0}`. Scoped to THIS job: aa-diag's `printf | grep -q && …` would change
+    # meaning under pipefail (a SIGPIPE'd printf).
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
