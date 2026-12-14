@@ -461,13 +461,110 @@ describe("item 6, review R1 (ruling 80a4ceb6): overflow, the bounded final drain
   }, 30_000);
 });
 
+describe("item 6, review R2: the fold counts only what is unwritten, the marker is replaced never truncated, deferral and the final budget", () => {
+  const rej = (source: string, reason = "unknown_token") => ({ source, transport: "http", reason, tool: "discover_agents", claimedName: null });
+  const marker = () => path.join(ROOT, api<string>("AUTH_REJECTION_MARKER"));
+  const total = () => rows().reduce((s, r) => s + countOf(r), 0);
+
+  it("P1-a: a window flushed earlier, dirty again, then FOLDED: the DB total equals the refusals made (only the unwritten increment folds)", () => {
+    const t0 = Date.now() - 600_000;
+    let made = 0;
+    const rec = (source: string, at: number) => {
+      audit.recordAuthRejection(rej(source), at);
+      made++;
+    };
+    for (let i = 0; i < 10; i++) rec("10.20.0.1", t0); // A: 10 refusals
+    flush(); // A's row holds 10
+    rec("10.20.0.1", t0 + 1); // A dirty again: 11 in memory, 10 written
+    for (let i = 0; i < 999; i++) rec(`10.21.${Math.floor(i / 250)}.${i % 250}`, t0); // the map is full (A + 999)
+    for (let i = 0; i < 999; i++) rec(`10.21.${Math.floor(i / 250)}.${i % 250}`, t0 + 61_000); // each rolls: 999 retired
+    rec("10.21.0.0", t0 + 122_000); // one more roll: retired is full (1000)
+    rec("10.20.0.1", t0 + 122_000); // A rolls while dirty: retired is full, so A FOLDS
+    flush();
+    expect(total()).toBe(made);
+  });
+
+  it("P1-b: the marker is REPLACED, never truncated in place: an existing 0644 marker ends 0600, and each write is a new inode", async () => {
+    fs.writeFileSync(marker(), "{}", { mode: 0o644 });
+    fs.chmodSync(marker(), 0o644);
+    const inode0 = fs.statSync(marker()).ino;
+    audit.recordAuthRejection(rej("10.22.0.1"));
+    const lock = await holdWriteLock(HOLD_CAP_MS);
+    let inode1 = 0;
+    try {
+      flush();
+      inode1 = fs.statSync(marker()).ino;
+      expect(fs.statSync(marker()).mode & 0o777).toBe(0o600);
+      flush();
+      expect(fs.statSync(marker()).ino, "the second write truncated the same inode").not.toBe(inode1);
+    } finally {
+      await lock.release();
+    }
+    expect(inode1, "the first write truncated the existing marker's inode").not.toBe(inode0);
+    flush();
+  }, 30_000);
+
+  it("P2-b: a SUCCESSFUL flush with nothing pending removes a marker left behind", () => {
+    fs.writeFileSync(marker(), JSON.stringify({ oldest_pending: new Date().toISOString(), pid: 1 }), { mode: 0o600 });
+    flush();
+    expect(fs.existsSync(marker())).toBe(false);
+  });
+
+  it("P2-b: the startup reconcile WARNS with the stale marker's oldest pending time, THEN removes it", () => {
+    const t = "2026-12-14T01:02:03.004Z";
+    fs.writeFileSync(marker(), JSON.stringify({ oldest_pending: t, pid: 1 }), { mode: 0o600 });
+    const warn = vi.spyOn(log, "warn");
+    let presentAtWarn: boolean | null = null;
+    warn.mockImplementation((...a: unknown[]) => {
+      if (String(a.join(" ")).includes(t)) presentAtWarn = fs.existsSync(marker());
+    });
+    api<() => void>("reconcileAuthRejectionMarker")();
+    expect(presentAtWarn, "no warn carried the stale marker's time").toBe(true); // logged BEFORE the delete
+    expect(fs.existsSync(marker())).toBe(false);
+  });
+
+  it("P2-c: a scheduled flush deferred by an open transaction counts as a FAILED attempt: the marker is written and the totals warn comes at K", () => {
+    const conn = db.getDb();
+    audit.recordAuthRejection(rej("10.23.0.1"));
+    const warn = vi.spyOn(log, "warn");
+    conn.transaction(() => {
+      for (let k = 0; k < api<number>("AUTH_REJECTION_WARN_AFTER"); k++) flush();
+    })();
+    expect(fs.existsSync(marker()), "no marker after deferred attempts").toBe(true);
+    expect(warn.mock.calls.some((c) => /unknown_token count=1\b/.test(c.join(" "))), warn.mock.calls.map((c) => c.join(" ")).join("\n")).toBe(true);
+    flush();
+    expect(fs.existsSync(marker())).toBe(false);
+  });
+
+  it("P2-d: the FINAL flush with NO budget left makes no DB attempt and warns the pending totals at once", () => {
+    audit.recordAuthRejection(rej("10.24.0.1"));
+    audit.recordAuthRejection(rej("10.24.0.1"));
+    const warn = vi.spyOn(log, "warn");
+    api<(o: { final: boolean; budgetMs: number }) => void>("flushAuthRejectionAudit")({ final: true, budgetMs: 0 });
+    expect(rows()).toEqual([]);
+    expect(warn.mock.calls.some((c) => /unknown_token count=2\b/.test(c.join(" ")))).toBe(true);
+  });
+
+  it("P2-d: the FINAL flush under a held lock waits at most its remaining budget (300 ms), not the full drain", async () => {
+    audit.recordAuthRejection(rej("10.24.0.2"));
+    const lock = await holdWriteLock(HOLD_CAP_MS);
+    const t0 = performance.now();
+    try {
+      api<(o: { final: boolean; budgetMs: number }) => void>("flushAuthRejectionAudit")({ final: true, budgetMs: 300 });
+    } finally {
+      await lock.release();
+    }
+    expect(performance.now() - t0).toBeLessThan(1_000);
+  }, 30_000);
+});
+
 describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pending audit on a graceful stop", () => {
   /** A real HTTP daemon from dist, READY by its own listening record (tests/_helpers/spawn-daemon-ready.ts, #512). */
-  const startDaemon = (root: string): Promise<ReadyDaemon> => {
+  const startDaemon = (root: string, extraEnv: Record<string, string> = {}): Promise<ReadyDaemon> => {
     expect(fs.existsSync(DIST_INDEX), "run `npm run build` first").toBe(true);
     return spawnDaemonReady({
       args: [DIST_INDEX],
-      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HOME: root, RELAY_DB_PATH: path.join(root, "relay.db"), RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
+      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HOME: root, RELAY_DB_PATH: path.join(root, "relay.db"), RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "", ...extraEnv },
     });
   };
   /** The daemon's auth_rejection summaries, read from ANOTHER process (this one never fs-opens a DB file). */
@@ -576,6 +673,52 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
       const got = await auditSummaries(path.join(root, "relay.db"));
       expect(got.map((s) => Number(/count=(\d+)/.exec(s)?.[1])), `the drained refusal's row: ${d.stderr().slice(-1500)}`).toEqual([1]);
     } finally {
+      await stopAndRemove([d.child], root);
+    }
+  }, 60_000);
+  it("(#513 review R2 P2-b) a STALE marker beside the DB at startup: the daemon, once it owns the DB, warns the loss with its time, then removes it", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-stale-")));
+    const t = "2026-12-14T03:04:05.006Z";
+    const name = (audit.AUTH_REJECTION_MARKER as string | undefined) ?? "auth-rejection-pending.json";
+    fs.writeFileSync(path.join(root, name), JSON.stringify({ oldest_pending: t, pending_windows: 1, at: t, pid: 1 }), { mode: 0o600 });
+    const d = await startDaemon(root);
+    try {
+      const end = performance.now() + 5_000;
+      while (fs.existsSync(path.join(root, name)) && performance.now() < end) await sleep(50);
+      expect(fs.existsSync(path.join(root, name)), `the stale marker is still there: ${d.stderr().slice(-1500)}`).toBe(false);
+      expect(d.stderr(), d.stderr().slice(-2000)).toContain(t);
+    } finally {
+      await stopAndRemove([d.child], root);
+    }
+  }, 60_000);
+
+  it("(#513 review R2 P2-d) a SHORT shutdown deadline (600 ms) and a write lock held through SIGTERM: the final flush waits only its remaining budget, the daemon exits well before the full 2 s drain, and its warn carries the totals", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-budget-")));
+    const d = await startDaemon(root, { RELAY_SHUTDOWN_DEADLINE_MS: "600" });
+    let w: Worker | null = null;
+    try {
+      w = new Worker(
+        `const { parentPort, workerData } = require("worker_threads");
+         const Database = require(workerData.bsq);
+         const c = new Database(workerData.db);
+         c.pragma("busy_timeout = 0");
+         c.exec("BEGIN IMMEDIATE");
+         parentPort.postMessage("held");
+         setTimeout(() => { try { c.exec("ROLLBACK"); c.close(); } catch {} }, 12000);`,
+        { eval: true, workerData: { db: path.join(root, "relay.db"), bsq: BSQ } },
+      );
+      await new Promise<void>((resolve, reject) => {
+        w!.once("error", reject);
+        w!.once("message", () => resolve());
+      });
+      expect(await refuseOn(d.port, 2)).toEqual(Array(2).fill("AUTH_FAILED"));
+      const t0 = performance.now();
+      await stopWith(d, "SIGTERM");
+      const took = performance.now() - t0;
+      expect(took, `exit took ${took.toFixed(0)} ms: ${d.stderr().slice(-1500)}`).toBeLessThan(1_500);
+      expect(d.stderr(), d.stderr().slice(-2000)).toMatch(/pending refusals by reason: unknown_token count=2\b/);
+    } finally {
+      await w?.terminate();
       await stopAndRemove([d.child], root);
     }
   }, 60_000);

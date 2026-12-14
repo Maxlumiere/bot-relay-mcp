@@ -20,6 +20,7 @@ import os from "os";
 import path from "path";
 import { createRequire } from "module";
 import { randomUUID } from "crypto";
+import { spawnSync } from "child_process";
 import * as guard from "./_setup/live-relay-guard.mjs";
 
 const require = createRequire(import.meta.url);
@@ -109,6 +110,44 @@ describe("review R1 (ruling 80a4ceb6): the daemon's pending marker, and the (ove
     const verdict = await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 50, pollMs: 1_000 });
     expect(verdict.fail, verdict.lines.join("\n")).toBe(true);
     expect(verdict.lines.join("\n")).toMatch(/auth_rejection/);
+  });
+
+  it("R2 P2-a: a marker that EXISTS but cannot be read (EACCES) reads NOT_EVALUATED, never CLEAN (only ENOENT means absent)", async () => {
+    const name = await MARKER();
+    const p = path.join(root, name!);
+    const before = guard.snapshotLiveDb(file);
+    fs.writeFileSync(p, JSON.stringify({ oldest_pending: new Date(Date.now() - 500).toISOString(), pid: process.pid }), { mode: 0o600 });
+    fs.chmodSync(p, 0o000);
+    try {
+      const verdict = await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 });
+      const text = verdict.lines.join("\n");
+      expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+      expect(text).not.toMatch(/CLEAN/);
+    } finally {
+      fs.chmodSync(p, 0o600);
+    }
+  });
+
+  it("R2 P2-b: a marker whose writer is DEAD and whose oldest pending is BEFORE the run's start is stale: ignored, with a note (CLEAN)", async () => {
+    const name = await MARKER();
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    fs.writeFileSync(path.join(root, name!), JSON.stringify({ oldest_pending: new Date(Date.now() - 60_000).toISOString(), pid: dead }), { mode: 0o600 });
+    const before = guard.snapshotLiveDb(file);
+    const verdict = await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 });
+    const text = verdict.lines.join("\n");
+    expect(text, text).toMatch(/CLEAN .*relay\.db/);
+    expect(text).toMatch(/stale|not running/i);
+  });
+
+  it("R2 P2-b: a DEAD writer's marker with its oldest pending INSIDE the run: NOT_EVALUATED, never CLEAN", async () => {
+    const name = await MARKER();
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    const before = guard.snapshotLiveDb(file);
+    fs.writeFileSync(path.join(root, name!), JSON.stringify({ oldest_pending: new Date(Date.now()).toISOString(), pid: dead }), { mode: 0o600 });
+    const verdict = await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 });
+    const text = verdict.lines.join("\n");
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    expect(text).not.toMatch(/CLEAN/);
   });
 
   it("#1: an (overflow) row whose last refusal is in the run is attributed by last_at", () => {
