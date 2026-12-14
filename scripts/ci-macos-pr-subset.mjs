@@ -42,6 +42,9 @@ export const MACOS_PR_ALWAYS = [
   "tests/webhook-delivery-prelog.test.ts",
   "tests/webhook-delivery-deadline.test.ts",
   "tests/webhook-delivery-failover.test.ts",
+  // Address families differ: BSD lets 127.0.0.1:P bind beside a 0.0.0.0:P listener, Linux refuses; and "localhost"
+  // resolution picks ::1 or 127.0.0.1 per OS. spawnDaemonReady's readiness must hold on both.
+  "tests/spawn-daemon-ready.test.ts",
 ];
 
 const matches = (src) => MACOS_PR_PATTERNS.some((re) => re.test(src));

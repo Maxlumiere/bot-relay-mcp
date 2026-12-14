@@ -24,7 +24,7 @@ import path from "path";
 import os from "os";
 import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
@@ -373,7 +373,6 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
     // subprocess via stdin/stdout JSON-RPC (newline-delimited, per MCP spec).
     // resolveToken's stdio-gated vault fallback must consult the file and auth
     // the get_messages call from the disk token alone.
-    const PORT = await getFreePort();
     const ROOT = path.join(os.tmpdir(), "v2-6-1-r2-test17-" + process.pid);
     if (fs.existsSync(ROOT)) fs.rmSync(ROOT, { recursive: true, force: true });
     fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
@@ -383,34 +382,23 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { spawn } = require("child_process") as typeof import("child_process");
 
-    // Phase 1 — HTTP daemon: register the agent, capture its real token.
-    const httpChild = spawn("node", [DIST_INDEX], {
+    // Phase 1 — HTTP daemon: register the agent, capture its real token. Ready = ITS OWN listening line
+    // (spawnDaemonReady), never "something answered /health on the port".
+    const { child: httpChild, baseUrl: BASE } = await spawnDaemonReady({
+      args: [DIST_INDEX],
       env: {
         ...process.env,
         RELAY_TRANSPORT: "http",
-        RELAY_HTTP_PORT: String(PORT),
-        RELAY_HTTP_HOST: "127.0.0.1",
         RELAY_HOME: ROOT,
         RELAY_DB_PATH: path.join(ROOT, "relay.db"),
         RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
         RELAY_AGENT_TOKEN: "",
         RELAY_AGENT_NAME: "",
       },
-      stdio: ["ignore", "pipe", "pipe"],
     });
 
     let TOKEN: string;
     try {
-      const start = Date.now();
-      while (Date.now() - start < 5000) {
-        try {
-          const r = await fetch(`http://127.0.0.1:${PORT}/health`);
-          if (r.ok) break;
-        } catch {
-          /* not up yet */
-        }
-        await new Promise((res) => setTimeout(res, 100));
-      }
       const regBody = {
         jsonrpc: "2.0",
         id: 1,
@@ -420,7 +408,7 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
           arguments: { name: "stdio-vault-agent", role: "tester", capabilities: [] },
         },
       };
-      const resp = await fetch(`http://127.0.0.1:${PORT}/mcp`, {
+      const resp = await fetch(`${BASE}/mcp`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -563,41 +551,27 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
     // vault is never consulted on the HTTP path). A control call with the
     // real X-Agent-Token confirms the daemon is healthy and the refusal is
     // due to the transport gate, not an unrelated bug.
-    const PORT = await getFreePort();
     const ROOT = path.join(os.tmpdir(), "v2-6-1-r2-test17b-" + process.pid);
     if (fs.existsSync(ROOT)) fs.rmSync(ROOT, { recursive: true, force: true });
     fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
     const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
     expect(fs.existsSync(DIST_INDEX)).toBe(true);
 
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { spawn } = require("child_process") as typeof import("child_process");
-    const child = spawn("node", [DIST_INDEX], {
+    // Ready = ITS OWN listening line (spawnDaemonReady). #511 job 151459302275: this row once polled /health on a
+    // port it had been handed free, a stranger answered in 322 ms, and the row read a secret its own daemon had not written yet.
+    const { child, baseUrl: BASE } = await spawnDaemonReady({
+      args: [DIST_INDEX],
       env: {
         ...process.env,
         RELAY_TRANSPORT: "http",
-        RELAY_HTTP_PORT: String(PORT),
-        RELAY_HTTP_HOST: "127.0.0.1",
         RELAY_HOME: ROOT,
         RELAY_DB_PATH: path.join(ROOT, "relay.db"),
         RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
         RELAY_AGENT_TOKEN: "",
         RELAY_AGENT_NAME: "",
       },
-      stdio: ["ignore", "pipe", "pipe"],
     });
     try {
-      const start = Date.now();
-      while (Date.now() - start < 5000) {
-        try {
-          const r = await fetch(`http://127.0.0.1:${PORT}/health`);
-          if (r.ok) break;
-        } catch {
-          /* not up yet */
-        }
-        await new Promise((res) => setTimeout(res, 100));
-      }
-
       async function rpc(args: any, headers: Record<string, string> = {}): Promise<any> {
         const allHeaders: Record<string, string> = {
           "Content-Type": "application/json",
@@ -610,7 +584,7 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
           method: "tools/call",
           params: { name: args.name, arguments: args.arguments },
         };
-        const resp = await fetch(`http://127.0.0.1:${PORT}/mcp`, {
+        const resp = await fetch(`${BASE}/mcp`, {
           method: "POST",
           headers: allHeaders,
           body: JSON.stringify(body),
@@ -678,18 +652,14 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
     // auth_state of whoever owns that env token. Even though no
     // authenticated action runs, the caller learns "this daemon belongs to
     // <agent>" — same bug class as the resolveToken vault/env oracles.
-    const PORT = await getFreePort();
     const ROOT = path.join(os.tmpdir(), "v2-6-2-test17d-" + process.pid);
     if (fs.existsSync(ROOT)) fs.rmSync(ROOT, { recursive: true, force: true });
     fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
     const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
     expect(fs.existsSync(DIST_INDEX)).toBe(true);
 
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { spawn } = require("child_process") as typeof import("child_process");
-
     async function rpc(
-      port: number,
+      base: string,
       args: any,
       headers: Record<string, string> = {},
     ): Promise<any> {
@@ -704,7 +674,7 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
         method: "tools/call",
         params: { name: args.name, arguments: args.arguments },
       };
-      const resp = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      const resp = await fetch(`${base}/mcp`, {
         method: "POST",
         headers: allHeaders,
         body: JSON.stringify(body),
@@ -717,40 +687,25 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
       return inner ? JSON.parse(inner) : rpcResp;
     }
 
-    async function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-      const start = Date.now();
-      while (Date.now() - start < timeoutMs) {
-        try {
-          const r = await fetch(`http://127.0.0.1:${port}/health`);
-          if (r.ok) return;
-        } catch {
-          /* not up yet */
-        }
-        await new Promise((res) => setTimeout(res, 100));
-      }
-      throw new Error(`HTTP daemon at :${port} did not become healthy within ${timeoutMs}ms`);
-    }
-
+    // Each phase's daemon gets its own port from spawnDaemonReady (ready = its own listening line). Nothing below
+    // depends on phase B keeping phase A's port: what carries over is ROOT (the DB) and the token.
     // Phase A — clean HTTP daemon, register health-oracle-agent, capture token, kill.
     let REAL_TOKEN: string;
     {
-      const child = spawn("node", [DIST_INDEX], {
+      const { child, baseUrl } = await spawnDaemonReady({
+        args: [DIST_INDEX],
         env: {
           ...process.env,
           RELAY_TRANSPORT: "http",
-          RELAY_HTTP_PORT: String(PORT),
-          RELAY_HTTP_HOST: "127.0.0.1",
           RELAY_HOME: ROOT,
           RELAY_DB_PATH: path.join(ROOT, "relay.db"),
           RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
           RELAY_AGENT_TOKEN: "",
           RELAY_AGENT_NAME: "",
         },
-        stdio: ["ignore", "pipe", "pipe"],
       });
       try {
-        await waitForHealth(PORT, 5000);
-        const reg = await rpc(PORT, {
+        const reg = await rpc(baseUrl, {
           name: "register_agent",
           arguments: { name: "health-oracle-agent", role: "tester", capabilities: [] },
         }, mintHeaders(ROOT)); // PR-D: a NEW name needs the registration secret
@@ -769,28 +724,25 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
     // Phase B — re-spawn the daemon with RELAY_AGENT_TOKEN baked into env.
     // If R3 didn't gate, an unauthenticated HTTP caller could probe
     // health_check and learn agent_name + auth_state for free.
-    const child = spawn("node", [DIST_INDEX], {
+    const { child, baseUrl: BASE } = await spawnDaemonReady({
+      args: [DIST_INDEX],
       env: {
         ...process.env,
         RELAY_TRANSPORT: "http",
-        RELAY_HTTP_PORT: String(PORT),
-        RELAY_HTTP_HOST: "127.0.0.1",
         RELAY_HOME: ROOT,
         RELAY_DB_PATH: path.join(ROOT, "relay.db"),
         RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
         RELAY_AGENT_TOKEN: REAL_TOKEN,
         RELAY_AGENT_NAME: "health-oracle-agent",
       },
-      stdio: ["ignore", "pipe", "pipe"],
     });
     try {
-      await waitForHealth(PORT, 5000);
 
       // ATTACK: health_check with NO token through any caller-presented channel.
       // Must NOT include agent_name / auth_state in the response (because the
       // env-token gate refuses the read on HTTP and the no-token branch returns
       // a token_validated:false envelope instead).
-      const attack = await rpc(PORT, {
+      const attack = await rpc(BASE, {
         name: "health_check",
         arguments: {},
       });
@@ -806,7 +758,7 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
       // the env token belongs to this agent (so the attack refusal above is
       // the R3 transport gate, not an unrelated bug).
       const ok = await rpc(
-        PORT,
+        BASE,
         { name: "health_check", arguments: {} },
         { "X-Agent-Token": REAL_TOKEN },
       );
@@ -829,18 +781,14 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
     // token. R3 generalizes the rule: items 3 and 4 (daemon-side credentials)
     // are both gated on ctx.transport === "stdio". This test pins the
     // env-token half of the boundary; test 17b pins the vault half.
-    const PORT = await getFreePort();
     const ROOT = path.join(os.tmpdir(), "v2-6-1-r3-test17c-" + process.pid);
     if (fs.existsSync(ROOT)) fs.rmSync(ROOT, { recursive: true, force: true });
     fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
     const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
     expect(fs.existsSync(DIST_INDEX)).toBe(true);
 
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { spawn } = require("child_process") as typeof import("child_process");
-
     async function rpc(
-      port: number,
+      base: string,
       args: any,
       headers: Record<string, string> = {},
     ): Promise<any> {
@@ -855,7 +803,7 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
         method: "tools/call",
         params: { name: args.name, arguments: args.arguments },
       };
-      const resp = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      const resp = await fetch(`${base}/mcp`, {
         method: "POST",
         headers: allHeaders,
         body: JSON.stringify(body),
@@ -868,42 +816,27 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
       return inner ? JSON.parse(inner) : rpcResp;
     }
 
-    async function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-      const start = Date.now();
-      while (Date.now() - start < timeoutMs) {
-        try {
-          const r = await fetch(`http://127.0.0.1:${port}/health`);
-          if (r.ok) return;
-        } catch {
-          /* not up yet */
-        }
-        await new Promise((res) => setTimeout(res, 100));
-      }
-      throw new Error(`HTTP daemon at :${port} did not become healthy within ${timeoutMs}ms`);
-    }
-
+    // Each phase's daemon gets its own port from spawnDaemonReady (ready = its own listening line). Nothing below
+    // depends on phase B keeping phase A's port: what carries over is ROOT (the DB) and the token.
     // Phase A — clean HTTP daemon (no env-token), register agent, capture
     // its real token, kill the daemon. The DB at ROOT/relay.db now carries
     // the agents row + token_hash for env-oracle-agent.
     let REAL_TOKEN: string;
     {
-      const child = spawn("node", [DIST_INDEX], {
+      const { child, baseUrl } = await spawnDaemonReady({
+        args: [DIST_INDEX],
         env: {
           ...process.env,
           RELAY_TRANSPORT: "http",
-          RELAY_HTTP_PORT: String(PORT),
-          RELAY_HTTP_HOST: "127.0.0.1",
           RELAY_HOME: ROOT,
           RELAY_DB_PATH: path.join(ROOT, "relay.db"),
           RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
           RELAY_AGENT_TOKEN: "",
           RELAY_AGENT_NAME: "",
         },
-        stdio: ["ignore", "pipe", "pipe"],
       });
       try {
-        await waitForHealth(PORT, 5000);
-        const reg = await rpc(PORT, {
+        const reg = await rpc(baseUrl, {
           name: "register_agent",
           arguments: { name: "env-oracle-agent", role: "tester", capabilities: [] },
         }, mintHeaders(ROOT)); // PR-D: a NEW name needs the registration secret
@@ -925,12 +858,11 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
     // baked into RELAY_AGENT_TOKEN env. If R3 didn't gate, an HTTP caller
     // with no creds could authenticate against this env token by naming
     // env-oracle-agent in args.agent_name.
-    const child = spawn("node", [DIST_INDEX], {
+    const { child, baseUrl: BASE } = await spawnDaemonReady({
+      args: [DIST_INDEX],
       env: {
         ...process.env,
         RELAY_TRANSPORT: "http",
-        RELAY_HTTP_PORT: String(PORT),
-        RELAY_HTTP_HOST: "127.0.0.1",
         RELAY_HOME: ROOT,
         RELAY_DB_PATH: path.join(ROOT, "relay.db"),
         RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
@@ -939,15 +871,13 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
         RELAY_AGENT_TOKEN: REAL_TOKEN,
         RELAY_AGENT_NAME: "env-oracle-agent",
       },
-      stdio: ["ignore", "pipe", "pipe"],
     });
     try {
-      await waitForHealth(PORT, 5000);
 
       // ATTACK: HTTP get_messages with args.agent_name set + NO token through
       // any caller-presented channel (no agent_token arg, no X-Agent-Token
       // header). R3 must refuse: env-token is daemon-side and stdio-only.
-      const attack = await rpc(PORT, {
+      const attack = await rpc(BASE, {
         name: "get_messages",
         arguments: { agent_name: "env-oracle-agent", status: "pending", limit: 5 },
       });
@@ -961,7 +891,7 @@ describe("v2.6.1 R2 — FIX 2 v2 daemon resolveToken vault fallback (stdio-only)
       // this agent (so the gate, not a token mismatch, is what blocks the
       // attack call).
       const ok = await rpc(
-        PORT,
+        BASE,
         {
           name: "get_messages",
           arguments: { agent_name: "env-oracle-agent", status: "pending", limit: 5 },
