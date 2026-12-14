@@ -26,7 +26,7 @@ import { Worker } from "worker_threads";
 import { createRequire } from "module";
 import { fileURLToPath } from "url";
 import { monitorEventLoopDelay, performance } from "perf_hooks";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, type ReadyDaemon } from "./_helpers/spawn-daemon-ready.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-wb-")));
@@ -440,90 +440,64 @@ describe("item 6, review R1 (ruling 80a4ceb6): overflow, the bounded final drain
 });
 
 describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pending audit on a graceful stop", () => {
+  /** A real HTTP daemon from dist, READY by its own listening record (tests/_helpers/spawn-daemon-ready.ts, #512). */
+  const startDaemon = (root: string): Promise<ReadyDaemon> => {
+    expect(fs.existsSync(DIST_INDEX), "run `npm run build` first").toBe(true);
+    return spawnDaemonReady({
+      args: [DIST_INDEX],
+      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HOME: root, RELAY_DB_PATH: path.join(root, "relay.db"), RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
+    });
+  };
+  /** The daemon's auth_rejection summaries, read from ANOTHER process (this one never fs-opens a DB file). */
+  const auditSummaries = (dbPath: string): Promise<string[]> =>
+    new Promise<string>((resolve, reject) => {
+      const c = spawn(process.execPath, ["-e", `const D=require(${JSON.stringify(BSQ)});const c=new D(${JSON.stringify(dbPath)},{readonly:true});process.stdout.write(JSON.stringify(c.prepare("SELECT params_summary FROM audit_log WHERE tool='auth_rejection'").all()));c.close();`], { stdio: ["ignore", "pipe", "pipe"] });
+      let s = "";
+      let e = "";
+      c.stdout!.on("data", (b) => (s += String(b)));
+      c.stderr!.on("data", (b) => (e += String(b)));
+      c.on("close", (k) => (k === 0 ? resolve(s) : reject(new Error(e))));
+    }).then((out) => (JSON.parse(out) as Array<{ params_summary: string }>).map((r) => r.params_summary));
+  /** `n` refusals against the daemon on `p`. */
+  const refuseOn = async (p: number, n: number): Promise<string[]> => {
+    const savedPort = port;
+    port = p;
+    try {
+      const codes: string[] = [];
+      for (let i = 0; i < n; i++) codes.push((await refuse()).code);
+      return codes;
+    } finally {
+      port = savedPort;
+    }
+  };
+  /** Signal the daemon and wait for its exit (bounded). */
+  const stopWith = async (d: ReadyDaemon, sig: NodeJS.Signals): Promise<void> => {
+    const exited = new Promise<number | null>((resolve) => d.child.once("exit", (c) => resolve(c)));
+    d.child.kill(sig);
+    const code = await Promise.race([exited, sleep(15_000).then(() => "timeout" as const)]);
+    expect(code, `the daemon did not exit within 15 s of ${sig}: ${d.stderr().slice(-2000)}`).not.toBe("timeout");
+  };
+
   for (const sig of ["SIGTERM", "SIGINT"] as const) {
     it(`3 refusals, then ${sig} at once: the row with count 3 is in the DB after the process exits`, async () => {
-      expect(fs.existsSync(DIST_INDEX), "run `npm run build` first").toBe(true);
       const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-sig-")));
-      const dbPath = path.join(root, "relay.db");
-      const p = await getFreePort();
-      const d = spawn(process.execPath, [DIST_INDEX], {
-        env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HTTP_PORT: String(p), RELAY_HTTP_HOST: "127.0.0.1", RELAY_HOME: root, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      let stderr = "";
-      d.stderr!.on("data", (b) => (stderr += String(b)));
+      const d = await startDaemon(root);
       try {
-        const end = performance.now() + 10_000;
-        for (;;) {
-          const ok = await new Promise<boolean>((resolve) => {
-            const req = http.get({ host: "127.0.0.1", port: p, path: "/health" }, (r) => {
-              r.resume();
-              resolve(r.statusCode === 200);
-            });
-            req.on("error", () => resolve(false));
-            req.setTimeout(400, () => req.destroy());
-          });
-          if (ok) break;
-          if (performance.now() > end) throw new Error(`daemon not healthy in 10 s: ${stderr.slice(-2000)}`);
-          await sleep(100);
-        }
-        const savedPort = port;
-        port = p;
-        const codes: string[] = [];
-        try {
-          for (let i = 0; i < 3; i++) codes.push((await refuse()).code);
-        } finally {
-          port = savedPort;
-        }
-        expect(codes).toEqual(Array(3).fill("AUTH_FAILED"));
-        const exited = new Promise<number | null>((resolve) => d.once("exit", (c) => resolve(c)));
-        d.kill(sig);
-        const code = await Promise.race([exited, sleep(15_000).then(() => "timeout" as const)]);
-        expect(code, `the daemon did not exit within 15 s of ${sig}: ${stderr.slice(-2000)}`).not.toBe("timeout");
-        // Read it from ANOTHER process: this process never fs-opens a DB file (tests/_setup/no-fs-on-held-db.ts).
-        const out = await new Promise<string>((resolve, reject) => {
-          const r = spawn(process.execPath, ["-e", `const D=require(${JSON.stringify(BSQ)});const c=new D(${JSON.stringify(dbPath)},{readonly:true});process.stdout.write(JSON.stringify(c.prepare("SELECT params_summary FROM audit_log WHERE tool='auth_rejection'").all()));c.close();`], { stdio: ["ignore", "pipe", "pipe"] });
-          let s = "";
-          let e = "";
-          r.stdout!.on("data", (b) => (s += String(b)));
-          r.stderr!.on("data", (b) => (e += String(b)));
-          r.on("close", (c) => (c === 0 ? resolve(s) : reject(new Error(e))));
-        });
-        const got = JSON.parse(out) as Array<{ params_summary: string }>;
-        expect(got.map((r) => Number(/count=(\d+)/.exec(r.params_summary)?.[1])), `${sig}: ${stderr.slice(-1500)}`).toEqual([3]);
+        expect(await refuseOn(d.port, 3)).toEqual(Array(3).fill("AUTH_FAILED"));
+        await stopWith(d, sig);
+        const got = await auditSummaries(path.join(root, "relay.db"));
+        expect(got.map((s) => Number(/count=(\d+)/.exec(s)?.[1])), `${sig}: ${d.stderr().slice(-1500)}`).toEqual([3]);
       } finally {
-        await stopAndRemove([d], root);
+        await stopAndRemove([d.child], root);
       }
     }, 60_000);
   }
 
   it("(#513 review R1 #3) a write lock held THROUGH SIGTERM: the final drain fails, bounded, and the daemon's warn carries the EXACT per-reason pending totals", async () => {
-    expect(fs.existsSync(DIST_INDEX), "run `npm run build` first").toBe(true);
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-lock-")));
-    const dbPath = path.join(root, "relay.db");
-    const p = await getFreePort();
-    const d = spawn(process.execPath, [DIST_INDEX], {
-      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HTTP_PORT: String(p), RELAY_HTTP_HOST: "127.0.0.1", RELAY_HOME: root, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "", RELAY_LOG_LEVEL: "warn" },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stderr = "";
-    d.stderr!.on("data", (b) => (stderr += String(b)));
+    const d = await startDaemon(root);
     let w: Worker | null = null;
     try {
-      const end = performance.now() + 10_000;
-      for (;;) {
-        const ok = await new Promise<boolean>((resolve) => {
-          const req = http.get({ host: "127.0.0.1", port: p, path: "/health" }, (r) => {
-            r.resume();
-            resolve(r.statusCode === 200);
-          });
-          req.on("error", () => resolve(false));
-          req.setTimeout(400, () => req.destroy());
-        });
-        if (ok) break;
-        if (performance.now() > end) throw new Error(`daemon not healthy in 10 s: ${stderr.slice(-2000)}`);
-        await sleep(100);
-      }
       // The daemon's DB is held from ANOTHER thread here (its own connection), through the signal and the drain.
       w = new Worker(
         `const { parentPort, workerData } = require("worker_threads");
@@ -533,60 +507,29 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
          c.exec("BEGIN IMMEDIATE");
          parentPort.postMessage("held");
          setTimeout(() => { try { c.exec("ROLLBACK"); c.close(); } catch {} }, 12000);`,
-        { eval: true, workerData: { db: dbPath, bsq: BSQ } },
+        { eval: true, workerData: { db: path.join(root, "relay.db"), bsq: BSQ } },
       );
       await new Promise<void>((resolve, reject) => {
         w!.once("error", reject);
         w!.once("message", () => resolve());
       });
-      const savedPort = port;
-      port = p;
-      try {
-        for (let i = 0; i < 3; i++) expect((await refuse()).code).toBe("AUTH_FAILED");
-      } finally {
-        port = savedPort;
-      }
-      const exited = new Promise<number | null>((resolve) => d.once("exit", (c) => resolve(c)));
-      d.kill("SIGTERM");
-      const code = await Promise.race([exited, sleep(15_000).then(() => "timeout" as const)]);
-      expect(code, `the daemon did not exit within 15 s of SIGTERM: ${stderr.slice(-2000)}`).not.toBe("timeout");
-      expect(stderr, stderr.slice(-3000)).toMatch(/the final flush could not write the pending audit .*pending refusals by reason: unknown_token count=3 first_at=\S+ last_at=\S+\./);
+      expect(await refuseOn(d.port, 3)).toEqual(Array(3).fill("AUTH_FAILED"));
+      await stopWith(d, "SIGTERM");
+      expect(d.stderr(), d.stderr().slice(-3000)).toMatch(/the final flush could not write the pending audit .*pending refusals by reason: unknown_token count=3 first_at=\S+ last_at=\S+\./);
     } finally {
       await w?.terminate();
-      await stopAndRemove([d], root);
+      await stopAndRemove([d.child], root);
     }
   }, 60_000);
 
   it("(#513 review #2) SIGTERM while an HTTP request is IN FLIGHT (its body still arriving: admitted, not yet authenticated): the daemon drains it before the final flush, answers it AUTH_FAILED, and its refusal's row is in the DB after exit", async () => {
-    expect(fs.existsSync(DIST_INDEX), "run `npm run build` first").toBe(true);
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-drain-")));
-    const dbPath = path.join(root, "relay.db");
-    const p = await getFreePort();
-    const d = spawn(process.execPath, [DIST_INDEX], {
-      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HTTP_PORT: String(p), RELAY_HTTP_HOST: "127.0.0.1", RELAY_HOME: root, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stderr = "";
-    d.stderr!.on("data", (b) => (stderr += String(b)));
+    const d = await startDaemon(root);
     try {
-      const end = performance.now() + 10_000;
-      for (;;) {
-        const ok = await new Promise<boolean>((resolve) => {
-          const req = http.get({ host: "127.0.0.1", port: p, path: "/health" }, (r) => {
-            r.resume();
-            resolve(r.statusCode === 200);
-          });
-          req.on("error", () => resolve(false));
-          req.setTimeout(400, () => req.destroy());
-        });
-        if (ok) break;
-        if (performance.now() > end) throw new Error(`daemon not healthy in 10 s: ${stderr.slice(-2000)}`);
-        await sleep(100);
-      }
       const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "discover_agents", arguments: {} } });
       const req = http.request({
-        host: "127.0.0.1",
-        port: p,
+        host: d.host,
+        port: d.port,
         path: "/mcp",
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "X-Agent-Token": `tok_${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`, "Content-Length": Buffer.byteLength(body) },
@@ -602,26 +545,16 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
       });
       req.write(body.slice(0, 10)); // the headers and part of the body: the request is admitted, not yet dispatched
       await sleep(300);
-      const exited = new Promise<number | null>((resolve) => d.once("exit", (c) => resolve(c)));
-      d.kill("SIGTERM");
+      const stopped = stopWith(d, "SIGTERM");
       await sleep(300); // the shutdown has begun
       req.end(body.slice(10)); // the rest arrives: the request reaches auth and is refused
       const r = await Promise.race([reply, sleep(10_000).then(() => ({ status: null, text: "no reply within 10 s" }))]);
-      const code = await Promise.race([exited, sleep(15_000).then(() => "timeout" as const)]);
-      expect(code, `the daemon did not exit within 15 s of SIGTERM: ${stderr.slice(-2000)}`).not.toBe("timeout");
-      expect(r.text, `the in-flight request was not answered: ${stderr.slice(-1500)}`).toMatch(/AUTH_FAILED/);
-      const out = await new Promise<string>((resolve, reject) => {
-        const c = spawn(process.execPath, ["-e", `const D=require(${JSON.stringify(BSQ)});const c=new D(${JSON.stringify(dbPath)},{readonly:true});process.stdout.write(JSON.stringify(c.prepare("SELECT params_summary FROM audit_log WHERE tool='auth_rejection'").all()));c.close();`], { stdio: ["ignore", "pipe", "pipe"] });
-        let s = "";
-        let e = "";
-        c.stdout!.on("data", (b) => (s += String(b)));
-        c.stderr!.on("data", (b) => (e += String(b)));
-        c.on("close", (k) => (k === 0 ? resolve(s) : reject(new Error(e))));
-      });
-      const got = JSON.parse(out) as Array<{ params_summary: string }>;
-      expect(got.map((x) => Number(/count=(\d+)/.exec(x.params_summary)?.[1])), `the drained refusal's row: ${stderr.slice(-1500)}`).toEqual([1]);
+      await stopped;
+      expect(r.text, `the in-flight request was not answered: ${d.stderr().slice(-1500)}`).toMatch(/AUTH_FAILED/);
+      const got = await auditSummaries(path.join(root, "relay.db"));
+      expect(got.map((s) => Number(/count=(\d+)/.exec(s)?.[1])), `the drained refusal's row: ${d.stderr().slice(-1500)}`).toEqual([1]);
     } finally {
-      await stopAndRemove([d], root);
+      await stopAndRemove([d.child], root);
     }
   }, 60_000);
 });
