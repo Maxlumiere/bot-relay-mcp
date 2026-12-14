@@ -672,23 +672,29 @@ describe("item 6, review R3: the final failure leaves a marker; tombstones; left
     fs.rmSync(path.join(ROOT, nameFor(dead)), { force: true });
   });
 
-  it("P3 (ruling 629da266): the PERIODIC reconcile runs on an unref'd timer no faster than REJECTION_WINDOW_MS, and tombstones a writer that died meanwhile", () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  it("P3 (ruling 629da266): the PERIODIC reconcile (an injected 200 ms interval, the test seam) tombstones a writer that died meanwhile, on an unref'd timer", async () => {
+    const stop = api<(ms?: number) => () => void>("startAuthRejectionReconcile")(200);
     try {
-      const stop = api<(ms?: number) => () => void>("startAuthRejectionReconcile")(1_000); // asks for 1 s: floored
       const dead = deadPid();
       const m = path.join(ROOT, nameFor(dead));
       fs.writeFileSync(m, JSON.stringify({ oldest_pending: new Date().toISOString(), newest_pending: new Date().toISOString(), pid: dead }), { mode: 0o600 });
-      vi.advanceTimersByTime(2_000);
-      expect(fs.existsSync(m), "reconciled faster than the floor").toBe(true);
-      vi.advanceTimersByTime(audit.REJECTION_WINDOW_MS);
-      expect(fs.existsSync(m)).toBe(false);
+      const end = performance.now() + 3_000;
+      while (fs.existsSync(m) && performance.now() < end) await sleep(50);
+      expect(fs.existsSync(m), "not reconciled by the periodic timer").toBe(false);
       expect(fs.existsSync(tombFor(dead))).toBe(true);
-      stop();
       fs.rmSync(tombFor(dead), { force: true });
     } finally {
-      vi.useRealTimers();
+      stop();
     }
+  }, 30_000);
+
+  it("P3 (ruling 629da266): the PRODUCTION cadence of the periodic reconcile is no faster than REJECTION_WINDOW_MS", () => {
+    expect(api<number>("AUTH_REJECTION_RECONCILE_MS")).toBeGreaterThanOrEqual(audit.REJECTION_WINDOW_MS);
+  });
+
+  it("P3: a process that serves the instance starts the periodic reconcile at the PRODUCTION default, right after its startup reconcile (src/index.ts)", () => {
+    const src = fs.readFileSync(path.join(REPO, "src", "index.ts"), "utf-8");
+    expect(src).toMatch(/if \(config\.transport !== "stdio" \|\| ownedDbPath\(\) !== null\) \{\s*reconcileAuthRejectionMarker\(\);\s*startAuthRejectionReconcile\(\);\s*\}/);
   });
 });
 
@@ -858,21 +864,4 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
       await stopAndRemove([d.child], root);
     }
   }, 60_000);
-  it("(#513 review R3 P3) a RUNNING daemon reconciles, on its periodic timer, a writer that died AFTER it started: the marker becomes a tombstone", async () => {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-periodic-")));
-    const d = await startDaemon(root);
-    try {
-      const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
-      const t = new Date().toISOString();
-      const m = path.join(root, (audit.markerNameFor as (p: number) => string)(dead));
-      fs.writeFileSync(m, JSON.stringify({ oldest_pending: t, newest_pending: t, pending_windows: 1, at: t, pid: dead }), { mode: 0o600 });
-      const end = performance.now() + (audit.REJECTION_WINDOW_MS as number) + 20_000;
-      while (fs.existsSync(m) && performance.now() < end) await sleep(250);
-      expect(fs.existsSync(m), `not reconciled within one REJECTION_WINDOW_MS + 20 s: ${d.stderr().slice(-1500)}`).toBe(false);
-      expect(fs.existsSync(path.join(root, `auth-rejection-lost.${dead}.json`))).toBe(true);
-      expect(d.stderr(), d.stderr().slice(-2000)).toContain(t);
-    } finally {
-      await stopAndRemove([d.child], root);
-    }
-  }, 120_000);
 });

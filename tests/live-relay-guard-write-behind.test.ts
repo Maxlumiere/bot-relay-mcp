@@ -183,11 +183,13 @@ describe("review R1 (ruling 80a4ceb6): the daemon's pending marker, and the (ove
   });
 
   it("R3 P3: a marker whose JSON pid does not match its FILE NAME is unparseable: NOT_EVALUATED, never CLEAN (the file name is authoritative)", async () => {
-    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    const deadA = spawnSync(process.execPath, ["-e", ""]).pid!;
+    const deadB = spawnSync(process.execPath, ["-e", ""]).pid!;
     const before = guard.snapshotLiveDb(file);
     const pre = new Date(Date.now() - 60_000).toISOString();
-    // named after a LIVE process (this one), claiming a dead pid with a pre-run time: the JSON must not win
-    fs.writeFileSync(path.join(root, markerNameFor(process.pid)), JSON.stringify({ oldest_pending: pre, newest_pending: pre, pid: dead }), { mode: 0o600 });
+    // named after dead A, recording dead B, with a pre-run time: without the match check the dead-and-pre-run rule would
+    // SKIP it (CLEAN); a mismatch must never be trusted
+    fs.writeFileSync(path.join(root, markerNameFor(deadA)), JSON.stringify({ oldest_pending: pre, newest_pending: pre, pid: deadB }), { mode: 0o600 });
     const text = await settleText(before);
     expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
     expect(text).not.toMatch(/CLEAN/);
