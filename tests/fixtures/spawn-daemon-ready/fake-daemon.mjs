@@ -15,6 +15,7 @@
 //   flood-utf8 the same with 2-byte characters (a bound on characters is not a bound on bytes).
 //   aux-inuse-once         on the FIRST run (FAKE_ONCE_FILE absent): name a SIDE listener's EADDRINUSE, then crash
 //                          for an unrelated reason (exit 3). Later runs: ok. A retry would hide the crash.
+//   inuse-embedded-once    on the FIRST run: an unrelated record that QUOTES the main listener's line, then exit 1.
 //   inuse-wrong-exit-once  on the FIRST run: the main listener's exact EADDRINUSE line for OUR port, but exit 2, not
 //                          the daemon's 1. Later runs: ok.
 import fs from "node:fs";
@@ -38,6 +39,11 @@ if (mode === "aux-inuse-once") {
   line("warn", `[aux] the side listener could not bind ${host}:${port + 1} (EADDRINUSE): carrying on without it`);
   line("error", "fake-daemon: UNRELATED-CRASH after the side listener failed");
   process.exit(3);
+}
+if (mode === "inuse-embedded-once") {
+  // Embedded after a space, with text around it: what a substring test takes for the daemon's own record.
+  line("error", `fake-daemon: a diagnostic QUOTING [http] the HTTP listener could not bind ${host}:${port} (EADDRINUSE): this is an HTTP-only relay, so it exits (1). in passing`);
+  process.exit(1);
 }
 if (mode === "inuse-wrong-exit-once") {
   line("error", `[http] the HTTP listener could not bind ${host}:${port} (EADDRINUSE): this is an HTTP-only relay, so it exits (1).`);

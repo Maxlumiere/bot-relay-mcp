@@ -271,6 +271,9 @@ const CASES: Array<{ name: string; port: number; chunks: string[]; want: number 
   { name: "a line for 12345 is not one for 1234 (no prefix match)", port: 1234, chunks: [LINE(12345)], want: -1 },
   { name: "the owner-peek listener's line is not the main listener's", port: 4321, chunks: [LINE(4321).replace("\n", " (the owner-peek listener: the hooks' mail only)\n")], want: -1 },
   { name: "one byte at a time", port: 40001, chunks: [...LINE(40001)], want: LINE(40001).length - 1 },
+  // Codex #512 R2 (the same rule as the retry): a COMPLETE logger record whose message IS the line, not one ending with it.
+  { name: "an unrelated record that ENDS with the text", port: 4555, chunks: [LINE(4555).replace("[info] HTTP server", "[warn] the probe expected HTTP server")], want: -1 },
+  { name: "the bare text with no logger record", port: 4556, chunks: ["HTTP server listening on http://127.0.0.1:4556\n"], want: -1 },
 ];
 
 /** KNOWN-BAD scanners: per chunk (no line buffer), and a substring test over everything seen (no line end). */
@@ -302,34 +305,37 @@ describe("item 9 row 11: whole lines only, a listening line split across chunks"
 
 type Impl = (o: Parameters<typeof spawnDaemonReady>[0]) => ReturnType<typeof spawnDaemonReady>;
 
+type HelperTimers = { setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>; clearTimeout: (h: ReturnType<typeof setTimeout>) => void };
+
 /**
- * Counts the timers the HELPER creates (by the creating stack: tests/_helpers/spawn-daemon-ready.ts) that are still
- * armed: neither fired nor cleared. It wraps the global setTimeout/clearTimeout for the duration of one call. Unlike
- * process.getActiveResourcesInfo(), it also sees an unref()'d timer, and it ignores timers anyone else creates.
+ * EXPLICIT attribution (Codex #512 R2): the helper arms every timer through its exported `helperTimers`, and this
+ * wraps those two functions for one call. So it counts exactly the helper's timers (none of anyone else's, whatever
+ * the stack looks like), sees an unref()'d one too, and reports how many it OBSERVED: a check that saw none measured
+ * nothing and says so.
  */
-function trackHelperTimers(): { outstanding: () => string[]; restore: () => void } {
-  const realSet = globalThis.setTimeout;
-  const realClear = globalThis.clearTimeout;
+function trackHelperTimers(): { outstanding: () => string[]; created: () => number; restore: () => void } {
+  const ht = (SDR as unknown as { helperTimers?: HelperTimers }).helperTimers;
+  if (!ht) throw new Error("the helper exports no helperTimers: its timers cannot be attributed");
+  const orig = { setTimeout: ht.setTimeout, clearTimeout: ht.clearTimeout };
   const live = new Map<unknown, string>();
-  globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...a: unknown[]) => {
-    const fromHelper = (new Error().stack ?? "").includes("_helpers/spawn-daemon-ready.ts");
-    const h: ReturnType<typeof realSet> = realSet(() => {
+  let created = 0;
+  ht.setTimeout = (fn, ms) => {
+    created++;
+    const h = orig.setTimeout(() => {
       live.delete(h);
-      fn(...a);
+      fn();
     }, ms);
-    if (fromHelper) live.set(h, `a ${ms} ms timer`);
+    live.set(h, `a ${ms} ms timer`);
     return h;
-  }) as unknown as typeof setTimeout;
-  globalThis.clearTimeout = ((h: Parameters<typeof clearTimeout>[0]) => {
+  };
+  ht.clearTimeout = (h) => {
     live.delete(h);
-    realClear(h);
-  }) as typeof clearTimeout;
+    orig.clearTimeout(h);
+  };
   return {
     outstanding: () => [...live.values()],
-    restore: () => {
-      globalThis.setTimeout = realSet;
-      globalThis.clearTimeout = realClear;
-    },
+    created: () => created,
+    restore: () => Object.assign(ht, orig),
   };
 }
 
@@ -351,6 +357,8 @@ async function deadlineViolations(impl: Impl): Promise<string[]> {
   }
   children.push(ok.child);
   const out: string[] = [];
+  // The helper arms a deadline on every attempt: seeing none means the tracking measured nothing.
+  if (tracker.created() === 0) out.push("no helper timer was observed: the timer check measured nothing");
   const armed = tracker.outstanding();
   if (armed.length > 0) out.push(`the helper left ${armed.length} timer(s) armed: ${armed.join(", ")}`);
   // The suite's own setup supervises every child it spawns (an exit listener of its own): count against a plain
@@ -376,9 +384,26 @@ const unclearedDeadline: Impl = async (o) => {
   return r;
 };
 
+/**
+ * KNOWN-BAD, TIMER ONLY: a helper that leaves one timer of its own armed (through helperTimers, unref()'d so it holds
+ * nothing up) and does nothing else wrong: no listener, no kill. Only the timer accounting can catch it.
+ */
+const leakyTimer: Impl = async (o) => {
+  const r = await spawnDaemonReady(o);
+  const ht = (SDR as unknown as { helperTimers: HelperTimers }).helperTimers;
+  ht.setTimeout(() => {}, 60_000).unref();
+  return r;
+};
+
 describe("item 9 row 12: the deadline is cleared once the child is ready", () => {
   it("KNOWN-BAD CONTROL: a helper that leaves its deadline armed fails the check", async () => {
     expect(await deadlineViolations(unclearedDeadline)).not.toEqual([]);
+  }, 30_000);
+
+  it("KNOWN-BAD CONTROL, timer only: a helper that leaves one timer armed fails the check by the timer accounting ALONE", async () => {
+    const v = await deadlineViolations(leakyTimer);
+    expect(v).toHaveLength(1);
+    expect(v[0]).toMatch(/left 1 timer\(s\) armed: a 60000 ms timer/);
   }, 30_000);
 
   it("a ready child is alive past timeoutMs + 500 ms, and the call leaves no timer and no exit/error listener behind", async () => {
@@ -396,6 +421,8 @@ describe("item 9 (Codex #512 R1 P3): the FAILURE paths leave nothing armed eithe
       tracker.restore();
     }
     expect("ok" in r ? "resolved" : "threw").toBe("threw");
+    // Observed: the deadline AND the bounded wait after the kill. Fewer means the accounting saw nothing.
+    expect(tracker.created(), "helper timers observed (the deadline, then the bounded wait)").toBeGreaterThanOrEqual(2);
     expect(tracker.outstanding(), "timers the helper armed and neither fired nor cleared").toEqual([]);
   }, 20_000);
 
@@ -408,6 +435,7 @@ describe("item 9 (Codex #512 R1 P3): the FAILURE paths leave nothing armed eithe
       tracker.restore();
     }
     expect("ok" in r ? "resolved" : "threw").toBe("threw");
+    expect(tracker.created(), "helper timers observed (the deadline)").toBeGreaterThanOrEqual(1);
     expect(tracker.outstanding()).toEqual([]);
   }, 20_000);
 });
@@ -434,6 +462,40 @@ describe("item 9 (Codex #512 R1 P2): only the MAIN listener's own EADDRINUSE exi
     expect(src.calls()).toBe(1);
     if ("err" in r) expect(r.err.message).toMatch(/code 2/);
   }, 20_000);
+
+  it("an unrelated record that QUOTES the main listener's line, then exits 1, is a throw on the first attempt (Codex #512 R2)", async () => {
+    const src = ports();
+    const r = await attempt({ args: [FAKE], env: { ...fakeEnv("inuse-embedded-once"), FAKE_ONCE_FILE: onceFile() }, pickPort: src.pick, maxAttempts: 3, timeoutMs: 10_000 });
+    expect("ok" in r ? `resolved after ${r.ok.attempts} attempts (the quote was taken for the record)` : "threw").toBe("threw");
+    expect(src.calls()).toBe(1);
+    if ("err" in r) expect(r.err.message).toContain("QUOTING");
+  }, 20_000);
+
+  it("the record test itself: a COMPLETE logger record at [error], whose message IS the line (the daemon's \"To fix:\" suffix allowed)", () => {
+    const f = (SDR as unknown as { mainListenerInUse?: (t: string, h: string, p: number, c: number | null, s: NodeJS.Signals | null) => boolean }).mainListenerInUse;
+    expect(typeof f, "the helper exports mainListenerInUse").toBe("function");
+    if (typeof f !== "function") return;
+    const msg = (p: number) => `[http] the HTTP listener could not bind 127.0.0.1:${p} (EADDRINUSE): this is an HTTP-only relay, so it exits (1).`;
+    const rec = (body: string, level = "error") => `2026-12-14T10:00:00.000Z [bot-relay] [${level}] ${body}`;
+    const yes: Array<[string, string]> = [
+      ["the record, newline-ended", `${rec(msg(4000))}\n`],
+      ["the record with the daemon's To fix: suffix (src/index.ts)", `${rec(`${msg(4000)} To fix: stop the process that holds 127.0.0.1:4000, choose another port (RELAY_HTTP_PORT), or run stdio-only (RELAY_TRANSPORT=stdio).`)}\n`],
+      ["the record after other lines", `${rec("starting")}\n${rec(msg(4000))}\n`],
+    ];
+    const no: Array<[string, string]> = [
+      ["a record QUOTING the line", `${rec(`fake: quoting "${msg(4000)}" in passing`)}\n`],
+      ["the line with text before it inside the message", `${rec(`note: ${msg(4000)}`)}\n`],
+      ["the line with other text after it (not the To fix: suffix)", `${rec(`${msg(4000)} and more`)}\n`],
+      ["the record without its newline (incomplete)", rec(msg(4000))],
+      ["the record at [warn]", `${rec(msg(4000), "warn")}\n`],
+      ["the record for another port", `${rec(msg(4001))}\n`],
+      ["the bare line with no logger record", `${msg(4000)}\n`],
+    ];
+    for (const [name, t] of yes) expect(f(t, "127.0.0.1", 4000, 1, null), name).toBe(true);
+    for (const [name, t] of no) expect(f(t, "127.0.0.1", 4000, 1, null), name).toBe(false);
+    expect(f(`${rec(msg(4000))}\n`, "127.0.0.1", 4000, 2, null), "exit status 2").toBe(false);
+    expect(f(`${rec(msg(4000))}\n`, "127.0.0.1", 4000, null, "SIGKILL"), "a signal").toBe(false);
+  });
 });
 
 describe("item 9 (Codex #512 R1 P2): an UNSPECIFIED address is no destination", () => {
@@ -444,6 +506,17 @@ describe("item 9 (Codex #512 R1 P2): an UNSPECIFIED address is no destination", 
       if ("err" in r) expect(r.err.message, host).toMatch(/unspecified/);
     }
   }, 30_000);
+
+  it("EQUIVALENT SPELLINGS (Codex #512 R2): judged by the address BYTES; a zone id is refused outright; loopbacks pass", () => {
+    const f = (SDR as unknown as { hostRefusal?: (h: string) => string | null }).hostRefusal;
+    expect(typeof f, "the helper exports hostRefusal").toBe("function");
+    if (typeof f !== "function") return;
+    const unspecified = ["0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0", "0000:0000::0000", "::0.0.0.0", "::ffff:0.0.0.0", "0:0:0:0:0:ffff:0.0.0.0", "::ffff:0:0", "::FFFF:0.0.0.0"];
+    for (const h of unspecified) expect(f(h), h).toMatch(/unspecified/);
+    for (const h of ["::%lo0", "fe80::1%lo0", "::1%1"]) expect(f(h), h).toMatch(/zone/);
+    for (const h of ["localhost", "example.invalid", ""]) expect(f(h), h).toMatch(/IP literal/);
+    for (const h of ["127.0.0.1", "::1", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1", "127.0.0.2"]) expect(f(h), h).toBeNull();
+  });
 
   it("REVERSED CONTROL (measured, reported): our child on the WILDCARD, a stranger on 127.0.0.1 of the same port; who answers the wildcard URL", async () => {
     const P = await getFreePort();
@@ -462,16 +535,20 @@ describe("item 9 (Codex #512 R1 P2): an UNSPECIFIED address is no destination", 
         }
       });
     });
+    // A refusal must be EADDRINUSE; any other error is the environment failing, and fatal (Codex #512 R2).
     let cobound = true;
     try {
       await decoy("127.0.0.1", P);
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
       cobound = false;
     }
     const wild = await who(`http://0.0.0.0:${P}`);
     console.log(`[row 14 ${process.platform}] our child on 0.0.0.0:${P}; a stranger on 127.0.0.1:${P} ${cobound ? "CO-BOUND" : "was refused (EADDRINUSE)"}; http://0.0.0.0:${P} reaches ${wild}; our child is fake:${child.pid}`);
-    // Where the stranger can co-bind, the wildcard URL is not our child's identity: it must not be what a test uses.
+    // Both branches assert WHO answers (an unreachable URL fails both): co-bound, the wildcard URL reaches the
+    // stranger, so it is not our child's identity; refused, it reaches our child.
     if (cobound) expect(wild, "with a co-bound stranger, the wildcard URL reaches the stranger").toBe("decoy");
+    else expect(wild, "with the stranger refused, the wildcard URL reaches our child").toBe(`fake:${child.pid}`);
   }, 20_000);
 });
 
@@ -486,6 +563,26 @@ describe("item 9: the stderr capture is bounded (the tail is kept)", () => {
       expect(r.ok.stderr()).toContain(`HTTP server listening on http://127.0.0.1:${r.ok.port}\n`);
     }
   }, 20_000);
+
+  it("the bound holds on the DECODED text at a chunk boundary (Codex #512 R2): a lone lead byte is withheld until its continuation, and malformed bytes' U+FFFD expansion is bounded too", () => {
+    const BT = (SDR as unknown as { ByteTail?: new (max: number) => { push(b: Buffer): void; text(): string } }).ByteTail;
+    expect(typeof BT, "the helper exports ByteTail").toBe("function");
+    if (typeof BT !== "function") return;
+    const cap = Number((SDR as unknown as { STDERR_TAIL?: number }).STDERR_TAIL);
+    const t = new BT(cap);
+    t.push(Buffer.alloc(cap - 1, 0x61)); // 65,535 x "a"
+    t.push(Buffer.from([0xc3])); // the lead byte of "é" (C3 A9); its continuation has not arrived
+    const before = t.text();
+    expect(Buffer.byteLength(before, "utf8"), "before the continuation").toBeLessThanOrEqual(cap);
+    expect(before.endsWith("�"), "no replacement character for a sequence still arriving").toBe(false);
+    t.push(Buffer.from([0xa9]));
+    const after = t.text();
+    expect(Buffer.byteLength(after, "utf8"), "after the continuation").toBeLessThanOrEqual(cap);
+    expect(after.endsWith("é"), "the character, once whole").toBe(true);
+    const bad = new BT(cap);
+    bad.push(Buffer.alloc(cap, 0xff)); // malformed: each byte decodes to U+FFFD, 3 bytes
+    expect(Buffer.byteLength(bad.text(), "utf8"), "malformed input, decoded").toBeLessThanOrEqual(cap);
+  });
 
   it("the bound is in BYTES: 256 KiB of 2-byte characters before the line leave at most STDERR_TAIL bytes (Buffer.byteLength)", async () => {
     const r = await attempt({ args: [FAKE], env: fakeEnv("flood-utf8"), timeoutMs: 10_000 });
