@@ -17,15 +17,20 @@
  *     (src/transport/http.ts) for the exact host and port this child was given, while the child has not exited.
  *     The owner-peek listener's line (it carries a suffix) is not it, and nothing that answers on the port is.
  *   - The returned baseUrl is built from that exact host (an IPv6 host is bracketed); use it, never "localhost". The
- *     host must be an IP literal: a name can resolve to either family.
+ *     host must be an IP literal (a name can resolve to either family) and must not be an unspecified address
+ *     (0.0.0.0, ::): a wildcard is a way to bind, not a destination, and a more specific listener on the same port
+ *     answers a connection to it.
  *   - A child that exits before it is ready: a throw carrying its stderr and exit code. A child that is not ready by
  *     timeoutMs: it is killed, then a throw carrying its stderr and pid.
- *   - EADDRINUSE (the daemon names it and exits, src/index.ts): a retry on a FRESH port, maxAttempts in all, then a throw.
- *   - Once ready, the deadline is cleared and the helper's close/error listeners are removed; stderr capture goes on
- *     (bounded: the last STDERR_TAIL bytes).
+ *   - Retried on a FRESH port (maxAttempts in all, then a throw) ONLY when the child exits with status 1 after the
+ *     daemon's own main-listener line for this host:port (src/index.ts, onMainListenError). Any other EADDRINUSE (a side
+ *     listener's) or any other status is a failure: a retry would hide it.
+ *   - Once ready, the deadline is cleared and the helper's close/error listeners are removed; stderr capture goes on,
+ *     bounded to the last STDERR_TAIL BYTES. No path leaves a timer of the helper's armed.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import net from "node:net";
+import { StringDecoder } from "node:string_decoder";
 import { getFreePort } from "./port.js";
 
 /** How much of a child's stderr is kept (the tail): enough for any failure, bounded for a chatty daemon. */
@@ -100,18 +105,69 @@ export function readinessScanner(host: string, port: number): { push(chunk: stri
 
 const attemptsText = (n: number): string => (n === 1 ? "1 attempt" : `${n} attempts`);
 const withStderr = (msg: string, tail: string): string =>
-  `${msg}\n--- the child's stderr (last ${tail.length} bytes) ---\n${tail || "(empty)"}`;
+  `${msg}\n--- the child's stderr (its last ${Buffer.byteLength(tail, "utf8")} bytes) ---\n${tail || "(empty)"}`;
+
+/** The last `max` BYTES of a byte stream (a bound on characters is not one on bytes). */
+class ByteTail {
+  private buf = Buffer.alloc(0);
+  constructor(private readonly max: number) {}
+  push(chunk: Buffer): void {
+    this.buf = Buffer.concat([this.buf, chunk]);
+    if (this.buf.length > this.max) this.buf = this.buf.subarray(this.buf.length - this.max);
+  }
+  /** As text. A cut inside a multi-byte character at the front is dropped (it would decode to U+FFFD, 3 bytes). */
+  text(): string {
+    let start = 0;
+    while (start < this.buf.length && start < 4 && (this.buf[start] & 0xc0) === 0x80) start++;
+    return this.buf.subarray(start).toString("utf8");
+  }
+}
+
+/**
+ * The daemon's OWN refusal to bind its main listener (src/index.ts, onMainListenError, transport "http"): this exact line
+ * for this host:port, then exit status 1. Nothing else is a port collision: a side listener's EADDRINUSE, or this line
+ * with another status, is a failure, never a retry.
+ */
+const mainInUseLine = (host: string, port: number): string =>
+  `[http] the HTTP listener could not bind ${host}:${port} (EADDRINUSE): this is an HTTP-only relay, so it exits (1).`;
+function isMainListenerInUse(tail: string, host: string, port: number, code: number | null, signal: NodeJS.Signals | null): boolean {
+  if (code !== 1 || signal !== null) return false;
+  const want = mainInUseLine(host, port);
+  return tail.split("\n").some((l) => l.includes(` ${want}`));
+}
+
+/** An unspecified address (0.0.0.0, ::, any all-zero form): a wildcard to bind, never a destination that names ONE listener. */
+function isUnspecified(host: string): boolean {
+  if (net.isIPv4(host)) return host === "0.0.0.0";
+  const v6 = host.toLowerCase().replace(/^::ffff:/, "");
+  return net.isIPv4(v6) ? v6 === "0.0.0.0" : /^[0:]+$/.test(v6);
+}
+
+/** Waits for the child to close, at most `ms`; the timer and the listener are removed whichever comes first. */
+function closedWithin(child: ChildProcess, ms: number): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise<void>((res) => {
+    const finish = (): void => {
+      clearTimeout(t);
+      child.off("close", finish);
+      res();
+    };
+    const t = setTimeout(finish, ms);
+    child.on("close", finish);
+  });
+}
 
 type Outcome = { kind: "ready"; child: ChildProcess; tail: () => string } | { kind: "in-use"; tail: string };
 
-/** One attempt on one port: ready, EADDRINUSE (the child has exited), or a throw. */
+/** One attempt on one port: ready, the main listener's EADDRINUSE (the child has exited), or a throw. */
 function attemptOnce(opts: SpawnDaemonReadyOptions, host: string, port: number, timeoutMs: number, ctx: { n: number; ports: number[] }): Promise<Outcome> {
   return new Promise<Outcome>((resolve, reject) => {
     const child = spawn(process.execPath, opts.args, {
       env: { ...opts.env, RELAY_HTTP_PORT: String(port), RELAY_HTTP_HOST: host },
       stdio: ["ignore", "pipe", "pipe"],
     });
-    let tail = "";
+    const tail = new ByteTail(STDERR_TAIL);
+    const decoder = new StringDecoder("utf8");
     let settled = false;
     const scanner = readinessScanner(host, port);
     const where = `${host}:${port}`;
@@ -122,47 +178,45 @@ function attemptOnce(opts: SpawnDaemonReadyOptions, host: string, port: number, 
       child.off("close", onClose);
       child.off("error", onError);
     };
-    const onData = (chunk: string): void => {
-      tail = (tail + chunk).slice(-STDERR_TAIL);
-      if (!settled && scanner.push(chunk) && child.exitCode === null && child.signalCode === null) {
+    const onData = (chunk: Buffer): void => {
+      tail.push(chunk);
+      // The decoder holds a multi-byte character split across chunks until it is whole.
+      if (!settled && scanner.push(decoder.write(chunk)) && child.exitCode === null && child.signalCode === null) {
         done();
-        resolve({ kind: "ready", child, tail: () => tail });
+        resolve({ kind: "ready", child, tail: () => tail.text() });
       }
     };
     // 'close', not 'exit': it fires once stderr is drained, so the failure carries everything the child said.
     const onClose = (code: number | null, signal: NodeJS.Signals | null): void => {
       if (settled) return;
       done();
-      if (/\(EADDRINUSE\)/.test(tail)) return resolve({ kind: "in-use", tail });
+      const text = tail.text();
+      if (isMainListenerInUse(text, host, port, code, signal)) return resolve({ kind: "in-use", tail: text });
       reject(new SpawnDaemonError(
-        withStderr(`spawnDaemonReady: the child exited with code ${code}${signal ? ` (signal ${signal})` : ""} before it reported listening on ${where}`, tail),
-        tail, ctx.n, ctx.ports, child.pid,
+        withStderr(`spawnDaemonReady: the child exited with code ${code}${signal ? ` (signal ${signal})` : ""} before it reported listening on ${where}`, text),
+        text, ctx.n, ctx.ports, child.pid,
       ));
     };
     const onError = (err: Error): void => {
       if (settled) return;
       done();
-      reject(new SpawnDaemonError(withStderr(`spawnDaemonReady: could not start the child: ${err.message}`, tail), tail, ctx.n, ctx.ports, child.pid));
+      const text = tail.text();
+      reject(new SpawnDaemonError(withStderr(`spawnDaemonReady: could not start the child: ${err.message}`, text), text, ctx.n, ctx.ports, child.pid));
     };
     const timer = setTimeout(() => {
       if (settled) return;
       done();
-      // Kill it and wait for it to be gone (bounded), so a give-up never leaves a daemon behind.
-      const gone = new Promise<void>((res) => {
-        if (child.exitCode !== null || child.signalCode !== null) return res();
-        child.once("close", () => res());
-        setTimeout(res, 5_000).unref();
-      });
+      // Kill it and wait for it to be gone (bounded, cleaned up either way), so a give-up never leaves a daemon behind.
       child.kill("SIGKILL");
-      void gone.then(() =>
+      void closedWithin(child, 5_000).then(() => {
+        const text = tail.text();
         reject(new SpawnDaemonError(
-          withStderr(`spawnDaemonReady: the child did not report listening on ${where} within ${timeoutMs} ms (killed)`, tail),
-          tail, ctx.n, ctx.ports, child.pid,
-        )),
-      );
+          withStderr(`spawnDaemonReady: the child did not report listening on ${where} within ${timeoutMs} ms (killed)`, text),
+          text, ctx.n, ctx.ports, child.pid,
+        ));
+      });
     }, timeoutMs);
 
-    child.stderr!.setEncoding("utf8");
     child.stderr!.on("data", onData);
     child.stdout!.resume();
     child.on("close", onClose);
@@ -174,6 +228,9 @@ export async function spawnDaemonReady(opts: SpawnDaemonReadyOptions): Promise<R
   const host = opts.host ?? "127.0.0.1";
   if (net.isIP(host) === 0) {
     throw new SpawnDaemonError(`spawnDaemonReady: the host must be an IP literal (got "${host}"): a name can resolve to either address family`, "", 0, []);
+  }
+  if (isUnspecified(host)) {
+    throw new SpawnDaemonError(`spawnDaemonReady: "${host}" is an unspecified address, a wildcard to bind, not a destination: a more specific listener on the same port would answer a connection to it`, "", 0, []);
   }
   const timeoutMs = opts.timeoutMs ?? 10_000;
   const maxAttempts = opts.maxAttempts ?? 3;
