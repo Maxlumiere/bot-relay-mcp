@@ -80,6 +80,15 @@ const median = (xs) => {
 const BAR = /^(?:parallel suite: context, not a gate reading \| )?BAR (.+?) \| AVAILABILITY \S+ \(median d=(-?[\d.]+), median \|a\|=[\d.]+\) \| LOOP \S+ \(median d=(-?[\d.]+), median \|a\|=[\d.]+\) \| effect size (\d+(?:\.\d+)?) ms/;
 const REPORT = /^timing bars: ran (\d+) \(expected exactly (\d+)\), failed (\d+), not evaluated (\d+), fixture faults (\d+)/;
 
+/**
+ * A bar's IDENTITY. Two boundary bars carry their run's own sizing in the label ("boundary LOOP +100.9 ms (80 + median
+ * control ELD 20.9)"), so the raw label differs in every run and cannot pair the arms (the dispatched run 49280737781
+ * read NOT_EVALUATED for that reason). Only those sizes are dropped; every other label is used as printed.
+ */
+export function canonLabel(label) {
+  return label.replace(/^boundary (AVAILABILITY|LOOP) \+[\d.]+ ms \((\d+) \+ median control (.+?) [\d.]+\)$/, "boundary $1 ($2 + median control $3)");
+}
+
 export function parseRun(log, expected) {
   const lines = log.replace(/\x1b\[[0-9;]*m/g, "").split("\n").map((l) => l.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z /, "").trimEnd());
   const bars = new Map(); // label -> { avail, loop, effect } of the LAST (deciding) attempt
@@ -88,7 +97,7 @@ export function parseRun(log, expected) {
   let cur = null;
   for (const line of lines) {
     const b = BAR.exec(line);
-    if (b) bars.set(b[1], { avail: Number(b[2]), loop: Number(b[3]), effect: Number(b[4]) });
+    if (b) bars.set(canonLabel(b[1]), { avail: Number(b[2]), loop: Number(b[3]), effect: Number(b[4]) });
     const r = REPORT.exec(line.trim());
     if (r) report = { ran: +r[1], expected: +r[2], failed: +r[3], ne: +r[4], faults: +r[5] };
     const f = /^\s*FAIL\s+tests\/\S+ > (.+)$/.exec(line);
