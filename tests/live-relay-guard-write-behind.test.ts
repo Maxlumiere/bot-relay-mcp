@@ -81,6 +81,17 @@ describe("the guard attributes an auth_rejection row by its REFUSAL time (last_a
   });
 });
 
+describe("never a silent pass on an older daemon's rows", () => {
+  it("a window open at the run's start whose row has NO last_at cannot be judged for in-place updates: the guard PRINTS a note (no offender)", () => {
+    const t0 = Date.now();
+    insertRejection(randomUUID(), "reason=unknown_token source=127.0.0.1 count=1", t0 - 20_000);
+    const before = guard.snapshotLiveDb(file);
+    const verdict = guard.guardAfter({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" });
+    expect(verdict.fail).toBe(false);
+    expect(verdict.lines.join("\n")).toMatch(/NOTE .*1 auth_rejection row\(s\) from a window open at the run's start carry no last_at/);
+  });
+});
+
 describe("the run-level teardown waits ONE flush interval plus a margin, then reads (the tail)", () => {
   /** A refusal in the last ms before teardown: the daemon's flush writes it about one interval later. */
   const lateFlush = (afterMs: number) =>

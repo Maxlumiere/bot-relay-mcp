@@ -1,0 +1,45 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * The ONE definition of the auth-rejection audit row's plaintext summary, and of its flush interval (item 6). It is
+ * shared by the writer (src/auth-rejection-audit.ts) and by the test suite's live-relay run guard
+ * (tests/_setup/live-relay-guard.mjs), which reads a live relay's rows WITHOUT its encryption key: params_json may be
+ * encrypted, the summary never is. It holds no secret: a reason, a source, a count and two times.
+ *
+ * NO imports, on purpose: the guard loads this file in the test runner's main process, which must never open a DB.
+ */
+
+/** How long after a refusal its aggregated audit row is written, at most (one scheduled flush; see the audit module). */
+export const AUTH_REJECTION_FLUSH_MS = 1_000;
+/** One aggregated row per (source, reason) per this window; the row is UPDATED in place within it. */
+export const REJECTION_WINDOW_MS = 60_000;
+
+export interface RejectionSummary {
+  reason: string;
+  source: string;
+  count: number;
+  /** The window's FIRST refusal (ISO). Null only in a summary written before item 6. */
+  first_at: string | null;
+  /** The window's LAST refusal (ISO): the refusal's own time, never the time it was flushed. Null before item 6. */
+  last_at: string | null;
+}
+
+/** `reason=<r> source=<s> count=<n> first_at=<iso> last_at=<iso>` (the times are omitted only when absent). */
+export function formatRejectionSummary(s: RejectionSummary): string {
+  const times = (s.first_at ? ` first_at=${s.first_at}` : "") + (s.last_at ? ` last_at=${s.last_at}` : "");
+  return `reason=${s.reason} source=${s.source} count=${s.count}${times}`;
+}
+
+/**
+ * The fields of a summary, or null when it is not one. A summary written before item 6 has no times: they come back
+ * null, never invented.
+ */
+export function parseRejectionSummary(text: unknown): RejectionSummary | null {
+  if (typeof text !== "string") return null;
+  const m = /^reason=(\S+) source=(\S+) count=(\d+)(?: first_at=(\S+))?(?: last_at=(\S+))?$/.exec(text);
+  if (!m) return null;
+  return { reason: m[1], source: m[2], count: Number(m[3]), first_at: m[4] ?? null, last_at: m[5] ?? null };
+}

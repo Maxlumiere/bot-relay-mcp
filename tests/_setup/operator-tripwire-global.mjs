@@ -22,7 +22,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { collisionWarnings, fixtureNamesIn, guardAfter, guardBefore } from "./live-relay-guard.mjs";
+import { collisionWarnings, fixtureNamesIn, guardAfterSettled, guardBefore } from "./live-relay-guard.mjs";
 
 const TESTS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -67,8 +67,9 @@ export default function setup(project) {
   const temp = project?.config?.env?.TEMP;
   if (typeof temp === "string" && path.isAbsolute(temp)) fs.mkdirSync(temp, { recursive: true, mode: 0o700 });
   fs.mkdirSync(violations, { recursive: true, mode: 0o700 });
-  return () => {
-    const verdict = guardAfter(live, { fixtureNames, nonce: env.RELAY_TEST_RUN_NONCE ?? "" });
+  return async () => {
+    // Item 6: ONE run-level wait (the auth-rejection audit's flush interval plus a margin), then the final read.
+    const verdict = await guardAfterSettled(live, { fixtureNames, nonce: env.RELAY_TEST_RUN_NONCE ?? "" });
     process.stdout.write(`${verdict.lines.join("\n")}\n`);
     if (verdict.fail) {
       throw new Error(`OPERATOR_TRIPWIRE: the LIVE relay changed in ways the pre-run fleet does not explain (see the live-relay guard lines above). Run directory kept: ${runDir}\n  ${verdict.lines.join("\n  ")}`);

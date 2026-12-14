@@ -17,6 +17,7 @@ import { closeDb, initializeDb } from "./db.js";
 import { markInstanceServer, markStdioServer, ownedDbPath } from "./sqlite-compat.js";
 import { OWNER_PEEK_HOST } from "./owner-endpoint.js";
 import { onShutdown, shutdown, SHUTDOWN_PHASE } from "./shutdown.js";
+import { flushAuthRejectionAudit } from "./auth-rejection-audit.js";
 import { assertInstanceResolution } from "./instance.js";
 import { startOutboxTail, stopOutboxTail } from "./outbox-tail.js";
 import { log } from "./logger.js";
@@ -329,6 +330,10 @@ async function main(): Promise<void> {
     httpServer?.close();
     ownerPeekServer?.close();
   });
+  // Item 6: the auth-rejection audit is written behind the refusal; a graceful stop writes what is still pending. In the
+  // LISTENERS phase AFTER the listeners closed (steps of a phase keep their registration order), so no new refusal can
+  // arrive after it, and before the DB closes.
+  onShutdown(SHUTDOWN_PHASE.LISTENERS, "auth-rejection audit flushed", () => flushAuthRejectionAudit({ final: true }));
   onShutdown(SHUTDOWN_PHASE.DB, "database closed", () => closeDb());
   // The exit codes are each transport's, unchanged: a process with a stdio session (stdio, both) exits 130 / 143 / 129
   // (its auto-unregister's POSIX convention, v2.8); an HTTP-only daemon exits 0 on SIGINT / SIGTERM (a graceful stop)
