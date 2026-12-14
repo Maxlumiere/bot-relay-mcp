@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### An agent's capabilities go with its registration (schema v30)
+
+- **Fixed:** `relay purge-agents` deleted an agent and left its capabilities behind. Capability-routed mail (`post_to_capability`) kept going to the purged name, and the next agent registered under that name inherited the old capabilities and the mail meant for the old holder. Now every way an agent is deleted removes its capabilities with it, including any way added later (a foreign key from `agent_capabilities` to `agents`, ON DELETE CASCADE).
+- **Changed (schema v30):** on its first start, the relay rebuilds the `agent_capabilities` table to add that key. Capability rows whose agent no longer exists are removed, and one warning gives their count. A database with none logs nothing. A later start changes nothing.
+
 ### stdio answers the requests it used to drop
 
 - **Fixed (stdio):** stdio now answers `-32600` to requests it used to drop. A request the stdio transport refuses at its JSON-RPC check (for example a `params` that is an array, a string, a number, a boolean or `null`, or a `jsonrpc` other than `"2.0"`) got no answer, so its client waited forever. It is now answered once with JSON-RPC `-32600` `{"message": "invalid request"}` and its own `id` (`null` when the id is not a string or a number). A notification, and a line that is not JSON, stay unanswered. The HTTP doors already answered these (400 `-32600`) and are unchanged. Known limit: a numeric `id` beyond 2^53 cannot be echoed exactly (JSON parsing rounds it; the SDK has the same limit).

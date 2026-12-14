@@ -520,6 +520,7 @@ function applySchemaSetup(db: CompatDatabase): void {
   migrateSchemaToV2_27(db);
   migrateSchemaToV2_28(db);
   migrateSchemaToV2_29(db);
+  migrateSchemaToV2_30(db);
   seedBuiltinTaskSchemas(db);
   finalizeSchemaVersion(db);
   purgeOldRecords(db);
@@ -836,7 +837,7 @@ function initSchema(db: CompatDatabase): void {
  * Migrations are idempotent and run unconditionally at init; the version
  * bump is the semantic marker visible to backup/restore.
  */
-export const CURRENT_SCHEMA_VERSION = 29;
+export const CURRENT_SCHEMA_VERSION = 30;
 
 /**
  * Read the live DB's recorded schema version. Throws if the table is
@@ -1001,7 +1002,7 @@ function migrateSchemaToV2_0(db: CompatDatabase): void {
     CREATE INDEX IF NOT EXISTS idx_channel_msgs_channel ON channel_messages(channel_id, created_at);
 
     CREATE TABLE IF NOT EXISTS agent_capabilities (
-      agent_name TEXT NOT NULL,
+      agent_name TEXT NOT NULL REFERENCES agents(name) ON DELETE CASCADE,
       capability TEXT NOT NULL,
       PRIMARY KEY (agent_name, capability)
     );
@@ -2246,6 +2247,55 @@ function migrateSchemaToV2_29(db: CompatDatabase): void {
 }
 
 /**
+ * Schema v30: an agent's capability rows belong to its agents ROW, like its idempotency keys (v29, review F1):
+ * agent_capabilities.agent_name references agents(name) ON DELETE CASCADE, so EVERY delete of the row clears them, a
+ * delete path added later included. (relay purge-agents deleted the row and left them: capability-routed mail kept
+ * going to the dead name, and the next holder of the name inherited them.)
+ *
+ * SQLite cannot add a foreign key to an existing table, so the CHILD table is rebuilt (never agents: with foreign_keys
+ * ON, a DROP TABLE agents would cascade). In ONE transaction: count the orphaned rows (no agents row), create the new
+ * table, copy every row that has its agent, drop the old one, rename, index. The orphans are swept, and their count is
+ * logged when there are any. Gated on the table LACKING the RIGHT foreign key (not on the version), so it runs once: a later
+ * open finds the key and does nothing. A fresh database creates the table with the key (migrateSchemaToV2_0).
+ */
+function migrateSchemaToV2_30(db: CompatDatabase): void {
+  // Review R1 (P2): only the RIGHT key counts as done: exactly one constraint, agent_name -> agents(name), ON DELETE
+  // CASCADE. A key that is there but wrong (ON DELETE NO ACTION: a delete of the agent would fail; or to another parent
+  // column) is rebuilt like a missing one.
+  const fks = db.prepare("PRAGMA foreign_key_list(agent_capabilities)").all() as Array<{
+    id: number;
+    table: string;
+    from: string;
+    to: string;
+    on_delete: string;
+  }>;
+  const right =
+    fks.length === 1 && fks[0]!.table === "agents" && fks[0]!.from === "agent_name" && fks[0]!.to === "name" && fks[0]!.on_delete === "CASCADE";
+  if (right) return;
+  const swept = db.transaction(() => {
+    const orphans = (
+      db.prepare("SELECT COUNT(*) AS n FROM agent_capabilities WHERE agent_name NOT IN (SELECT name FROM agents)").get() as { n: number }
+    ).n;
+    db.exec(`
+      CREATE TABLE agent_capabilities_v30 (
+        agent_name TEXT NOT NULL REFERENCES agents(name) ON DELETE CASCADE,
+        capability TEXT NOT NULL,
+        PRIMARY KEY (agent_name, capability)
+      );
+      INSERT INTO agent_capabilities_v30 (agent_name, capability)
+        SELECT agent_name, capability FROM agent_capabilities WHERE agent_name IN (SELECT name FROM agents);
+      DROP TABLE agent_capabilities;
+      ALTER TABLE agent_capabilities_v30 RENAME TO agent_capabilities;
+      CREATE INDEX IF NOT EXISTS idx_agent_caps ON agent_capabilities(capability, agent_name);
+    `);
+    return Number(orphans);
+  })();
+  if (swept > 0) {
+    log.warn(`[db] schema v30: agent_capabilities: swept the orphaned rows (their agent no longer exists) count=${swept}`);
+  }
+}
+
+/**
  * Schema v28: schema_info.fk_audit_completed_at, the marker of the one-time foreign key audit (runForeignKeyAuditOnce).
  * NULL until a COMPLETE audit run; additive, so every existing database starts unaudited and is audited once.
  */
@@ -3094,15 +3144,21 @@ const REAPABLE_ORPHAN_WHERE = "established_at IS NULL AND session_id IS NULL";
  * generation. Returns whether a row was removed.
  */
 function deleteReapableOrphan(db: CompatDatabase, name: string): boolean {
-  const r = db.prepare(`DELETE FROM agents WHERE name = ? AND ${REAPABLE_ORPHAN_WHERE}`).run(name);
-  if (r.changes > 0) clearIdempotencyKeys(db, name);
+  // Item 5: the row, its keys and its capabilities in ONE transaction (the foreign keys cascade both; these are the belt)
+  const r = db.transaction(() => {
+    const d = db.prepare(`DELETE FROM agents WHERE name = ? AND ${REAPABLE_ORPHAN_WHERE}`).run(name);
+    if (d.changes > 0) {
+      clearIdempotencyKeys(db, name);
+      db.prepare("DELETE FROM agent_capabilities WHERE agent_name = ?").run(name);
+    }
+    return d;
+  })();
   // v2.23.x #140 — an orphan-reap DELETE ends the name's liveness identity, so
   // evict both probe caches unconditionally: a stale entry must not outlive the
   // binding it described and mislabel a re-used name.
   _negativeProbeCache.delete(name);
   _positiveProbeCache.delete(name);
   if (r.changes > 0) {
-    db.prepare("DELETE FROM agent_capabilities WHERE agent_name = ?").run(name);
     bumpAuthGeneration();
     return true;
   }
@@ -5981,7 +6037,11 @@ export function unregisterAgent(name: string, expectedSessionId?: string): boole
     } else {
       result = db.prepare("DELETE FROM agents WHERE name = ?").run(name);
     }
-    if (result.changes > 0) clearIdempotencyKeys(db, name);
+    if (result.changes > 0) {
+      clearIdempotencyKeys(db, name);
+      // Item 5: in the row's transaction (the foreign key cascades them anyway; this is the belt)
+      db.prepare("DELETE FROM agent_capabilities WHERE agent_name = ?").run(name);
+    }
   })();
   // v2.23.x #140 — deleting a row ENDS the name's liveness identity, so evict
   // both probe caches unconditionally. This is not a false-`dead` source (a
@@ -5991,11 +6051,7 @@ export function unregisterAgent(name: string, expectedSessionId?: string): boole
   // re-register (the negative-cache hit returns before the argv probe runs).
   _negativeProbeCache.delete(name);
   _positiveProbeCache.delete(name);
-  // Only clean up normalized capabilities when the agent row actually went
-  // away — important for the session_id-scoped case where we might not have
-  // deleted anything.
   if (result.changes > 0) {
-    db.prepare("DELETE FROM agent_capabilities WHERE agent_name = ?").run(name);
     bumpAuthGeneration(); // ADR-0003: agent row removed → any cached verdict invalid
   }
   return result.changes > 0;
@@ -7893,9 +7949,12 @@ export function deleteAgentIfAbandoned(name: string, cutoffIso: string): boolean
   const db = getDb();
   const r = db.transaction(() => {
     const d = db.prepare("DELETE FROM agents WHERE name = ? AND last_seen < ?").run(name, cutoffIso);
-    // ADR-0052 (review F1): the FK cascade already cleared the keys; the explicit clear is the same belt as every other
-    // delete path.
-    if (d.changes > 0) clearIdempotencyKeys(db, name);
+    // ADR-0052 (review F1) and item 5: the foreign keys already cascaded the keys and the capabilities; the explicit
+    // deletes are the same belt as every other delete path. (Before item 5 this path left the capabilities behind.)
+    if (d.changes > 0) {
+      clearIdempotencyKeys(db, name);
+      db.prepare("DELETE FROM agent_capabilities WHERE agent_name = ?").run(name);
+    }
     return d;
   })();
   // v2.23.x #140 — a purge DELETE ends the name's liveness identity; evict both
