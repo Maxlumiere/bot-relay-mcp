@@ -25,6 +25,7 @@ import { Worker } from "worker_threads";
 import { AsyncLocalStorage } from "async_hooks";
 import childProcess, { spawn } from "child_process";
 import { installSyncRecorder, type SyncRecorder } from "./_helpers/sync-call-recorder.js";
+import { barStartsText, barsTest, sysLine } from "./_helpers/timing-sysline.js";
 import { LAPSE_MAX_BUSY, OCCUPANCY_FLOOR, lapseReport, lapsedPool, occupancy, type PoolOccupancy, type PoolWork } from "./_helpers/pool-occupancy.js";
 
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pr-b-")));
@@ -413,7 +414,8 @@ export function barScope<T>(testSignal: AbortSignal, body: () => Promise<T>): Pr
   else testSignal.addEventListener("abort", () => c.abort(), { once: true });
   return barSignalStore.run(c.signal, body);
 }
-const barIt = (name: string, body: () => Promise<void>, timeout?: number) => it(name, (ctx) => barScope(ctx.signal, body), timeout);
+// Item 6's timing-bars line: the first bar test announces BARS START, a failed one BARS RED (tests/_helpers/timing-sysline.ts).
+const barIt = (name: string, body: () => Promise<void>, timeout?: number) => barsTest(it, name, (ctx) => barScope(ctx.signal, body), (l) => announce(l), timeout);
 /** A late or aborted attempt: recorded, then it STOPS (a promise that never settles: no reading, no install, no rejection). */
 function refuseLate(label: string, why: string): Promise<never> {
   diagLateRefusals.push(`${label}: ${why}`);
@@ -1099,6 +1101,7 @@ export async function untilEvaluated<T>(label: string, attempt: (n: number) => P
       }
       return { result, attempts: n, final: o, history };
     }
+    announce(sysLine("NOT_EVALUATED", label)); // item 6: the system's state at every stall or noisy attempt (report only)
     announce(`ATTEMPT ${n} ${label} NOT_EVALUATED (${o.why.join("; ")}): re-run, attempt ${n + 1} of ${MAX_ATTEMPTS}`);
   }
 }
@@ -1365,6 +1368,7 @@ async function runBarMeasured(label: string, port: number, load: Load, opts: Bar
   const measureRaw = opts.measureImpl ?? measureWindow;
   // Every reading is gated by the bar's lifetime: an aborted attempt takes NO further reading.
   const measure: typeof measureWindow = (...a) => (signal.aborted ? refuseLate(label, "a reading after its test ended (refused)") : measureRaw(...a));
+  const barStart = performance.timeOrigin + performance.now(); // item 6: the bar's start on the worker clock (report only)
   _resetAuthThrottleForTests();
   await measure(port, controlLoad(load.n), undefined, opts.poolControl); // WARM-UP, discarded: a fresh daemon's first burst pays one-off costs
   const control: Reading[] = [];
@@ -1398,6 +1402,7 @@ async function runBarMeasured(label: string, port: number, load: Load, opts: Bar
       ` | eld (histogram, report only) auth ${list(auth.map((r) => r.eldHist))} control ${list(control.map((r) => r.eldHist))} control' ${list(control2.map((r) => r.eldHist))}` +
       ` | main ticker (report only) gaps per window max ${Math.max(...[...auth, ...control, ...control2].map((r) => r.mainGapCount))}, own busy ms per window auth ${list(auth.map((r) => r.tickerBusy))} control ${list(control.map((r) => r.tickerBusy))}` +
       ` | main-thread GC max pause (report only) auth ${list(auth.map((r) => r.gcMax))} control ${list(control.map((r) => r.gcMax))} control' ${list(control2.map((r) => r.gcMax))}` +
+      ` | ${barStartsText(barStart, control, control2, auth)}` +
       exactTail({ auth, control, control2, health, eld }),
   );
   for (const line of breachDiagnostics(label, { auth, control, control2 })) announce(line); // T-A, report only

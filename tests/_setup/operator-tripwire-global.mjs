@@ -23,6 +23,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { collisionWarnings, fixtureNamesIn, guardAfterSettled, guardBefore } from "./live-relay-guard.mjs";
+import { recordVitestInvocation } from "../_helpers/timing-sysline.ts";
 
 const TESTS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -51,6 +52,8 @@ export function collectViolations(dir) {
 export default function setup(project) {
   const runDir = runDirOf(project);
   const env = project?.config?.env ?? {};
+  // Item 6's timing-bars line: one line per vitest invocation in a CI job's sentinel (report only; a no-op elsewhere).
+  recordVitestInvocation({ RUNNER_TEMP: env.RUNNER_TEMP ?? process.env.RUNNER_TEMP });
   let roots = [];
   try {
     roots = JSON.parse(env.RELAY_TEST_OPERATOR_ROOTS ?? "[]");
