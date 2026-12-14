@@ -81,6 +81,44 @@ describe("the guard attributes an auth_rejection row by its REFUSAL time (last_a
   });
 });
 
+describe("review R1 (ruling 80a4ceb6): the daemon's pending marker, and the (overflow) row", () => {
+  const MARKER = async () => ((await import("../src/auth-rejection-audit.js")) as Record<string, any>).AUTH_REJECTION_MARKER as string | undefined;
+  const settledOf = () => (guard as Record<string, any>).guardAfterSettled;
+
+  it("#4: the daemon's marker says refusals are pending from before the run's end and it never clears: the DB reads NOT_EVALUATED, loud, never CLEAN (known-bad: today's read says CLEAN)", async () => {
+    const name = await MARKER();
+    expect(typeof name, "AUTH_REJECTION_MARKER is not exported (item 6, R1 #4)").toBe("string");
+    const before = guard.snapshotLiveDb(file);
+    fs.writeFileSync(path.join(root, name!), JSON.stringify({ oldest_pending: new Date(Date.now() - 500).toISOString() }), { mode: 0o600 });
+    const verdict = await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 50, pollMs: 300 });
+    const text = verdict.lines.join("\n");
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db.*pending/);
+    expect(text).not.toMatch(/CLEAN/);
+  });
+
+  it("#4: the marker clears inside the bound and the late row lands: the refusal IS attributed", async () => {
+    const name = await MARKER();
+    expect(typeof name, "AUTH_REJECTION_MARKER is not exported (item 6, R1 #4)").toBe("string");
+    const before = guard.snapshotLiveDb(file);
+    const t = Date.now();
+    fs.writeFileSync(path.join(root, name!), JSON.stringify({ oldest_pending: new Date(t).toISOString() }), { mode: 0o600 });
+    setTimeout(() => {
+      insertRejection(randomUUID(), summary(1, t, t), t);
+      fs.rmSync(path.join(root, name!), { force: true });
+    }, 150);
+    const verdict = await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 50, pollMs: 1_000 });
+    expect(verdict.fail, verdict.lines.join("\n")).toBe(true);
+    expect(verdict.lines.join("\n")).toMatch(/auth_rejection/);
+  });
+
+  it("#1: an (overflow) row whose last refusal is in the run is attributed by last_at", () => {
+    const t0 = Date.now();
+    const before = guard.snapshotLiveDb(file);
+    insertRejection(randomUUID(), `reason=unknown_token source=(overflow) count=40 first_at=${iso(t0 - 5_000)} last_at=${iso(Date.now() + 5)}`, t0 - 5_000);
+    expect(auditOffenders(before)).toHaveLength(1);
+  });
+});
+
 describe("never a silent pass on an older daemon's rows", () => {
   it("a window open at the run's start whose row has NO last_at cannot be judged for in-place updates: the guard PRINTS a note (no offender)", () => {
     const t0 = Date.now();

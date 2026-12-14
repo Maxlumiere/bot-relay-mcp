@@ -342,6 +342,100 @@ describe("item 6: the flush", () => {
   });
 });
 
+describe("item 6, review R1 (ruling 80a4ceb6): overflow, the bounded final drain, and the pending marker", () => {
+  const rej = (source: string, reason = "unknown_token", claimedName: string | null = null) => ({ source, transport: "http", reason, tool: "discover_agents", claimedName });
+  const marker = () => path.join(ROOT, api<string>("AUTH_REJECTION_MARKER"));
+
+  it("#1: 2,500 distinct sources over two reasons under a held lock: after release NO count is lost (the sum == the refusals) and ONE (overflow) row per reason holds the folded windows; a warn says how many were folded", async () => {
+    const warn = vi.spyOn(log, "warn");
+    const lock = await holdWriteLock(HOLD_CAP_MS);
+    try {
+      for (let i = 0; i < 2_500; i++) audit.recordAuthRejection(rej(`10.${i % 2}.${Math.floor(i / 250)}.${i % 250}`, i % 2 ? "missing_token" : "unknown_token"));
+      for (let k = 0; k < 3; k++) flush(); // BUSY: nothing written, nothing dropped
+    } finally {
+      await lock.release();
+    }
+    flush();
+    const rs = rows();
+    expect(rs.reduce((s, r) => s + countOf(r), 0)).toBe(2_500);
+    const overflow = rs.filter((r) => /source=\(overflow\)/.test(r.params_summary));
+    expect(overflow.map((r) => /reason=(\S+)/.exec(r.params_summary)![1]).sort()).toEqual(["missing_token", "unknown_token"]);
+    expect(warn.mock.calls.some((c) => /folded/i.test(c.join(" ")) && /\b500\b/.test(c.join(" "))), warn.mock.calls.map((c) => c.join(" ")).join("\n")).toBe(true);
+  }, 30_000);
+
+  it("#1: an (overflow) window EXTENDS while unflushed, past its 60 s: still one row per reason, first_at the earliest, last_at the latest", () => {
+    const t0 = Date.now() - 300_000;
+    // fill the current and retired windows so later evictions fold
+    for (let i = 0; i < 2_000; i++) audit.recordAuthRejection(rej(`10.6.${Math.floor(i / 250)}.${i % 250}`), t0);
+    audit.recordAuthRejection(rej("10.7.0.1"), t0 + 1_000); // evicts → folds
+    audit.recordAuthRejection(rej("10.7.0.2"), t0 + 200_000); // evicts → folds, 199 s later
+    flush();
+    const overflow = rows().filter((r) => /source=\(overflow\)/.test(r.params_summary));
+    expect(overflow).toHaveLength(1);
+    expect(overflow[0].params_summary).toContain(`first_at=${new Date(t0).toISOString()}`);
+    expect(rows().reduce((s, r) => s + countOf(r), 0)).toBe(2_002);
+  });
+
+  it("#3: the FINAL flush under a lock held throughout is a BOUNDED drain: it returns, writes nothing, warns ONCE with the exact per-reason totals (never tools or claimed names), and leaves NO timer behind", async () => {
+    for (let i = 0; i < 3; i++) audit.recordAuthRejection(rej("10.8.0.1", "unknown_token", "claimed-secret-name"));
+    for (let i = 0; i < 2; i++) audit.recordAuthRejection(rej("10.8.0.2", "unknown_token"));
+    for (let i = 0; i < 4; i++) audit.recordAuthRejection(rej("10.8.0.3", "missing_token"));
+    const warn = vi.spyOn(log, "warn");
+    const lock = await holdWriteLock(HOLD_CAP_MS);
+    const t0 = performance.now();
+    try {
+      api<(o: { final: boolean }) => void>("flushAuthRejectionAudit")({ final: true });
+    } finally {
+      await lock.release();
+    }
+    expect(performance.now() - t0).toBeLessThan(api<number>("AUTH_REJECTION_FINAL_DRAIN_MS") + 1_000);
+    const lines = warn.mock.calls.map((c) => c.join(" ")).filter((l) => /auth.rejection/i.test(l));
+    expect(lines, lines.join("\n")).toHaveLength(1);
+    expect(lines[0]).toMatch(/unknown_token count=5\b/);
+    expect(lines[0]).toMatch(/missing_token count=4\b/);
+    expect(lines[0]).not.toMatch(/claimed-secret-name|discover_agents/);
+    await sleep(2 * interval() + 200); // a timer left behind would now write the rows
+    expect(rows()).toEqual([]);
+  }, 30_000);
+
+  it("#3: during a failure streak the pending-totals warn repeats, at most once per REJECTION_WINDOW_MS", async () => {
+    const at = Date.now();
+    audit.recordAuthRejection(rej("10.9.1.1"), at);
+    const warn = vi.spyOn(log, "warn");
+    const f = api<(o: { now: number }) => void>("flushAuthRejectionAudit");
+    const totals = () => warn.mock.calls.filter((c) => /unknown_token count=1\b/.test(c.join(" "))).length;
+    const lock = await holdWriteLock(HOLD_CAP_MS);
+    try {
+      for (let k = 0; k < 3; k++) f({ now: at + k });
+      expect(totals()).toBe(1); // at K
+      f({ now: at + 30_000 });
+      expect(totals()).toBe(1);
+      f({ now: at + audit.REJECTION_WINDOW_MS + 10 });
+      expect(totals()).toBe(2);
+    } finally {
+      await lock.release();
+    }
+  }, 30_000);
+
+  it("#4: a FAILED flush writes the pending marker (0600, the oldest pending refusal's time) beside the DB; the next successful flush removes it", async () => {
+    const t0 = Date.now() - 5_000;
+    audit.recordAuthRejection(rej("10.9.2.1"), t0);
+    audit.recordAuthRejection(rej("10.9.2.2"), t0 + 1_000);
+    const lock = await holdWriteLock(HOLD_CAP_MS);
+    try {
+      flush();
+      expect(fs.existsSync(marker()), "no marker after a failed flush").toBe(true);
+      expect(fs.statSync(marker()).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(fs.readFileSync(marker(), "utf-8")).oldest_pending).toBe(new Date(t0).toISOString());
+    } finally {
+      await lock.release();
+    }
+    flush();
+    expect(fs.existsSync(marker())).toBe(false);
+    expect(rows().map(countOf)).toEqual([1, 1]);
+  }, 30_000);
+});
+
 describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pending audit on a graceful stop", () => {
   for (const sig of ["SIGTERM", "SIGINT"] as const) {
     it(`3 refusals, then ${sig} at once: the row with count 3 is in the DB after the process exits`, async () => {
