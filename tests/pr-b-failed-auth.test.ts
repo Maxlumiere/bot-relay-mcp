@@ -422,6 +422,41 @@ export function diagStallLines(label: string, rec: Pick<SyncRecorder, "overlappi
  * timed and logged as its own CKPT line. stop() restores the default and returns the arm's summary line.
  */
 const CKPT_INTERVAL_MS = 1000;
+/**
+ * The bars that measure the DAEMON with NOTHING planted: only these can show a real freeze. Every other BARS test
+ * plants a block, a freeze or a host stall on purpose (the ceiling's own REDs, the negative controls), so its breaches
+ * are by design. ONE site: armResult marks each bar "observed" or "planted" from this set, and the workflow counts
+ * freezes only from "observed" RESULT lines (a renamed bar drops out loudly: the run-1 fail-fast needs all five).
+ */
+export const UNPLANTED_BARS: ReadonlySet<string> = new Set([
+  "A/A control vs control",
+  "(b) wrong token, register_agent",
+  "(c) wrong token, get_messages",
+  "(d) unknown token, token-only",
+  "unknown-provenance, token-only",
+]);
+/** The arm of the running test (set by armHooks' beforeEach, after the file's reset() reopened the DB). */
+let currentArm: { arm: string; stop: () => string } | null = null;
+/** After each bar, under RELAY_TIMING_CKPT_ARM: one RESULT line (observed or planted; its worst readings). */
+export function armResult(b: BarStats, env: NodeJS.ProcessEnv = process.env, say: (line: string) => void = announce): BarStats {
+  const arm = env.RELAY_TIMING_CKPT_ARM;
+  if (arm === undefined || arm === "") return b;
+  const rs = [...b.auth, ...b.control, ...b.control2];
+  const over = rs.filter((r) => r.eldMax >= CEILING_MS || r.healthMax >= CEILING_MS).length;
+  const kind = UNPLANTED_BARS.has(b.label) ? "observed" : "planted";
+  say(`CKPTARM ${arm} | RESULT | ${b.label} | ${kind} | worst loop delay ${Math.max(...rs.map((r) => r.eldMax)).toFixed(1)} ms | worst /health ${Math.max(...rs.map((r) => r.healthMax)).toFixed(1)} ms | readings >= ${CEILING_MS} ms: ${over}`);
+  return b;
+}
+/** Registered INSIDE each BARS describe: the arm is (re)applied after every reset() and stopped after every test. */
+function armHooks(): void {
+  beforeEach(() => {
+    currentArm = ckptArmStart(process.env); // throws INSTRUMENT FAULT when the read-back is wrong
+  });
+  afterEach(() => {
+    if (currentArm) announce(currentArm.stop());
+    currentArm = null;
+  });
+}
 export function ckptArmStart(env: NodeJS.ProcessEnv): { arm: string; stop: () => string } | null {
   const arm = env.RELAY_TIMING_CKPT_ARM;
   if (arm === undefined || arm === "") return null;
@@ -1434,7 +1469,7 @@ async function runBar(label: string, port: number, load: Load, opts: BarOpts = {
   const signal = barSignalStore.getStore() ?? NEVER_ABORTED; // THIS test's lifetime, however late this runs
   const bar = () => withDiag(process.env, (rec) => runBarMeasured(label, port, load, opts, rec, signal), signal, label); // rec is null unless RELAY_TIMING_DIAG=1
   // Without RELAY_TIMING_OFFCPU=1 the bar runs EXACTLY as before: no import, no watch, no extra await.
-  if (process.env.RELAY_TIMING_OFFCPU !== "1") return bar();
+  if (process.env.RELAY_TIMING_OFFCPU !== "1") return bar().then((b) => armResult(b));
   // REPORT ONLY, inside the failure boundary (tests/_helpers/offcpu-boundary.ts): the watch's whole lifecycle can never
   // change the bar's result or exception.
   let withOffCpuWatch: (typeof import("./_helpers/offcpu-boundary.js"))["withOffCpuWatch"];
@@ -1442,9 +1477,9 @@ async function runBar(label: string, port: number, load: Load, opts: BarOpts = {
     ({ withOffCpuWatch } = await import("./_helpers/offcpu-boundary.js"));
   } catch (err) {
     console.log(`offcpu: unavailable (${err instanceof Error ? err.message : String(err)})`);
-    return bar(); // the boundary itself could not load: the bar runs untouched
+    return bar().then((b) => armResult(b)); // the boundary itself could not load: the bar runs untouched
   }
-  return withOffCpuWatch(label, bar);
+  return withOffCpuWatch(label, bar).then((b) => armResult(b));
 }
 async function runBarMeasured(label: string, port: number, load: Load, opts: BarOpts, rec: SyncRecorder | null, signal: AbortSignal = NEVER_ABORTED): Promise<BarStats> {
   // `measureImpl`: a seam for the WIRING MUTANT only (a measure that drops the occupancy reading).
@@ -2207,6 +2242,7 @@ describe("the timing-bar decision rule (pure; always runs; not matched by the is
 });
 
 describe.runIf(process.env.RELAY_TIMING_BARS === "1")("BARS (serial CI step, RELAY_TIMING_BARS=1): a burst of failed auths moves the loop and /health no more than the same run's control, with ZERO compares where a digest decides", () => {
+  armHooks(); // item 2 diag arm: (re)applied after each reset(), inert unless RELAY_TIMING_CKPT_ARM is set
   // The per-minute request limit is not under test here, and each bar sends 3K+1 bursts: lift it so no
   // burst is shed by it (read when the daemon starts). The concurrent cap stays at its default.
   const savedRate = process.env.RELAY_HTTP_RATE_LIMIT_PER_MINUTE;
@@ -2219,23 +2255,12 @@ describe.runIf(process.env.RELAY_TIMING_BARS === "1")("BARS (serial CI step, REL
   });
 
   barIt("A/A CONTROL: control vs control under the same rule never FAILS (a noisy runner reads NOT_EVALUATED, not red)", async () => {
-    const ckpt = ckptArmStart(process.env); // item 2 diag arm: null (nothing changed) unless RELAY_TIMING_CKPT_ARM is set
-    const bars: BarStats[] = [];
-    try {
-      await withDaemon(async (port) => {
-        await fetch(`http://127.0.0.1:${port}/health`);
-        const aa = await gatedBar("A/A control vs control", () => runBar("A/A control vs control", port, controlLoad(20)).then((b) => (bars.push(b), b)));
-        if (ckpt) {
-          const rs = bars.flatMap((b) => [...b.auth, ...b.control, ...b.control2]);
-          const over = rs.filter((r) => r.eldMax >= CEILING_MS || r.healthMax >= CEILING_MS).length;
-          announce(`CKPTARM ${ckpt.arm} | RESULT | attempts ${bars.length} | worst loop delay ${Math.max(...rs.map((r) => r.eldMax)).toFixed(1)} ms | worst /health ${Math.max(...rs.map((r) => r.healthMax)).toFixed(1)} ms | readings >= ${CEILING_MS} ms: ${over}`);
-        }
-        if (process.env.RELAY_TIMING_DIAG === "1") announce(`DIAG A/A TERMINAL | every attempt finished (${aa.attempts} attempt(s))`); // the workflow's completion marker
-        expectGated(aa);
-      });
-    } finally {
-      if (ckpt) announce(ckpt.stop());
-    }
+    await withDaemon(async (port) => {
+      await fetch(`http://127.0.0.1:${port}/health`);
+      const aa = await gatedBar("A/A control vs control", () => runBar("A/A control vs control", port, controlLoad(20)));
+      if (process.env.RELAY_TIMING_DIAG === "1") announce(`DIAG A/A TERMINAL | every attempt finished (${aa.attempts} attempt(s))`); // the workflow's completion marker
+      expectGated(aa);
+    });
   }, 300_000);
 
   barIt("(b) 20 wrong-token register_agent, (c) 20 wrong-token get_messages, (d) 20 unknown tokens with 51 agents", async () => {
@@ -2360,6 +2385,7 @@ describe.runIf(process.env.RELAY_TIMING_BARS === "1")("BARS (serial CI step, REL
 });
 
 describe.runIf(process.env.RELAY_TIMING_BARS === "1")("BARS (serial CI step, RELAY_TIMING_BARS=1), the CEILING's own REDs (6): a freeze FAILS, final; a host stall reads NOT_EVALUATED and is re-run", () => {
+  armHooks(); // item 2 diag arm: (re)applied after each reset(), inert unless RELAY_TIMING_CKPT_ARM is set
   const savedRate = process.env.RELAY_HTTP_RATE_LIMIT_PER_MINUTE;
   beforeAll(() => {
     process.env.RELAY_HTTP_RATE_LIMIT_PER_MINUTE = "100000";
@@ -2660,5 +2686,44 @@ describe("ITEM 2 DIAG ARM self-test (instrument only, no load)", () => {
     expect(out).toContain("STALL   - sqlite Statement#run 400.0 ms [INSERT INTO audit_log]");
     expect(out.some((l) => l.includes("readFileSync") && l.startsWith("STALL"))).toBe(false);
     expect(stalls.size).toBe(0);
+  });
+});
+
+describe("ITEM 2 DIAG ARM (B) self-test: armResult labels, and the arm survives every reset()", () => {
+  const bar = (label: string, eld: number): BarStats => {
+    const r = { healthMax: 40, eldMax: eld } as unknown as Reading;
+    return { label, control: [r], control2: [r], auth: [r], compares: 0, perRound: [], health: {} as InstrumentVerdict, eld: {} as InstrumentVerdict, pooled: false };
+  };
+  it("armResult: inert without the arm; an unplanted bar reads observed, any other planted; readings over the ceiling are counted", () => {
+    const said: string[] = [];
+    armResult(bar("A/A control vs control", 30), {}, (l) => said.push(l));
+    expect(said).toEqual([]);
+    armResult(bar("(c) wrong token, get_messages", 612), { RELAY_TIMING_CKPT_ARM: "control" }, (l) => said.push(l));
+    armResult(bar("ceiling RED: one auth round frozen", 600), { RELAY_TIMING_CKPT_ARM: "manual" }, (l) => said.push(l));
+    expect(said[0]).toBe("CKPTARM control | RESULT | (c) wrong token, get_messages | observed | worst loop delay 612.0 ms | worst /health 40.0 ms | readings >= 500 ms: 3");
+    expect(said[1]).toMatch(/^CKPTARM manual \| RESULT \| ceiling RED: one auth round frozen \| planted \| /);
+    expect(UNPLANTED_BARS.size).toBe(5);
+  });
+  describe("under RELAY_TIMING_CKPT_ARM=manual, two tests, each on a fresh connection", () => {
+    const saved = process.env.RELAY_TIMING_CKPT_ARM;
+    beforeAll(() => {
+      process.env.RELAY_TIMING_CKPT_ARM = "manual";
+    });
+    afterAll(() => {
+      if (saved === undefined) delete process.env.RELAY_TIMING_CKPT_ARM;
+      else process.env.RELAY_TIMING_CKPT_ARM = saved;
+    });
+    armHooks();
+    const seen: unknown[] = [];
+    const ac = () => (db.getDb() as unknown as { pragma(s: string, o: object): unknown }).pragma("wal_autocheckpoint", { simple: true });
+    it("first test: autocheckpoint is 0 on this test's connection", () => {
+      seen.push(db.getDb());
+      expect(ac()).toBe(0);
+    });
+    it("second test: reset() opened a NEW connection, and the arm was re-applied to it", () => {
+      seen.push(db.getDb());
+      expect(seen[0], "reset() must have reopened the connection").not.toBe(seen[1]);
+      expect(ac()).toBe(0);
+    });
   });
 });

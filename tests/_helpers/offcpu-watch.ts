@@ -294,6 +294,7 @@ export function offCpuLines(label: string, watch: OffCpuWatch | null, records: S
         : v.kind === "running"
           ? "running (CPU, or already recovered)"
           : "inconclusive (state changed during the stall)";
-    return `OFFCPU ${label} | stall ${r.durationMs} ms | ${verdict} | state observed while the heartbeat was stale; the last sample may be post-recovery | samples: ${seen.join(" | ") || "none taken"}`;
+    // "at": the stall's absolute start (performance.timeOrigin + now, the bars' clock), to match it to a STALL line.
+    return `OFFCPU ${label} | stall ${r.durationMs} ms at ${r.startedAtMs.toFixed(1)} | ${verdict} | state observed while the heartbeat was stale; the last sample may be post-recovery | samples: ${seen.join(" | ") || "none taken"}`;
   });
 }

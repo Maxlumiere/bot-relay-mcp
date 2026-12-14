@@ -1,20 +1,13 @@
 name: Timing A/A stall diagnostics (manual)
 
-# BRANCH diag/item2-checkpoint-arm ONLY (never a PR, never merged): `runs` is PER ARM. Each run executes the A/A once
-# under RELAY_TIMING_CKPT_ARM=control (default auto-checkpoint) and once under =manual (wal_autocheckpoint=0 plus a
-# timed PASSIVE checkpoint every 1000 ms), interleaved, order alternating. If the control arm never freezes, the
-# result is NOT_EVALUATED, never "fixed".
-
-# REPORT ONLY, MANUAL ONLY: never a required check, never on a push or a pull request.
-# The timing bars' A/A control (tests/pr-b-failed-auth.test.ts) has breached the 500 ms ceiling on a Linux runner with
-# the main thread blocked off-CPU and the idle sentinel worker unaffected: a main-thread freeze inside the test process,
-# where the daemon runs. This repeats the A/A bar with RELAY_TIMING_DIAG=1, which records every synchronous SQLite
-# call, transaction, fs *Sync and sync child process of 100 ms or more (tests/_helpers/sync-call-recorder.ts) and prints,
-# after each BREACH line, the recorded calls that overlap it, or that none did. The DIAG lines are the measurement;
-# a run's pass/fail is not (a breach FAILs the A/A by design; this job keeps going and collects every run).
-# NOT RECORDED (so "NO recorded sync call" is absence of evidence, never "no block"): functions captured before the
-# recorder was installed, other native addons, crypto/zlib *Sync, Atomics.wait, plain JavaScript compute (GC is
-# reported on the BAR line). Timing neutrality of the wrappers is NOT established (each call pays two clock reads).
+# BRANCH diag/item2-checkpoint-arm ONLY (never a PR, never merged). REPORT ONLY, MANUAL ONLY.
+# Item 2 diag (B): the FULL timing-bars step (`-t BARS`, every bar, A/A first, one process) per checkpoint arm,
+# interleaved (order alternating), on Node 22 and 24.13.0. `runs` is PER ARM, PER NODE.
+#   control = the default auto-checkpoint (1000 pages; it runs inside the COMMIT that crosses it)
+#   manual  = wal_autocheckpoint=0 plus a timed PASSIVE checkpoint every 1000 ms (CKPT lines)
+# Both arms: RELAY_TIMING_DIAG=1 (sync-call recorder, floor 50 ms; SLOW and STALL lines) and RELAY_TIMING_OFFCPU=1
+# (tests/_helpers/offcpu-watch.ts: the daemon thread's syscall, wchan and fd from /proc while it is stalled).
+# Only OBSERVED bars count (A/A, (b), (c), (d), unknown-provenance); every other bar plants its block on purpose.
 permissions:
   contents: read
 
@@ -22,29 +15,33 @@ on:
   workflow_dispatch:
     inputs:
       runs:
-        description: "How many A/A runs PER ARM, 1..200 (each ~6.3 s measured on ubuntu-latest, ~8 s with vitest startup)"
+        description: "Full bars-step runs PER ARM per Node, 1..200 (one step ~2-2.5 min, an estimate)"
         required: false
-        default: "5"
+        default: "1"
       offcpu:
-        description: "1 = also watch the main thread for off-CPU waits (RELAY_TIMING_OFFCPU, Linux /proc; report only)"
+        description: "Must be 1: the off-CPU sampler runs in BOTH arms"
         required: false
-        default: "0"
+        default: "1"
 
 jobs:
   aa-diag:
-    name: A/A stall diagnostics (ubuntu, report only)
+    name: Item 2 diag (B), full bars, Node ${{ matrix.node }} (report only)
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24.13.0']
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js ${{ matrix.node }}
         uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: ${{ matrix.node }}
           cache: 'npm'
 
       - name: Install dependencies
@@ -53,65 +50,63 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: A/A with diagnostics, two checkpoint arms interleaved (item 2 diag arm; report only)
+      - name: The off-CPU sampler's known-bad controls on this runner (P1 futex, P4 the FIFO named, N1, N2)
+        run: |
+          rc=0; npx vitest run tests/offcpu-watch.test.ts --silent=false --reporter=verbose --reporter=json --outputFile.json=controls.json > controls.log 2>&1 || rc=$?
+          cat controls.log
+          {
+            echo "## Node ${{ matrix.node }}: off-CPU sampler controls (vitest exit $rc)"
+            echo '```'
+            node scripts/diag-item2-report.mjs controls controls.json controls.log || echo "CONTROLS FAILED"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          node scripts/diag-item2-report.mjs controls controls.json controls.log > /dev/null
+          [ "$rc" = 0 ] || { echo "INSTRUMENT FAULT: the sampler's test file exited $rc"; exit 1; }
+
+      - name: Full bars step, two checkpoint arms interleaved (report only)
         env:
           RELAY_TIMING_BARS: '1'
           RELAY_TIMING_DIAG: '1'
-          # The recorder's floor for this arm: any synchronous statement over 50 ms.
           RELAY_TIMING_DIAG_MIN_MS: '50'
+          RELAY_TIMING_OFFCPU: '1'
           RUNS: ${{ inputs.runs }}
           OFFCPU: ${{ inputs.offcpu }}
+          NODE_LEG: ${{ matrix.node }}
         run: |
           case "$RUNS" in ''|*[!0-9]*) echo "runs must be a number, got '$RUNS'"; exit 1 ;; esac
-          case "$OFFCPU" in 0) ;; 1) export RELAY_TIMING_OFFCPU=1 ;; *) echo "offcpu must be 0 or 1, got '$OFFCPU'"; exit 1 ;; esac
           [ "$RUNS" -ge 1 ] && [ "$RUNS" -le 200 ] || { echo "runs must be 1..200, got $RUNS"; exit 1; }
+          [ "$OFFCPU" = 1 ] || { echo "offcpu must be 1 (the sampler runs in BOTH arms), got '$OFFCPU'"; exit 1; }
           {
-            echo "## Item 2 checkpoint diag: $RUNS runs PER ARM, interleaved (offcpu=$OFFCPU, $(node --version), $(uname -sr))"
-            echo "control = default auto-checkpoint (1000 pages); manual = wal_autocheckpoint=0 + a timed PASSIVE checkpoint every 1000 ms."
-            echo "Freeze = a BREACH line (a reading >= the 500 ms ceiling). Stall = a main-loop gap >= 250 ms (STALL lines)."
+            echo "## Node $NODE_LEG: item 2 diag (B), $RUNS full bars-step runs PER ARM, interleaved ($(node --version), $(uname -sr))"
+            echo "Freeze = an OBSERVED bar (A/A, (b), (c), (d), unknown-provenance) with a reading >= the 500 ms ceiling. Stall = a main-loop gap >= 250 ms in an observed bar."
+            echo ""
+            echo "**Pre-registered reading** (fixed before the run):"
+            echo "- a freeze with a slow CKPT line (manual arm), or the sampler on fsync of relay.db-wal: the CHECKPOINT;"
+            echo "- a freeze with a slow non-checkpoint statement, and the sampler on fdatasync or a lock: that statement's COMMIT path;"
+            echo "- a freeze with no SLOW line, and the sampler naming a syscall or a file: a NON-DB blocker."
+            echo ""
+            echo "**STOP rule:** 0 control freezes on BOTH Nodes = NOT_EVALUATED, no further design; item 2 parks on the nightly runs and item 6's slow-statement log."
+            echo "**Sampler blind spot:** a stall under ~150 ms of heartbeat staleness plus 2 samples (~25 ms apart) is not named; the sampler sees only the daemon (main) thread."
+            echo "**Not covered:** an fsync-stall control (no cheap way to cause one without root); macOS; Node 24 latest."
           } >> "$GITHUB_STEP_SUMMARY"
-          : > tally.txt
+          : > tally.jsonl
           for i in $(seq 1 "$RUNS"); do
             # Interleaved, and the order alternates, so neither arm always runs first on a warm (or a cold) runner.
             if [ $((i % 2)) = 1 ]; then order="control manual"; else order="manual control"; fi
             for arm in $order; do
               echo "::group::run $i arm $arm"
-              rc=0; RELAY_TIMING_CKPT_ARM="$arm" npx vitest run tests/pr-b-failed-auth.test.ts -t "A/A CONTROL" --silent=false > "aa-$arm-$i.log" 2>&1 || rc=$?
-              cat "aa-$arm-$i.log"
+              # `|| rc=$?`: a freeze FAILS its bar by design; the loop must go on.
+              rc=0; RELAY_TIMING_CKPT_ARM="$arm" npx vitest run tests/pr-b-failed-auth.test.ts -t BARS --silent=false > "bars-$arm-$i.log" 2>&1 || rc=$?
+              cat "bars-$arm-$i.log"
               echo "::endgroup::"
-              clean=$(sed -E 's/\x1b\[[0-9;]*m//g' "aa-$arm-$i.log")
-              completed=0; printf '%s\n' "$clean" | grep -q '^DIAG A/A TERMINAL' && completed=1
-              breaches=$(printf '%s\n' "$clean" | grep -c '^BREACH ' || true)
-              stalls=$(printf '%s\n' "$clean" | grep -cE '^STALL .* \| gap ' || true)
-              worst=$(printf '%s\n' "$clean" | sed -nE 's/^CKPTARM .* RESULT .* worst loop delay ([0-9.]+) ms.*/\1/p' | tail -1)
-              echo "$arm $i $completed $breaches $stalls ${worst:-NA} $rc" >> tally.txt
-              {
-                echo "### run $i arm $arm (vitest exit $rc, complete=$completed, breaches $breaches, stalls $stalls, worst loop delay ${worst:-NA} ms)"
-                lines=$(printf '%s\n' "$clean" | grep -E '^(BREACH|DIAG|STALL|CKPTARM|BAR A/A|OFFCPU) ' || true)
-                slowck=$(printf '%s\n' "$clean" | grep -E '^CKPT manual' | awk -F'|' '{ split($2, a, " "); if (a[1] + 0 >= 50) print }' || true)
-                if [ -n "$lines" ]; then echo '```'; echo "$lines"; echo '```'; fi
-                if [ -n "$slowck" ]; then echo "timed checkpoints >= 50 ms:"; echo '```'; echo "$slowck"; echo '```'; fi
-              } >> "$GITHUB_STEP_SUMMARY"
+              { echo "(vitest exit $rc)"; node scripts/diag-item2-report.mjs run "bars-$arm-$i.log" "$arm" "$i" tally.jsonl; } >> "$GITHUB_STEP_SUMMARY"
             done
             # Fail fast: a job log is readable only once the job ends, so the instrument checks itself after run 1.
             if [ "$i" = 1 ]; then
-              fault=""
-              for arm in control manual; do
-                sed -E 's/\x1b\[[0-9;]*m//g' "aa-$arm-1.log" | grep -q "^CKPTARM $arm " || fault="$fault no CKPTARM line in the $arm arm;"
-                sed -E 's/\x1b\[[0-9;]*m//g' "aa-$arm-1.log" | grep -q '^STALL ' || fault="$fault no STALL line in the $arm arm;"
-              done
-              sed -E 's/\x1b\[[0-9;]*m//g' "aa-manual-1.log" | grep -q '^CKPT manual ' || fault="$fault no CKPT line in the manual arm;"
-              if [ -n "$fault" ]; then echo "INSTRUMENT FAULT after run 1:$fault" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; fi
+              if ! node scripts/diag-item2-report.mjs check bars-control-1.log bars-manual-1.log > check.txt; then
+                cat check.txt | tee -a "$GITHUB_STEP_SUMMARY"; exit 1
+              fi
+              cat check.txt >> "$GITHUB_STEP_SUMMARY"
             fi
           done
-          {
-            echo "## Per-arm result"
-            echo '```'
-            for arm in control manual; do
-              awk -v arm="$arm" '$1 == arm { n++; if ($3 == 1) c++; if ($4 > 0) f++; if ($5 > 0) s++; if ($6 != "NA" && $6 + 0 > w) w = $6 + 0 }
-                END { printf "%s: freezes %d/%d, runs with a stall >= 250 ms %d/%d, complete %d/%d, worst loop delay %.1f ms\n", arm, f, n, s, n, c, n, w }' tally.txt
-            done
-            cf=$(awk '$1 == "control" && $4 > 0' tally.txt | wc -l | tr -d ' ')
-            if [ "$cf" = 0 ]; then echo "VERDICT: NOT_EVALUATED (the control arm showed 0 freezes; this is not 'fixed')"; else echo "VERDICT: EVALUATED (the control arm froze $cf time(s)); read the STALL/DIAG lines per freeze"; fi
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          node scripts/diag-item2-report.mjs final tally.jsonl "$NODE_LEG" | tee -a "$GITHUB_STEP_SUMMARY"
