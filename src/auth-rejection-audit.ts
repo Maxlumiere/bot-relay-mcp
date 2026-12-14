@@ -243,7 +243,8 @@ function writeMarker(pending: Window[], now: number): void {
     fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
     created = true;
     const oldest = Math.min(...pending.map(unwrittenSince));
-    fs.writeSync(fd, JSON.stringify({ oldest_pending: iso(oldest), pending_windows: pending.length, at: iso(now), pid: process.pid }), 0);
+    const newest = Math.max(...pending.map((w) => w.last)); // ruling 45c1bea3: a dead writer is skipped only if THIS is before the run
+    fs.writeSync(fd, JSON.stringify({ oldest_pending: iso(oldest), newest_pending: iso(newest), pending_windows: pending.length, at: iso(now), pid: process.pid }), 0);
     fs.closeSync(fd);
     fd = null;
     fs.renameSync(tmp, target);
@@ -302,15 +303,17 @@ export function reconcileAuthRejectionMarker(): void {
     const p = path.join(dbDir(), name);
     let writer = Number(AUTH_REJECTION_MARKER_RE.exec(name)![1]);
     let oldest = "an unreadable time";
+    let newest = "an unreadable time";
     try {
-      const m = JSON.parse(fs.readFileSync(p, "utf-8")) as { pid?: unknown; oldest_pending?: unknown };
+      const m = JSON.parse(fs.readFileSync(p, "utf-8")) as { pid?: unknown; oldest_pending?: unknown; newest_pending?: unknown };
       if (Number.isInteger(m.pid) && (m.pid as number) > 0) writer = m.pid as number;
       if (typeof m.oldest_pending === "string") oldest = m.oldest_pending;
+      if (typeof m.newest_pending === "string") newest = m.newest_pending;
     } catch {
       /* unreadable: judged by its file name, reported as such */
     }
     if (writer === process.pid || pidAlive(writer)) continue;
-    log.warn(`[auth-rejection-audit] a previous run ended with unflushed auth-rejection audit since ${oldest} (process ${writer} is not running; its marker ${name}): those refusals were never written`);
+    log.warn(`[auth-rejection-audit] a previous run ended with unflushed auth-rejection audit since ${oldest} (its newest pending refusal ${newest}; process ${writer} is not running; its marker ${name}): those refusals were never written`);
     try {
       fs.unlinkSync(p);
     } catch {

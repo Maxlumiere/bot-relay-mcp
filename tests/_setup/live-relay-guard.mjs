@@ -371,13 +371,12 @@ export async function guardAfterSettled(state, opts, timing = {}) {
   const waitMs = timing.waitMs ?? AUTH_REJECTION_FLUSH_MS + SETTLE_MARGIN_MS;
   const pollMs = timing.pollMs ?? 3 * AUTH_REJECTION_FLUSH_MS;
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const runEnd = new Date().toISOString();
   await sleep(waitMs);
   // Review R1 #4 + R2: every process's PENDING MARKER beside the DB (one per process) says whether its audit could be
-  // written. None: the read is complete. One pending from before the run's end: re-poll, bounded, until it clears; else
-  // NOT_EVALUATED. Only ENOENT means absent: any other read error is pending (R2 P2-a). A marker whose writer is NOT
-  // RUNNING is stale and ignored (with a note) ONLY if its oldest pending is before the run's start; from the run's
-  // start on it is NOT_EVALUATED, never CLEAN (ruling 95d16285). NAMED BOUNDARY: a reused PID reads as running.
+  // written. None: the read is complete. A LIVE writer's marker, whatever its times: re-poll, bounded, until it clears;
+  // else NOT_EVALUATED. Only ENOENT means absent: any other read error is pending (R2 P2-a). A marker whose writer is
+  // NOT RUNNING is stale and ignored (with a note) ONLY if its NEWEST pending refusal is before the run's start;
+  // otherwise it is NOT_EVALUATED, never CLEAN (rulings 95d16285, 45c1bea3). NAMED BOUNDARY: a reused PID reads as running.
   const pidAlive = (pid) => {
     try {
       process.kill(pid, 0);
@@ -414,20 +413,20 @@ export async function guardAfterSettled(state, opts, timing = {}) {
       }
       const writer = Number.isInteger(m?.pid) && m.pid > 0 ? m.pid : Number(AUTH_REJECTION_MARKER_RE.exec(n)[1]);
       const oldest = typeof m?.oldest_pending === "string" ? m.oldest_pending : null;
-      if (oldest === null) {
-        pending ??= `an unreadable time in ${n}`;
-        continue;
-      }
-      if (oldest > runEnd) continue; // pending only since after the run: not the run's
+      const newest = typeof m?.newest_pending === "string" ? m.newest_pending : null;
       if (!pidAlive(writer)) {
-        if (typeof before.at === "string" && oldest < before.at) {
-          notes.push(`live-relay guard: NOTE ${before.file}: a stale auth-rejection marker ${n} (its writer, process ${writer}, is not running; oldest pending ${oldest}, before this run): ignored`);
+        // Ruling 45c1bea3: a DEAD writer's marker is skipped ONLY if its NEWEST pending refusal is before the run's start
+        // (a marker without that time is never skipped). NAMED BOUNDARY: refusals made after its last failed flush and
+        // before it died are crash loss (≤ one interval), not in any marker.
+        if (newest !== null && typeof before.at === "string" && newest < before.at) {
+          notes.push(`live-relay guard: NOTE ${before.file}: a stale auth-rejection marker ${n} (its writer, process ${writer}, is not running; newest pending ${newest}, before this run): ignored`);
           continue;
         }
-        pending ??= `${oldest} (its writer, process ${writer}, is not running: those refusals were never written)`;
+        pending ??= `${oldest ?? "an unreadable time"} (its writer, process ${writer}, is not running: those refusals were never written)`;
         continue;
       }
-      pending ??= oldest;
+      // A LIVE writer's marker always means: wait within the bound, then NOT_EVALUATED, whatever its times.
+      pending ??= oldest ?? `an unreadable time in ${n}`;
     }
     return { pending, notes };
   };

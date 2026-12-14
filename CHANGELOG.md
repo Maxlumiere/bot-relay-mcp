@@ -32,9 +32,11 @@
   `last_at`.
   - This also closes a miss the guard already had. A refusal during a run that updated a window opened just before
     the run was not seen.
-  - The guard's one final wait also reads the daemon's pending marker. If refusals from before the run's end are still
-    pending after a bounded re-poll, that database reads NOT_EVALUATED, never CLEAN. This does not fail the run by
-    itself; offenders found in the same read still do.
+  - The guard's one final wait also reads every pending marker beside the database. A running writer's marker that is
+    still there after a bounded re-poll makes that database read NOT_EVALUATED, never CLEAN. So does an unreadable
+    marker. This does not fail the run by itself; offenders found in the same read still do.
+  - A marker whose writer is no longer running is ignored, with a note, only when its newest pending refusal is before
+    the run's start.
 - **Fixed:** a refused call could still wait on a held lock through the periodic maintenance tick (due webhook
   retries and the expired rotation-grace sweep), which ran on every fifth call before authentication.
   - The tick now runs only for token-verified calls, after authentication. Unauthenticated traffic drives no writes.
