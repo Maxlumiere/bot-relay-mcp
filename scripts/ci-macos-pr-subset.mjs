@@ -35,6 +35,13 @@ export const MACOS_PR_PATTERNS = [
 export const MACOS_PR_ALWAYS = [
   "tests/doorbell-pr7-supervisor.test.ts", // real host/process identity through liveness.ts (ioreg on darwin)
   "tests/public-leak-gate.test.ts", // a recorded root spelled in another case: needs a case-insensitive filesystem (APFS)
+  // Wall-clock-sensitive on the macOS runner: SQLite's busy wait and the delivery deadlines. #509's rows assumed
+  // busy_timeout (5000 ms) was ~5 s of wall time; on the loaded macos runner it ran past a 7-8 s lock hold, and the
+  // rows first failed on main, because a PR's macOS job had never run them.
+  "tests/webhook-delivery-busy.test.ts",
+  "tests/webhook-delivery-prelog.test.ts",
+  "tests/webhook-delivery-deadline.test.ts",
+  "tests/webhook-delivery-failover.test.ts",
 ];
 
 const matches = (src) => MACOS_PR_PATTERNS.some((re) => re.test(src));
