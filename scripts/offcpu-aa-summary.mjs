@@ -5,137 +5,215 @@
 // See LICENSE for full terms.
 
 /**
- * BRANCH-ONLY (never merged): the pre-registered A/A of the timing-bars step, off-CPU sampler OFF vs ON (item 6).
- * Reads <dir>/<i>-off.log|rc, <i>-on.log|rc and <i>-p14.json (the sampler's P1/P4 controls, after each ON run), and
- * prints a markdown verdict. PASS needs all three, on this leg:
- *   (1) no red and no FAULT in the ON arm that the OFF arm lacks: every (kind, test) seen in ON is seen in OFF, where
- *       kind is a failed expected test (vitest ×), a final NOT_EVALUATED, or a fixture fault (the gate's report line);
- *   (2) the P1 and P4 controls PASSED in every ON run;
- *   (3) for each bar (BAR label) and each instrument (AVAILABILITY d, LOOP d, the deciding attempt's paired median
- *       d), the ON arm's p95 (nearest rank) lies inside [min, max] of the OFF arm's values.
- * Missing data is never a pass: a run without its log, a bar missing from a run, or an absent P1/P4 report reads
- * NOT_EVALUATED, named.
+ * BRANCH-ONLY (never merged): the pre-registered A/A of the timing-bars step, off-CPU sampler OFF vs ON (item 6), as
+ * corrected before dispatch (ruling 8bb0d707: the first rule false-failed by chance, about 24% per comparison).
+ * Reads <dir>/<i>-off.log|rc, <i>-on.log|rc and <i>-p14.json (the sampler's P1/P4 controls after each ON run), for
+ * pairs i = 1..N, and prints a markdown verdict for THIS Node leg. PASS needs all three:
+ *   (1a) no NEW bad kind in ON that OFF lacks. NEW (never seen on main): a fixture fault; ran != expected; a failing
+ *        test outside the expected set; an expected test failing for any reason other than the known freeze or stall.
+ *   (1b) the KNOWN freeze/stall kind (a failure block naming the ceiling freeze, or a final NOT_EVALUATED) FAILs only
+ *        if the ON count of runs with it minus the OFF count is >= 4.
+ *   (2)  P1 and P4 PASSED in every ON run (missing = NOT_EVALUATED, never a pass).
+ *   (3)  per BAR label x {AVAILABILITY d, LOOP d} (the deciding attempt's paired median d), FAIL only if BOTH
+ *        (i) a one-sided exact Wilcoxon signed-rank test on the N paired differences (ON - OFF, pair by pair; ON > OFF)
+ *            gives p < 0.05 / m (Bonferroni; m = every comparison over BOTH Node legs = NODES x labels x 2), AND
+ *        (ii) the median paired difference is >= 10% of that bar's threshold (its BAR line's effect size).
+ *        The table reports p, the median difference and the floor either way.
+ * Missing data is never a pass: a missing log, a bar missing from a run, or an absent P1/P4 report reads NOT_EVALUATED.
  */
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const dir = process.argv[2];
-if (!dir) {
-  console.error("usage: offcpu-aa-summary.mjs <runs dir>");
-  process.exit(2);
+export const NODES = 2; // the Node legs of the A/A (22, 24.13.0): m counts both
+export const KNOWN_MARGIN = 4; // (1b)
+export const FLOOR_FRACTION = 0.1; // (3)(ii)
+export const ALPHA = 0.05; // (3)(i), before Bonferroni
+const FREEZE_TEXT = "(a freeze: its UNCOVERED time is itself over the ceiling)";
+const FINAL_NE_TEXT = "NOT_EVALUATED, FINAL";
+
+/** The expected set, read from scripts/run-timing-bars.mjs itself (never a second copy). */
+export function expectedSet(root) {
+  const src = fs.readFileSync(path.join(root, "scripts", "run-timing-bars.mjs"), "utf-8");
+  const m = /const EXPECTED = \[([\s\S]*?)\];/.exec(src);
+  if (!m) throw new Error("scripts/run-timing-bars.mjs: no EXPECTED array");
+  return [...m[1].matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((x) => JSON.parse(`"${x[1]}"`));
 }
-const clean = (s) => s.replace(/\x1b\[[0-9;]*m/g, "");
-const read = (f) => {
-  try {
-    return clean(fs.readFileSync(path.join(dir, f), "utf-8"));
-  } catch {
-    return null;
+
+/** One-sided exact Wilcoxon signed-rank p-value, H1: the differences are shifted above 0. Zeros dropped; ties get average ranks. */
+export function wilcoxonGreater(diffs) {
+  const d = diffs.filter((x) => x !== 0);
+  const n = d.length;
+  if (n === 0) return 1;
+  const abs = d.map((x, i) => ({ a: Math.abs(x), i })).sort((p, q) => p.a - q.a);
+  const rank2 = new Array(n); // ranks x 2, so average ranks stay integers
+  for (let k = 0; k < n; ) {
+    let j = k;
+    while (j + 1 < n && abs[j + 1].a === abs[k].a) j++;
+    const avg2 = k + 1 + j + 1; // (k+1 + j+1) / 2, doubled
+    for (let t = k; t <= j; t++) rank2[abs[t].i] = avg2;
+    k = j + 1;
   }
+  const wPlus2 = d.reduce((s, x, i) => s + (x > 0 ? rank2[i] : 0), 0);
+  const total = rank2.reduce((s, r) => s + r, 0);
+  let dist = new Map([[0, 1]]); // the null: each rank's sign is + or - with probability 1/2
+  for (const r of rank2) {
+    const next = new Map();
+    for (const [s, c] of dist) {
+      next.set(s, (next.get(s) ?? 0) + c);
+      next.set(s + r, (next.get(s + r) ?? 0) + c);
+    }
+    dist = next;
+  }
+  let tail = 0;
+  for (const [s, c] of dist) if (s >= wPlus2) tail += c;
+  void total;
+  return tail / 2 ** n;
+}
+
+const median = (xs) => {
+  const s = [...xs].sort((a, b) => a - b);
+  const k = Math.floor(s.length / 2);
+  return s.length % 2 ? s[k] : (s[k - 1] + s[k]) / 2;
 };
-const runs = [...new Set(fs.readdirSync(dir).map((f) => /^(\d+)-(off|on)\.log$/.exec(f)?.[1]).filter(Boolean))].map(Number).sort((a, b) => a - b);
-const BAR = /^(?:parallel suite: context, not a gate reading \| )?BAR (.+?) \| AVAILABILITY \S+ \(median d=(-?[\d.]+), median \|a\|=[\d.]+\) \| LOOP \S+ \(median d=(-?[\d.]+),/;
+
+const BAR = /^(?:parallel suite: context, not a gate reading \| )?BAR (.+?) \| AVAILABILITY \S+ \(median d=(-?[\d.]+), median \|a\|=[\d.]+\) \| LOOP \S+ \(median d=(-?[\d.]+), median \|a\|=[\d.]+\) \| effect size (\d+(?:\.\d+)?) ms/;
 const REPORT = /^timing bars: ran (\d+) \(expected exactly (\d+)\), failed (\d+), not evaluated (\d+), fixture faults (\d+)/;
 
-function parseRun(log) {
-  const bars = new Map(); // label -> { avail, loop } of the LAST (deciding) attempt
-  const bad = new Set();
+export function parseRun(log, expected) {
+  const lines = log.replace(/\x1b\[[0-9;]*m/g, "").split("\n").map((l) => l.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z /, "").trimEnd());
+  const bars = new Map(); // label -> { avail, loop, effect } of the LAST (deciding) attempt
   let report = null;
-  for (const raw of log.split("\n")) {
-    const line = raw.replace(/^\S+Z /, "").trimEnd();
+  const blocks = []; // { title, text }: each vitest failure block
+  let cur = null;
+  for (const line of lines) {
     const b = BAR.exec(line);
-    if (b) bars.set(b[1], { avail: Number(b[2]), loop: Number(b[3]) });
-    const x = /^\s*× tests\/\S+ > (.+?)(?: \d+ms)?$/.exec(line);
-    if (x) bad.add(`failed: ${x[1]}`);
+    if (b) bars.set(b[1], { avail: Number(b[2]), loop: Number(b[3]), effect: Number(b[4]) });
     const r = REPORT.exec(line.trim());
     if (r) report = { ran: +r[1], expected: +r[2], failed: +r[3], ne: +r[4], faults: +r[5] };
+    const f = /^\s*FAIL\s+tests\/\S+ > (.+)$/.exec(line);
+    if (f) {
+      cur = { title: f[1].split(" > ").at(-1), text: "" };
+      blocks.push(cur);
+    } else if (cur) {
+      if (/^⎯{3,}/.test(line.trim()) && cur.text) cur = null;
+      else cur.text += line + "\n";
+    }
+  }
+  const isExpected = (t) => expected.some((e) => t.includes(e));
+  const newKinds = new Set();
+  let known = false;
+  for (const bl of blocks) {
+    if (isExpected(bl.title) && (bl.text.includes(FREEZE_TEXT) || bl.text.includes(FINAL_NE_TEXT))) known = true;
+    else newKinds.add(isExpected(bl.title) ? `an expected test failed, not by the freeze or a stall: ${bl.title}` : `an unknown failing test: ${bl.title}`);
   }
   if (report) {
-    if (report.ne > 0) bad.add(`final NOT_EVALUATED x${report.ne}`);
-    if (report.faults > 0) bad.add(`fixture fault x${report.faults}`);
-    if (report.ran !== report.expected) bad.add(`ran ${report.ran} of ${report.expected}`);
-  } else bad.add("no gate report line (the step did not finish)");
-  return { bars, bad, report };
+    if (report.faults > 0) newKinds.add(`fixture fault x${report.faults}`);
+    if (report.ran !== report.expected) newKinds.add(`ran ${report.ran} of ${report.expected}`);
+    if (report.ne > 0) known = true;
+  } else newKinds.add("no gate report line (the step did not finish)");
+  return { bars, report, newKinds, known };
 }
 
-const arms = { off: [], on: [] };
-const missing = [];
-for (const i of runs) {
-  for (const arm of ["off", "on"]) {
-    const log = read(`${i}-${arm}.log`);
-    if (log === null) {
-      missing.push(`${i}-${arm}.log`);
-      continue;
-    }
-    arms[arm].push({ i, rc: (read(`${i}-${arm}.rc`) ?? "?").trim(), ...parseRun(log) });
-  }
-}
-
-// (2) P1 and P4 in every ON run
-const p14 = [];
-for (const r of arms.on) {
-  const j = read(`${r.i}-p14.json`);
-  let verdict = "NOT_EVALUATED (no report)";
-  if (j) {
+export function summarize(dir, expected) {
+  const read = (f) => {
     try {
-      const results = JSON.parse(j).testResults.flatMap((f) => f.assertionResults);
-      const st = (p) => results.find((a) => a.title.startsWith(p))?.status ?? "absent";
-      const s1 = st("P1:");
-      const s4 = st("P4:");
-      verdict = s1 === "passed" && s4 === "passed" ? "PASS" : `FAIL (P1 ${s1}, P4 ${s4})`;
+      return fs.readFileSync(path.join(dir, f), "utf-8");
+    } catch {
+      return null;
+    }
+  };
+  const pairs = [...new Set(fs.readdirSync(dir).map((f) => /^(\d+)-(off|on)\.log$/.exec(f)?.[1]).filter(Boolean))].map(Number).sort((a, b) => a - b);
+  const runs = { off: new Map(), on: new Map() };
+  const missing = [];
+  for (const i of pairs) {
+    for (const arm of ["off", "on"]) {
+      const log = read(`${i}-${arm}.log`);
+      if (log === null) missing.push(`${i}-${arm}.log`);
+      else runs[arm].set(i, { rc: (read(`${i}-${arm}.rc`) ?? "?").trim(), ...parseRun(log, expected) });
+    }
+  }
+  // (1a) and (1b)
+  const offNew = new Set([...runs.off.values()].flatMap((r) => [...r.newKinds]));
+  const onNewOnly = [...new Set([...runs.on.values()].flatMap((r) => [...r.newKinds]))].filter((k) => !offNew.has(k));
+  const knownOn = [...runs.on.values()].filter((r) => r.known).length;
+  const knownOff = [...runs.off.values()].filter((r) => r.known).length;
+  const p1a = onNewOnly.length === 0 ? "PASS" : "FAIL";
+  const p1b = knownOn - knownOff >= KNOWN_MARGIN ? "FAIL" : "PASS";
+  // (2)
+  const p14 = [...runs.on.keys()].map((i) => {
+    const j = read(`${i}-p14.json`);
+    if (!j) return { i, v: "NOT_EVALUATED (no report)" };
+    try {
+      const res = JSON.parse(j).testResults.flatMap((f) => f.assertionResults);
+      const st = (p) => res.find((a) => a.title.startsWith(p))?.status ?? "absent";
+      return { i, v: st("P1:") === "passed" && st("P4:") === "passed" ? "PASS" : `FAIL (P1 ${st("P1:")}, P4 ${st("P4:")})` };
     } catch (e) {
-      verdict = `NOT_EVALUATED (unreadable: ${e.message})`;
+      return { i, v: `NOT_EVALUATED (unreadable: ${e.message})` };
+    }
+  });
+  const p2 = p14.some((p) => p.v.startsWith("FAIL")) ? "FAIL" : p14.length === pairs.length && p14.every((p) => p.v === "PASS") ? "PASS" : "NOT_EVALUATED";
+  // (3)
+  const labels = [...new Set([...runs.off.values(), ...runs.on.values()].flatMap((r) => [...r.bars.keys()]))].sort();
+  const m = NODES * labels.length * 2;
+  const rows = [];
+  let any3Fail = false;
+  let any3NE = false;
+  for (const label of labels) {
+    for (const [inst, name] of [["avail", "AVAILABILITY d"], ["loop", "LOOP d"]]) {
+      const diffs = [];
+      let effect = null;
+      let gap = false;
+      for (const i of pairs) {
+        const a = runs.on.get(i)?.bars.get(label);
+        const b = runs.off.get(i)?.bars.get(label);
+        if (!a || !b) {
+          gap = true;
+          continue;
+        }
+        diffs.push(+(a[inst] - b[inst]).toFixed(3));
+        effect ??= a.effect;
+      }
+      if (gap || diffs.length === 0) {
+        any3NE = true;
+        rows.push(`| ${label} | ${name} | NOT_EVALUATED (${diffs.length} of ${pairs.length} pairs have the bar in both arms) | | | |`);
+        continue;
+      }
+      const p = wilcoxonGreater(diffs);
+      const md = median(diffs);
+      const floor = FLOOR_FRACTION * effect;
+      const fail = p < ALPHA / m && md >= floor;
+      if (fail) any3Fail = true;
+      rows.push(`| ${label} | ${name} | ${p.toExponential(2)} | ${md.toFixed(1)} | ${floor.toFixed(1)} | ${fail ? "FAIL" : "pass"} |`);
     }
   }
-  p14.push({ i: r.i, verdict });
+  const p3 = any3Fail ? "FAIL" : any3NE ? "NOT_EVALUATED" : "PASS";
+  const parts = [p1a, p1b, p2, p3];
+  const overall = missing.length ? "NOT_EVALUATED" : parts.includes("FAIL") ? "FAIL" : parts.every((x) => x === "PASS") ? "PASS" : "NOT_EVALUATED";
+  const out = [];
+  out.push(`## Off-CPU sampler A/A: ${overall} (${process.version}; ${runs.off.size} OFF runs, ${runs.on.size} ON runs; m = ${m}, alpha/m = ${(ALPHA / m).toExponential(2)})`);
+  if (missing.length) out.push(`Missing logs: ${missing.join(", ")}`);
+  out.push(`- (1a) no NEW bad kind in ON that OFF lacks: **${p1a}**${onNewOnly.length ? `: ${onNewOnly.join("; ")}` : ""}`);
+  out.push(`- (1b) the known freeze/stall: runs with it ON ${knownOn}, OFF ${knownOff}; FAIL iff ON - OFF >= ${KNOWN_MARGIN}: **${p1b}**`);
+  out.push(`- (2) P1/P4 in every ON run: **${p2}** (${p14.map((p) => `#${p.i} ${p.v}`).join(", ")})`);
+  out.push(`- (3) per bar and instrument, FAIL iff Wilcoxon p < alpha/m AND median paired difference >= 10% of the threshold: **${p3}**`);
+  out.push("");
+  out.push("Per run: " + ["off", "on"].map((a) => `${a.toUpperCase()}: ${[...runs[a]].map(([i, r]) => `#${i} rc=${r.rc}${r.known ? " [known freeze/stall]" : ""}${r.newKinds.size ? ` [${[...r.newKinds].join("; ")}]` : ""}`).join(", ")}`).join(" | "));
+  out.push("");
+  out.push("| bar | instrument | Wilcoxon p (ON > OFF) | median paired diff (ms) | floor (ms) | verdict |");
+  out.push("|---|---|---|---|---|---|");
+  out.push(...rows);
+  return { overall, parts: { p1a, p1b, p2, p3 }, text: out.join("\n") };
 }
 
-// (1) every bad thing in ON is also in OFF
-const offBad = new Set(arms.off.flatMap((r) => [...r.bad]));
-const onOnly = [...new Set(arms.on.flatMap((r) => [...r.bad]))].filter((k) => !offBad.has(k));
-
-// (3) per bar and instrument: ON p95 inside the OFF range
-const labels = [...new Set([...arms.off, ...arms.on].flatMap((r) => [...r.bars.keys()]))].sort();
-const p95 = (xs) => {
-  const s = [...xs].sort((a, b) => a - b);
-  return s[Math.max(0, Math.ceil(0.95 * s.length) - 1)];
-};
-const rows = [];
-let barsNE = false;
-for (const label of labels) {
-  for (const inst of ["avail", "loop"]) {
-    const off = arms.off.map((r) => r.bars.get(label)?.[inst]).filter((v) => v !== undefined);
-    const on = arms.on.map((r) => r.bars.get(label)?.[inst]).filter((v) => v !== undefined);
-    let verdict;
-    if (off.length !== arms.off.length || on.length !== arms.on.length || off.length === 0 || on.length === 0) {
-      verdict = `NOT_EVALUATED (values: OFF ${off.length}/${arms.off.length}, ON ${on.length}/${arms.on.length})`;
-      barsNE = true;
-    } else {
-      const lo = Math.min(...off);
-      const hi = Math.max(...off);
-      const q = p95(on);
-      verdict = q >= lo && q <= hi ? "inside" : "OUTSIDE";
-    }
-    const fmt = (xs) => (xs.length ? `${Math.min(...xs).toFixed(1)} / ${[...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)].toFixed(1)} / ${Math.max(...xs).toFixed(1)}` : "-");
-    rows.push(`| ${label} | ${inst === "avail" ? "AVAILABILITY d" : "LOOP d"} | ${fmt(off)} | ${on.length ? p95(on).toFixed(1) : "-"} | ${verdict} |`);
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
+  const dir = process.argv[2];
+  if (!dir) {
+    console.error("usage: offcpu-aa-summary.mjs <runs dir>");
+    process.exit(2);
   }
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const r = summarize(dir, expectedSet(root));
+  console.log(r.text);
+  process.exit(r.overall === "PASS" ? 0 : 1);
 }
-
-const part1 = onOnly.length === 0 ? "PASS" : "FAIL";
-const part2 = p14.length === arms.on.length && p14.every((p) => p.verdict === "PASS") ? "PASS" : p14.some((p) => p.verdict.startsWith("FAIL")) ? "FAIL" : "NOT_EVALUATED";
-const part3 = rows.some((r) => r.includes("OUTSIDE")) ? "FAIL" : barsNE ? "NOT_EVALUATED" : "PASS";
-const overall = missing.length > 0 ? "NOT_EVALUATED" : [part1, part2, part3].includes("FAIL") ? "FAIL" : [part1, part2, part3].every((p) => p === "PASS") ? "PASS" : "NOT_EVALUATED";
-
-const out = [];
-out.push(`## Off-CPU sampler A/A: ${overall} (${process.version}; ${arms.off.length} OFF runs, ${arms.on.length} ON runs)`);
-if (missing.length) out.push(`Missing logs: ${missing.join(", ")}`);
-out.push(`- (1) no red/FAULT in ON that OFF lacks: **${part1}**${onOnly.length ? `: ${onOnly.join("; ")}` : ""}`);
-out.push(`- (2) P1/P4 controls in every ON run: **${part2}** (${p14.map((p) => `#${p.i} ${p.verdict}`).join(", ")})`);
-out.push(`- (3) each bar's ON p95 inside the OFF range: **${part3}**`);
-out.push("");
-out.push("Per run (rc, and what went wrong): " + ["off", "on"].map((a) => `${a.toUpperCase()}: ${arms[a].map((r) => `#${r.i} rc=${r.rc}${r.bad.size ? ` [${[...r.bad].join("; ")}]` : ""}`).join(", ")}`).join(" | "));
-out.push("");
-out.push("| bar | instrument | OFF min / median / max (ms) | ON p95 (ms) | ON p95 vs OFF range |");
-out.push("|---|---|---|---|---|");
-out.push(...rows);
-console.log(out.join("\n"));
-process.exit(overall === "PASS" ? 0 : 1);
