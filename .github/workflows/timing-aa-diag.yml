@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       runs:
-        description: "How many A/A runs (each ~1 min)"
+        description: "How many A/A runs PER ARM, 1..200 (each ~6.3 s measured on ubuntu-latest, ~8 s with vitest startup)"
         required: false
         default: "5"
       offcpu:
@@ -64,7 +64,7 @@ jobs:
         run: |
           case "$RUNS" in ''|*[!0-9]*) echo "runs must be a number, got '$RUNS'"; exit 1 ;; esac
           case "$OFFCPU" in 0) ;; 1) export RELAY_TIMING_OFFCPU=1 ;; *) echo "offcpu must be 0 or 1, got '$OFFCPU'"; exit 1 ;; esac
-          [ "$RUNS" -ge 1 ] && [ "$RUNS" -le 20 ] || { echo "runs must be 1..20, got $RUNS"; exit 1; }
+          [ "$RUNS" -ge 1 ] && [ "$RUNS" -le 200 ] || { echo "runs must be 1..200, got $RUNS"; exit 1; }
           {
             echo "## Item 2 checkpoint diag: $RUNS runs PER ARM, interleaved (offcpu=$OFFCPU, $(node --version), $(uname -sr))"
             echo "control = default auto-checkpoint (1000 pages); manual = wal_autocheckpoint=0 + a timed PASSIVE checkpoint every 1000 ms."
