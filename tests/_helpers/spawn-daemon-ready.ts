@@ -13,20 +13,23 @@
  * 127.0.0.1:P bind beside 0.0.0.0:P; ::1 and 127.0.0.1 never conflict), and "localhost" may resolve to either family.
  *
  * The contract (tests/spawn-daemon-ready.test.ts):
- *   - READY = a WHOLE stderr line that ends with "HTTP server listening on http://HOST:PORT", the main listener's line
- *     (src/transport/http.ts) for the exact host and port this child was given, while the child has not exited.
- *     The owner-peek listener's line (it carries a suffix) is not it, and nothing that answers on the port is.
+ *   - READY = a WHOLE stderr line that is a complete logger record at [info] whose message IS "HTTP server listening
+ *     on http://HOST:PORT", the main listener's line (src/transport/http.ts) for the exact host and port this child
+ *     was given, while the child has not exited. Not the owner-peek listener's line (it carries a suffix), not a record
+ *     that merely ends with the text, and nothing that answers on the port.
  *   - The returned baseUrl is built from that exact host (an IPv6 host is bracketed); use it, never "localhost". The
- *     host must be an IP literal (a name can resolve to either family) and must not be an unspecified address
- *     (0.0.0.0, ::): a wildcard is a way to bind, not a destination, and a more specific listener on the same port
- *     answers a connection to it.
+ *     host must be an IP literal (a name can resolve to either family), carry no zone id, and not be an unspecified
+ *     address in any spelling, judged by address bytes (0.0.0.0, ::, ::ffff:0.0.0.0, ...): a wildcard is a way to
+ *     bind, not a destination, and a more specific listener on the same port answers a connection to it.
  *   - A child that exits before it is ready: a throw carrying its stderr and exit code. A child that is not ready by
  *     timeoutMs: it is killed, then a throw carrying its stderr and pid.
  *   - Retried on a FRESH port (maxAttempts in all, then a throw) ONLY when the child exits with status 1 after the
- *     daemon's own main-listener line for this host:port (src/index.ts, onMainListenError). Any other EADDRINUSE (a side
- *     listener's) or any other status is a failure: a retry would hide it.
+ *     daemon's own main-listener record for this host:port (src/index.ts, onMainListenError: a complete [error] record
+ *     whose message is that line, its " To fix:" remedy allowed). Any other EADDRINUSE (a side listener's, a quote of
+ *     the line) or any other status is a failure: a retry would hide it.
  *   - Once ready, the deadline is cleared and the helper's close/error listeners are removed; stderr capture goes on,
- *     bounded to the last STDERR_TAIL BYTES. No path leaves a timer of the helper's armed.
+ *     bounded to the last STDERR_TAIL bytes as decoded. No path leaves a timer of the helper's armed (every one is
+ *     armed through helperTimers, which the tests account for).
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import net from "node:net";
@@ -77,11 +80,14 @@ export class SpawnDaemonError extends Error {
 }
 
 /**
- * The readiness test over a stream of stderr chunks: ready only once a WHOLE line (ended by \n) ends with the main
- * listener's line for exactly this host and port. A partial line is held until its end arrives (bounded).
+ * The readiness test over a stream of stderr chunks: ready only once a WHOLE line (ended by \n) is a complete logger
+ * record (src/logger.ts: "<ISO time> [bot-relay] [info] <message>") whose message IS the main listener's line for
+ * exactly this host and port. Not a record that merely ends with the text, not the bare text. A partial line is held
+ * until its end arrives (bounded). NAMED BOUNDARY: the line is logged at info, so a child run with RELAY_LOG_LEVEL
+ * above info never reports ready (the helper then throws at the deadline, with its stderr).
  */
 export function readinessScanner(host: string, port: number): { push(chunk: string): boolean } {
-  const want = `HTTP server listening on http://${host}:${port}`;
+  const record = new RegExp(`^${LOG_TIME} \\[bot-relay\\] \\[info\\] ${escapeRe(`HTTP server listening on http://${host}:${port}`)}$`);
   let partial = "";
   let ready = false;
   return {
@@ -92,7 +98,7 @@ export function readinessScanner(host: string, port: number): { push(chunk: stri
       while ((nl = partial.indexOf("\n")) >= 0) {
         const line = partial.slice(0, nl).replace(/\r$/, "");
         partial = partial.slice(nl + 1);
-        if (line === want || line.endsWith(` ${want}`)) {
+        if (record.test(line)) {
           ready = true;
           return true;
         }
@@ -103,56 +109,107 @@ export function readinessScanner(host: string, port: number): { push(chunk: stri
   };
 }
 
+/** The logger's timestamp (src/logger.ts: new Date().toISOString()). */
+const LOG_TIME = "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z";
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 const attemptsText = (n: number): string => (n === 1 ? "1 attempt" : `${n} attempts`);
 const withStderr = (msg: string, tail: string): string =>
   `${msg}\n--- the child's stderr (its last ${Buffer.byteLength(tail, "utf8")} bytes) ---\n${tail || "(empty)"}`;
 
-/** The last `max` BYTES of a byte stream (a bound on characters is not one on bytes). */
-class ByteTail {
+/** Bytes a UTF-8 sequence takes, by its lead byte (0 for a continuation byte). */
+const seqLen = (b: number): number => ((b & 0xc0) === 0x80 ? 0 : b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : b >= 0xc0 ? 2 : 1);
+
+/**
+ * The last `max` BYTES of a byte stream, bounded in bytes AS DECODED (a bound on characters is not one on bytes).
+ * text(): a sequence cut at the front is dropped; one still arriving at the end (a lead byte whose continuation has
+ * not come) is WITHHELD, not decoded to U+FFFD; and malformed input, whose every bad byte decodes to U+FFFD (3 bytes),
+ * is cut back to `max` bytes after decoding.
+ */
+export class ByteTail {
   private buf = Buffer.alloc(0);
   constructor(private readonly max: number) {}
   push(chunk: Buffer): void {
     this.buf = Buffer.concat([this.buf, chunk]);
     if (this.buf.length > this.max) this.buf = this.buf.subarray(this.buf.length - this.max);
   }
-  /** As text. A cut inside a multi-byte character at the front is dropped (it would decode to U+FFFD, 3 bytes). */
   text(): string {
+    const b = this.buf;
     let start = 0;
-    while (start < this.buf.length && start < 4 && (this.buf[start] & 0xc0) === 0x80) start++;
-    return this.buf.subarray(start).toString("utf8");
+    while (start < b.length && start < 3 && seqLen(b[start]) === 0) start++;
+    let end = b.length;
+    for (let i = 1; i <= 3 && end - i >= start; i++) {
+      const n = seqLen(b[end - i]);
+      if (n === 0) continue; // a continuation byte: look further back for its lead
+      if (n > i) end -= i; // its sequence needs more bytes than have arrived
+      break;
+    }
+    const s = b.subarray(start, end).toString("utf8");
+    if (Buffer.byteLength(s, "utf8") <= this.max) return s;
+    // Only malformed input grows when decoded. Re-encode, keep the last `max` bytes, drop a cut sequence at the front:
+    // what remains is valid UTF-8 (it came from an encoding), so it decodes to exactly its own length.
+    const e = Buffer.from(s, "utf8");
+    let k = e.length - this.max;
+    while (k < e.length && seqLen(e[k]) === 0) k++;
+    return e.subarray(k).toString("utf8");
   }
 }
 
 /**
- * The daemon's OWN refusal to bind its main listener (src/index.ts, onMainListenError, transport "http"): this exact line
- * for this host:port, then exit status 1. Nothing else is a port collision: a side listener's EADDRINUSE, or this line
- * with another status, is a failure, never a retry.
+ * The daemon's OWN refusal to bind its main listener (src/index.ts, onMainListenError, transport "http"): a COMPLETE
+ * logger record at [error] whose message IS this line for this host:port, optionally followed by the daemon's own
+ * " To fix: ..." remedy, then exit status 1 with no signal. Nothing else is a port collision: a side listener's
+ * EADDRINUSE, a record that quotes or embeds the line, an unterminated record, or another status is a failure, never a
+ * retry (a retry would hide it).
  */
-const mainInUseLine = (host: string, port: number): string =>
-  `[http] the HTTP listener could not bind ${host}:${port} (EADDRINUSE): this is an HTTP-only relay, so it exits (1).`;
-function isMainListenerInUse(tail: string, host: string, port: number, code: number | null, signal: NodeJS.Signals | null): boolean {
+export function mainListenerInUse(tail: string, host: string, port: number, code: number | null, signal: NodeJS.Signals | null): boolean {
   if (code !== 1 || signal !== null) return false;
-  const want = mainInUseLine(host, port);
-  return tail.split("\n").some((l) => l.includes(` ${want}`));
+  const msg = `[http] the HTTP listener could not bind ${host}:${port} (EADDRINUSE): this is an HTTP-only relay, so it exits (1).`;
+  const record = new RegExp(`^${LOG_TIME} \\[bot-relay\\] \\[error\\] ${escapeRe(msg)}( To fix: [^\\n]*)?$`);
+  const lines = tail.split("\n");
+  lines.pop(); // what follows the last newline is not a complete record
+  return lines.some((l) => record.test(l.replace(/\r$/, "")));
 }
 
-/** An unspecified address (0.0.0.0, ::, any all-zero form): a wildcard to bind, never a destination that names ONE listener. */
-function isUnspecified(host: string): boolean {
-  if (net.isIPv4(host)) return host === "0.0.0.0";
-  const v6 = host.toLowerCase().replace(/^::ffff:/, "");
-  return net.isIPv4(v6) ? v6 === "0.0.0.0" : /^[0:]+$/.test(v6);
+/** The unspecified addresses, compared by address BYTES (BlockList parses dotted tails and IPv4-mapped forms). */
+const UNSPECIFIED = new net.BlockList();
+UNSPECIFIED.addAddress("0.0.0.0", "ipv4");
+UNSPECIFIED.addAddress("::", "ipv6");
+
+/**
+ * Why a host cannot be used, or null. It must be an IP literal (a name can resolve to either family), carry no zone id
+ * (a scoped address names an interface, not one listener), and not be an unspecified address in any spelling
+ * (0.0.0.0, ::, ::0.0.0.0, ::ffff:0.0.0.0, ...): a wildcard is a way to bind, not a destination.
+ */
+export function hostRefusal(host: string): string | null {
+  if (host.includes("%")) return `"${host}" carries a zone id: refused, a scoped address is not one listener's identity`;
+  const fam = net.isIP(host);
+  if (fam === 0) return `the host must be an IP literal (got "${host}"): a name can resolve to either address family`;
+  if (UNSPECIFIED.check(host, fam === 6 ? "ipv6" : "ipv4")) {
+    return `"${host}" is an unspecified address, a wildcard to bind, not a destination: a more specific listener on the same port would answer a connection to it`;
+  }
+  return null;
 }
+
+/**
+ * The timer functions the helper arms every timer with. Tests replace them to account for exactly the helper's timers
+ * (explicit attribution, not a guess from stacks); nothing else should touch them.
+ */
+export const helperTimers = {
+  setTimeout: (fn: () => void, ms: number): ReturnType<typeof setTimeout> => setTimeout(fn, ms),
+  clearTimeout: (h: ReturnType<typeof setTimeout>): void => clearTimeout(h),
+};
 
 /** Waits for the child to close, at most `ms`; the timer and the listener are removed whichever comes first. */
 function closedWithin(child: ChildProcess, ms: number): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
   return new Promise<void>((res) => {
     const finish = (): void => {
-      clearTimeout(t);
+      helperTimers.clearTimeout(t);
       child.off("close", finish);
       res();
     };
-    const t = setTimeout(finish, ms);
+    const t = helperTimers.setTimeout(finish, ms);
     child.on("close", finish);
   });
 }
@@ -174,7 +231,7 @@ function attemptOnce(opts: SpawnDaemonReadyOptions, host: string, port: number, 
 
     const done = (): void => {
       settled = true;
-      clearTimeout(timer);
+      helperTimers.clearTimeout(timer);
       child.off("close", onClose);
       child.off("error", onError);
     };
@@ -191,7 +248,7 @@ function attemptOnce(opts: SpawnDaemonReadyOptions, host: string, port: number, 
       if (settled) return;
       done();
       const text = tail.text();
-      if (isMainListenerInUse(text, host, port, code, signal)) return resolve({ kind: "in-use", tail: text });
+      if (mainListenerInUse(text, host, port, code, signal)) return resolve({ kind: "in-use", tail: text });
       reject(new SpawnDaemonError(
         withStderr(`spawnDaemonReady: the child exited with code ${code}${signal ? ` (signal ${signal})` : ""} before it reported listening on ${where}`, text),
         text, ctx.n, ctx.ports, child.pid,
@@ -203,7 +260,7 @@ function attemptOnce(opts: SpawnDaemonReadyOptions, host: string, port: number, 
       const text = tail.text();
       reject(new SpawnDaemonError(withStderr(`spawnDaemonReady: could not start the child: ${err.message}`, text), text, ctx.n, ctx.ports, child.pid));
     };
-    const timer = setTimeout(() => {
+    const timer = helperTimers.setTimeout(() => {
       if (settled) return;
       done();
       // Kill it and wait for it to be gone (bounded, cleaned up either way), so a give-up never leaves a daemon behind.
@@ -226,12 +283,8 @@ function attemptOnce(opts: SpawnDaemonReadyOptions, host: string, port: number, 
 
 export async function spawnDaemonReady(opts: SpawnDaemonReadyOptions): Promise<ReadyDaemon> {
   const host = opts.host ?? "127.0.0.1";
-  if (net.isIP(host) === 0) {
-    throw new SpawnDaemonError(`spawnDaemonReady: the host must be an IP literal (got "${host}"): a name can resolve to either address family`, "", 0, []);
-  }
-  if (isUnspecified(host)) {
-    throw new SpawnDaemonError(`spawnDaemonReady: "${host}" is an unspecified address, a wildcard to bind, not a destination: a more specific listener on the same port would answer a connection to it`, "", 0, []);
-  }
+  const refusal = hostRefusal(host);
+  if (refusal !== null) throw new SpawnDaemonError(`spawnDaemonReady: ${refusal}`, "", 0, []);
   const timeoutMs = opts.timeoutMs ?? 10_000;
   const maxAttempts = opts.maxAttempts ?? 3;
   const pick = opts.pickPort ?? getFreePort;
