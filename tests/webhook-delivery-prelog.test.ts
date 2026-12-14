@@ -52,11 +52,24 @@ afterAll(() => {
   fs.rmSync(DIR, { recursive: true, force: true });
 });
 
+const realSetTimeout = globalThis.setTimeout; // captured before any row fakes the clock
 const servers: http.Server[] = [];
 const procs: ChildProcess[] = [];
+/** heldReceiver's releases: the teardown answers whatever a failed row left held. */
+const heldReleases: Array<() => void> = [];
 afterEach(async () => {
+  // A row that failed mid-way may leave the clock fake, a response held, or a POST in flight. Real timers back; every
+  // held response answered; every connection closed (server.close() alone waits for an open one forever). Closing
+  // the connections ends any POST still in flight (its outcome write is fenced by its row id and claim, and the next
+  // row's beforeEach deletes the rows, so a late outcome cannot touch a later row). A delivery stuck on a pending
+  // lookup whose fake deadline was discarded never ends and never writes.
+  vi.useRealTimers();
+  for (const release of heldReleases.splice(0)) release();
   for (const p of procs.splice(0)) if (p.exitCode === null) p.kill("SIGKILL");
-  for (const s of servers.splice(0)) await new Promise<void>((r) => s.close(() => r()));
+  for (const s of servers.splice(0)) {
+    s.closeAllConnections();
+    await new Promise<void>((r) => s.close(() => r()));
+  }
   vi.restoreAllMocks();
 });
 beforeEach(() => {
@@ -77,7 +90,9 @@ async function receiver(answer: (n: number) => number, delayMs: (n: number) => n
     req.on("end", () => {
       hits.push({ at: Date.now(), retry: req.headers["x-relay-retry"] === "1", deliveryId: req.headers["x-relay-delivery-id"] as string | undefined });
       const n = hits.length;
-      setTimeout(() => res.writeHead(answer(n)).end("ok"), delayMs(n));
+      const d = delayMs(n);
+      if (d === 0) res.writeHead(answer(n)).end("ok");
+      else setTimeout(() => res.writeHead(answer(n)).end("ok"), d);
     });
   });
   servers.push(s);
@@ -100,9 +115,10 @@ const rows = (webhookId?: string): Row[] =>
   (webhookId
     ? db.getDb().prepare("SELECT * FROM webhook_delivery_log WHERE webhook_id = ? ORDER BY attempted_at").all(webhookId)
     : db.getDb().prepare("SELECT * FROM webhook_delivery_log ORDER BY attempted_at").all()) as Row[];
-const until = async (cond: () => boolean, ms = 8000) => {
-  const end = Date.now() + ms;
-  while (!cond() && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+/** Real event-loop turns until `cond` (a real-time watchdog of `ms`, never the fake clock); returns cond(). */
+const until = async (cond: () => boolean, ms = 20_000) => {
+  const end = performance.now() + ms;
+  while (!cond() && performance.now() < end) await new Promise((r) => realSetTimeout(r, 20));
   return cond();
 };
 /** A receiver that holds every answer until `release()` (no timer): the POST stays out exactly as long as the row says. */
@@ -118,7 +134,9 @@ async function heldReceiver(status = 200) {
   });
   servers.push(s);
   await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
-  return { url: `http://127.0.0.1:${(s.address() as AddressInfo).port}/hook`, hits, release: () => held.splice(0).forEach((f) => f()) };
+  const release = () => held.splice(0).forEach((f) => f());
+  heldReleases.push(release);
+  return { url: `http://127.0.0.1:${(s.address() as AddressInfo).port}/hook`, hits, release };
 }
 /**
  * The CONTROLLED clock (review R2 on #511): Date and setTimeout are fake, so no product timer (the delivery's deadline)
@@ -126,7 +144,6 @@ async function heldReceiver(status = 200) {
  * milestone with `settle` (real event-loop turns, a real-time watchdog). A late timer on a busy runner then never
  * decides an outcome.
  */
-const realSetTimeout = globalThis.setTimeout; // captured before any row fakes the clock
 async function settle(cond: () => boolean, what: string, ms = 20_000): Promise<void> {
   const end = performance.now() + ms;
   while (!cond()) {
@@ -174,30 +191,34 @@ describe("condition 4: the pre-log row is an already-scheduled retry; 'in flight
   it("delivered (2xx): the SAME single row becomes terminal 'delivered' with the status, the claim cleared", async () => {
     const rx = await receiver(() => 204);
     const hook = db.registerWebhook(rx.url, "message.sent");
-    fire();
-    expect(await until(() => rows(hook.id)[0]?.terminal_status === "delivered")).toBe(true);
-    const r = rows(hook.id);
-    expect(r).toHaveLength(1);
-    expect(r[0]!.status_code).toBe(204);
-    expect(r[0]!.error).toBeNull();
-    expect(r[0]!.claimed_at).toBeNull();
-    expect(r[0]!.next_retry_at, "a terminal row has no next retry (the pre-log's is cleared)").toBeNull();
-    expect(rx.hits).toHaveLength(1);
+    await onClock(async () => {
+      fire();
+      expect(await until(() => rows(hook.id)[0]?.terminal_status === "delivered")).toBe(true);
+      const r = rows(hook.id);
+      expect(r).toHaveLength(1);
+      expect(r[0]!.status_code).toBe(204);
+      expect(r[0]!.error).toBeNull();
+      expect(r[0]!.claimed_at).toBeNull();
+      expect(r[0]!.next_retry_at, "a terminal row has no next retry (the pre-log's is cleared)").toBeNull();
+      expect(rx.hits).toHaveLength(1);
+    });
   });
 
   it("failed once (a 500): the SAME single row stays scheduled WITH the error, due about 60 s later, the claim cleared", async () => {
     const rx = await receiver(() => 500);
     const hook = db.registerWebhook(rx.url, "message.sent");
-    const t0 = Date.now();
-    fire();
-    expect(await until(() => rows(hook.id)[0]?.error != null)).toBe(true);
-    const r = rows(hook.id);
-    expect(r).toHaveLength(1);
-    expect(r[0]!.error).toBe("HTTP 500");
-    expect(r[0]!.retry_count).toBe(1);
-    expect(r[0]!.terminal_status).toBeNull();
-    expect(r[0]!.claimed_at).toBeNull();
-    expect(Date.parse(r[0]!.next_retry_at!) - t0).toBeGreaterThanOrEqual(59_000);
+    await onClock(async () => {
+      const t0 = Date.now();
+      fire();
+      expect(await until(() => rows(hook.id)[0]?.error != null)).toBe(true);
+      const r = rows(hook.id);
+      expect(r).toHaveLength(1);
+      expect(r[0]!.error, "an HTTP failure, not a timeout").toBe("HTTP 500");
+      expect(r[0]!.retry_count).toBe(1);
+      expect(r[0]!.terminal_status).toBeNull();
+      expect(r[0]!.claimed_at).toBeNull();
+      expect(Date.parse(r[0]!.next_retry_at!) - t0).toBeGreaterThanOrEqual(59_000);
+    });
   });
 });
 
@@ -220,26 +241,31 @@ describe("condition 2: no overlapping attempts", () => {
 });
 
 describe("condition 3: the attempt budget is unchanged", () => {
-  it("a receiver that always fails: 4 POSTs in all (the first + 3 retries), then terminal 'failed'; no fifth", async () => {
+  it("a receiver that always fails (HTTP 500): 4 POSTs in all (the first + 3 retries), each recorded as HTTP 500, then terminal 'failed'; no fifth", async () => {
     const rx = await receiver(() => 500);
     const hook = db.registerWebhook(rx.url, "message.sent");
-    fire();
-    expect(await until(() => rx.hits.length === 1 && rows(hook.id).some((r) => r.error != null && r.claimed_at === null))).toBe(true);
-    for (let i = 2; i <= 4; i++) {
-      makeDueAndScan();
-      // a watchdog, not a bound: each retry must happen, however slow the runner
-      expect(await until(() => rx.hits.length >= i && rows(hook.id).every((r) => r.claimed_at === null), 20_000), `retry ${i - 1}`).toBe(true);
-    }
-    // terminal now: a scan claims nothing, so no POST starts (a late runner can only make a fifth POST later, never cause one)
-    for (let i = 5; i <= 6; i++) {
-      makeDueAndScan();
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    expect(rx.hits).toHaveLength(4);
-    const terminal = rows(hook.id).filter((r) => r.terminal_status === "failed");
-    expect(terminal).toHaveLength(1);
-    expect(terminal[0]!.next_retry_at, "a terminal row has no next retry").toBeNull();
-    expect(rows(hook.id).filter((r) => r.terminal_status === null && r.retry_count > 0)).toHaveLength(0);
+    // On the clock: no attempt can end as a timeout, so each counted failure is the receiver's HTTP 500.
+    await onClock(async () => {
+      fire();
+      await settle(() => rx.hits.length === 1 && rows(hook.id).some((r) => r.error != null && r.claimed_at === null), "the first attempt's outcome");
+      expect(rows(hook.id)[0]!.error, "the first attempt: an HTTP failure, not a timeout").toBe("HTTP 500");
+      for (let i = 2; i <= 4; i++) {
+        makeDueAndScan();
+        await settle(() => rx.hits.length >= i && rows(hook.id).every((r) => r.claimed_at === null), `retry ${i - 1}'s outcome`);
+        expect(rows(hook.id)[0]!.error, `retry ${i - 1}: an HTTP failure, not a timeout`).toBe("HTTP 500");
+      }
+      // terminal now: a scan claims nothing, so no POST starts
+      for (let i = 5; i <= 6; i++) {
+        makeDueAndScan();
+        await new Promise((r) => realSetTimeout(r, 200));
+      }
+      expect(rx.hits).toHaveLength(4);
+      const terminal = rows(hook.id).filter((r) => r.terminal_status === "failed");
+      expect(terminal).toHaveLength(1);
+      expect(terminal[0]!.error).toBe("HTTP 500");
+      expect(terminal[0]!.next_retry_at, "a terminal row has no next retry").toBeNull();
+      expect(rows(hook.id).filter((r) => r.terminal_status === null && r.retry_count > 0)).toHaveLength(0);
+    });
   });
 });
 
@@ -295,8 +321,11 @@ describe("deleting a webhook, and purge", () => {
   it("deleteWebhook deletes its NON-terminal rows (the claim never sees them) and keeps its terminal history", async () => {
     const rx = await receiver(() => 500);
     const hook = db.registerWebhook(rx.url, "message.sent");
-    fire();
-    expect(await until(() => rows(hook.id).some((r) => r.error != null && r.claimed_at === null))).toBe(true);
+    await onClock(async () => {
+      fire();
+      expect(await until(() => rows(hook.id).some((r) => r.error != null && r.claimed_at === null))).toBe(true);
+      expect(rows(hook.id)[0]!.error, "an HTTP failure, not a timeout").toBe("HTTP 500");
+    });
     db.getDb()
       .prepare("INSERT INTO webhook_delivery_log (id, webhook_id, event, payload, status_code, error, attempted_at, retry_count, terminal_status) VALUES ('hist-1', ?, 'message.sent', '{}', 200, NULL, ?, 1, 'delivered')")
       .run(hook.id, new Date().toISOString());
@@ -306,17 +335,28 @@ describe("deleting a webhook, and purge", () => {
     expect(db.claimDueWebhookRetries()).toEqual([]);
   });
 
-  it("deleting the webhook DURING a slow POST: no crash, and its outcome is a no-op (no row comes back)", async () => {
-    const rx = await receiver(() => 200, () => 600);
+  it("deleting the webhook DURING a POST (its answer held): no crash, and its late outcome is a no-op (no row comes back)", async () => {
+    const debugs: string[] = [];
+    vi.spyOn(log, "debug").mockImplementation((...a: unknown[]) => void debugs.push(a.map(String).join(" ")));
+    const rx = await heldReceiver(200);
     const hook = db.registerWebhook(rx.url, "message.sent");
     const unhandled: unknown[] = [];
     const onUnhandled = (e: unknown) => unhandled.push(e);
     process.on("unhandledRejection", onUnhandled);
     try {
-      fire();
-      expect(await until(() => rx.hits.length === 1)).toBe(true);
-      expect(db.deleteWebhook(hook.id)).toBe(true);
-      await new Promise((r) => setTimeout(r, 1200));
+      await onClock(async () => {
+        fire();
+        await settle(() => rx.hits.length === 1, "the POST arrived");
+        const inFlight = rows(hook.id);
+        expect(inFlight.length === 1 && inFlight[0]!.terminal_status === null && inFlight[0]!.claimed_at !== null, `in flight: ${JSON.stringify(inFlight)}`).toBe(true);
+        expect(db.deleteWebhook(hook.id)).toBe(true);
+        expect(rows(hook.id), "the in-flight row went with its webhook").toEqual([]);
+        rx.release(); // the answer arrives AFTER the delete: the outcome meets a deleted row
+        await settle(
+          () => debugs.some((d) => d.includes(`delivery row ${inFlight[0]!.id} matched no row under its claim`)),
+          "the late outcome ran, and recorded nothing",
+        );
+      });
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
@@ -489,42 +529,6 @@ describe("review R1 P2: the deadline covers the DNS check; a DNS expiry is the r
   });
 });
 
-describe("RED (review R3 on #511): the real-time prelog rows on a late runner", () => {
-  it("RED: 'delivered' when the receiver's 0 ms response timer runs 2000 ms late: correct code times out at the 1500 ms deadline, and the row's 'delivered' fails", async () => {
-    const rx = await receiver(() => 204, () => 2000); // the receiver's setTimeout(..., 0), as it fires on a descheduled runner
-    const hook = db.registerWebhook(rx.url, "message.sent");
-    fire();
-    expect(await until(() => rows(hook.id)[0]?.terminal_status === "delivered"), JSON.stringify(rows(hook.id))).toBe(true);
-  });
-
-  it("RED: deletion during a slow POST, with the hit observed 1000 ms late: the POST already ended, so the delete is not 'during' it, and the row's check rejects correct code", async () => {
-    const rx = await receiver(() => 200, () => 600);
-    const hook = db.registerWebhook(rx.url, "message.sent");
-    fire();
-    expect(await until(() => rx.hits.length === 1)).toBe(true);
-    await new Promise((r) => setTimeout(r, 1000)); // the polling callback, late: the 600 ms answer and its outcome are done
-    expect(db.deleteWebhook(hook.id)).toBe(true); // keeps the now-terminal 'delivered' row, as it should
-    await new Promise((r) => setTimeout(r, 1200));
-    expect(rows(hook.id), "the row's own check: no row").toEqual([]);
-  });
-
-  it("RED: a held response left open by a failed row: the teardown's server.close() never returns", async () => {
-    const s = http.createServer((req) => req.on("data", () => {})); // takes the POST, never answers
-    await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
-    const req = http.request({ host: "127.0.0.1", port: (s.address() as AddressInfo).port, method: "POST", path: "/hook" });
-    req.on("error", () => {});
-    req.end("{}");
-    await new Promise((r) => setTimeout(r, 200));
-    try {
-      const closed = await Promise.race([new Promise((r) => s.close(() => r("closed"))), new Promise((r) => setTimeout(() => r("hung"), 2000))]);
-      expect(closed, "the teardown (afterEach: s.close) returns").toBe("closed");
-    } finally {
-      s.closeAllConnections();
-      req.destroy();
-    }
-  });
-});
-
 describe("review R2 P1: a retry whose claim went stale before its dispatch sends NOTHING", () => {
   afterEach(() => vi.useRealTimers());
   it("worker A claims, then its dispatch is delayed past the lease; worker B reclaims and POSTs; A's late dispatch POSTs nothing", async () => {
@@ -532,7 +536,7 @@ describe("review R2 P1: a retry whose claim went stale before its dispatch sends
     const hook = db.registerWebhook(rx.url, "message.sent");
     db.scheduleWebhookRetry(hook.id, "message.sent", "{}", "seed");
     db.getDb().prepare("UPDATE webhook_delivery_log SET next_retry_at = '2000-01-01T00:00:00.000Z' WHERE webhook_id = ?").run(hook.id);
-    vi.useFakeTimers({ toFake: ["Date"] }); // the clock only moves when the row moves it
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] }); // the clock only moves when the row moves it
     const t0 = Date.now();
     vi.setSystemTime(t0);
     const jobsA = db.claimDueWebhookRetries(TIMEOUT_MS); // worker A's batch
@@ -541,7 +545,7 @@ describe("review R2 P1: a retry whose claim went stale before its dispatch sends
     webhooks.processDueWebhookRetries(); // worker B: the claim expired, so it reclaims the row and POSTs
     expect(await until(() => rx.hits.length === 1 && rows(hook.id)[0]?.terminal_status === "delivered")).toBe(true);
     webhooks.dispatchClaimedWebhookRetries(jobsA, TIMEOUT_MS); // A finally dispatches its stale job
-    await new Promise((r) => setTimeout(r, 600));
+    await new Promise((r) => realSetTimeout(r, 600));
     expect(rx.hits, "A sent nothing: one POST in all").toHaveLength(1);
     expect(rows(hook.id)[0]!.terminal_status, "B's outcome stands").toBe("delivered");
   });
@@ -573,9 +577,11 @@ describe("review R2 P1: a retry whose claim went stale before its dispatch sends
     const hook = db.registerWebhook(rx.url, "message.sent");
     db.scheduleWebhookRetry(hook.id, "message.sent", "{}", "seed");
     db.getDb().prepare("UPDATE webhook_delivery_log SET next_retry_at = '2000-01-01T00:00:00.000Z' WHERE webhook_id = ?").run(hook.id);
-    const jobs = db.claimDueWebhookRetries(TIMEOUT_MS);
-    webhooks.dispatchClaimedWebhookRetries(jobs, TIMEOUT_MS);
-    expect(await until(() => rows(hook.id)[0]?.terminal_status === "delivered")).toBe(true);
-    expect(rx.hits).toHaveLength(1);
+    await onClock(async () => {
+      const jobs = db.claimDueWebhookRetries(TIMEOUT_MS);
+      webhooks.dispatchClaimedWebhookRetries(jobs, TIMEOUT_MS);
+      expect(await until(() => rows(hook.id)[0]?.terminal_status === "delivered")).toBe(true);
+      expect(rx.hits).toHaveLength(1);
+    });
   });
 });
