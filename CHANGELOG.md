@@ -11,9 +11,17 @@
 - **Changed (BEHAVIOUR):** the `auth_rejection` audit row is written BEHIND the refusal.
   - A scheduled flush, at most 1 s later, writes it outside any request, one transaction per flush.
   - The flush never waits on a held lock: it retries at the next flush, and warns after 3 failed flushes in a row.
-  - A graceful stop (SIGTERM, SIGINT, the end of stdin) writes what is still pending.
-  - The claim was "nothing is lost if the process dies". It is now: a crash (for example SIGKILL) can lose at most
-    one flush interval of refusal counts. No verdict depends on the audit.
+  - A graceful stop (SIGTERM, SIGINT, the end of stdin) first drains the HTTP requests already in flight (up to 3 s;
+    new ones get 503), then writes what is still pending, waiting at most 2 s for a lock. If that final write fails,
+    one warning keeps the per-reason totals (reason, source, count, first and last times; never tools or claimed
+    names).
+  - No count is dropped. Past 1,000 pending windows, a further window is folded into one `(overflow)` row per reason:
+    its count is kept, its source detail is lost, and a warning says how many were folded.
+  - A failed flush writes a pending marker (0600) beside the database, with the oldest pending refusal's time. The
+    next successful flush removes it.
+  - The claim was "nothing is lost if the process dies". It is now: a crash (for example SIGKILL) loses what is not
+    yet flushed. In steady state that is one flush interval. Under a sustained lock it is everything since the last
+    pending-totals warning (about 60 s at most), whose totals the log keeps. No verdict depends on the audit.
   - The claim is "never waits on a held lock", not "never blocks": the flush's commit can still trigger the WAL
     checkpoint.
 - **Changed:** the row's plaintext `params_summary` now also carries `first_at` and `last_at`, the times of the window's
@@ -21,6 +29,9 @@
   `last_at`.
   - This also closes a miss the guard already had. A refusal during a run that updated a window opened just before
     the run was not seen.
+  - The guard's one final wait also reads the daemon's pending marker. If refusals from before the run's end are still
+    pending after a bounded re-poll, that database reads NOT_EVALUATED, never CLEAN. This does not fail the run by
+    itself; offenders found in the same read still do.
 - **Changed (CI):** the timing bars print one system line, reported only, so a red can be read from its log alone.
   - It is printed at the start, on every red, and at every NOT_EVALUATED attempt.
   - It carries `/proc/uptime`, meminfo `Dirty` and `Writeback`, `loadavg` and `pressure`, and whether this is the

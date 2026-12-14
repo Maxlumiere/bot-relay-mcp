@@ -1095,13 +1095,14 @@ export async function untilEvaluated<T>(label: string, attempt: (n: number) => P
     const result = await attempt(n);
     const o = outcome(result);
     history.push(o);
+    // item 6: the system's state at EVERY stall or noisy attempt, the final one included (report only)
+    if (o.status === "NOT_EVALUATED") announce(sysLine("NOT_EVALUATED", label));
     if (o.status !== "NOT_EVALUATED" || n >= MAX_ATTEMPTS) {
       if (n > 1 || o.status === "NOT_EVALUATED") {
         announce(`ATTEMPTS ${label} | ${history.map((h, i) => `#${i + 1} ${verdictOf(h.status)}`).join(", ")} | decided by attempt ${n}: ${verdictOf(o.status)}`);
       }
       return { result, attempts: n, final: o, history };
     }
-    announce(sysLine("NOT_EVALUATED", label)); // item 6: the system's state at every stall or noisy attempt (report only)
     announce(`ATTEMPT ${n} ${label} NOT_EVALUATED (${o.why.join("; ")}): re-run, attempt ${n + 1} of ${MAX_ATTEMPTS}`);
   }
 }

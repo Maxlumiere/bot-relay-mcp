@@ -55,8 +55,11 @@
  * the run's, and a window opened before the run that a refusal during it updated IS (the rowid rule alone missed that,
  * even before item 6). A row with no last_at (written by a daemon older than item 6) falls back to the rowid rule, and
  * the guard prints that it did. The run-level read waits ONE flush interval plus a margin (guardAfterSettled), once,
- * at the teardown. BOUNDARY, named: the interval is THIS checkout's; a live daemon on another version may flush on
- * another interval, or not write behind at all.
+ * at the teardown, then reads the daemon's PENDING MARKER (review R1 #4): refusals still pending from before the run's
+ * end are re-polled, bounded (3 x the interval); a marker that does not clear makes that DB NOT_EVALUATED, never CLEAN.
+ * BOUNDARIES, named: the interval is THIS checkout's (a live daemon on another version may flush on another interval,
+ * or not write behind at all); and an event-loop stall of the daemon longer than the margin exactly at the run's end
+ * (its marker is not yet written when the guard reads).
  *
  * Plain JS, node builtins + better-sqlite3 (loaded lazily: without it the guard is NOT_EVALUATED). The summary module is
  * TypeScript with no imports, loaded by the test runner (this file only ever runs under vitest).
@@ -64,7 +67,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { AUTH_REJECTION_FLUSH_MS, REJECTION_WINDOW_MS, parseRejectionSummary } from "../../src/auth-rejection-summary.ts";
+import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER, REJECTION_WINDOW_MS, parseRejectionSummary } from "../../src/auth-rejection-summary.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -316,8 +319,12 @@ export function collisionWarnings(state, fixtureNames, allowed = ALLOWED_COLLISI
   return lines;
 }
 
-/** The report lines, and whether the run must fail. */
-export function guardAfter(state, opts) {
+/**
+ * The report lines, and whether the run must fail. `pendingByFile` (from guardAfterSettled): a live DB whose daemon
+ * still marks refusals pending from before the run's end reads NOT_EVALUATED, never CLEAN (item 6, review R1 #4). It
+ * does not fail the run by itself; offenders found in the same read still do.
+ */
+export function guardAfter(state, opts, pendingByFile = new Map()) {
   const lines = [];
   let fail = false;
   if (state.evaluated.length === 0) lines.push(`live-relay guard: NOT_EVALUATED (no live relay DB held by a daemon was found${state.notEvaluated.length ? `; ${state.notEvaluated.map((n) => `${n.file}: ${n.why}`).join("; ")}` : ""})`);
@@ -333,8 +340,12 @@ export function guardAfter(state, opts) {
       continue;
     }
     lines.push(...notes);
+    const pending = pendingByFile.get(before.file);
+    if (pending) {
+      lines.push(`live-relay guard: NOT_EVALUATED ${before.file}: its daemon's auth-rejection audit still has refusals pending since ${pending} (its marker ${AUTH_REJECTION_MARKER} did not clear within the bounded wait), so this read cannot be complete`);
+    }
     if (offenders.length === 0) {
-      lines.push(`live-relay guard: CLEAN ${before.file}`);
+      if (!pending) lines.push(`live-relay guard: CLEAN ${before.file}`);
       continue;
     }
     fail = true;
@@ -355,10 +366,37 @@ export const SETTLE_MARGIN_MS = 1_000;
  * The run-level read (item 6): ONE wait of the auth-rejection audit's flush interval plus a margin, so a refusal made
  * in the run's last moments is in the DB when it is read; then guardAfter. No wait when no live DB was evaluated.
  */
-export async function guardAfterSettled(state, opts, waitMs = AUTH_REJECTION_FLUSH_MS + SETTLE_MARGIN_MS) {
+export async function guardAfterSettled(state, opts, timing = {}) {
   if (state.evaluated.length === 0) return guardAfter(state, opts);
-  await new Promise((resolve) => setTimeout(resolve, waitMs));
-  const verdict = guardAfter(state, opts);
-  verdict.lines.unshift(`live-relay guard: waited ${waitMs}ms (the auth-rejection audit's flush interval plus a margin) before the final read`);
+  const waitMs = timing.waitMs ?? AUTH_REJECTION_FLUSH_MS + SETTLE_MARGIN_MS;
+  const pollMs = timing.pollMs ?? 3 * AUTH_REJECTION_FLUSH_MS;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const runEnd = new Date().toISOString();
+  await sleep(waitMs);
+  // Review R1 #4: the daemon's PENDING MARKER says whether its audit could be written. Absent: the read is complete.
+  // Present with refusals pending from before the run's end: re-poll, bounded, until it clears; else NOT_EVALUATED.
+  const pendingOf = (file) => {
+    let text;
+    try {
+      text = fs.readFileSync(path.join(path.dirname(file), AUTH_REJECTION_MARKER), "utf-8");
+    } catch {
+      return null; // absent: nothing pending
+    }
+    try {
+      const oldest = JSON.parse(text).oldest_pending;
+      if (typeof oldest !== "string") return "an unreadable time";
+      return oldest <= runEnd ? oldest : null; // pending only since after the run: not the run's
+    } catch {
+      return "an unreadable time"; // a marker we cannot read is pending, never a pass
+    }
+  };
+  let pending = new Map(state.evaluated.map((b) => [b.file, pendingOf(b.file)]).filter(([, v]) => v !== null));
+  const end = Date.now() + pollMs;
+  while (pending.size > 0 && Date.now() < end) {
+    await sleep(50);
+    pending = new Map([...pending.keys()].map((f) => [f, pendingOf(f)]).filter(([, v]) => v !== null));
+  }
+  const verdict = guardAfter(state, opts, pending);
+  verdict.lines.unshift(`live-relay guard: waited ${waitMs}ms (the auth-rejection audit's flush interval plus a margin) before the final read${pending.size ? `, then up to ${pollMs}ms more for its pending marker` : ""}`);
   return verdict;
 }

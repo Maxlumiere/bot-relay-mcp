@@ -16,6 +16,12 @@
 export const AUTH_REJECTION_FLUSH_MS = 1_000;
 /** One aggregated row per (source, reason) per this window; the row is UPDATED in place within it. */
 export const REJECTION_WINDOW_MS = 60_000;
+/**
+ * The PENDING MARKER (review R1 #4), beside the DB: written (0600) by a FAILED scheduled flush with the oldest pending
+ * refusal's time, removed by the next successful flush. The live-relay guard reads it to know whether its final read
+ * can be complete. JSON: { oldest_pending, pending_windows, at, pid }.
+ */
+export const AUTH_REJECTION_MARKER = "auth-rejection-pending.json";
 
 export interface RejectionSummary {
   reason: string;

@@ -367,13 +367,16 @@ describe("item 6, review R1 (ruling 80a4ceb6): overflow, the bounded final drain
     const t0 = Date.now() - 300_000;
     // fill the current and retired windows so later evictions fold
     for (let i = 0; i < 2_000; i++) audit.recordAuthRejection(rej(`10.6.${Math.floor(i / 250)}.${i % 250}`), t0);
-    audit.recordAuthRejection(rej("10.7.0.1"), t0 + 1_000); // evicts → folds
-    audit.recordAuthRejection(rej("10.7.0.2"), t0 + 200_000); // evicts → folds, 199 s later
+    // 1,000 new sources 200 s later: each evicts a t0 window, which FOLDS (the overflow window starts at t0)
+    for (let i = 0; i < 1_000; i++) audit.recordAuthRejection(rej(`10.7.${Math.floor(i / 250)}.${i % 250}`), t0 + 200_000);
+    // one more: it evicts a window that STARTED 200 s after the overflow window: it must still extend it, never roll it
+    audit.recordAuthRejection(rej("10.8.9.9"), t0 + 201_000);
     flush();
     const overflow = rows().filter((r) => /source=\(overflow\)/.test(r.params_summary));
-    expect(overflow).toHaveLength(1);
+    expect(overflow, overflow.map((r) => r.params_summary).join("\n")).toHaveLength(1);
     expect(overflow[0].params_summary).toContain(`first_at=${new Date(t0).toISOString()}`);
-    expect(rows().reduce((s, r) => s + countOf(r), 0)).toBe(2_002);
+    expect(overflow[0].params_summary).toContain(`last_at=${new Date(t0 + 200_000).toISOString()}`);
+    expect(rows().reduce((s, r) => s + countOf(r), 0)).toBe(3_001);
   });
 
   it("#3: the FINAL flush under a lock held throughout is a BOUNDED drain: it returns, writes nothing, warns ONCE with the exact per-reason totals (never tools or claimed names), and leaves NO timer behind", async () => {
@@ -493,6 +496,66 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
       }
     }, 60_000);
   }
+
+  it("(#513 review R1 #3) a write lock held THROUGH SIGTERM: the final drain fails, bounded, and the daemon's warn carries the EXACT per-reason pending totals", async () => {
+    expect(fs.existsSync(DIST_INDEX), "run `npm run build` first").toBe(true);
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-lock-")));
+    const dbPath = path.join(root, "relay.db");
+    const p = await getFreePort();
+    const d = spawn(process.execPath, [DIST_INDEX], {
+      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HTTP_PORT: String(p), RELAY_HTTP_HOST: "127.0.0.1", RELAY_HOME: root, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "", RELAY_LOG_LEVEL: "warn" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    d.stderr!.on("data", (b) => (stderr += String(b)));
+    let w: Worker | null = null;
+    try {
+      const end = performance.now() + 10_000;
+      for (;;) {
+        const ok = await new Promise<boolean>((resolve) => {
+          const req = http.get({ host: "127.0.0.1", port: p, path: "/health" }, (r) => {
+            r.resume();
+            resolve(r.statusCode === 200);
+          });
+          req.on("error", () => resolve(false));
+          req.setTimeout(400, () => req.destroy());
+        });
+        if (ok) break;
+        if (performance.now() > end) throw new Error(`daemon not healthy in 10 s: ${stderr.slice(-2000)}`);
+        await sleep(100);
+      }
+      // The daemon's DB is held from ANOTHER thread here (its own connection), through the signal and the drain.
+      w = new Worker(
+        `const { parentPort, workerData } = require("worker_threads");
+         const Database = require(workerData.bsq);
+         const c = new Database(workerData.db);
+         c.pragma("busy_timeout = 0");
+         c.exec("BEGIN IMMEDIATE");
+         parentPort.postMessage("held");
+         setTimeout(() => { try { c.exec("ROLLBACK"); c.close(); } catch {} }, 12000);`,
+        { eval: true, workerData: { db: dbPath, bsq: BSQ } },
+      );
+      await new Promise<void>((resolve, reject) => {
+        w!.once("error", reject);
+        w!.once("message", () => resolve());
+      });
+      const savedPort = port;
+      port = p;
+      try {
+        for (let i = 0; i < 3; i++) expect((await refuse()).code).toBe("AUTH_FAILED");
+      } finally {
+        port = savedPort;
+      }
+      const exited = new Promise<number | null>((resolve) => d.once("exit", (c) => resolve(c)));
+      d.kill("SIGTERM");
+      const code = await Promise.race([exited, sleep(15_000).then(() => "timeout" as const)]);
+      expect(code, `the daemon did not exit within 15 s of SIGTERM: ${stderr.slice(-2000)}`).not.toBe("timeout");
+      expect(stderr, stderr.slice(-3000)).toMatch(/the final flush could not write the pending audit .*pending refusals by reason: unknown_token count=3 first_at=\S+ last_at=\S+\./);
+    } finally {
+      await w?.terminate();
+      await stopAndRemove([d], root);
+    }
+  }, 60_000);
 
   it("(#513 review #2) SIGTERM while an HTTP request is IN FLIGHT (its body still arriving: admitted, not yet authenticated): the daemon drains it before the final flush, answers it AUTH_FAILED, and its refusal's row is in the DB after exit", async () => {
     expect(fs.existsSync(DIST_INDEX), "run `npm run build` first").toBe(true);

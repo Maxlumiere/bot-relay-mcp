@@ -10,7 +10,7 @@
 import "./deps-snapshot.js";
 import { loadConfig, validateConfigAndEnv, InvalidConfigError, readConfigFileKeys, getConfigPath } from "./config.js";
 import { startStdioServer } from "./transport/stdio.js";
-import { startHttpServer } from "./transport/http.js";
+import { drainHttpServer, startHttpServer } from "./transport/http.js";
 import { installDeadHandleExit } from "./dead-handle.js";
 import { registerConfigSecret } from "./secret-registry.js";
 import { closeDb, initializeDb } from "./db.js";
@@ -325,10 +325,13 @@ async function main(): Promise<void> {
 
   // #423 R2 P2-3: the ONE shutdown (src/shutdown.ts). This process's own steps, in its phases; the stdio session's
   // auto-unregister and its in-flight requests registered theirs in startStdioServer.
-  onShutdown(SHUTDOWN_PHASE.LISTENERS, "listeners closed", () => {
+  /** Item 6 (review R1 #2): how long a graceful stop waits for HTTP requests in flight (inside the shutdown's 10 s deadline). */
+  const HTTP_DRAIN_MS = 3_000;
+  onShutdown(SHUTDOWN_PHASE.LISTENERS, "listeners closed", async () => {
     stopOutboxTail();
-    httpServer?.close();
-    ownerPeekServer?.close();
+    // Item 6 (review R1 #2): stop admission and DRAIN the requests in flight (bounded) BEFORE the auth-rejection audit's
+    // final flush below: a refusal they record must be in memory when that flush runs.
+    await Promise.all([drainHttpServer(httpServer, HTTP_DRAIN_MS), drainHttpServer(ownerPeekServer, HTTP_DRAIN_MS)]);
   });
   // Item 6: the auth-rejection audit is written behind the refusal; a graceful stop writes what is still pending. In the
   // LISTENERS phase AFTER the listeners closed (steps of a phase keep their registration order), so no new refusal can
