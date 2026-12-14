@@ -18,9 +18,11 @@
  *   - A scheduled flush NEVER WAITS ON A HELD LOCK: busy_timeout is 0 for its statements, restored right after
  *     (better-sqlite3 is synchronous: nothing interleaves). It does NOT claim "never blocks the thread": its commit can
  *     still trigger the WAL checkpoint and its fsync. It never runs inside an open transaction (deferred).
- *   - A failed scheduled flush keeps every window dirty and retries at the next one. It writes the PENDING MARKER
- *     (src/auth-rejection-summary.ts, 0600, beside the DB) with the oldest pending refusal's time; the next successful
- *     flush removes it. Any error other than SQLITE_BUSY is warned at once. From the AUTH_REJECTION_WARN_AFTER-th
+ *   - A failed scheduled flush (a lock, an error, or an open transaction) keeps every window dirty and retries at the
+ *     next one. It writes THIS PROCESS's PENDING MARKER (one per process, src/auth-rejection-summary.ts) with the oldest
+ *     unwritten refusal's time, by REPLACING it: a fresh exclusive 0600 temp file renamed over its name, never an
+ *     existing inode opened. The next successful flush, empty or not, removes it. At startup, a process that serves the
+ *     instance logs, then removes, the markers of writers no longer running (reconcileAuthRejectionMarker). Any error other than SQLITE_BUSY is warned at once. From the AUTH_REJECTION_WARN_AFTER-th
  *     failure in a row, one warn gives the per-reason TOTALS of everything pending, and it repeats at most once per
  *     REJECTION_WINDOW_MS while the streak lasts. Every error is caught: an audit failure never changes a verdict or a
  *     response, and never escapes a timer.
@@ -28,10 +30,13 @@
  *     evicted it) is kept for its final write. Past MAX_KEYS such windows, an evicted dirty window FOLDS into one
  *     "(overflow)" window per reason: counts summed, first_at the earliest, last_at the latest, tools and claimed names
  *     capped. An overflow window extends (it never rolls or retires) until it is written. What folding loses is the
- *     SOURCE granularity, never a count. Memory is bounded at 2 x MAX_KEYS + one window per reason. A warn says how many
+ *     SOURCE granularity, never a count. Only a window's UNWRITTEN increment folds: what its own row already holds stays
+ *     counted there. Memory is bounded at 2 x MAX_KEYS + one window per reason. A warn says how many
  *     windows were folded.
  *   - A GRACEFUL STOP runs the FINAL flush (src/index.ts, after the HTTP drain, before the DB closes): a bounded drain
- *     (it may wait AUTH_REJECTION_FINAL_DRAIN_MS for a lock) that never reschedules and cancels the pending timer. If it
+ *     (it may wait AUTH_REJECTION_FINAL_DRAIN_MS for a lock, and never past the shutdown's remaining deadline: a timer
+ *     cannot interrupt a synchronous SQLite wait; with no budget left it makes no attempt) that never reschedules and
+ *     cancels the pending timer. If it
  *     fails, its durable fallback is the LOG: ONE warn with the per-reason totals of everything pending (reason, source,
  *     count, first and last times only; never tools or claimed names) and the first windows in detail.
  * LOSS, stated: a crash (SIGKILL, power) loses what is not yet flushed. In steady state that is one flush interval.
@@ -49,9 +54,11 @@ import { v4 as uuidv4 } from "uuid";
 import { getDb, getDbPath } from "./db.js";
 import { encryptContent } from "./encryption.js";
 import { log } from "./logger.js";
-import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER, REJECTION_WINDOW_MS, formatRejectionSummary } from "./auth-rejection-summary.js";
+import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, REJECTION_WINDOW_MS, formatRejectionSummary, markerNameFor } from "./auth-rejection-summary.js";
 
-export { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER, REJECTION_WINDOW_MS, formatRejectionSummary, parseRejectionSummary } from "./auth-rejection-summary.js";
+export { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, REJECTION_WINDOW_MS, formatRejectionSummary, markerNameFor, parseRejectionSummary } from "./auth-rejection-summary.js";
+/** THIS process's pending-marker file name (one per process: src/auth-rejection-summary.ts). */
+export const AUTH_REJECTION_MARKER = markerNameFor(process.pid);
 export type { RejectionSummary } from "./auth-rejection-summary.js";
 
 /** K: from this many failed scheduled flushes in a row, the pending-totals warn. */
@@ -70,6 +77,8 @@ interface Window {
   start: number;
   last: number;
   count: number;
+  /** How much of `count` its DB row already holds (R2 P1-a: a fold carries only count - persisted). */
+  persisted: number;
   tools: Set<string>;
   claimed: Set<string>;
   dirty: boolean;
@@ -98,24 +107,34 @@ export interface AuthRejection {
 }
 
 const iso = (ms: number) => new Date(ms).toISOString();
-const label = (w: Window) => `source=${w.source} reason=${w.reason} count=${w.count} first_at=${iso(w.start)} last_at=${iso(w.last)}`;
+/** The refusals of a window NOT yet in its DB row, and when the first of them came. */
+const unwritten = (w: Window) => w.count - w.persisted;
+const unwrittenSince = (w: Window) => w.pendingSince ?? w.start;
+const label = (w: Window) => `source=${w.source} reason=${w.reason} unwritten=${unwritten(w)} first_at=${iso(unwrittenSince(w))} last_at=${iso(w.last)}`;
 const addCapped = (into: Set<string>, from: Iterable<string>) => {
   for (const x of from) if (into.size < MAX_NAMES) into.add(x);
 };
 
+/**
+ * Fold a dirty window into its reason's (overflow) window. Only its UNWRITTEN increment moves (R2 P1-a): what its own
+ * DB row already holds stays counted there, so a window flushed earlier and dirty again is never counted twice.
+ */
 function fold(w: Window): void {
+  const inc = unwritten(w);
+  if (inc <= 0) return;
+  const since = unwrittenSince(w);
   let o = overflow.get(w.reason);
   if (!o) {
-    o = { id: uuidv4(), source: OVERFLOW_SOURCE, reason: w.reason, transport: w.transport, start: w.start, last: w.last, count: 0, tools: new Set(), claimed: new Set(), dirty: true, pendingSince: w.pendingSince };
+    o = { id: uuidv4(), source: OVERFLOW_SOURCE, reason: w.reason, transport: w.transport, start: since, last: w.last, count: 0, persisted: 0, tools: new Set(), claimed: new Set(), dirty: true, pendingSince: since };
     overflow.set(w.reason, o);
   }
-  o.count += w.count;
-  o.start = Math.min(o.start, w.start);
+  o.count += inc;
+  o.start = Math.min(o.start, since);
   o.last = Math.max(o.last, w.last);
   addCapped(o.tools, w.tools);
   addCapped(o.claimed, w.claimed);
   o.dirty = true;
-  o.pendingSince = Math.min(o.pendingSince ?? Infinity, w.pendingSince ?? w.start);
+  o.pendingSince = Math.min(o.pendingSince ?? Infinity, since);
   foldedSinceReport++;
 }
 
@@ -148,7 +167,7 @@ export function recordAuthRejection(r: AuthRejection, now = Date.now()): void {
       windows.delete(oldest);
       if (ow.dirty) retire(ow);
     }
-    w = { id: uuidv4(), source: r.source, reason: r.reason, transport: r.transport, start: now, last: now, count: 0, tools: new Set(), claimed: new Set(), dirty: false, pendingSince: null };
+    w = { id: uuidv4(), source: r.source, reason: r.reason, transport: r.transport, start: now, last: now, count: 0, persisted: 0, tools: new Set(), claimed: new Set(), dirty: false, pendingSince: null };
     windows.set(key, w);
   }
   w.count++;
@@ -189,13 +208,13 @@ function writeWindow(db: ReturnType<typeof getDb>, w: Window): void {
 
 const pendingWindows = (): Window[] => [...retired, ...overflow.values(), ...[...windows.values()].filter((w) => w.dirty)];
 
-/** The pending-totals text: per reason (count, first, last), then the first windows. Never tools or claimed names. */
+/** The pending-totals text: per reason, the UNWRITTEN refusals (count, first, last), then the first windows. Never tools or claimed names. */
 function totalsText(pending: Window[]): string {
   const by = new Map<string, { count: number; first: number; last: number }>();
   for (const w of pending) {
     const t = by.get(w.reason) ?? { count: 0, first: Infinity, last: -Infinity };
-    t.count += w.count;
-    t.first = Math.min(t.first, w.start);
+    t.count += unwritten(w);
+    t.first = Math.min(t.first, unwrittenSince(w));
     t.last = Math.max(t.last, w.last);
     by.set(w.reason, t);
   }
@@ -205,33 +224,43 @@ function totalsText(pending: Window[]): string {
   return `pending refusals by reason: ${totals}. First windows: ${detail}.${folded}`;
 }
 
+const dbDir = (): string => path.dirname(getDbPath());
 function markerPath(): string {
-  return path.join(path.dirname(getDbPath()), AUTH_REJECTION_MARKER);
+  return path.join(dbDir(), AUTH_REJECTION_MARKER);
 }
 /**
- * Write the marker as the owner-lock file is written (src/db-owner-lock.ts): never THROUGH a link. It sits beside the
- * DB, so a name with more than one link (a hard link to a database file) or a symlink must never be opened for
- * writing: a non-regular or multiply-linked name is refused BEFORE the open, the open is O_NOFOLLOW and never
- * truncates, and the descriptor is checked again (a regular file, one link) before it is truncated and written.
+ * Write THIS process's marker by REPLACING it (R2 P1-b): a fresh temp file beside it, created exclusive
+ * (O_CREAT|O_EXCL|O_NOFOLLOW, 0600), written, closed, then renamed over the marker's name. An existing marker inode is
+ * never opened, so nothing linked to it (a hard link, a symlink) is ever written through, and the marker is always a
+ * new 0600 file.
  */
 function writeMarker(pending: Window[], now: number): void {
-  const p = markerPath();
+  const target = markerPath();
+  const tmp = `${target}.${process.pid}.${uuidv4()}.tmp`;
   let fd: number | null = null;
+  let created = false;
   try {
-    const before = fs.lstatSync(p, { throwIfNoEntry: false });
-    if (before && (!before.isFile() || before.nlink > 1)) throw new Error("the marker's name is not a regular file with one link: refused");
-    fd = fs.openSync(p, fs.constants.O_WRONLY | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
-    const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.nlink > 1) throw new Error("the opened marker is not a regular file with one link: refused");
-    const oldest = Math.min(...pending.map((w) => w.pendingSince ?? w.start));
-    fs.ftruncateSync(fd, 0);
+    fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+    created = true;
+    const oldest = Math.min(...pending.map(unwrittenSince));
     fs.writeSync(fd, JSON.stringify({ oldest_pending: iso(oldest), pending_windows: pending.length, at: iso(now), pid: process.pid }), 0);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, target);
+    created = false;
   } catch (err) {
     log.debug(`[auth-rejection-audit] the pending marker could not be written: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
     if (fd !== null) {
       try {
         fs.closeSync(fd);
+      } catch {
+        /* report only */
+      }
+    }
+    if (created) {
+      try {
+        fs.unlinkSync(tmp); // our own exclusive temp, never renamed into place
       } catch {
         /* report only */
       }
@@ -247,15 +276,61 @@ function removeMarker(): void {
   }
 }
 
+const pidAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+/**
+ * R2 P2-b (ruling 95d16285): at startup, in a process that serves the instance (src/index.ts), reconcile the markers
+ * of writers that are no longer running: each one's loss is LOGGED (its writer and its oldest pending refusal) BEFORE
+ * the marker is removed. A marker whose writer is alive is never touched. NAMED BOUNDARY: a reused PID reads as alive,
+ * so that marker stays (the guard then reads NOT_EVALUATED, never CLEAN).
+ */
+export function reconcileAuthRejectionMarker(): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dbDir()).filter((n) => AUTH_REJECTION_MARKER_RE.test(n));
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const p = path.join(dbDir(), name);
+    let writer = Number(AUTH_REJECTION_MARKER_RE.exec(name)![1]);
+    let oldest = "an unreadable time";
+    try {
+      const m = JSON.parse(fs.readFileSync(p, "utf-8")) as { pid?: unknown; oldest_pending?: unknown };
+      if (Number.isInteger(m.pid) && (m.pid as number) > 0) writer = m.pid as number;
+      if (typeof m.oldest_pending === "string") oldest = m.oldest_pending;
+    } catch {
+      /* unreadable: judged by its file name, reported as such */
+    }
+    if (writer === process.pid || pidAlive(writer)) continue;
+    log.warn(`[auth-rejection-audit] a previous run ended with unflushed auth-rejection audit since ${oldest} (process ${writer} is not running; its marker ${name}): those refusals were never written`);
+    try {
+      fs.unlinkSync(p);
+    } catch {
+      /* the guard then keeps reading it: NOT_EVALUATED, never CLEAN */
+    }
+  }
+}
+
 /**
  * Write every pending window, in ONE transaction. Never throws.
- *   - scheduled (the default): never waits on a held lock; a failure keeps everything pending, writes the marker and
- *     reschedules;
- *   - `final` (a graceful stop): a bounded drain (AUTH_REJECTION_FINAL_DRAIN_MS); it never reschedules, cancels the
- *     pending timer, and on failure leaves ONE pending-totals warn as the durable record.
+ *   - scheduled (the default): never waits on a held lock. A failure (a lock, an error, or an open transaction on the
+ *     shared connection, R2 P2-c) keeps everything pending, writes the marker, counts toward the totals warn, and
+ *     reschedules. A successful flush, empty or not, removes this process's marker (R2 P2-b).
+ *   - `final` (a graceful stop): a bounded drain, at most AUTH_REJECTION_FINAL_DRAIN_MS and never past `budgetMs`, the
+ *     shutdown's remaining deadline (R2 P2-d: a timer cannot interrupt a synchronous SQLite wait). With no budget left
+ *     it makes no attempt. It never reschedules, cancels the pending timer, and on failure leaves ONE pending-totals
+ *     warn as the durable record.
  * `now` is a test seam for the warn cadence.
  */
-export function flushAuthRejectionAudit(opts: { final?: boolean; now?: number } = {}): void {
+export function flushAuthRejectionAudit(opts: { final?: boolean; now?: number; budgetMs?: number } = {}): void {
   const now = opts.now ?? Date.now();
   const final = opts.final === true;
   if (final && timer) {
@@ -263,20 +338,22 @@ export function flushAuthRejectionAudit(opts: { final?: boolean; now?: number } 
     timer = null;
   }
   const pending = pendingWindows();
-  if (pending.length === 0) return;
+  if (pending.length === 0) {
+    removeMarker();
+    return;
+  }
+  const waitMs = final ? Math.min(AUTH_REJECTION_FINAL_DRAIN_MS, Math.floor(opts.budgetMs ?? AUTH_REJECTION_FINAL_DRAIN_MS)) : 0;
   let failure: unknown = null;
   try {
+    if (final && waitMs <= 0) throw new Error("no shutdown budget left");
     const db = getDb();
     if (db.inTransaction) {
-      // Never inside an open transaction on the shared connection: its rollback would take the rows with it.
-      if (!final) {
-        schedule();
-        return;
-      }
+      // Never inside an open transaction on the shared connection: its rollback would take the rows with it. In timer
+      // context too, this is a FAILED attempt (marker, warn cadence), never a silent deferral.
       throw new Error("a transaction is open on the shared connection");
     }
     const prev = db.pragma("busy_timeout", { simple: true });
-    db.pragma(`busy_timeout = ${final ? AUTH_REJECTION_FINAL_DRAIN_MS : 0}`);
+    db.pragma(`busy_timeout = ${waitMs}`);
     try {
       db.transaction(() => {
         for (const w of pending) writeWindow(db, w);
@@ -289,6 +366,7 @@ export function flushAuthRejectionAudit(opts: { final?: boolean; now?: number } 
   }
   if (failure === null) {
     for (const w of pending) {
+      w.persisted = w.count;
       w.dirty = false;
       w.pendingSince = null;
     }

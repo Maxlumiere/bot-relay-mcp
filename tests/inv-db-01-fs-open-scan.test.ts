@@ -66,7 +66,8 @@ const INVENTORY: Record<string, Entry> = {
   "src/backup.ts::exportRelayState::writeFileSync": { n: 2, source: "config.json and manifest.json in staging" },
   "src/backup.ts::importRelayState::readFileSync": { n: 1, source: "manifest.json in staging" },
   // --- the auth-rejection audit (item 6) ---
-  "src/auth-rejection-audit.ts::writeMarker::openSync": { n: 1, source: "the auth-rejection pending marker, its own file (auth-rejection-pending.json, 0600): a name with more than one link or not a regular file is refused BEFORE this open, the open is O_NOFOLLOW and never truncates, and the descriptor is re-checked before it is written, so it is never a link to a database file" },
+  "src/auth-rejection-audit.ts::writeMarker::openSync": { n: 1, source: "a FRESH temp file for this process's auth-rejection pending marker, created O_CREAT|O_EXCL|O_NOFOLLOW (0600, never a DB-family name), then renamed over the marker's name: an existing marker inode is never opened" },
+  "src/auth-rejection-audit.ts::reconcileAuthRejectionMarker::readFileSync": { n: 1, source: "an auth-rejection pending marker (a name matching AUTH_REJECTION_MARKER_RE, never a DB-family name), read at startup to judge whether its writer still runs" },
   // --- config, keys, tokens, instance metadata ---
   "src/convert-journal.ts::writeDriverDeclaration::readFileSync": { n: 1, source: "the instance config.json beside the database (its canonical referent)" },
   "src/convert-journal.ts::writeDriverDeclaration::writeFileSync": { n: 1, source: "a temp file (wx) beside that config, renamed onto it" },

@@ -23,6 +23,8 @@ export type ShutdownPhase = (typeof SHUTDOWN_PHASE)[keyof typeof SHUTDOWN_PHASE]
 export interface ShutdownContext {
   reason: string;
   code: number;
+  /** When the hard deadline ends the process (ms since the epoch): a step that may block synchronously budgets to it. */
+  deadlineAt: number;
 }
 type Step = { phase: ShutdownPhase; name: string; run: (ctx: ShutdownContext) => void | Promise<void> };
 
@@ -72,7 +74,7 @@ export function drained(stream: NodeJS.WriteStream | NodeJS.WritableStream, ms: 
  */
 export function shutdown(code: number, reason: string): Promise<never> {
   if (running) return running;
-  const ctx: ShutdownContext = { reason, code };
+  const ctx: ShutdownContext = { reason, code, deadlineAt: Date.now() + deadlineMs() };
   running = (async (): Promise<never> => {
     const hard = setTimeout(() => {
       process.stderr.write(`[bot-relay] [shutdown] did not finish within ${deadlineMs()}ms (${reason}): exiting ${code}.\n`);

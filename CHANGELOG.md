@@ -17,8 +17,11 @@
     names).
   - No count is dropped. Past 1,000 pending windows, a further window is folded into one `(overflow)` row per reason:
     its count is kept, its source detail is lost, and a warning says how many were folded.
-  - A failed flush writes a pending marker (0600) beside the database, with the oldest pending refusal's time. The
-    next successful flush removes it.
+  - A failed flush writes a pending marker beside the database (one per process, 0600), with the oldest pending
+    refusal's time. It is replaced through a fresh file and a rename, never written in place. The next successful
+    flush, empty or not, removes it. A relay that starts beside a marker left by a process no longer running logs
+    that loss, then removes it.
+  - The final write at a graceful stop never waits past what is left of the stop's own deadline.
   - The claim was "nothing is lost if the process dies". It is now: a crash (for example SIGKILL) loses what is not
     yet flushed. In steady state that is one flush interval. Under a sustained lock it is everything since the last
     pending-totals warning (about 60 s at most), whose totals the log keeps. No verdict depends on the audit.

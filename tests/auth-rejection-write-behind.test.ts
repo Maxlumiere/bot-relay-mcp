@@ -21,7 +21,7 @@ import os from "os";
 import path from "path";
 import http from "http";
 import type { Server as HttpServer } from "http";
-import { spawn } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import { Worker } from "worker_threads";
 import { createRequire } from "module";
 import { fileURLToPath } from "url";
@@ -512,7 +512,8 @@ describe("item 6, review R2: the fold counts only what is unwritten, the marker 
 
   it("P2-b: the startup reconcile WARNS with the stale marker's oldest pending time, THEN removes it", () => {
     const t = "2026-12-14T01:02:03.004Z";
-    fs.writeFileSync(marker(), JSON.stringify({ oldest_pending: t, pid: 1 }), { mode: 0o600 });
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid; // a writer that is NOT running (pid 1 would be init: alive)
+    fs.writeFileSync(marker(), JSON.stringify({ oldest_pending: t, pid: dead }), { mode: 0o600 });
     const warn = vi.spyOn(log, "warn");
     let presentAtWarn: boolean | null = null;
     warn.mockImplementation((...a: unknown[]) => {
@@ -680,7 +681,8 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-stale-")));
     const t = "2026-12-14T03:04:05.006Z";
     const name = (audit.AUTH_REJECTION_MARKER as string | undefined) ?? "auth-rejection-pending.json";
-    fs.writeFileSync(path.join(root, name), JSON.stringify({ oldest_pending: t, pending_windows: 1, at: t, pid: 1 }), { mode: 0o600 });
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid; // a writer that is NOT running (pid 1 would be init: alive)
+    fs.writeFileSync(path.join(root, name), JSON.stringify({ oldest_pending: t, pending_windows: 1, at: t, pid: dead }), { mode: 0o600 });
     const d = await startDaemon(root);
     try {
       const end = performance.now() + 5_000;

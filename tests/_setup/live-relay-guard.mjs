@@ -67,7 +67,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER, REJECTION_WINDOW_MS, parseRejectionSummary } from "../../src/auth-rejection-summary.ts";
+import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, REJECTION_WINDOW_MS, parseRejectionSummary } from "../../src/auth-rejection-summary.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -342,7 +342,7 @@ export function guardAfter(state, opts, pendingByFile = new Map()) {
     lines.push(...notes);
     const pending = pendingByFile.get(before.file);
     if (pending) {
-      lines.push(`live-relay guard: NOT_EVALUATED ${before.file}: its daemon's auth-rejection audit still has refusals pending since ${pending} (its marker ${AUTH_REJECTION_MARKER} did not clear within the bounded wait), so this read cannot be complete`);
+      lines.push(`live-relay guard: NOT_EVALUATED ${before.file}: an auth-rejection audit beside it still has refusals pending since ${pending} (a pending marker did not clear within the bounded wait), so this read cannot be complete`);
     }
     if (offenders.length === 0) {
       if (!pending) lines.push(`live-relay guard: CLEAN ${before.file}`);
@@ -373,30 +373,77 @@ export async function guardAfterSettled(state, opts, timing = {}) {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const runEnd = new Date().toISOString();
   await sleep(waitMs);
-  // Review R1 #4: the daemon's PENDING MARKER says whether its audit could be written. Absent: the read is complete.
-  // Present with refusals pending from before the run's end: re-poll, bounded, until it clears; else NOT_EVALUATED.
-  const pendingOf = (file) => {
-    let text;
+  // Review R1 #4 + R2: every process's PENDING MARKER beside the DB (one per process) says whether its audit could be
+  // written. None: the read is complete. One pending from before the run's end: re-poll, bounded, until it clears; else
+  // NOT_EVALUATED. Only ENOENT means absent: any other read error is pending (R2 P2-a). A marker whose writer is NOT
+  // RUNNING is stale and ignored (with a note) ONLY if its oldest pending is before the run's start; from the run's
+  // start on it is NOT_EVALUATED, never CLEAN (ruling 95d16285). NAMED BOUNDARY: a reused PID reads as running.
+  const pidAlive = (pid) => {
     try {
-      text = fs.readFileSync(path.join(path.dirname(file), AUTH_REJECTION_MARKER), "utf-8");
-    } catch {
-      return null; // absent: nothing pending
-    }
-    try {
-      const oldest = JSON.parse(text).oldest_pending;
-      if (typeof oldest !== "string") return "an unreadable time";
-      return oldest <= runEnd ? oldest : null; // pending only since after the run: not the run's
-    } catch {
-      return "an unreadable time"; // a marker we cannot read is pending, never a pass
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err?.code === "EPERM";
     }
   };
-  let pending = new Map(state.evaluated.map((b) => [b.file, pendingOf(b.file)]).filter(([, v]) => v !== null));
+  const markersOf = (before) => {
+    const dir = path.dirname(before.file);
+    const notes = [];
+    let names;
+    try {
+      names = fs.readdirSync(dir).filter((n) => AUTH_REJECTION_MARKER_RE.test(n));
+    } catch (err) {
+      return { pending: `an unlistable directory (${err?.code ?? err})`, notes };
+    }
+    let pending = null;
+    for (const n of names) {
+      let text;
+      try {
+        text = fs.readFileSync(path.join(dir, n), "utf-8");
+      } catch (err) {
+        if (err?.code === "ENOENT") continue; // removed meanwhile: absent
+        pending ??= `an unreadable marker ${n} (${err?.code ?? err})`;
+        continue;
+      }
+      let m;
+      try {
+        m = JSON.parse(text);
+      } catch {
+        pending ??= `an unreadable marker ${n}`;
+        continue;
+      }
+      const writer = Number.isInteger(m?.pid) && m.pid > 0 ? m.pid : Number(AUTH_REJECTION_MARKER_RE.exec(n)[1]);
+      const oldest = typeof m?.oldest_pending === "string" ? m.oldest_pending : null;
+      if (oldest === null) {
+        pending ??= `an unreadable time in ${n}`;
+        continue;
+      }
+      if (oldest > runEnd) continue; // pending only since after the run: not the run's
+      if (!pidAlive(writer)) {
+        if (typeof before.at === "string" && oldest < before.at) {
+          notes.push(`live-relay guard: NOTE ${before.file}: a stale auth-rejection marker ${n} (its writer, process ${writer}, is not running; oldest pending ${oldest}, before this run): ignored`);
+          continue;
+        }
+        pending ??= `${oldest} (its writer, process ${writer}, is not running: those refusals were never written)`;
+        continue;
+      }
+      pending ??= oldest;
+    }
+    return { pending, notes };
+  };
+  const readAll = () => new Map(state.evaluated.map((b) => [b.file, markersOf(b)]));
+  let read = readAll();
+  const anyPending = () => [...read.values()].some((r) => r.pending !== null);
   const end = Date.now() + pollMs;
-  while (pending.size > 0 && Date.now() < end) {
+  let polled = false;
+  while (anyPending() && Date.now() < end) {
+    polled = true;
     await sleep(50);
-    pending = new Map([...pending.keys()].map((f) => [f, pendingOf(f)]).filter(([, v]) => v !== null));
+    read = readAll();
   }
+  const pending = new Map([...read].filter(([, r]) => r.pending !== null).map(([f, r]) => [f, r.pending]));
   const verdict = guardAfter(state, opts, pending);
-  verdict.lines.unshift(`live-relay guard: waited ${waitMs}ms (the auth-rejection audit's flush interval plus a margin) before the final read${pending.size ? `, then up to ${pollMs}ms more for its pending marker` : ""}`);
+  verdict.lines.unshift(...[...read.values()].flatMap((r) => r.notes));
+  verdict.lines.unshift(`live-relay guard: waited ${waitMs}ms (the auth-rejection audit's flush interval plus a margin) before the final read${polled ? `, then up to ${pollMs}ms more for its pending markers` : ""}`);
   return verdict;
 }
