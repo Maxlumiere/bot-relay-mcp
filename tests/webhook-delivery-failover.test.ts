@@ -280,6 +280,39 @@ describe("ruling (S'): the slice arithmetic on a controlled clock", () => {
   });
 });
 
+/**
+ * Timers of at least `minMs` run `lateMs` late (all of them, or only the first), as on a descheduled runner. Wraps the
+ * current globalThis.setTimeout (real or fake); returns the restore.
+ */
+function lateTimers(lateMs: number, opts: { onlyFirst?: boolean; minMs?: number } = {}): () => void {
+  const orig = globalThis.setTimeout;
+  const min = opts.minMs ?? 100;
+  let used = false;
+  globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...a: unknown[]) => {
+    const hit = (ms ?? 0) >= min && !(opts.onlyFirst && used);
+    if (hit) used = true;
+    return orig(fn, hit ? (ms ?? 0) + lateMs : ms, ...a);
+  }) as typeof setTimeout;
+  return () => {
+    globalThis.setTimeout = orig;
+  };
+}
+
+describe("RED (review R2 on #511): a late timer changes a real-time OUTCOME while the code is correct", () => {
+  it("RED: the first timer runs 1000 ms late, past T: correct code stops at the deadline, and R2's real-time outcome (every IP tried) rejects it", async () => {
+    const T = 900;
+    const made = route({ "198.51.100.1": () => new NeverConnects(), "198.51.100.2": () => new NeverConnects(), "198.51.100.3": () => new NeverConnects() });
+    const restore = lateTimers(1000, { onlyFirst: true });
+    try {
+      const r = await post(["198.51.100.1", "198.51.100.2", "198.51.100.3"], T);
+      expect(r.error ?? "").toMatch(/timed out/);
+      expect(made.map((m) => m.ip), "every IP was tried").toEqual(["198.51.100.1", "198.51.100.2", "198.51.100.3"]);
+    } finally {
+      restore();
+    }
+  });
+});
+
 describe("ruling (S'): never a failover after the connect; the delivery goes to its scheduled retry", () => {
   it("R5: connect, the POST is taken, then ETIMEDOUT: exactly one POST, and the delivery stays scheduled for a retry", async () => {
     const srv = await live();

@@ -53,6 +53,40 @@ async function server(answer: { delayMs: number; status?: number; location?: () 
 const post = (url: string, pinnedIps = ["127.0.0.1"]) =>
   deliverPinnedPost({ url, pinnedIp: pinnedIps[0]!, pinnedIps, headers: { "Content-Type": "application/json" }, body: "{}", timeoutMs: TIMEOUT_MS });
 
+/**
+ * Timers of at least `minMs` run `lateMs` late (all of them, or only the first), as on a descheduled runner. Wraps the
+ * current globalThis.setTimeout (real or fake); returns the restore.
+ */
+function lateTimers(lateMs: number, opts: { onlyFirst?: boolean; minMs?: number } = {}): () => void {
+  const orig = globalThis.setTimeout;
+  const min = opts.minMs ?? 100;
+  let used = false;
+  globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...a: unknown[]) => {
+    const hit = (ms ?? 0) >= min && !(opts.onlyFirst && used);
+    if (hit) used = true;
+    return orig(fn, hit ? (ms ?? 0) + lateMs : ms, ...a);
+  }) as typeof setTimeout;
+  return () => {
+    globalThis.setTimeout = orig;
+  };
+}
+
+describe("RED (review R2 on #511): a late timer fails the wall bound while the code is correct", () => {
+  it("RED: a connected attempt that never answers, its timer 1000 ms late: correct code ends as a timeout, and the 2 x T bound rejects it", async () => {
+    const s = await server({ delayMs: 0, never: true });
+    const restore = lateTimers(1000);
+    try {
+      const t0 = Date.now();
+      const r = await post(s.url);
+      const took = Date.now() - t0;
+      expect(r.error ?? "", JSON.stringify(r)).toMatch(/timed out/);
+      expect(took, `took ${took} ms`).toBeLessThanOrEqual(BOUND_MS);
+    } finally {
+      restore();
+    }
+  });
+});
+
 describe("webhook_timeout_ms bounds the whole delivery", () => {
   it("a 3-hop redirect chain whose every hop stalls just under the timeout ends as a timeout, within 2 x timeout (before: 3 hops x 480 ms, and a success)", async () => {
     const stall = Math.floor(TIMEOUT_MS * 0.8);

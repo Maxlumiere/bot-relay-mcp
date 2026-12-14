@@ -347,6 +347,51 @@ describe("review R1 P1: the retry claim lease covers a whole attempt, and a clai
   });
 });
 
+/**
+ * Timers of at least `minMs` run `lateMs` late (all of them, or only the first), as on a descheduled runner. Wraps the
+ * current globalThis.setTimeout (real or fake); returns the restore.
+ */
+function lateTimers(lateMs: number, opts: { onlyFirst?: boolean; minMs?: number } = {}): () => void {
+  const orig = globalThis.setTimeout;
+  const min = opts.minMs ?? 100;
+  let used = false;
+  globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...a: unknown[]) => {
+    const hit = (ms ?? 0) >= min && !(opts.onlyFirst && used);
+    if (hit) used = true;
+    return orig(fn, hit ? (ms ?? 0) + lateMs : ms, ...a);
+  }) as typeof setTimeout;
+  return () => {
+    globalThis.setTimeout = orig;
+  };
+}
+
+describe("RED (review R2 on #511): a late DNS deadline timer fails the wall bound while the code is correct", () => {
+  afterEach(async () => {
+    const { _setWebhookDnsLookupForTests } = await import("../src/url-safety.js");
+    _setWebhookDnsLookupForTests(null);
+  });
+  it("RED: the first attempt's lookup never answers, the deadline timer 1000 ms late: a correct retryable timeout, and the TIMEOUT_MS + 250 bound rejects it", async () => {
+    const { _setWebhookDnsLookupForTests } = await import("../src/url-safety.js");
+    _setWebhookDnsLookupForTests(async (host: string) => {
+      if (host === "pending-dns.test") await new Promise(() => {});
+      return [{ address: "127.0.0.1" }];
+    });
+    const rx = await receiver(() => 200);
+    const hook = db.registerWebhook(`http://pending-dns.test:${new URL(rx.url).port}/hook`, "message.sent");
+    const restore = lateTimers(1000);
+    try {
+      const t0 = Date.now();
+      fire();
+      expect(await until(() => rows(hook.id)[0]?.error != null, TIMEOUT_MS * 4)).toBe(true);
+      const took = Date.now() - t0;
+      expect(rows(hook.id)[0]!.error).toMatch(/timed out/);
+      expect(took, `took ${took} ms`).toBeLessThanOrEqual(TIMEOUT_MS + 250);
+    } finally {
+      restore();
+    }
+  });
+});
+
 describe("review R1 P2: the deadline covers the DNS check; a DNS expiry is the retryable timeout, never a refusal", () => {
   const SLOW = "slow-dns.test";
   afterEach(async () => {
