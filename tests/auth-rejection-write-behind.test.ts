@@ -420,6 +420,28 @@ describe("item 6, review R1 (ruling 80a4ceb6): overflow, the bounded final drain
     }
   }, 30_000);
 
+  it("#4: the marker is never written THROUGH a link: a marker name that is a hard link or a symlink to another file is refused, and that file is untouched", async () => {
+    const decoy = path.join(ROOT, "decoy-not-a-marker.bin");
+    for (const kind of ["hard", "sym"] as const) {
+      fs.writeFileSync(decoy, "KEEP");
+      fs.rmSync(marker(), { force: true });
+      if (kind === "hard") fs.linkSync(decoy, marker());
+      else fs.symlinkSync(decoy, marker());
+      audit.recordAuthRejection(rej(`10.9.3.${kind === "hard" ? 1 : 2}`));
+      const lock = await holdWriteLock(HOLD_CAP_MS);
+      try {
+        flush(); // fails (BUSY): it tries to write the marker
+      } finally {
+        await lock.release();
+      }
+      expect(fs.readFileSync(decoy, "utf-8"), `${kind} link: the linked file was written through`).toBe("KEEP");
+      fs.rmSync(marker(), { force: true });
+      flush();
+      audit._resetAuthRejectionAuditForTests();
+    }
+    fs.rmSync(decoy, { force: true });
+  }, 30_000);
+
   it("#4: a FAILED flush writes the pending marker (0600, the oldest pending refusal's time) beside the DB; the next successful flush removes it", async () => {
     const t0 = Date.now() - 5_000;
     audit.recordAuthRejection(rej("10.9.2.1"), t0);

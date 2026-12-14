@@ -208,19 +208,42 @@ function totalsText(pending: Window[]): string {
 function markerPath(): string {
   return path.join(path.dirname(getDbPath()), AUTH_REJECTION_MARKER);
 }
+/**
+ * Write the marker as the owner-lock file is written (src/db-owner-lock.ts): never THROUGH a link. It sits beside the
+ * DB, so a name with more than one link (a hard link to a database file) or a symlink must never be opened for
+ * writing: a non-regular or multiply-linked name is refused BEFORE the open, the open is O_NOFOLLOW and never
+ * truncates, and the descriptor is checked again (a regular file, one link) before it is truncated and written.
+ */
 function writeMarker(pending: Window[], now: number): void {
+  const p = markerPath();
+  let fd: number | null = null;
   try {
+    const before = fs.lstatSync(p, { throwIfNoEntry: false });
+    if (before && (!before.isFile() || before.nlink > 1)) throw new Error("the marker's name is not a regular file with one link: refused");
+    fd = fs.openSync(p, fs.constants.O_WRONLY | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.nlink > 1) throw new Error("the opened marker is not a regular file with one link: refused");
     const oldest = Math.min(...pending.map((w) => w.pendingSince ?? w.start));
-    fs.writeFileSync(markerPath(), JSON.stringify({ oldest_pending: iso(oldest), pending_windows: pending.length, at: iso(now), pid: process.pid }), { mode: 0o600 });
+    fs.ftruncateSync(fd, 0);
+    fs.writeSync(fd, JSON.stringify({ oldest_pending: iso(oldest), pending_windows: pending.length, at: iso(now), pid: process.pid }), 0);
   } catch (err) {
     log.debug(`[auth-rejection-audit] the pending marker could not be written: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* report only */
+      }
+    }
   }
 }
 function removeMarker(): void {
   try {
-    fs.rmSync(markerPath(), { force: true });
+    // unlinkSync, never rmSync: it removes the path itself, a link included (rmSync leaves a dangling link in place).
+    fs.unlinkSync(markerPath());
   } catch {
-    /* the guard then reads a stale marker: NOT_EVALUATED, never a false CLEAN */
+    /* absent (ENOENT) is the usual case; any other failure: the guard then reads a stale marker, NOT_EVALUATED, never a false CLEAN */
   }
 }
 
