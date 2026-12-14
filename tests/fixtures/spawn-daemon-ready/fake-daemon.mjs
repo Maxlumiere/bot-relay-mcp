@@ -11,6 +11,7 @@
 //   silent     never bind, never announce; stay alive (a daemon that hangs at start).
 //   wrong-line bind the port, but announce a DIFFERENT port (a line that is not about OUR port).
 //   split      bind; announce the right line in two writes split inside the port, 400 ms apart.
+//   flood      bind; write 256 KiB of noise to stderr, then announce (the capture must stay bounded).
 import http from "node:http";
 
 const mode = process.env.FAKE_MODE ?? "ok";
@@ -35,6 +36,7 @@ if (mode === "silent") {
   });
   srv.listen(port, host, () => {
     const named = mode === "wrong-line" ? port + 1 : srv.address().port;
+    if (mode === "flood") process.stderr.write(("x".repeat(1023) + "\n").repeat(256)); // 256 KiB before the line
     if (mode === "split") {
       // The same line, delivered in two writes that split INSIDE the port, 400 ms apart.
       const text = `${new Date().toISOString()} [bot-relay] [info] HTTP server listening on http://${host}:${named}\n`;

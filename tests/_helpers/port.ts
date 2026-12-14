@@ -15,22 +15,27 @@
  *
  * Strategy: bind a throwaway server to port 0 (kernel-assigned), read the
  * bound port from `server.address()`, close the server, return the port
- * for the caller to use. Race window between close + caller-bind is
- * microseconds; in practice this pattern is the standard Node port-claim
- * idiom (used by `get-port` npm + most Node test rigs). No new
- * dependency added — Node `net` is stdlib.
+ * for the caller to use.
  *
- * Used by: tests that spawn `node dist/index.js` HTTP daemon subprocesses.
- * NOT used by tests that bind their own server in-process (those can
- * pass port 0 directly and read `server.address().port`).
+ * THE WINDOW IS NOT MICROSECONDS. The port is free from this close until the
+ * caller's bind. For a SPAWNED daemon that is the child's whole start (about
+ * 2 s on a CI runner), and any process can take the port meanwhile: a test
+ * that then polls /health on it may be answered by a stranger (#511, row 17b:
+ * a foreign /health answered in 322 ms). To start a daemon, use
+ * tests/_helpers/spawn-daemon-ready.ts: readiness is the child's own listening
+ * line, and EADDRINUSE is retried on a fresh port.
+ * tests/spawn-daemon-ready.test.ts lists the files not yet migrated.
+ *
+ * NOT for tests that bind their own server in-process (pass port 0 and read
+ * `server.address().port`).
  */
 import net from "net";
 
 /**
- * Return a free TCP port on 127.0.0.1. The returned port is released
- * before this function resolves; the caller is expected to bind it
- * immediately. Race window with another process grabbing the port in the
- * gap is microseconds and acceptable for test rigs.
+ * Return a TCP port on 127.0.0.1 that was free a moment ago. It is released
+ * before this function resolves, so another process can take it before the
+ * caller binds it (see above): never treat "something answers on it" as
+ * "my server is up".
  */
 export async function getFreePort(): Promise<number> {
   return new Promise<number>((resolve, reject) => {

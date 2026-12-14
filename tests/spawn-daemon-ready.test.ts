@@ -344,6 +344,19 @@ describe("item 9 row 12: the deadline is cleared once the child is ready", () =>
   }, 20_000);
 });
 
+describe("item 9: the stderr capture is bounded (the tail is kept)", () => {
+  it("a child that writes 256 KiB before its line: ready, and stderr() holds at most STDERR_TAIL bytes, ending with the line", async () => {
+    const r = await attempt({ args: [FAKE], env: fakeEnv("flood"), timeoutMs: 10_000 });
+    expect("err" in r ? `threw: ${r.err.message.slice(0, 200)}` : "resolved").toBe("resolved");
+    if ("ok" in r) {
+      const cap = (SDR as unknown as { STDERR_TAIL?: number }).STDERR_TAIL;
+      expect(typeof cap).toBe("number");
+      expect(r.ok.stderr().length).toBeLessThanOrEqual(Number(cap));
+      expect(r.ok.stderr()).toContain(`HTTP server listening on http://127.0.0.1:${r.ok.port}\n`);
+    }
+  }, 20_000);
+});
+
 /**
  * The scan. NAMED BOUNDARY: it finds a file by the word getFreePort or an import of _helpers/port; a port taken another
  * way (a literal, a computed property name) is not seen. The allowlist is the files not yet migrated (PR-2, after item
