@@ -236,6 +236,43 @@ describe("ruling (S'): connect-phase slicing across a hop's IPs", () => {
   });
 });
 
+/**
+ * The slicing on a CONTROLLED clock (fake Date + setTimeout), so a slice is a number, not a wall-clock reading. A late
+ * timer is simulated: the first timer runs `lateFirstMs` after its delay, as on a descheduled runner.
+ */
+async function slicedOnClock(T: number, table: Record<string, () => Duplex>, lateFirstMs = 0) {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const fakeSetTimeout = globalThis.setTimeout;
+  let first = true;
+  globalThis.setTimeout = ((fn: () => void, ms?: number, ...a: unknown[]) => {
+    const delay = first ? (ms ?? 0) + lateFirstMs : ms;
+    first = false;
+    return fakeSetTimeout(fn, delay, ...a);
+  }) as typeof setTimeout;
+  try {
+    const made = route(table);
+    const ips = Object.keys(table);
+    const t0 = Date.now();
+    const p = post(ips, T);
+    await vi.runAllTimersAsync();
+    const r = await p;
+    const budgets = made.map(({ socket }) => ((socket as NeverConnects).destroyedAt ?? NaN) - (socket as NeverConnects).madeAt);
+    return { r, took: Date.now() - t0, budgets, tried: made.map((m) => m.ip) };
+  } finally {
+    globalThis.setTimeout = fakeSetTimeout;
+    vi.useRealTimers();
+  }
+}
+
+describe("ruling (S'): the slice arithmetic on a controlled clock", () => {
+  it("RED: the first timer runs 120 ms late; the slices after it are correct, and R2's old bound (each >= T/3 - 50) rejects them", async () => {
+    const T = 900;
+    const never = () => new NeverConnects();
+    const { budgets } = await slicedOnClock(T, { "198.51.100.1": never, "198.51.100.2": never, "198.51.100.3": never }, 120);
+    for (const b of budgets) expect(b, `slices ${JSON.stringify(budgets)}`).toBeGreaterThanOrEqual(T / 3 - 50);
+  });
+});
+
 describe("ruling (S'): never a failover after the connect; the delivery goes to its scheduled retry", () => {
   it("R5: connect, the POST is taken, then ETIMEDOUT: exactly one POST, and the delivery stays scheduled for a retry", async () => {
     const srv = await live();
