@@ -1501,6 +1501,18 @@ function expectTrips(b: BarStats): void {
 
 describe("the timing-bar decision rule (pure; always runs; not matched by the isolated step's name filter): the claimed 50 ms resolution, pinned both ways", () => {
   const flat = (v: number) => Array(K).fill(v);
+  it("item 6 timing-bars line: every NOT_EVALUATED attempt (a stall or noise) prints the system line (uptime, meminfo, …) with the bar's label", async () => {
+    const logged: string[] = [];
+    const real = console.log;
+    console.log = (...a: unknown[]) => void logged.push(a.map(String).join(" "));
+    try {
+      const outcomes = [{ status: "NOT_EVALUATED" as const, why: ["host stall"] }, { status: "EVALUATED" as const, why: [] }];
+      await untilEvaluated("sysline bar", async (n) => n, (n) => outcomes[n - 1]);
+    } finally {
+      console.log = real;
+    }
+    expect(logged.filter((l) => /BARS NOT_EVALUATED sysline bar \| .*uptime .*meminfo Dirty/.test(l)), logged.join("\n")).toHaveLength(1);
+  });
   it("a regression of 80 ms per round → FAIL; of 20 ms → PASS (with resolution 50 ms stated, never finer)", () => {
     expect(judge(flat(130), flat(50), flat(52)).verdict).toBe("FAIL");
     expect(judge(flat(70), flat(50), flat(52)).verdict).toBe("PASS");
