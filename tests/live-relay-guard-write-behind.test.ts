@@ -131,7 +131,7 @@ describe("review R1 (ruling 80a4ceb6): the daemon's pending marker, and the (ove
   it("R2 P2-b: a marker whose writer is DEAD and whose oldest pending is BEFORE the run's start is stale: ignored, with a note (CLEAN)", async () => {
     const name = await MARKER();
     const dead = spawnSync(process.execPath, ["-e", ""]).pid;
-    fs.writeFileSync(path.join(root, name!), JSON.stringify({ oldest_pending: new Date(Date.now() - 60_000).toISOString(), pid: dead }), { mode: 0o600 });
+    fs.writeFileSync(path.join(root, name!), JSON.stringify({ oldest_pending: new Date(Date.now() - 60_000).toISOString(), newest_pending: new Date(Date.now() - 50_000).toISOString(), pid: dead }), { mode: 0o600 });
     const before = guard.snapshotLiveDb(file);
     const verdict = await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 });
     const text = verdict.lines.join("\n");
@@ -144,6 +144,29 @@ describe("review R1 (ruling 80a4ceb6): the daemon's pending marker, and the (ove
     const dead = spawnSync(process.execPath, ["-e", ""]).pid;
     const before = guard.snapshotLiveDb(file);
     fs.writeFileSync(path.join(root, name!), JSON.stringify({ oldest_pending: new Date(Date.now()).toISOString(), pid: dead }), { mode: 0o600 });
+    const verdict = await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 });
+    const text = verdict.lines.join("\n");
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    expect(text).not.toMatch(/CLEAN/);
+  });
+
+  it("R2 (ruling 45c1bea3): a DEAD writer's marker whose OLDEST pending is before the run but whose NEWEST is inside it: NOT_EVALUATED (the oldest-only rule said CLEAN)", async () => {
+    const name = await MARKER();
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    const oldest = new Date(Date.now() - 60_000).toISOString();
+    const before = guard.snapshotLiveDb(file);
+    fs.writeFileSync(path.join(root, name!), JSON.stringify({ oldest_pending: oldest, newest_pending: new Date(Date.now() + 5).toISOString(), pid: dead }), { mode: 0o600 });
+    const verdict = await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 });
+    const text = verdict.lines.join("\n");
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    expect(text).not.toMatch(/CLEAN/);
+  });
+
+  it("R2 (ruling 45c1bea3): a LIVE writer's marker always means wait, then NOT_EVALUATED, whatever its times (even an oldest pending after the run's end)", async () => {
+    const name = await MARKER();
+    const before = guard.snapshotLiveDb(file);
+    const later = new Date(Date.now() + 60_000).toISOString();
+    fs.writeFileSync(path.join(root, name!), JSON.stringify({ oldest_pending: later, newest_pending: later, pid: process.pid }), { mode: 0o600 });
     const verdict = await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 });
     const text = verdict.lines.join("\n");
     expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);

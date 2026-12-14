@@ -504,6 +504,25 @@ describe("item 6, review R2: the fold counts only what is unwritten, the marker 
     flush();
   }, 30_000);
 
+  it("R2 (ruling 45c1bea3): the marker carries the OLDEST and the NEWEST pending refusal times, rewritten on every failed flush", async () => {
+    const t0 = Date.now() - 10_000;
+    audit.recordAuthRejection(rej("10.25.0.1"), t0);
+    audit.recordAuthRejection(rej("10.25.0.2"), t0 + 4_000);
+    const lock = await holdWriteLock(HOLD_CAP_MS);
+    try {
+      flush();
+      let m = JSON.parse(fs.readFileSync(marker(), "utf-8"));
+      expect([m.oldest_pending, m.newest_pending]).toEqual([new Date(t0).toISOString(), new Date(t0 + 4_000).toISOString()]);
+      audit.recordAuthRejection(rej("10.25.0.3"), t0 + 7_000);
+      flush();
+      m = JSON.parse(fs.readFileSync(marker(), "utf-8"));
+      expect(m.newest_pending, "the next failed flush did not rewrite the newest time").toBe(new Date(t0 + 7_000).toISOString());
+    } finally {
+      await lock.release();
+    }
+    flush();
+  }, 30_000);
+
   it("P2-b: a SUCCESSFUL flush with nothing pending removes a marker left behind", () => {
     fs.writeFileSync(marker(), JSON.stringify({ oldest_pending: new Date().toISOString(), pid: 1 }), { mode: 0o600 });
     flush();
