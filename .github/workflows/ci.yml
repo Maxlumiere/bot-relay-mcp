@@ -404,6 +404,12 @@ jobs:
       - name: Build
         run: npm run build
       - name: Timing bars, serial and isolated (failed-auth loop + availability)
+        # Item 6: the off-CPU sampler watches the main thread (report only; tests/_helpers/offcpu-boundary.ts), so a red here
+        # can name a wait (a fsync behind writeback, a lock). GATED on the pre-registered A/A of exactly this step, sampler
+        # OFF vs ON, N = 20 per arm on Node 22 and 24.13.0: PASS on both (run 49301726398). WATCH: 40 or more consecutive green
+        # main runs opens a review (does the sampler mask the freeze?); nobody switches it off quietly.
+        env:
+          RELAY_TIMING_OFFCPU: '1'
         run: node scripts/run-timing-bars.mjs
 
   # The FLOATING latest 24's timing bars: the NIGHTLY only, NOT required (a breach is a named ticket).
