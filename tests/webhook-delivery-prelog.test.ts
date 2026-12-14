@@ -489,6 +489,42 @@ describe("review R1 P2: the deadline covers the DNS check; a DNS expiry is the r
   });
 });
 
+describe("RED (review R3 on #511): the real-time prelog rows on a late runner", () => {
+  it("RED: 'delivered' when the receiver's 0 ms response timer runs 2000 ms late: correct code times out at the 1500 ms deadline, and the row's 'delivered' fails", async () => {
+    const rx = await receiver(() => 204, () => 2000); // the receiver's setTimeout(..., 0), as it fires on a descheduled runner
+    const hook = db.registerWebhook(rx.url, "message.sent");
+    fire();
+    expect(await until(() => rows(hook.id)[0]?.terminal_status === "delivered"), JSON.stringify(rows(hook.id))).toBe(true);
+  });
+
+  it("RED: deletion during a slow POST, with the hit observed 1000 ms late: the POST already ended, so the delete is not 'during' it, and the row's check rejects correct code", async () => {
+    const rx = await receiver(() => 200, () => 600);
+    const hook = db.registerWebhook(rx.url, "message.sent");
+    fire();
+    expect(await until(() => rx.hits.length === 1)).toBe(true);
+    await new Promise((r) => setTimeout(r, 1000)); // the polling callback, late: the 600 ms answer and its outcome are done
+    expect(db.deleteWebhook(hook.id)).toBe(true); // keeps the now-terminal 'delivered' row, as it should
+    await new Promise((r) => setTimeout(r, 1200));
+    expect(rows(hook.id), "the row's own check: no row").toEqual([]);
+  });
+
+  it("RED: a held response left open by a failed row: the teardown's server.close() never returns", async () => {
+    const s = http.createServer((req) => req.on("data", () => {})); // takes the POST, never answers
+    await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
+    const req = http.request({ host: "127.0.0.1", port: (s.address() as AddressInfo).port, method: "POST", path: "/hook" });
+    req.on("error", () => {});
+    req.end("{}");
+    await new Promise((r) => setTimeout(r, 200));
+    try {
+      const closed = await Promise.race([new Promise((r) => s.close(() => r("closed"))), new Promise((r) => setTimeout(() => r("hung"), 2000))]);
+      expect(closed, "the teardown (afterEach: s.close) returns").toBe("closed");
+    } finally {
+      s.closeAllConnections();
+      req.destroy();
+    }
+  });
+});
+
 describe("review R2 P1: a retry whose claim went stale before its dispatch sends NOTHING", () => {
   afterEach(() => vi.useRealTimers());
   it("worker A claims, then its dispatch is delayed past the lease; worker B reclaims and POSTs; A's late dispatch POSTs nothing", async () => {
