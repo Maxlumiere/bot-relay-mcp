@@ -28,6 +28,7 @@ import { fileURLToPath } from "url";
 import { monitorEventLoopDelay, performance } from "perf_hooks";
 import { spawnDaemonReady, type ReadyDaemon } from "./_helpers/spawn-daemon-ready.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
+import * as guard from "./_setup/live-relay-guard.mjs";
 
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-wb-")));
 const DB_PATH = path.join(ROOT, "relay.db");
@@ -531,16 +532,17 @@ describe("item 6, review R2: the fold counts only what is unwritten, the marker 
 
   it("P2-b: the startup reconcile WARNS with the stale marker's oldest pending time, THEN removes it", () => {
     const t = "2026-12-14T01:02:03.004Z";
-    const dead = spawnSync(process.execPath, ["-e", ""]).pid; // a writer that is NOT running (pid 1 would be init: alive)
-    fs.writeFileSync(marker(), JSON.stringify({ oldest_pending: t, pid: dead }), { mode: 0o600 });
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!; // a writer that is NOT running (pid 1 would be init: alive)
+    const deadMarker = path.join(ROOT, api<(p: number) => string>("markerNameFor")(dead)); // R3: the FILE NAME is authoritative
+    fs.writeFileSync(deadMarker, JSON.stringify({ oldest_pending: t, newest_pending: t, pid: dead }), { mode: 0o600 });
     const warn = vi.spyOn(log, "warn");
     let presentAtWarn: boolean | null = null;
     warn.mockImplementation((...a: unknown[]) => {
-      if (String(a.join(" ")).includes(t)) presentAtWarn = fs.existsSync(marker());
+      if (String(a.join(" ")).includes(t)) presentAtWarn = fs.existsSync(deadMarker);
     });
     api<() => void>("reconcileAuthRejectionMarker")();
-    expect(presentAtWarn, "no warn carried the stale marker's time").toBe(true); // logged BEFORE the delete
-    expect(fs.existsSync(marker())).toBe(false);
+    expect(presentAtWarn, "no warn carried the stale marker's time").toBe(true); // logged BEFORE the marker is moved
+    expect(fs.existsSync(deadMarker)).toBe(false);
   });
 
   it("P2-c: a scheduled flush deferred by an open transaction counts as a FAILED attempt: the marker is written and the totals warn comes at K", () => {
@@ -576,6 +578,118 @@ describe("item 6, review R2: the fold counts only what is unwritten, the marker 
     }
     expect(performance.now() - t0).toBeLessThan(1_000);
   }, 30_000);
+});
+
+describe("item 6, review R3: the final failure leaves a marker; tombstones; leftovers; the periodic reconcile", () => {
+  const rej = (source: string, reason = "unknown_token") => ({ source, transport: "http", reason, tool: "discover_agents", claimedName: null });
+  const marker = () => path.join(ROOT, api<string>("AUTH_REJECTION_MARKER"));
+  const nameFor = (pid: number) => api<(p: number) => string>("markerNameFor")(pid);
+  const tombFor = (pid: number) => path.join(ROOT, `auth-rejection-lost.${pid}.json`);
+  const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid!;
+
+  it("P2-a: a FINAL flush that fails under a held lock leaves this process's marker (the guard must not read CLEAN)", async () => {
+    audit.recordAuthRejection(rej("10.30.0.1"));
+    const lock = await holdWriteLock(HOLD_CAP_MS);
+    try {
+      api<(o: { final: boolean; budgetMs: number }) => void>("flushAuthRejectionAudit")({ final: true, budgetMs: 200 });
+    } finally {
+      await lock.release();
+    }
+    expect(fs.existsSync(marker()), "a failed final flush left no marker").toBe(true);
+    expect(JSON.parse(fs.readFileSync(marker(), "utf-8")).pid).toBe(process.pid);
+    flush();
+  }, 30_000);
+
+  it("P2-a: a FINAL flush with NO budget left also leaves the marker", () => {
+    audit.recordAuthRejection(rej("10.30.0.2"));
+    api<(o: { final: boolean; budgetMs: number }) => void>("flushAuthRejectionAudit")({ final: true, budgetMs: 0 });
+    expect(fs.existsSync(marker()), "a zero-budget final flush left no marker").toBe(true);
+    flush();
+  });
+
+  it("P3 (ruling 629da266): the reconcile RENAMES a dead writer's marker to a 0600 tombstone (never deletes), after logging", () => {
+    const dead = deadPid();
+    const t = "2026-12-14T05:06:07.008Z";
+    const m = path.join(ROOT, nameFor(dead));
+    fs.writeFileSync(m, JSON.stringify({ oldest_pending: t, newest_pending: t, pid: dead }), { mode: 0o600 });
+    const warn = vi.spyOn(log, "warn");
+    api<() => void>("reconcileAuthRejectionMarker")();
+    expect(fs.existsSync(m)).toBe(false);
+    expect(fs.existsSync(tombFor(dead)), "no tombstone").toBe(true);
+    expect(fs.statSync(tombFor(dead)).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(fs.readFileSync(tombFor(dead), "utf-8")).newest_pending).toBe(t);
+    expect(warn.mock.calls.some((c) => c.join(" ").includes(t))).toBe(true);
+    fs.rmSync(tombFor(dead), { force: true });
+  });
+
+  it("P3: a marker whose JSON pid does not match its FILE NAME is left alone by the reconcile, with a warn", () => {
+    const deadA = deadPid();
+    const deadB = deadPid();
+    const m = path.join(ROOT, nameFor(deadA));
+    fs.writeFileSync(m, JSON.stringify({ oldest_pending: new Date().toISOString(), newest_pending: new Date().toISOString(), pid: deadB }), { mode: 0o600 });
+    const warn = vi.spyOn(log, "warn");
+    api<() => void>("reconcileAuthRejectionMarker")();
+    expect(fs.existsSync(m), "a mismatched marker was moved or removed").toBe(true);
+    expect(warn.mock.calls.some((c) => /does not match|mismatch/i.test(c.join(" ")))).toBe(true);
+    fs.rmSync(m, { force: true });
+  });
+
+  it("P3: the reconcile removes a DEAD writer's leftover temp file (a crash between create and rename), never a live one's", () => {
+    const dead = deadPid();
+    const deadTmp = path.join(ROOT, `${nameFor(dead)}.${dead}.0123abcd.tmp`);
+    const liveTmp = path.join(ROOT, `${nameFor(process.pid)}.${process.pid}.4567cdef.tmp`);
+    fs.writeFileSync(deadTmp, "{", { mode: 0o600 });
+    fs.writeFileSync(liveTmp, "{", { mode: 0o600 });
+    api<() => void>("reconcileAuthRejectionMarker")();
+    expect(fs.existsSync(deadTmp), "a dead writer's temp file was left").toBe(false);
+    expect(fs.existsSync(liveTmp), "a live writer's temp file was removed").toBe(true);
+    fs.rmSync(liveTmp, { force: true });
+  });
+
+  it("P3: the owner prunes tombstones older than 24 h, and keeps a fresh one", () => {
+    const oldDead = deadPid();
+    const freshDead = deadPid();
+    fs.writeFileSync(tombFor(oldDead), JSON.stringify({ oldest_pending: "2026-12-01T00:00:00.000Z", newest_pending: "2026-12-01T00:00:00.000Z", pid: oldDead }), { mode: 0o600 });
+    const dayAgo = (Date.now() - 25 * 3600_000) / 1000;
+    fs.utimesSync(tombFor(oldDead), dayAgo, dayAgo);
+    fs.writeFileSync(tombFor(freshDead), JSON.stringify({ oldest_pending: new Date().toISOString(), newest_pending: new Date().toISOString(), pid: freshDead }), { mode: 0o600 });
+    api<() => void>("reconcileAuthRejectionMarker")();
+    expect(fs.existsSync(tombFor(oldDead)), "a tombstone older than 24 h was kept").toBe(false);
+    expect(fs.existsSync(tombFor(freshDead)), "a fresh tombstone was pruned").toBe(true);
+    fs.rmSync(tombFor(freshDead), { force: true });
+  });
+
+  it("P3 (ruling 629da266): a dead writer with its newest pending INSIDE the run, reconciled mid-run: the guard still reads NOT_EVALUATED (delete-on-reconcile read CLEAN)", async () => {
+    const before = guard.snapshotLiveDb(DB_PATH);
+    const dead = deadPid();
+    const now = new Date().toISOString();
+    fs.writeFileSync(path.join(ROOT, nameFor(dead)), JSON.stringify({ oldest_pending: now, newest_pending: now, pid: dead }), { mode: 0o600 });
+    api<() => void>("reconcileAuthRejectionMarker")(); // mid-run
+    const verdict = await (guard as Record<string, any>).guardAfterSettled({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 });
+    const text = (verdict.lines as string[]).join("\n");
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    fs.rmSync(tombFor(dead), { force: true });
+    fs.rmSync(path.join(ROOT, nameFor(dead)), { force: true });
+  });
+
+  it("P3 (ruling 629da266): the PERIODIC reconcile runs on an unref'd timer no faster than REJECTION_WINDOW_MS, and tombstones a writer that died meanwhile", () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const stop = api<(ms?: number) => () => void>("startAuthRejectionReconcile")(1_000); // asks for 1 s: floored
+      const dead = deadPid();
+      const m = path.join(ROOT, nameFor(dead));
+      fs.writeFileSync(m, JSON.stringify({ oldest_pending: new Date().toISOString(), newest_pending: new Date().toISOString(), pid: dead }), { mode: 0o600 });
+      vi.advanceTimersByTime(2_000);
+      expect(fs.existsSync(m), "reconciled faster than the floor").toBe(true);
+      vi.advanceTimersByTime(audit.REJECTION_WINDOW_MS);
+      expect(fs.existsSync(m)).toBe(false);
+      expect(fs.existsSync(tombFor(dead))).toBe(true);
+      stop();
+      fs.rmSync(tombFor(dead), { force: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pending audit on a graceful stop", () => {
@@ -699,14 +813,15 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
   it("(#513 review R2 P2-b) a STALE marker beside the DB at startup: the daemon, once it owns the DB, warns the loss with its time, then removes it", async () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-stale-")));
     const t = "2026-12-14T03:04:05.006Z";
-    const name = (audit.AUTH_REJECTION_MARKER as string | undefined) ?? "auth-rejection-pending.json";
-    const dead = spawnSync(process.execPath, ["-e", ""]).pid; // a writer that is NOT running (pid 1 would be init: alive)
-    fs.writeFileSync(path.join(root, name), JSON.stringify({ oldest_pending: t, pending_windows: 1, at: t, pid: dead }), { mode: 0o600 });
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!; // a writer that is NOT running (pid 1 would be init: alive)
+    const name = (audit.markerNameFor as (p: number) => string)(dead); // R3: the FILE NAME is authoritative
+    fs.writeFileSync(path.join(root, name), JSON.stringify({ oldest_pending: t, newest_pending: t, pending_windows: 1, at: t, pid: dead }), { mode: 0o600 });
     const d = await startDaemon(root);
     try {
       const end = performance.now() + 5_000;
       while (fs.existsSync(path.join(root, name)) && performance.now() < end) await sleep(50);
       expect(fs.existsSync(path.join(root, name)), `the stale marker is still there: ${d.stderr().slice(-1500)}`).toBe(false);
+      expect(fs.existsSync(path.join(root, `auth-rejection-lost.${dead}.json`)), "the stale marker was deleted, not tombstoned (ruling 629da266)").toBe(true);
       expect(d.stderr(), d.stderr().slice(-2000)).toContain(t);
     } finally {
       await stopAndRemove([d.child], root);
@@ -743,4 +858,21 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
       await stopAndRemove([d.child], root);
     }
   }, 60_000);
+  it("(#513 review R3 P3) a RUNNING daemon reconciles, on its periodic timer, a writer that died AFTER it started: the marker becomes a tombstone", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-periodic-")));
+    const d = await startDaemon(root);
+    try {
+      const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+      const t = new Date().toISOString();
+      const m = path.join(root, (audit.markerNameFor as (p: number) => string)(dead));
+      fs.writeFileSync(m, JSON.stringify({ oldest_pending: t, newest_pending: t, pending_windows: 1, at: t, pid: dead }), { mode: 0o600 });
+      const end = performance.now() + (audit.REJECTION_WINDOW_MS as number) + 20_000;
+      while (fs.existsSync(m) && performance.now() < end) await sleep(250);
+      expect(fs.existsSync(m), `not reconciled within one REJECTION_WINDOW_MS + 20 s: ${d.stderr().slice(-1500)}`).toBe(false);
+      expect(fs.existsSync(path.join(root, `auth-rejection-lost.${dead}.json`))).toBe(true);
+      expect(d.stderr(), d.stderr().slice(-2000)).toContain(t);
+    } finally {
+      await stopAndRemove([d.child], root);
+    }
+  }, 120_000);
 });

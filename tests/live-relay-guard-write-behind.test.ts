@@ -21,6 +21,7 @@ import path from "path";
 import { createRequire } from "module";
 import { randomUUID } from "crypto";
 import { spawnSync } from "child_process";
+import { markerNameFor } from "../src/auth-rejection-summary.js";
 import * as guard from "./_setup/live-relay-guard.mjs";
 
 const require = createRequire(import.meta.url);
@@ -129,9 +130,8 @@ describe("review R1 (ruling 80a4ceb6): the daemon's pending marker, and the (ove
   });
 
   it("R2 P2-b: a marker whose writer is DEAD and whose oldest pending is BEFORE the run's start is stale: ignored, with a note (CLEAN)", async () => {
-    const name = await MARKER();
-    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
-    fs.writeFileSync(path.join(root, name!), JSON.stringify({ oldest_pending: new Date(Date.now() - 60_000).toISOString(), newest_pending: new Date(Date.now() - 50_000).toISOString(), pid: dead }), { mode: 0o600 });
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    fs.writeFileSync(path.join(root, markerNameFor(dead)), JSON.stringify({ oldest_pending: new Date(Date.now() - 60_000).toISOString(), newest_pending: new Date(Date.now() - 50_000).toISOString(), pid: dead }), { mode: 0o600 });
     const before = guard.snapshotLiveDb(file);
     const verdict = await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 });
     const text = verdict.lines.join("\n");
@@ -140,10 +140,9 @@ describe("review R1 (ruling 80a4ceb6): the daemon's pending marker, and the (ove
   });
 
   it("R2 P2-b: a DEAD writer's marker with its oldest pending INSIDE the run: NOT_EVALUATED, never CLEAN", async () => {
-    const name = await MARKER();
-    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
     const before = guard.snapshotLiveDb(file);
-    fs.writeFileSync(path.join(root, name!), JSON.stringify({ oldest_pending: new Date(Date.now()).toISOString(), pid: dead }), { mode: 0o600 });
+    fs.writeFileSync(path.join(root, markerNameFor(dead)), JSON.stringify({ oldest_pending: new Date(Date.now()).toISOString(), pid: dead }), { mode: 0o600 });
     const verdict = await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 });
     const text = verdict.lines.join("\n");
     expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
@@ -151,11 +150,10 @@ describe("review R1 (ruling 80a4ceb6): the daemon's pending marker, and the (ove
   });
 
   it("R2 (ruling 45c1bea3): a DEAD writer's marker whose OLDEST pending is before the run but whose NEWEST is inside it: NOT_EVALUATED (the oldest-only rule said CLEAN)", async () => {
-    const name = await MARKER();
-    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
     const oldest = new Date(Date.now() - 60_000).toISOString();
     const before = guard.snapshotLiveDb(file);
-    fs.writeFileSync(path.join(root, name!), JSON.stringify({ oldest_pending: oldest, newest_pending: new Date(Date.now() + 5).toISOString(), pid: dead }), { mode: 0o600 });
+    fs.writeFileSync(path.join(root, markerNameFor(dead)), JSON.stringify({ oldest_pending: oldest, newest_pending: new Date(Date.now() + 5).toISOString(), pid: dead }), { mode: 0o600 });
     const verdict = await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 });
     const text = verdict.lines.join("\n");
     expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
@@ -171,6 +169,47 @@ describe("review R1 (ruling 80a4ceb6): the daemon's pending marker, and the (ove
     const text = verdict.lines.join("\n");
     expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
     expect(text).not.toMatch(/CLEAN/);
+  });
+
+  const settleText = async (before: unknown) =>
+    ((await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 })).lines as string[]).join("\n");
+
+  it("R3 P2-b: a DEAD writer's marker whose newest_pending is not a canonical ISO time (\"\") stays pending: NOT_EVALUATED, never CLEAN", async () => {
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    fs.writeFileSync(path.join(root, markerNameFor(dead)), JSON.stringify({ oldest_pending: "", newest_pending: "", pid: dead }), { mode: 0o600 });
+    const text = await settleText(guard.snapshotLiveDb(file));
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    expect(text).not.toMatch(/CLEAN/);
+  });
+
+  it("R3 P3: a marker whose JSON pid does not match its FILE NAME is unparseable: NOT_EVALUATED, never CLEAN (the file name is authoritative)", async () => {
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    const before = guard.snapshotLiveDb(file);
+    const pre = new Date(Date.now() - 60_000).toISOString();
+    // named after a LIVE process (this one), claiming a dead pid with a pre-run time: the JSON must not win
+    fs.writeFileSync(path.join(root, markerNameFor(process.pid)), JSON.stringify({ oldest_pending: pre, newest_pending: pre, pid: dead }), { mode: 0o600 });
+    const text = await settleText(before);
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    expect(text).not.toMatch(/CLEAN/);
+  });
+
+  it("R3 (ruling 629da266): a TOMBSTONE (auth-rejection-lost.<pid>.json) whose newest pending is inside the run: NOT_EVALUATED", async () => {
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    const before = guard.snapshotLiveDb(file);
+    const now = new Date(Date.now() + 5).toISOString();
+    fs.writeFileSync(path.join(root, `auth-rejection-lost.${dead}.json`), JSON.stringify({ oldest_pending: now, newest_pending: now, pid: dead }), { mode: 0o600 });
+    const text = await settleText(before);
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    expect(text).not.toMatch(/CLEAN/);
+  });
+
+  it("R3 (ruling 629da266): a TOMBSTONE whose newest pending is before the run's start is ignored, with a note", async () => {
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    const pre = new Date(Date.now() - 60_000).toISOString();
+    fs.writeFileSync(path.join(root, `auth-rejection-lost.${dead}.json`), JSON.stringify({ oldest_pending: pre, newest_pending: pre, pid: dead }), { mode: 0o600 });
+    const text = await settleText(guard.snapshotLiveDb(file));
+    expect(text, text).toMatch(/CLEAN .*relay\.db/);
+    expect(text).toMatch(/auth-rejection-lost/);
   });
 
   it("#1: an (overflow) row whose last refusal is in the run is attributed by last_at", () => {
