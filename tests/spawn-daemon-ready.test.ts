@@ -23,8 +23,9 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import type { ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import * as SDR from "./_helpers/spawn-daemon-ready.js";
 import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
 import { getFreePort } from "./_helpers/port.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
@@ -46,13 +47,16 @@ afterEach(async () => {
 });
 
 /** A decoy that holds a port and answers EVERY request 200 {"who":"decoy"}: the foreign listener of the 17b failure. */
-async function decoy(): Promise<number> {
+async function decoy(host = "127.0.0.1", port = 0): Promise<number> {
   const srv = http.createServer((_req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ who: "decoy" }));
   });
+  await new Promise<void>((res, rej) => {
+    srv.once("error", rej);
+    srv.listen(port, host, () => res());
+  });
   decoys.push(srv);
-  await new Promise<void>((res) => srv.listen(0, "127.0.0.1", () => res()));
   return (srv.address() as { port: number }).port;
 }
 
@@ -183,6 +187,161 @@ describe("item 9: spawnDaemonReady, a child that is not ready is a throw that ca
       expect(r.err.message).toMatch(/3 attempts/);
     }
   }, 30_000);
+});
+
+/** Who answers GET /health at a URL: our fake (its pid), the decoy, or nothing. */
+async function who(url: string): Promise<string> {
+  try {
+    const j = (await (await fetch(`${url}/health`)).json()) as Record<string, unknown>;
+    return j.who === "fake" ? `fake:${j.pid}` : String(j.who);
+  } catch (err) {
+    return `unreachable (${(err as Error).message})`;
+  }
+}
+
+async function v6Loopback(): Promise<boolean> {
+  const s = http.createServer();
+  try {
+    await new Promise<void>((res, rej) => {
+      s.once("error", rej);
+      s.listen(0, "::1", () => res());
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await new Promise<void>((res) => s.close(() => res()));
+  }
+}
+
+describe("item 9 row 10: the address family, a decoy that CO-BINDS our port on another family or the wildcard", () => {
+  it("a decoy on [::1]:P (it co-binds with 127.0.0.1:P): the helper's baseUrl is built from the line's exact host, and it reaches OUR child", async () => {
+    expect(await v6Loopback(), "this host has an IPv6 loopback (the row needs it to place the decoy)").toBe(true);
+    const P = await getFreePort();
+    await decoy("::1", P);
+    const r = await attempt({ args: [FAKE], env: fakeEnv("ok"), pickPort: ports(P).pick, maxAttempts: 1, timeoutMs: 10_000 });
+    expect("err" in r ? `threw: ${r.err.message}` : "resolved").toBe("resolved");
+    if ("ok" in r) {
+      const base = (r.ok as unknown as { baseUrl?: string }).baseUrl;
+      // MEASURED, reported (not asserted: name resolution differs per OS): where "localhost" lands with both bound.
+      console.log(`[row 10 ${process.platform}] ::1 decoy on ${P}: localhost reaches ${await who(`http://localhost:${P}`)}; 127.0.0.1 reaches ${await who(`http://127.0.0.1:${P}`)}; our child is fake:${r.ok.child.pid}`);
+      expect(base).toBe(`http://127.0.0.1:${r.ok.port}`);
+      expect(await who(String(base))).toBe(`fake:${r.ok.child.pid}`);
+    }
+  }, 20_000);
+
+  it("a decoy on the wildcard 0.0.0.0:P: whether our child co-binds (BSD) or meets EADDRINUSE (Linux) and retries, the baseUrl reaches OUR child", async () => {
+    const P = await getFreePort();
+    await decoy("0.0.0.0", P);
+    const r = await attempt({ args: [FAKE], env: fakeEnv("ok"), pickPort: ports(P).pick, maxAttempts: 3, timeoutMs: 10_000 });
+    expect("err" in r ? `threw: ${r.err.message}` : "resolved").toBe("resolved");
+    if ("ok" in r) {
+      const base = (r.ok as unknown as { baseUrl?: string }).baseUrl;
+      console.log(`[row 10 ${process.platform}] 0.0.0.0 decoy on ${P}: our child ${r.ok.port === P ? "CO-BOUND the same port" : `met EADDRINUSE and retried on ${r.ok.port}`} (attempts ${r.ok.attempts})`);
+      expect(await who(String(base))).toBe(`fake:${r.ok.child.pid}`);
+    }
+  }, 20_000);
+
+  it("an IPv6 host gives a bracketed baseUrl that reaches OUR child; a NAME (localhost) is refused, since it can resolve to either family", async () => {
+    expect(await v6Loopback(), "this host has an IPv6 loopback").toBe(true);
+    const v6 = await attempt({ args: [FAKE], env: fakeEnv("ok"), host: "::1", timeoutMs: 10_000 });
+    expect("err" in v6 ? `threw: ${v6.err.message}` : "resolved").toBe("resolved");
+    if ("ok" in v6) {
+      const base = (v6.ok as unknown as { baseUrl?: string }).baseUrl;
+      expect(base).toBe(`http://[::1]:${v6.ok.port}`);
+      expect(await who(String(base))).toBe(`fake:${v6.ok.child.pid}`);
+    }
+    const named = await attempt({ args: [FAKE], env: fakeEnv("ok"), host: "localhost", timeoutMs: 3_000 });
+    expect("ok" in named ? "resolved" : "threw").toBe("threw");
+    if ("err" in named) expect(named.err.message).toMatch(/IP literal/);
+  }, 20_000);
+});
+
+/** Feeds chunks to a scanner; returns the index of the chunk after which it first said ready, or -1. */
+function readyAt(scanner: { push(chunk: string): boolean }, chunks: string[]): number {
+  for (let i = 0; i < chunks.length; i++) if (scanner.push(chunks[i])) return i;
+  return -1;
+}
+
+/** The two hazards, as chunk sequences, and the index at which a CORRECT scanner turns ready (-1: never). */
+const LINE = (p: number) => `2026-12-14T00:00:00.000Z [bot-relay] [info] HTTP server listening on http://127.0.0.1:${p}\n`;
+const CASES: Array<{ name: string; port: number; chunks: string[]; want: number }> = [
+  { name: "split inside the port, OUR port 12345", port: 12345, chunks: [LINE(12345).slice(0, -4), LINE(12345).slice(-4)], want: 1 },
+  { name: "split inside the port, the first half names port 12 (ours)", port: 12, chunks: [LINE(12345).slice(0, -4), LINE(12345).slice(-4)], want: -1 },
+  { name: "a line for 12345 is not one for 1234 (no prefix match)", port: 1234, chunks: [LINE(12345)], want: -1 },
+  { name: "the owner-peek listener's line is not the main listener's", port: 4321, chunks: [LINE(4321).replace("\n", " (the owner-peek listener: the hooks' mail only)\n")], want: -1 },
+  { name: "one byte at a time", port: 40001, chunks: [...LINE(40001)], want: LINE(40001).length - 1 },
+];
+
+/** KNOWN-BAD scanners: per chunk (no line buffer), and a substring test over everything seen (no line end). */
+const naivePerChunk = (port: number) => ({ push: (c: string) => { const m = /listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(c); return m !== null && Number(m[1]) === port; } });
+const naiveIncludes = (port: number) => { let all = ""; return { push: (c: string) => (all += c).includes(`listening on http://127.0.0.1:${port}`) }; };
+
+function scannerMisses(make: (port: number) => { push(chunk: string): boolean }): string[] {
+  return CASES.filter((c) => readyAt(make(c.port), c.chunks) !== c.want).map((c) => c.name);
+}
+
+describe("item 9 row 11: whole lines only, a listening line split across chunks", () => {
+  it("KNOWN-BAD CONTROLS: a chunk-naive and a substring scanner each FAIL the cases (so the cases can fail)", () => {
+    expect(scannerMisses(naivePerChunk).length).toBeGreaterThan(0);
+    expect(scannerMisses(naiveIncludes).length).toBeGreaterThan(0);
+  });
+
+  it("the helper's own scanner (readinessScanner) is ready exactly when the WHOLE line for OUR port has arrived", () => {
+    const make = (SDR as unknown as { readinessScanner?: (host: string, port: number) => { push(chunk: string): boolean } }).readinessScanner;
+    expect(typeof make, "the helper exports readinessScanner(host, port)").toBe("function");
+    if (typeof make === "function") expect(scannerMisses((p) => make("127.0.0.1", p))).toEqual([]);
+  });
+
+  it("end to end: a child whose line arrives in two writes 400 ms apart, split inside the port: ready only once the whole line is in", async () => {
+    const r = await attempt({ args: [FAKE], env: fakeEnv("split"), timeoutMs: 10_000 });
+    expect("err" in r ? `threw: ${r.err.message}` : "resolved").toBe("resolved");
+    if ("ok" in r) expect(r.ok.stderr()).toContain(`HTTP server listening on http://127.0.0.1:${r.ok.port}\n`);
+  }, 20_000);
+});
+
+type Impl = (o: Parameters<typeof spawnDaemonReady>[0]) => ReturnType<typeof spawnDaemonReady>;
+
+/** Row 12's check: a ready child must outlive the deadline, and the call must leave no timer and no exit/error listener. */
+async function deadlineViolations(impl: Impl): Promise<string[]> {
+  const timers = () => process.getActiveResourcesInfo().filter((x) => x === "Timeout").length;
+  const before = timers();
+  const ok = await impl({ args: [FAKE], env: fakeEnv("ok"), timeoutMs: 1_000 });
+  children.push(ok.child);
+  const out: string[] = [];
+  const after = timers();
+  if (after > before) out.push(`${after - before} timer(s) outlive the call`);
+  // The suite's own setup supervises every child it spawns (an exit listener of its own): count against a plain
+  // child spawned here, the baseline, not against zero.
+  const plain = spawn(process.execPath, ["-e", "0"], { stdio: "ignore" });
+  const baseline = plain.listenerCount("exit") + plain.listenerCount("error");
+  await new Promise((res) => plain.once("close", res));
+  const ls = ok.child.listenerCount("exit") + ok.child.listenerCount("error") - baseline;
+  if (ls > 0) {
+    const src = [...ok.child.listeners("exit"), ...ok.child.listeners("error")].map((f) => String(f).replace(/\s+/g, " ").slice(0, 80));
+    out.push(`${ls} exit/error listener(s) left on the child: ${src.join(" | ")}`);
+  }
+  await new Promise((res) => setTimeout(res, 1_500));
+  if (ok.child.exitCode !== null || ok.child.signalCode !== null || !alive(ok.child.pid)) out.push(`the ready child was ended after the deadline (${ok.child.signalCode ?? ok.child.exitCode})`);
+  return out;
+}
+
+/** KNOWN-BAD: a helper whose deadline is never cleared (it fires on a READY child). */
+const unclearedDeadline: Impl = async (o) => {
+  const r = await spawnDaemonReady(o);
+  const t = setTimeout(() => r.child.kill("SIGTERM"), o.timeoutMs ?? 10_000);
+  r.child.once("exit", () => clearTimeout(t));
+  return r;
+};
+
+describe("item 9 row 12: the deadline is cleared once the child is ready", () => {
+  it("KNOWN-BAD CONTROL: a helper that leaves its deadline armed fails the check", async () => {
+    expect(await deadlineViolations(unclearedDeadline)).not.toEqual([]);
+  }, 20_000);
+
+  it("a ready child is alive at timeoutMs + 500 ms, and the call leaves no timer and no exit/error listener behind", async () => {
+    expect(await deadlineViolations(spawnDaemonReady)).toEqual([]);
+  }, 20_000);
 });
 
 /**

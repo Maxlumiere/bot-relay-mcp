@@ -10,6 +10,7 @@
 //   exit       write FIXTURE-BOOM to stderr and exit 7 at once (a daemon that dies at start).
 //   silent     never bind, never announce; stay alive (a daemon that hangs at start).
 //   wrong-line bind the port, but announce a DIFFERENT port (a line that is not about OUR port).
+//   split      bind; announce the right line in two writes split inside the port, 400 ms apart.
 import http from "node:http";
 
 const mode = process.env.FAKE_MODE ?? "ok";
@@ -34,6 +35,14 @@ if (mode === "silent") {
   });
   srv.listen(port, host, () => {
     const named = mode === "wrong-line" ? port + 1 : srv.address().port;
+    if (mode === "split") {
+      // The same line, delivered in two writes that split INSIDE the port, 400 ms apart.
+      const text = `${new Date().toISOString()} [bot-relay] [info] HTTP server listening on http://${host}:${named}\n`;
+      const cut = text.lastIndexOf(":") + 3;
+      process.stderr.write(text.slice(0, cut));
+      setTimeout(() => process.stderr.write(text.slice(cut)), 400);
+      return;
+    }
     line("info", `HTTP server listening on http://${host}:${named}`);
   });
   process.on("SIGTERM", () => srv.close(() => process.exit(0)));
