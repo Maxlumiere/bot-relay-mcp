@@ -54,9 +54,9 @@ import { v4 as uuidv4 } from "uuid";
 import { getDb, getDbPath } from "./db.js";
 import { encryptContent } from "./encryption.js";
 import { log } from "./logger.js";
-import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, REJECTION_WINDOW_MS, formatRejectionSummary, markerNameFor } from "./auth-rejection-summary.js";
+import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, AUTH_REJECTION_MARKER_TMP_RE, AUTH_REJECTION_TOMBSTONE_RE, REJECTION_WINDOW_MS, formatRejectionSummary, markerNameFor, tombstoneNameFor } from "./auth-rejection-summary.js";
 
-export { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, REJECTION_WINDOW_MS, formatRejectionSummary, markerNameFor, parseRejectionSummary } from "./auth-rejection-summary.js";
+export { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, AUTH_REJECTION_TOMBSTONE_RE, REJECTION_WINDOW_MS, formatRejectionSummary, markerNameFor, parseRejectionSummary, tombstoneNameFor } from "./auth-rejection-summary.js";
 /** THIS process's pending-marker file name (one per process: src/auth-rejection-summary.ts). */
 export const AUTH_REJECTION_MARKER = markerNameFor(process.pid);
 export type { RejectionSummary } from "./auth-rejection-summary.js";
@@ -67,6 +67,8 @@ export const AUTH_REJECTION_WARN_AFTER = 3;
 export const AUTH_REJECTION_FINAL_DRAIN_MS = 2_000;
 const MAX_NAMES = 5;
 const MAX_KEYS = 1_000;
+/** Tombstones are pruned once older than this (ruling 629da266). */
+const TOMBSTONE_KEEP_MS = 24 * 3600_000;
 const OVERFLOW_SOURCE = "(overflow)";
 
 interface Window {
@@ -287,39 +289,90 @@ const pidAlive = (pid: number): boolean => {
 };
 
 /**
- * R2 P2-b (ruling 95d16285): at startup, in a process that serves the instance (src/index.ts), reconcile the markers
- * of writers that are no longer running: each one's loss is LOGGED (its writer and its oldest pending refusal) BEFORE
- * the marker is removed. A marker whose writer is alive is never touched. NAMED BOUNDARY: a reused PID reads as alive,
- * so that marker stays (the guard then reads NOT_EVALUATED, never CLEAN).
+ * The reconcile (R2 P2-b, R3; rulings 95d16285, 629da266), run by a process that serves the instance (src/index.ts): at
+ * startup, then on a timer (startAuthRejectionReconcile). For each process's pending marker beside the DB:
+ *   - its FILE NAME's pid is authoritative. A JSON pid that does not match is left alone, with a warn (the guard reads it
+ *     NOT_EVALUATED);
+ *   - a marker whose writer is running (or is this process) is never touched;
+ *   - a dead writer's marker: its loss is LOGGED (its oldest and newest pending refusal) BEFORE it is RENAMED to a 0600
+ *     TOMBSTONE (auth-rejection-lost.<pid>.json), never deleted, so a guard run that spans the reconcile still sees it.
+ * Also: a dead writer's leftover temp file (a crash between create and rename) is removed, and tombstones older than
+ * 24 h are pruned. Every step is caught; nothing here is on the refusal path.
+ * NAMED BOUNDARY: a reused PID reads as alive, so that marker stays (the guard then reads NOT_EVALUATED, never CLEAN).
  */
-export function reconcileAuthRejectionMarker(): void {
+export function reconcileAuthRejectionMarker(now: number = Date.now()): void {
   let names: string[];
   try {
-    names = fs.readdirSync(dbDir()).filter((n) => AUTH_REJECTION_MARKER_RE.test(n));
+    names = fs.readdirSync(dbDir());
   } catch {
     return;
   }
   for (const name of names) {
     const p = path.join(dbDir(), name);
-    let writer = Number(AUTH_REJECTION_MARKER_RE.exec(name)![1]);
-    let oldest = "an unreadable time";
-    let newest = "an unreadable time";
     try {
-      const m = JSON.parse(fs.readFileSync(p, "utf-8")) as { pid?: unknown; oldest_pending?: unknown; newest_pending?: unknown };
-      if (Number.isInteger(m.pid) && (m.pid as number) > 0) writer = m.pid as number;
-      if (typeof m.oldest_pending === "string") oldest = m.oldest_pending;
-      if (typeof m.newest_pending === "string") newest = m.newest_pending;
-    } catch {
-      /* unreadable: judged by its file name, reported as such */
-    }
-    if (writer === process.pid || pidAlive(writer)) continue;
-    log.warn(`[auth-rejection-audit] a previous run ended with unflushed auth-rejection audit since ${oldest} (its newest pending refusal ${newest}; process ${writer} is not running; its marker ${name}): those refusals were never written`);
-    try {
-      fs.unlinkSync(p);
-    } catch {
-      /* the guard then keeps reading it: NOT_EVALUATED, never CLEAN */
+      const tmp = AUTH_REJECTION_MARKER_TMP_RE.exec(name);
+      if (tmp) {
+        const owner = Number(tmp[2]);
+        if (owner !== process.pid && !pidAlive(owner)) {
+          fs.unlinkSync(p); // a dead writer's own temp file, never renamed into place: it holds nothing the guard reads
+          log.debug(`[auth-rejection-audit] removed ${name}: a temp file left by process ${owner}, which is not running`);
+        }
+        continue;
+      }
+      if (AUTH_REJECTION_TOMBSTONE_RE.test(name)) {
+        const st = fs.lstatSync(p);
+        if (st.isFile() && now - st.mtimeMs > TOMBSTONE_KEEP_MS) {
+          fs.unlinkSync(p);
+          log.debug(`[auth-rejection-audit] pruned ${name}: a tombstone older than 24 h`);
+        }
+        continue;
+      }
+      const m0 = AUTH_REJECTION_MARKER_RE.exec(name);
+      if (!m0) continue;
+      const writer = Number(m0[1]);
+      let oldest = "an unreadable time";
+      let newest = "an unreadable time";
+      let claimed: unknown = undefined;
+      try {
+        const m = JSON.parse(fs.readFileSync(p, "utf-8")) as { pid?: unknown; oldest_pending?: unknown; newest_pending?: unknown };
+        claimed = m.pid;
+        if (typeof m.oldest_pending === "string") oldest = m.oldest_pending;
+        if (typeof m.newest_pending === "string") newest = m.newest_pending;
+      } catch {
+        /* unreadable: judged by its file name, reported as such */
+      }
+      if (claimed !== undefined && claimed !== writer) {
+        log.warn(`[auth-rejection-audit] the marker ${name} records pid ${String(claimed)}, which does not match its file name: left as it is`);
+        continue;
+      }
+      if (writer === process.pid || pidAlive(writer)) continue;
+      log.warn(`[auth-rejection-audit] a previous run ended with unflushed auth-rejection audit since ${oldest} (its newest pending refusal ${newest}; process ${writer} is not running; its marker ${name}): those refusals were never written`);
+      const tomb = path.join(dbDir(), tombstoneNameFor(writer));
+      fs.renameSync(p, tomb); // atomic; the marker's own 0600 mode goes with it
+      fs.utimesSync(tomb, now / 1000, now / 1000); // the 24 h keep counts from the reconcile
+    } catch (err) {
+      log.debug(`[auth-rejection-audit] reconcile: ${name}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+}
+
+/** How often a process that serves the instance reconciles (the production default; ruling 629da266: never faster than REJECTION_WINDOW_MS). */
+export const AUTH_REJECTION_RECONCILE_MS = REJECTION_WINDOW_MS;
+
+/**
+ * The PERIODIC reconcile (R3, ruling 629da266): an unref'd timer, never on the refusal path. `intervalMs` is a test seam;
+ * production passes nothing and runs at AUTH_REJECTION_RECONCILE_MS. Returns its stop.
+ */
+export function startAuthRejectionReconcile(intervalMs: number = AUTH_REJECTION_RECONCILE_MS): () => void {
+  const t = setInterval(() => {
+    try {
+      reconcileAuthRejectionMarker();
+    } catch {
+      /* report only: the next tick retries */
+    }
+  }, intervalMs);
+  t.unref();
+  return () => clearInterval(t);
 }
 
 /**
@@ -329,8 +382,9 @@ export function reconcileAuthRejectionMarker(): void {
  *     reschedules. A successful flush, empty or not, removes this process's marker (R2 P2-b).
  *   - `final` (a graceful stop): a bounded drain, at most AUTH_REJECTION_FINAL_DRAIN_MS and never past `budgetMs`, the
  *     shutdown's remaining deadline (R2 P2-d: a timer cannot interrupt a synchronous SQLite wait). With no budget left
- *     it makes no attempt. It never reschedules, cancels the pending timer, and on failure leaves ONE pending-totals
- *     warn as the durable record.
+ *     it makes no attempt. It never reschedules, cancels the pending timer, and on failure writes this process's marker
+ *     (R3 P2-a) and leaves ONE pending-totals warn as the durable record. NAMED BOUNDARY: the budget bounds SQLite's
+ *     busy wait only, not the filesystem calls or the commit's fsync.
  * `now` is a test seam for the warn cadence.
  */
 export function flushAuthRejectionAudit(opts: { final?: boolean; now?: number; budgetMs?: number } = {}): void {
@@ -387,6 +441,8 @@ export function flushAuthRejectionAudit(opts: { final?: boolean; now?: number; b
   failStreak++;
   const why = failure instanceof Error ? failure.message : String(failure);
   if (final) {
+    // R3 P2-a: the marker too, so a guard never reads CLEAN over refusals this process could not write.
+    writeMarker(pending, now);
     log.warn(`[auth-rejection-audit] the final flush could not write the pending audit (${why}): NOT written. ${totalsText(pending)}`);
     return;
   }

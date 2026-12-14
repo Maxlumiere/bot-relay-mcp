@@ -25,6 +25,17 @@ export const REJECTION_WINDOW_MS = 60_000;
  */
 export const AUTH_REJECTION_MARKER_RE = /^auth-rejection-pending\.(\d+)\.json$/;
 export const markerNameFor = (pid: number): string => `auth-rejection-pending.${pid}.json`;
+/**
+ * A TOMBSTONE (review R3, ruling 629da266): a dead writer's marker, RENAMED by a reconcile (never deleted), so a guard
+ * run that spans the reconcile still sees what was lost. Same JSON. The owner prunes tombstones older than 24 h.
+ */
+export const AUTH_REJECTION_TOMBSTONE_RE = /^auth-rejection-lost\.(\d+)\.json$/;
+export const tombstoneNameFor = (pid: number): string => `auth-rejection-lost.${pid}.json`;
+/** A marker's temp file (written, then renamed over the marker): `<marker name>.<pid>.<uuid>.tmp`. */
+export const AUTH_REJECTION_MARKER_TMP_RE = /^auth-rejection-pending\.(\d+)\.json\.(\d+)\.[0-9a-f-]+\.tmp$/;
+/** A canonical ISO time (exactly what Date#toISOString writes), the only form a marker time is judged by. */
+export const isCanonicalIso = (s: unknown): s is string =>
+  typeof s === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(s) && !Number.isNaN(Date.parse(s)) && new Date(s).toISOString() === s;
 
 export interface RejectionSummary {
   reason: string;

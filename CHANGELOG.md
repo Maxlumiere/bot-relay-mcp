@@ -21,7 +21,11 @@
     refusal's time. It is replaced through a fresh file and a rename, never written in place. The next successful
     flush, empty or not, removes it. A relay that starts beside a marker left by a process no longer running logs
     that loss, then removes it.
-  - The final write at a graceful stop never waits past what is left of the stop's own deadline.
+  - The final write at a graceful stop never waits on a lock past what is left of the stop's own deadline. That bounds
+    the lock wait only, not a slow disk. If the write fails, it leaves this process's pending marker.
+  - A relay that serves the database also checks, every minute, for markers whose writer has stopped running. It logs
+    each loss, then renames the marker to a 0600 tombstone (`auth-rejection-lost.<pid>.json`), never deletes it.
+    Tombstones are pruned after 24 hours, and a stopped writer's leftover temp file is removed.
   - The claim was "nothing is lost if the process dies". It is now: a crash (for example SIGKILL) loses what is not
     yet flushed. In steady state that is one flush interval. Under a sustained lock it is everything since the last
     pending-totals warning (about 60 s at most), whose totals the log keeps. No verdict depends on the audit.

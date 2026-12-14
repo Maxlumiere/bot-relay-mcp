@@ -17,7 +17,7 @@ import { closeDb, initializeDb } from "./db.js";
 import { markInstanceServer, markStdioServer, ownedDbPath } from "./sqlite-compat.js";
 import { OWNER_PEEK_HOST } from "./owner-endpoint.js";
 import { onShutdown, shutdown, SHUTDOWN_PHASE } from "./shutdown.js";
-import { flushAuthRejectionAudit, reconcileAuthRejectionMarker } from "./auth-rejection-audit.js";
+import { flushAuthRejectionAudit, reconcileAuthRejectionMarker, startAuthRejectionReconcile } from "./auth-rejection-audit.js";
 import { assertInstanceResolution } from "./instance.js";
 import { startOutboxTail, stopOutboxTail } from "./outbox-tail.js";
 import { log } from "./logger.js";
@@ -260,7 +260,12 @@ async function main(): Promise<void> {
   await initializeDb();
   // Review R2 P2-b (ruling 95d16285): a process that serves the instance (an HTTP daemon, or the wasm single owner)
   // reconciles the auth-rejection pending markers left by processes no longer running: each loss is logged, then removed.
-  if (config.transport !== "stdio" || ownedDbPath() !== null) reconcileAuthRejectionMarker();
+  // Review R3 (ruling 629da266): and again on an unref'd timer at the production default, so a long-running daemon also
+  // tombstones the markers of writers that die while it runs.
+  if (config.transport !== "stdio" || ownedDbPath() !== null) {
+    reconcileAuthRejectionMarker();
+    startAuthRejectionReconcile();
+  }
 
   let httpServer: HttpServer | null = null;
 

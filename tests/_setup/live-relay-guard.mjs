@@ -67,7 +67,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, REJECTION_WINDOW_MS, parseRejectionSummary } from "../../src/auth-rejection-summary.ts";
+import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, AUTH_REJECTION_TOMBSTONE_RE, REJECTION_WINDOW_MS, isCanonicalIso, parseRejectionSummary } from "../../src/auth-rejection-summary.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -390,39 +390,46 @@ export async function guardAfterSettled(state, opts, timing = {}) {
     const notes = [];
     let names;
     try {
-      names = fs.readdirSync(dir).filter((n) => AUTH_REJECTION_MARKER_RE.test(n));
+      names = fs.readdirSync(dir).filter((n) => AUTH_REJECTION_MARKER_RE.test(n) || AUTH_REJECTION_TOMBSTONE_RE.test(n));
     } catch (err) {
       return { pending: `an unlistable directory (${err?.code ?? err})`, notes };
     }
     let pending = null;
     for (const n of names) {
+      const tomb = AUTH_REJECTION_TOMBSTONE_RE.exec(n);
+      // R3: the FILE NAME's pid is authoritative; a JSON pid that differs makes the file unparseable (never trusted).
+      const writer = Number((tomb ?? AUTH_REJECTION_MARKER_RE.exec(n))[1]);
       let text;
       try {
         text = fs.readFileSync(path.join(dir, n), "utf-8");
       } catch (err) {
-        if (err?.code === "ENOENT") continue; // removed meanwhile: absent
-        pending ??= `an unreadable marker ${n} (${err?.code ?? err})`;
+        if (err?.code === "ENOENT") continue; // removed or renamed meanwhile: absent
+        pending ??= `an unreadable ${tomb ? "tombstone" : "marker"} ${n} (${err?.code ?? err})`;
         continue;
       }
       let m;
       try {
         m = JSON.parse(text);
       } catch {
-        pending ??= `an unreadable marker ${n}`;
+        pending ??= `an unreadable ${tomb ? "tombstone" : "marker"} ${n}`;
         continue;
       }
-      const writer = Number.isInteger(m?.pid) && m.pid > 0 ? m.pid : Number(AUTH_REJECTION_MARKER_RE.exec(n)[1]);
-      const oldest = typeof m?.oldest_pending === "string" ? m.oldest_pending : null;
-      const newest = typeof m?.newest_pending === "string" ? m.newest_pending : null;
-      if (!pidAlive(writer)) {
-        // Ruling 45c1bea3: a DEAD writer's marker is skipped ONLY if its NEWEST pending refusal is before the run's start
-        // (a marker without that time is never skipped). NAMED BOUNDARY: refusals made after its last failed flush and
-        // before it died are crash loss (≤ one interval), not in any marker.
+      if (m?.pid !== undefined && m.pid !== writer) {
+        pending ??= `${n}, whose recorded pid ${String(m.pid)} does not match its name`;
+        continue;
+      }
+      // R3 P2-b: a time counts only as a canonical ISO date; anything else is unreadable, so it stays pending.
+      const oldest = isCanonicalIso(m?.oldest_pending) ? m.oldest_pending : null;
+      const newest = isCanonicalIso(m?.newest_pending) ? m.newest_pending : null;
+      if (tomb || !pidAlive(writer)) {
+        // A TOMBSTONE (ruling 629da266) or a DEAD writer's marker: skipped ONLY if its NEWEST pending refusal is before
+        // the run's start (ruling 45c1bea3); a marker without a valid one is never skipped. NAMED BOUNDARY: refusals made
+        // after its last failed flush and before it died are crash loss (≤ one interval), not in any marker.
         if (newest !== null && typeof before.at === "string" && newest < before.at) {
-          notes.push(`live-relay guard: NOTE ${before.file}: a stale auth-rejection marker ${n} (its writer, process ${writer}, is not running; newest pending ${newest}, before this run): ignored`);
+          notes.push(`live-relay guard: NOTE ${before.file}: a stale auth-rejection ${tomb ? "tombstone" : "marker"} ${n} (its writer, process ${writer}, is not running; newest pending ${newest}, before this run): ignored`);
           continue;
         }
-        pending ??= `${oldest ?? "an unreadable time"} (its writer, process ${writer}, is not running: those refusals were never written)`;
+        pending ??= `${oldest ?? "an unreadable time"} (${n}: its writer, process ${writer}, is not running: those refusals were never written)`;
         continue;
       }
       // A LIVE writer's marker always means: wait within the bound, then NOT_EVALUATED, whatever its times.
