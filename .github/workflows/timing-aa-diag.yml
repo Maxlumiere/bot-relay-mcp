@@ -24,10 +24,15 @@ on:
         description: "1 = also watch the main thread for off-CPU waits (RELAY_TIMING_OFFCPU, Linux /proc; report only)"
         required: false
         default: "0"
+      mode:
+        description: "aa-diag (the A/A with diagnostics, above) or offcpu-aa (BRANCH-ONLY: the off-CPU sampler's pre-registered A/A of the whole bars step)"
+        required: false
+        default: "aa-diag"
 
 jobs:
   aa-diag:
     name: A/A stall diagnostics (ubuntu, report only)
+    if: inputs.mode != 'offcpu-aa'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -90,3 +95,57 @@ jobs:
               if [ -n "$barlines" ]; then echo '```'; echo "$barlines"; echo '```'; fi
             } >> "$GITHUB_STEP_SUMMARY"
           done
+
+  # BRANCH-ONLY (item 6; never merged): the pre-registered A/A that gates RELAY_TIMING_OFFCPU=1 on main's bars step.
+  # The WHOLE bars step (scripts/run-timing-bars.mjs), sampler OFF vs ON, interleaved in one job per Node (the order
+  # alternates per pair), N=20 per arm; after every ON run, the sampler's own P1/P4 controls. scripts/offcpu-aa-summary.mjs
+  # writes the verdict and the per-bar table to the summary; every log is uploaded.
+  offcpu-aa:
+    name: Off-CPU sampler A/A (Node ${{ matrix.node }}, report only)
+    if: inputs.mode == 'offcpu-aa'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24.13.0']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: A/A, 20 interleaved pairs (OFF and ON), each the whole bars step
+        run: |
+          mkdir -p aa-runs
+          for i in $(seq 1 20); do
+            if [ $((i % 2)) = 1 ]; then order="off on"; else order="on off"; fi
+            for arm in $order; do
+              echo "::group::pair $i, $arm"
+              flag=0; [ "$arm" = on ] && flag=1
+              rc=0; RELAY_TIMING_OFFCPU=$flag node scripts/run-timing-bars.mjs > "aa-runs/$i-$arm.log" 2>&1 || rc=$?
+              echo "$rc" > "aa-runs/$i-$arm.rc"
+              tail -5 "aa-runs/$i-$arm.log"
+              if [ "$arm" = on ]; then
+                npx vitest run tests/offcpu-watch.test.ts -t "P[14]: " --reporter=json --outputFile.json="aa-runs/$i-p14.json" > "aa-runs/$i-p14.log" 2>&1 || true
+              fi
+              echo "::endgroup::"
+            done
+          done
+      - name: The verdict (pre-registered; the table is reported either way)
+        if: ${{ !cancelled() }}
+        run: node scripts/offcpu-aa-summary.mjs aa-runs | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Keep every run's log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: offcpu-aa-node-${{ matrix.node }}
+          path: aa-runs/
