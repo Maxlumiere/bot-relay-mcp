@@ -93,6 +93,16 @@ jobs:
                 if [ -n "$slowck" ]; then echo "timed checkpoints >= 50 ms:"; echo '```'; echo "$slowck"; echo '```'; fi
               } >> "$GITHUB_STEP_SUMMARY"
             done
+            # Fail fast: a job log is readable only once the job ends, so the instrument checks itself after run 1.
+            if [ "$i" = 1 ]; then
+              fault=""
+              for arm in control manual; do
+                sed -E 's/\x1b\[[0-9;]*m//g' "aa-$arm-1.log" | grep -q "^CKPTARM $arm " || fault="$fault no CKPTARM line in the $arm arm;"
+                sed -E 's/\x1b\[[0-9;]*m//g' "aa-$arm-1.log" | grep -q '^STALL ' || fault="$fault no STALL line in the $arm arm;"
+              done
+              sed -E 's/\x1b\[[0-9;]*m//g' "aa-manual-1.log" | grep -q '^CKPT manual ' || fault="$fault no CKPT line in the manual arm;"
+              if [ -n "$fault" ]; then echo "INSTRUMENT FAULT after run 1:$fault" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; fi
+            fi
           done
           {
             echo "## Per-arm result"
