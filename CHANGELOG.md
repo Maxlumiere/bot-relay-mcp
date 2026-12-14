@@ -21,6 +21,12 @@
   `last_at`.
   - This also closes a miss the guard already had. A refusal during a run that updated a window opened just before
     the run was not seen.
+- **Changed (CI):** the timing bars print one system line, reported only, so a red can be read from its log alone.
+  - It is printed at the start, on every red, and at every NOT_EVALUATED attempt.
+  - It carries `/proc/uptime`, meminfo `Dirty` and `Writeback`, `loadavg` and `pressure`, and whether this is the
+    job's first vitest invocation.
+  - The BAR line adds each bar's and each round's start, on the same clock.
+  - Outside Linux, each field reads "unavailable", never zero.
 
 ### An agent's capabilities go with its registration (schema v30)
 
