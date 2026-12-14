@@ -228,7 +228,9 @@ describe("item 6: the flush", () => {
     const warnsAfter: number[] = [];
     try {
       for (let i = 0; i < K + 2; i++) {
+        const t0 = performance.now();
         flush();
+        expect(performance.now() - t0, "a flush under a held lock must not wait on it").toBeLessThan(REPLY_BOUND_MS);
         warnsAfter.push(warn.mock.calls.filter((c) => /auth.rejection/i.test(String(c.join(" ")))).length);
         expect(busyTimeout()).toBe(before);
       }

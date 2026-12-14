@@ -91,6 +91,9 @@ describe("v2.1 Phase 4q MED #3 — audit + rate-limit attribution", () => {
     // Audit log MUST NOT attribute this to "admin". PR-B Q4: a rejection is audited BOUNDED, as ONE
     // `auth_rejection` row per (source, reason, window) with a count; the claimed name is kept only as
     // a claim inside it, never as agent_name.
+    // Item 6 (ruled behaviour change, not a fix-to-pass): the row is written BEHIND the refusal, by the scheduled flush;
+    // run that flush now, then read. Every assertion below is unchanged.
+    (await import("../src/auth-rejection-audit.js")).flushAuthRejectionAudit();
     const rows = getDb()
       .prepare("SELECT agent_name, tool, error, params_json FROM audit_log WHERE tool = 'auth_rejection' ORDER BY created_at DESC LIMIT 5")
       .all() as Array<{ agent_name: string | null; tool: string; error: string | null; params_json: string }>;

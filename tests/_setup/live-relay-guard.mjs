@@ -48,11 +48,23 @@
  *     cannot send a register_agent to the default port from an env-{} child under the tripwire. It does NOT explain
  *     the 7 Oct stop.
  *
- * Plain JS, node builtins + better-sqlite3 (loaded lazily: without it the guard is NOT_EVALUATED).
+ * THE AUTH-REJECTION AUDIT IS WRITTEN BEHIND THE REFUSAL (item 6; rulings 6c65dff1 (c) + 60529cea). Its aggregated row
+ * appears up to AUTH_REJECTION_FLUSH_MS after its refusal, and is UPDATED in place for the rest of its window. So an
+ * auth_rejection row is attributed by its REFUSAL time (the plaintext summary's last_at; src/auth-rejection-summary.ts is
+ * the ONE format), never by when the row appeared: a refusal made before the run but flushed after the snapshot is not
+ * the run's, and a window opened before the run that a refusal during it updated IS (the rowid rule alone missed that,
+ * even before item 6). A row with no last_at (written by a daemon older than item 6) falls back to the rowid rule, and
+ * the guard prints that it did. The run-level read waits ONE flush interval plus a margin (guardAfterSettled), once,
+ * at the teardown. BOUNDARY, named: the interval is THIS checkout's; a live daemon on another version may flush on
+ * another interval, or not write behind at all.
+ *
+ * Plain JS, node builtins + better-sqlite3 (loaded lazily: without it the guard is NOT_EVALUATED). The summary module is
+ * TypeScript with no imports, loaded by the test runner (this file only ever runs under vitest).
  */
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { AUTH_REJECTION_FLUSH_MS, REJECTION_WINDOW_MS, parseRejectionSummary } from "../../src/auth-rejection-summary.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -145,12 +157,15 @@ export function fixtureNamesIn(dir, readdirSync = fs.readdirSync, readFileSync =
 
 /** One live DB, before the run. */
 export function snapshotLiveDb(file) {
+  // The run's start on the wall clock, taken BEFORE the read: a refusal at or after it is the run's (item 6). The live
+  // daemon stamps last_at on the same host's wall clock.
+  const at = new Date().toISOString();
   const db = openReadOnly(file);
   try {
     const names = db.prepare("SELECT name FROM agents").all().map((r) => r.name);
     const audit = db.prepare("SELECT COALESCE(MAX(rowid), 0) AS m FROM audit_log").get().m;
     const msgs = db.prepare("SELECT COALESCE(MAX(rowid), 0) AS m FROM messages").get().m;
-    return { file, names, auditMax: audit, msgMax: msgs, dirList: fs.readdirSync(path.dirname(file)).sort() };
+    return { file, at, names, auditMax: audit, msgMax: msgs, dirList: fs.readdirSync(path.dirname(file)).sort() };
   } finally {
     db.close();
   }
@@ -171,7 +186,7 @@ function claimedName(paramsSummary) {
  * What appeared in `file` since `before` that the pre-run fleet does not explain. Each offender:
  * { kind, id, detail, class: "CERTAIN" | "LIKELY" | "POSSIBLE" }.
  */
-export function liveOffenders(before, { fixtureNames = new Set(), nonce = "" } = {}) {
+export function liveOffenders(before, { fixtureNames = new Set(), nonce = "" } = {}, notes = []) {
   const fleet = new Set(before.names);
   const classify = (...texts) => {
     const t = texts.filter((x) => typeof x === "string").join(" ");
@@ -188,7 +203,38 @@ export function liveOffenders(before, { fixtureNames = new Set(), nonce = "" } =
     for (const r of db.prepare("SELECT id, from_agent, to_agent FROM messages WHERE rowid > ?").all(before.msgMax)) {
       if (!fleet.has(r.from_agent) || !fleet.has(r.to_agent)) out.push({ kind: "message", id: r.id, detail: `${r.from_agent} -> ${r.to_agent}`, class: classify(r.from_agent, r.to_agent) });
     }
+    const runStart = typeof before.at === "string" ? before.at : null;
+    const audited = [];
     for (const r of db.prepare("SELECT rowid AS rid, agent_name, tool, source, success, params_summary FROM audit_log WHERE rowid > ?").all(before.auditMax)) {
+      if (r.tool === "auth_rejection") {
+        const s = parseRejectionSummary(r.params_summary);
+        if (s?.last_at && runStart) {
+          if (s.last_at < runStart) continue; // refused before the run, written after the snapshot: not the run's
+        } else {
+          r.fallback = `no last_at on this auth_rejection row (a daemon older than item 6 wrote it${runStart ? "" : ", or the snapshot has no start time"}): attributed by rowid, the rule before item 6`;
+        }
+      }
+      audited.push(r);
+    }
+    if (runStart) {
+      // A window opened BEFORE the run and updated in place DURING it (same rowid): attributed by its last refusal.
+      // Bounded by the window when the table has created_at (the window's start); a DB without it is scanned whole.
+      const since = new Date(Date.parse(runStart) - REJECTION_WINDOW_MS - 1_000).toISOString();
+      const hasCreatedAt = db.prepare("SELECT 1 FROM pragma_table_info('audit_log') WHERE name = 'created_at'").get() !== undefined;
+      const preRun = hasCreatedAt
+        ? db.prepare("SELECT rowid AS rid, agent_name, tool, source, success, params_summary FROM audit_log WHERE tool = 'auth_rejection' AND rowid <= ? AND created_at >= ?").all(before.auditMax, since)
+        : db.prepare("SELECT rowid AS rid, agent_name, tool, source, success, params_summary FROM audit_log WHERE tool = 'auth_rejection' AND rowid <= ?").all(before.auditMax);
+      let unjudged = 0;
+      for (const r of preRun) {
+        const s = parseRejectionSummary(r.params_summary);
+        if (!s?.last_at) unjudged++;
+        else if (s.last_at >= runStart) audited.push(r);
+      }
+      if (unjudged > 0) {
+        notes.push(`live-relay guard: NOTE ${before.file}: ${unjudged} auth_rejection row(s) from a window open at the run's start carry no last_at (a daemon older than item 6): a refusal during the run that updated one in place cannot be seen`);
+      }
+    }
+    for (const r of audited) {
       const claimed = claimedName(r.params_summary);
       const actors = [r.agent_name, claimed].filter((x) => typeof x === "string" && x !== "");
       const outside = actors.length === 0 || actors.some((a) => !fleet.has(a));
@@ -200,6 +246,7 @@ export function liveOffenders(before, { fixtureNames = new Set(), nonce = "" } =
           const seen = db.prepare("SELECT last_seen FROM agents WHERE name = ?").get(r.agent_name);
           o.collision = `fleet-name collision: ${r.agent_name} is a live agent AND a test fixture; verified by its token; last_seen ${seen?.last_seen ?? "<unknown>"}; row ${r.rid}, tool ${r.tool}. Check whether that agent was active during the run.`;
         }
+        if (r.fallback) o.fallback = r.fallback;
         out.push(o);
       }
     }
@@ -277,13 +324,15 @@ export function guardAfter(state, opts) {
   for (const n of state.notEvaluated) if (state.evaluated.length) lines.push(`live-relay guard: NOT_EVALUATED ${n.file}: ${n.why}`);
   for (const before of state.evaluated) {
     let offenders;
+    const notes = [];
     try {
-      offenders = liveOffenders(before, opts);
+      offenders = liveOffenders(before, opts, notes);
     } catch (err) {
       fail = true;
       lines.push(`live-relay guard: FAILED to re-read ${before.file} (${err instanceof Error ? err.message : String(err)}): failing closed`);
       continue;
     }
+    lines.push(...notes);
     if (offenders.length === 0) {
       lines.push(`live-relay guard: CLEAN ${before.file}`);
       continue;
@@ -293,7 +342,23 @@ export function guardAfter(state, opts) {
     for (const o of offenders) {
       lines.push(`  ${o.class} ${o.kind} ${o.id}: ${o.detail}`);
       if (o.collision) lines.push(`    ${o.collision}`);
+      if (o.fallback) lines.push(`    ${o.fallback}`);
     }
   }
   return { fail, lines };
+}
+
+/** The teardown's wait beyond one flush interval: the flush's own write and a loaded daemon's timer lag. */
+export const SETTLE_MARGIN_MS = 1_000;
+
+/**
+ * The run-level read (item 6): ONE wait of the auth-rejection audit's flush interval plus a margin, so a refusal made
+ * in the run's last moments is in the DB when it is read; then guardAfter. No wait when no live DB was evaluated.
+ */
+export async function guardAfterSettled(state, opts, waitMs = AUTH_REJECTION_FLUSH_MS + SETTLE_MARGIN_MS) {
+  if (state.evaluated.length === 0) return guardAfter(state, opts);
+  await new Promise((resolve) => setTimeout(resolve, waitMs));
+  const verdict = guardAfter(state, opts);
+  verdict.lines.unshift(`live-relay guard: waited ${waitMs}ms (the auth-rejection audit's flush interval plus a margin) before the final read`);
+  return verdict;
 }

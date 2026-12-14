@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### An auth refusal never waits on a held database lock
+
+- **Fixed:** a refused call (a wrong, unknown or missing token, from anyone) no longer waits on the database. Before,
+  its audit write ran in the request: if another connection held the write lock, the refusal waited `busy_timeout`
+  (5 s), froze the daemon thread for that time, and then answered `-32603` instead of `AUTH_FAILED`. Now the refusal
+  answers `AUTH_FAILED` at once.
+- **Changed (BEHAVIOUR):** the `auth_rejection` audit row is written BEHIND the refusal.
+  - A scheduled flush, at most 1 s later, writes it outside any request, one transaction per flush.
+  - The flush never waits on a held lock: it retries at the next flush, and warns after 3 failed flushes in a row.
+  - A graceful stop (SIGTERM, SIGINT, the end of stdin) writes what is still pending.
+  - The claim was "nothing is lost if the process dies". It is now: a crash (for example SIGKILL) can lose at most
+    one flush interval of refusal counts. No verdict depends on the audit.
+  - The claim is "never waits on a held lock", not "never blocks": the flush's commit can still trigger the WAL
+    checkpoint.
+- **Changed:** the row's plaintext `params_summary` now also carries `first_at` and `last_at`, the times of the window's
+  first and last refusals (never the time it was written). The test suite's live-relay guard attributes a refusal by
+  `last_at`.
+  - This also closes a miss the guard already had. A refusal during a run that updated a window opened just before
+    the run was not seen.
+
 ### An agent's capabilities go with its registration (schema v30)
 
 - **Fixed:** `relay purge-agents` deleted an agent and left its capabilities behind. Capability-routed mail (`post_to_capability`) kept going to the purged name, and the next agent registered under that name inherited the old capabilities and the mail meant for the old holder. Now every way an agent is deleted removes its capabilities with it, including any way added later (a foreign key from `agent_capabilities` to `agents`, ON DELETE CASCADE).

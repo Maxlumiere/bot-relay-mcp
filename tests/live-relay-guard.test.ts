@@ -33,6 +33,7 @@ import { mintHeaders } from "./_helpers/mint.js";
 import { spawnNestedRun } from "./_setup/operator-tripwire.js";
 import { fixtureNamesIn, guardAfter, guardBefore, heldByDaemon, liveOffenders, snapshotLiveDb } from "./_setup/live-relay-guard.mjs";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
+import { AUTH_REJECTION_FLUSH_MS } from "../src/auth-rejection-summary.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DIST_INDEX = path.join(REPO, "dist", "index.js");
@@ -114,8 +115,11 @@ describe("the live-relay guard, on a stand-in live relay (a real sandbox daemon)
   it("HARM 1 (the original accident): an env-{} grandchild's unauthenticated register of \"fx-probe\", a name the fleet HAS: RED (an actor-less refusal row, POSSIBLE)", async () => {
     const before = snapshotLiveDb(dbPath);
     expect(await grandchildRegisters(port, "fx-probe")).toBe(0);
-    const off = liveOffenders(before, { fixtureNames, nonce: NONCE });
-    expect(off.map((o) => [o.kind, o.class, o.detail.replace(/ source=.*$/, "")]), JSON.stringify(off)).toEqual([["audit", "POSSIBLE", "auth_rejection"]]);
+    // Item 6 (ruled behaviour change, not a fix-to-pass): the daemon writes the refusal's audit row BEHIND the refusal,
+    // within one flush interval. Poll for it, bounded at 3 x that interval; the assertion below is unchanged.
+    let off = liveOffenders(before, { fixtureNames, nonce: NONCE });
+    for (const end = Date.now() + 3 * AUTH_REJECTION_FLUSH_MS; off.length === 0 && Date.now() < end; off = liveOffenders(before, { fixtureNames, nonce: NONCE })) await new Promise((r) => setTimeout(r, 50));
+    expect(off.map((o) => [o.kind, o.class, o.detail.replace(/ source=.*$/, "")]), `${JSON.stringify(off)} (none after 3 x the write-behind flush interval, ${3 * AUTH_REJECTION_FLUSH_MS} ms: the daemon's auth-rejection audit row was not written)`).toEqual([["audit", "POSSIBLE", "auth_rejection"]]);
     const verdict = guardAfter({ evaluated: [before], notEvaluated: [] }, { fixtureNames, nonce: NONCE });
     expect(verdict.fail).toBe(true);
   });
