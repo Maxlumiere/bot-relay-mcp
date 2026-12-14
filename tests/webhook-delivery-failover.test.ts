@@ -180,22 +180,16 @@ const scheduledRetry = (id: string) => {
 };
 
 describe("ruling (S'): connect-phase slicing across a hop's IPs", () => {
-  it("R2: three IPs that never connect end within timeout + 250 ms, each with about a third", async () => {
+  // Real timers: these rows assert OUTCOMES only (which IPs were tried, how many POSTs, success or timeout). The slice
+  // sizes and the total are asserted on a controlled clock (R2c, R2c-late, R4c below): a wall-clock bound cannot tell a
+  // late timer on a busy runner from a wrong slice.
+  it("R2: three IPs that never connect: every IP is tried, and the delivery ends as a timeout (no slicing: IP1 takes all T, IP2 is never tried)", async () => {
     const T = 900;
     const made = route({ "198.51.100.1": () => new NeverConnects(), "198.51.100.2": () => new NeverConnects(), "198.51.100.3": () => new NeverConnects() });
-    const t0 = Date.now();
     const r = await post(["198.51.100.1", "198.51.100.2", "198.51.100.3"], T);
-    const took = Date.now() - t0;
-    expect(took, `took ${took} ms`).toBeLessThanOrEqual(T + 250);
     expect(r.statusCode).toBeNull();
     expect(r.error ?? "").toMatch(/timed out/);
     expect(made.map((m) => m.ip), "every IP was tried").toEqual(["198.51.100.1", "198.51.100.2", "198.51.100.3"]);
-    for (const { socket } of made) {
-      const s = socket as NeverConnects;
-      const budget = (s.destroyedAt ?? Infinity) - s.madeAt;
-      expect(budget, `one slice: ${budget} ms`).toBeGreaterThanOrEqual(T / 3 - 50);
-      expect(budget, `one slice: ${budget} ms`).toBeLessThanOrEqual(T / 3 + 200); // scheduling slack; no slicing gives the first IP all T
-    }
   });
 
   it("R3: IP1 never connects, IP2 connects and answers LATER than its connect slice: SUCCESS (once connected, the whole remaining deadline)", async () => {
@@ -204,27 +198,20 @@ describe("ruling (S'): connect-phase slicing across a hop's IPs", () => {
     // after the POST: more than the slice, inside the deadline (~940 ms in all). A slice over the whole attempt fails.
     const srv = await live({ answerAfterMs: 0.45 * T });
     const made = route({ "198.51.100.1": () => new NeverConnects(), "198.51.100.2": toPort(srv.port), "198.51.100.3": () => new NeverConnects() });
-    const t0 = Date.now();
     const r = await post(["198.51.100.1", "198.51.100.2", "198.51.100.3"], T);
-    const took = Date.now() - t0;
-    expect(r.error, `took ${took} ms`).toBeUndefined();
+    expect(r.error, JSON.stringify(r)).toBeUndefined();
     expect(r.statusCode).toBe(200);
     expect(r.bodyText).toBe("ok-live");
     expect(srv.posts(), "one POST").toBe(1);
     expect(made.map((m) => m.ip), "IP3 is never tried").toEqual(["198.51.100.1", "198.51.100.2"]);
-    expect(took).toBeLessThanOrEqual(T + 250);
   });
 
-  it("R4: a refused IP1 hands its unused time to IP2: IP2's connect budget is about half, not a naive third", async () => {
+  it("R4: a refused IP1 moves on: IP2 and IP3 are both tried, and the delivery ends as a timeout (the budgets: R4c)", async () => {
     const T = 900;
     const made = route({ "198.51.100.1": refused, "198.51.100.2": () => new NeverConnects(), "198.51.100.3": () => new NeverConnects() });
     const r = await post(["198.51.100.1", "198.51.100.2", "198.51.100.3"], T);
     expect(r.error ?? "").toMatch(/timed out/);
     expect(made.map((m) => m.ip)).toEqual(["198.51.100.1", "198.51.100.2", "198.51.100.3"]);
-    const ip2 = made[1]!.socket as NeverConnects;
-    const budget = (ip2.destroyedAt ?? Infinity) - ip2.madeAt;
-    expect(budget, `IP2's budget ${budget} ms vs a naive third ${T / 3} ms`).toBeGreaterThan(T / 3 + 60);
-    expect(budget, `IP2's budget ${budget} ms: about (T - IP1's refusal) / 2`).toBeLessThanOrEqual(T / 2 + 80);
   });
 
   it("control: IP1 refused, IP2 live: the failover still delivers (a pre-connect failure moves on)", async () => {
@@ -265,11 +252,31 @@ async function slicedOnClock(T: number, table: Record<string, () => Duplex>, lat
 }
 
 describe("ruling (S'): the slice arithmetic on a controlled clock", () => {
-  it("RED: the first timer runs 120 ms late; the slices after it are correct, and R2's old bound (each >= T/3 - 50) rejects them", async () => {
+  const never = () => new NeverConnects();
+  it("R2c: three IPs that never connect: three slices of T/3 each, the delivery ends at exactly T (no slicing: IP1 takes all T)", async () => {
     const T = 900;
-    const never = () => new NeverConnects();
-    const { budgets } = await slicedOnClock(T, { "198.51.100.1": never, "198.51.100.2": never, "198.51.100.3": never }, 120);
-    for (const b of budgets) expect(b, `slices ${JSON.stringify(budgets)}`).toBeGreaterThanOrEqual(T / 3 - 50);
+    const { r, took, budgets, tried } = await slicedOnClock(T, { "198.51.100.1": never, "198.51.100.2": never, "198.51.100.3": never });
+    expect(tried).toEqual(["198.51.100.1", "198.51.100.2", "198.51.100.3"]);
+    expect(budgets).toEqual([300, 300, 300]);
+    expect(took).toBe(T);
+    expect(r.error ?? "").toMatch(/timed out/);
+  });
+
+  it("R2c-late: the first timer runs 120 ms late: each later slice is what is LEFT over the untried IPs, and the delivery still ends at T", async () => {
+    const T = 900;
+    // IP1's timer fires at 420, not 300. Left: 480 over 2 untried IPs = 240 each. (R2's old wall-clock bound, each slice
+    // >= T/3 - 50, rejected these correct slices: the RED.)
+    const { r, took, budgets } = await slicedOnClock(T, { "198.51.100.1": never, "198.51.100.2": never, "198.51.100.3": never }, 120);
+    expect(budgets).toEqual([420, 240, 240]);
+    expect(took).toBe(T);
+    expect(r.error ?? "").toMatch(/timed out/);
+  });
+
+  it("R4c: a refused IP1 hands its unused time on: IP2 and IP3 get half of T each, not a naive third", async () => {
+    const T = 900;
+    const { budgets, took } = await slicedOnClock(T, { "198.51.100.1": refused, "198.51.100.2": never, "198.51.100.3": never });
+    expect(budgets).toEqual([0, 450, 450]);
+    expect(took).toBe(T);
   });
 });
 
@@ -290,14 +297,12 @@ describe("ruling (S'): never a failover after the connect; the delivery goes to 
     const stalls = await live({ stall: true });
     const answers = await live();
     route({ "127.0.0.1": toPort(stalls.port), "127.0.0.2": toPort(answers.port) });
-    const t0 = Date.now();
     const id = viaDeliveryPath(["127.0.0.1", "127.0.0.2"]);
+    // the stalled attempt ends on its deadline (a connected attempt with no deadline never ends: this wait fails)
     expect(await until(() => scheduledRetry(id)), JSON.stringify(rowOf(id))).toBe(true);
-    const took = Date.now() - t0;
     expect(stalls.posts(), "IP1 took the POST").toBe(1);
     expect(answers.posts(), "no second POST to IP2 (main sent one: MEASURED before this change)").toBe(0);
     expect(rowOf(id)!.error ?? "").toMatch(/timed out/);
-    expect(took, `took ${took} ms`).toBeLessThanOrEqual(TIMEOUT_MS + 400);
   });
 
   it("R8: a REUSED keep-alive socket that resets on the write: no failover (a reused socket counts as connected), a scheduled retry", async () => {
@@ -399,14 +404,13 @@ describe("ruling (S') over https: 'connected' is 'secureConnect'", () => {
     const stall = await tlsStall();
     const ok = await httpsServer(false);
     route({ "198.51.100.1": tlsTo(stall.port), "198.51.100.2": tlsTo(ok.port) });
-    const t0 = Date.now();
     const r = await post(["198.51.100.1", "198.51.100.2"], T, "https");
-    const took = Date.now() - t0;
     expect(stall.accepted(), "precondition: TCP did connect").toBe(1);
-    expect(r.error, `took ${took} ms`).toBeUndefined();
+    // the outcome is the proof: had the stalled handshake counted as connected (or had IP1 no slice), IP1 would have
+    // used the whole deadline and IP2 would never have been tried
+    expect(r.error, JSON.stringify(r)).toBeUndefined();
     expect(r.statusCode).toBe(200);
     expect(ok.posts()).toBe(1);
-    expect(took, "IP1 used its slice (T/2), not the deadline").toBeLessThanOrEqual(T / 2 + 350); // scheduling slack; no slicing takes >= T
   });
 
   it("R7b: TLS completes, then the server takes the POST and stalls: one POST, no failover", async () => {

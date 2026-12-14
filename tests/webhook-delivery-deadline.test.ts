@@ -18,6 +18,13 @@ process.env.RELAY_ALLOW_PRIVATE_WEBHOOKS = "1";
 const { deliverPinnedPost } = await import("../src/webhook-delivery.js");
 
 const TIMEOUT_MS = 600;
+/**
+ * The wall-clock bound these real-socket rows keep: 2 x TIMEOUT_MS. A correct delivery ends at TIMEOUT_MS. The behaviour
+ * each row guards against takes at least 2.4 x (the 3-hop chain: 3 x 480 ms), 3 x (three attempts) or 3 x (the slow
+ * lookup), so the bound still fails it. The allowance for a late timer on a busy runner is a whole TIMEOUT_MS (600 ms),
+ * set by that gap, not by a guess about the runner.
+ */
+const BOUND_MS = 2 * TIMEOUT_MS;
 const servers: http.Server[] = [];
 afterEach(async () => {
   for (const s of servers.splice(0)) {
@@ -47,7 +54,7 @@ const post = (url: string, pinnedIps = ["127.0.0.1"]) =>
   deliverPinnedPost({ url, pinnedIp: pinnedIps[0]!, pinnedIps, headers: { "Content-Type": "application/json" }, body: "{}", timeoutMs: TIMEOUT_MS });
 
 describe("webhook_timeout_ms bounds the whole delivery", () => {
-  it("a 3-hop redirect chain whose every hop stalls just under the timeout ends within timeout + 250 ms, as a timeout", async () => {
+  it("a 3-hop redirect chain whose every hop stalls just under the timeout ends as a timeout, within 2 x timeout (before: 3 hops x 480 ms, and a success)", async () => {
     const stall = Math.floor(TIMEOUT_MS * 0.8);
     const c = await server({ delayMs: stall, status: 200 });
     const b = await server({ delayMs: stall, status: 302, location: () => c.url });
@@ -55,17 +62,17 @@ describe("webhook_timeout_ms bounds the whole delivery", () => {
     const t0 = Date.now();
     const r = await post(a.url);
     const took = Date.now() - t0;
-    expect(took, `took ${took} ms (before: each hop had the full timeout)`).toBeLessThanOrEqual(TIMEOUT_MS + 250);
+    expect(took, `took ${took} ms (before: each hop had the full timeout)`).toBeLessThanOrEqual(BOUND_MS);
     expect(r.error ?? "", JSON.stringify(r)).toMatch(/timed out/);
     expect(r.statusCode).toBeNull();
   });
 
-  it("IP failover: three stalling attempts end within timeout + 250 ms (before: 3 x timeout)", async () => {
+  it("IP failover: stalling attempts end within 2 x timeout (before: 3 x timeout)", async () => {
     const s = await server({ delayMs: 0, never: true });
     const t0 = Date.now();
     const r = await post(s.url, ["127.0.0.1", "127.0.0.1", "127.0.0.1"]);
     const took = Date.now() - t0;
-    expect(took, `took ${took} ms`).toBeLessThanOrEqual(TIMEOUT_MS + 250);
+    expect(took, `took ${took} ms`).toBeLessThanOrEqual(BOUND_MS);
     expect(r.error ?? "").toMatch(/timed out/);
   });
 
@@ -85,7 +92,7 @@ describe("review R1 P2: a redirect's DNS check is inside the same deadline", () 
     const { _setWebhookDnsLookupForTests } = await import("../src/url-safety.js");
     _setWebhookDnsLookupForTests(null);
   });
-  it("a redirect to a host whose lookup is slower than the timeout ends within timeout + 250 ms, as a timeout", async () => {
+  it("a redirect to a host whose lookup is slower than the timeout ends as a timeout, within 2 x timeout (before: the lookup's 3 x timeout)", async () => {
     const { _setWebhookDnsLookupForTests } = await import("../src/url-safety.js");
     _setWebhookDnsLookupForTests(async (host: string) => {
       if (host === "slow-redirect.test") await new Promise((r) => setTimeout(r, TIMEOUT_MS * 3));
@@ -96,7 +103,7 @@ describe("review R1 P2: a redirect's DNS check is inside the same deadline", () 
     const t0 = Date.now();
     const r = await post(a.url);
     const took = Date.now() - t0;
-    expect(took, `took ${took} ms`).toBeLessThanOrEqual(TIMEOUT_MS + 250);
+    expect(took, `took ${took} ms`).toBeLessThanOrEqual(BOUND_MS);
     expect(r.error ?? "", JSON.stringify(r)).toMatch(/timed out/);
     expect(target.hits()).toBe(0);
   });
