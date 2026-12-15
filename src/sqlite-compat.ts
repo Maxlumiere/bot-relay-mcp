@@ -162,6 +162,17 @@ export function markStdioServer(): void {
 export function _setInstanceServerForTests(on: boolean): void {
   instanceServer = on;
 }
+/** Test-only: run as (or stop running as) a stdio server. */
+export function _setStdioServerForTests(on: boolean): void {
+  stdioServer = on;
+}
+/**
+ * Item 6 (review R4): does this process SERVE the instance's DB, the one place that owns its housekeeping? An instance
+ * server that is not a stdio server (the HTTP daemon, `both` included), or a stdio server that owns its wasm DB.
+ */
+export function servesTheInstance(): boolean {
+  return instanceServer && (!stdioServer || ownedDbPath() !== null);
+}
 
 /**
  * How a DB is reached: natively, by its wasm single OWNER, or (a READ only: a backup's or a restore's read of a file

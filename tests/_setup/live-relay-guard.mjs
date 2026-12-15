@@ -425,7 +425,8 @@ export async function guardAfterSettled(state, opts, timing = {}) {
         // A TOMBSTONE (ruling 629da266) or a DEAD writer's marker: skipped ONLY if its NEWEST pending refusal is before
         // the run's start (ruling 45c1bea3); a marker without a valid one is never skipped. NAMED BOUNDARY: refusals made
         // after its last failed flush and before it died are crash loss (≤ one interval), not in any marker.
-        if (newest !== null && typeof before.at === "string" && newest < before.at) {
+        // R4 P2-2: BOTH times must be canonical before any skip (an invalid oldest is as unreadable as an invalid newest).
+        if (oldest !== null && newest !== null && typeof before.at === "string" && newest < before.at) {
           notes.push(`live-relay guard: NOTE ${before.file}: a stale auth-rejection ${tomb ? "tombstone" : "marker"} ${n} (its writer, process ${writer}, is not running; newest pending ${newest}, before this run): ignored`);
           continue;
         }

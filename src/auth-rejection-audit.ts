@@ -52,6 +52,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { v4 as uuidv4 } from "uuid";
 import { getDb, getDbPath } from "./db.js";
+import { servesTheInstance } from "./sqlite-compat.js";
 import { encryptContent } from "./encryption.js";
 import { log } from "./logger.js";
 import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, AUTH_REJECTION_MARKER_TMP_RE, AUTH_REJECTION_TOMBSTONE_RE, REJECTION_WINDOW_MS, formatRejectionSummary, markerNameFor, tombstoneNameFor } from "./auth-rejection-summary.js";
@@ -348,7 +349,8 @@ export function reconcileAuthRejectionMarker(now: number = Date.now()): void {
       if (writer === process.pid || pidAlive(writer)) continue;
       log.warn(`[auth-rejection-audit] a previous run ended with unflushed auth-rejection audit since ${oldest} (its newest pending refusal ${newest}; process ${writer} is not running; its marker ${name}): those refusals were never written`);
       const tomb = path.join(dbDir(), tombstoneNameFor(writer));
-      fs.renameSync(p, tomb); // atomic; the marker's own 0600 mode goes with it
+      fs.renameSync(p, tomb); // atomic
+      fs.chmodSync(tomb, 0o600); // R4: a rename keeps the old mode, whatever wrote the marker
       fs.utimesSync(tomb, now / 1000, now / 1000); // the 24 h keep counts from the reconcile
     } catch (err) {
       log.debug(`[auth-rejection-audit] reconcile: ${name}: ${err instanceof Error ? err.message : String(err)}`);
@@ -359,20 +361,30 @@ export function reconcileAuthRejectionMarker(now: number = Date.now()): void {
 /** How often a process that serves the instance reconciles (the production default; ruling 629da266: never faster than REJECTION_WINDOW_MS). */
 export const AUTH_REJECTION_RECONCILE_MS = REJECTION_WINDOW_MS;
 
+let reconcileTimer: ReturnType<typeof setInterval> | null = null;
+const stopReconcile = (): void => {
+  if (reconcileTimer) clearInterval(reconcileTimer);
+  reconcileTimer = null;
+};
+
 /**
  * The PERIODIC reconcile (R3, ruling 629da266): an unref'd timer, never on the refusal path. `intervalMs` is a test seam;
  * production passes nothing and runs at AUTH_REJECTION_RECONCILE_MS. Returns its stop.
+ * R4: it checks the role itself (only a process that serves the instance reconciles: src/sqlite-compat.ts
+ * servesTheInstance), and it is idempotent: one timer per process, whatever the number of starts.
  */
 export function startAuthRejectionReconcile(intervalMs: number = AUTH_REJECTION_RECONCILE_MS): () => void {
-  const t = setInterval(() => {
+  if (!servesTheInstance()) return () => {};
+  if (reconcileTimer) return stopReconcile;
+  reconcileTimer = setInterval(() => {
     try {
       reconcileAuthRejectionMarker();
     } catch {
       /* report only: the next tick retries */
     }
   }, intervalMs);
-  t.unref();
-  return () => clearInterval(t);
+  reconcileTimer.unref();
+  return stopReconcile;
 }
 
 /**

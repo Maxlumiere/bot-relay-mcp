@@ -333,20 +333,25 @@ async function main(): Promise<void> {
 
   // #423 R2 P2-3: the ONE shutdown (src/shutdown.ts). This process's own steps, in its phases; the stdio session's
   // auto-unregister and its in-flight requests registered theirs in startStdioServer.
-  /** Item 6 (review R1 #2): how long a graceful stop waits for HTTP requests in flight (inside the shutdown's 10 s deadline). */
+  /** Item 6 (review R1 #2): how long a graceful stop waits, at most, for HTTP requests in flight. */
   const HTTP_DRAIN_MS = 3_000;
-  onShutdown(SHUTDOWN_PHASE.LISTENERS, "listeners closed", async () => {
+  // Review R2 P2-d: the final flush's synchronous SQLite wait is capped by what is left of the shutdown's deadline, less
+  // this reserve for the steps after it (the DB close, the output drain): a timer cannot interrupt it.
+  const AFTER_FLUSH_RESERVE_MS = 300;
+  // Review R4 P2-1: the drain is budgeted against the same deadline, keeping this much for the final flush itself, so a
+  // short deadline (RELAY_SHUTDOWN_DEADLINE_MS) never lets the hard exit beat the flush.
+  const FINAL_FLUSH_RESERVE_MS = 200;
+  onShutdown(SHUTDOWN_PHASE.LISTENERS, "listeners closed", async (ctx) => {
     stopOutboxTail();
     // Item 6 (review R1 #2): stop admission and DRAIN the requests in flight (bounded) BEFORE the auth-rejection audit's
     // final flush below: a refusal they record must be in memory when that flush runs.
-    await Promise.all([drainHttpServer(httpServer, HTTP_DRAIN_MS), drainHttpServer(ownerPeekServer, HTTP_DRAIN_MS)]);
+    const drainMs = Math.max(0, Math.min(HTTP_DRAIN_MS, ctx.deadlineAt - Date.now() - AFTER_FLUSH_RESERVE_MS - FINAL_FLUSH_RESERVE_MS));
+    await Promise.all([drainHttpServer(httpServer, drainMs), drainHttpServer(ownerPeekServer, drainMs)]);
   });
   // Item 6: the auth-rejection audit is written behind the refusal; a graceful stop writes what is still pending. In the
   // LISTENERS phase AFTER the listeners closed (steps of a phase keep their registration order), so no new refusal can
   // arrive after it, and before the DB closes.
-  // Review R2 P2-d: its synchronous SQLite wait is capped by what is left of the shutdown's deadline, less a reserve for
-  // the steps after it (the DB close, the output drain): a timer cannot interrupt it.
-  const AFTER_FLUSH_RESERVE_MS = 300;
+  // Review R2 P2-d: its synchronous SQLite wait is capped (AFTER_FLUSH_RESERVE_MS above).
   onShutdown(SHUTDOWN_PHASE.LISTENERS, "auth-rejection audit flushed", (ctx) => flushAuthRejectionAudit({ final: true, budgetMs: ctx.deadlineAt - Date.now() - AFTER_FLUSH_RESERVE_MS }));
   onShutdown(SHUTDOWN_PHASE.DB, "database closed", () => closeDb());
   // The exit codes are each transport's, unchanged: a process with a stdio session (stdio, both) exits 130 / 143 / 129

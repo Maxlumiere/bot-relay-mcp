@@ -22,7 +22,9 @@
     flush, empty or not, removes it. A relay that starts beside a marker left by a process no longer running logs
     that loss, then removes it.
   - The final write at a graceful stop never waits on a lock past what is left of the stop's own deadline. That bounds
-    the lock wait only, not a slow disk. If the write fails, it leaves this process's pending marker.
+    the lock wait only, not a slow disk. If the write fails, it leaves this process's pending marker. The wait for
+    HTTP requests in flight is budgeted against the same deadline, so a short deadline still leaves time for that
+    final write.
   - A relay that serves the database also checks, every minute, for markers whose writer has stopped running. It logs
     each loss, then renames the marker to a 0600 tombstone (`auth-rejection-lost.<pid>.json`), never deletes it.
     Tombstones are pruned after 24 hours, and a stopped writer's leftover temp file is removed.
