@@ -1975,6 +1975,19 @@ describe.skipIf(WIN_NO_BASH_HOOKS)("item 8: the REAL check-relay.sh against a sc
     expect(fs.existsSync(c.record), `the native daemon never wrote its owner record: ${d.stderr().slice(-1500)}`).toBe(true);
     return d;
   };
+  /**
+   * The health_check audit actors after `afterRowid`, read by ANOTHER process (read-only), and its newest rowid.
+   * R1 P3: a KNOWN-GOOD control must show the hook's health_check row itself, never only its absence as an offender.
+   */
+  const healthCheckActors = (dbFile: string, afterRowid: number): { actors: Array<string | null>; max: number } => {
+    const r = spawnSync(
+      process.execPath,
+      ["-e", `const D=require("better-sqlite3");const c=new D(${JSON.stringify(dbFile)},{readonly:true,fileMustExist:true});const rows=c.prepare("SELECT agent_name AS a FROM audit_log WHERE tool='health_check' AND rowid>?").all(${afterRowid});const m=c.prepare("SELECT COALESCE(MAX(rowid),0) AS m FROM audit_log").get().m;c.close();process.stdout.write(JSON.stringify({actors:rows.map((x)=>x.a),max:m}));`],
+      { encoding: "utf-8", cwd: process.cwd(), timeout: 30_000 },
+    );
+    expect(r.status, `the audit read failed: ${r.stderr}`).toBe(0);
+    return JSON.parse(r.stdout) as { actors: Array<string | null>; max: number };
+  };
   const settle = async (before: unknown) => {
     const v = (await (guard as Record<string, any>).guardAfterSettled({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" })) as { fail: boolean; lines: string[] };
     return { fail: v.fail, text: v.lines.join("\n") };
@@ -1987,8 +2000,12 @@ describe.skipIf(WIN_NO_BASH_HOOKS)("item 8: the REAL check-relay.sh against a sc
     procs.push(d.child);
     try {
       const before = guard.snapshotLiveDb(c.db);
+      const from = healthCheckActors(c.db, 0).max;
       const r = await runHook(c, "check-relay.sh", { RELAY_AGENT_TOKEN: token, RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(d.port), RELAY_HOOK_DEBUG: "1" });
       expect(r.out, "precondition: the hook made its registration call").toMatch(/register_agent reply:/);
+      const hc = healthCheckActors(c.db, from).actors;
+      expect(hc.length, `the hook wrote no NEW health_check row (curl route): ${r.out.slice(-1500)}`).toBeGreaterThan(0);
+      expect(hc, "a health_check row of the hook is not attributed to its verified agent (curl route)").toEqual(hc.map(() => AGENT));
       const v = await settle(before);
       expect(v.fail, v.text).toBe(false);
       expect(v.text, v.text).toMatch(/CLEAN .*relay\.db/);
@@ -2004,8 +2021,12 @@ describe.skipIf(WIN_NO_BASH_HOOKS)("item 8: the REAL check-relay.sh against a sc
     const d = await startOwnerDaemon(c);
     try {
       const before = guard.snapshotLiveDb(c.db);
+      const from = healthCheckActors(c.db, 0).max;
       const r = await runHook(c, "check-relay.sh", { RELAY_AGENT_TOKEN: token, RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(d.port), RELAY_HOOK_DEBUG: "1" });
-      expect(r.argv, "precondition: the credential calls went through the door").toMatch(/owner tool (health_check|register_agent)/);
+      expect(r.argv, "precondition: the health_check went through the door").toMatch(/owner tool health_check/);
+      const hc = healthCheckActors(c.db, from).actors;
+      expect(hc.length, `the hook wrote no NEW health_check row (door route): ${r.argv.slice(-1500)}`).toBeGreaterThan(0);
+      expect(hc, "a health_check row of the hook is not attributed to its verified agent (door route)").toEqual(hc.map(() => AGENT));
       const v = await settle(before);
       expect(v.fail, v.text).toBe(false);
       expect(v.text, v.text).toMatch(/CLEAN .*relay\.db/);
