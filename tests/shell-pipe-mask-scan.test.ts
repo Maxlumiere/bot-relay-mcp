@@ -1,0 +1,205 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * No CI shell line may hide a failing command's exit status (tests/_helpers/shell-pipe-scan.ts has the rules).
+ *
+ * Scanned: every workflow's `run:` bodies (.github/workflows/*.yml, in the shell each step runs under) and every
+ * scripts/**\/*.sh. A finding fails this test unless ALLOWED below, by file, rule and the exact (trimmed) line, with a
+ * reason. The list is exact both ways: an entry that matches nothing fails too, so a fixed or moved line takes its
+ * entry with it.
+ *
+ * Not scanned: pwsh/cmd steps (Windows), shell strings inside .mjs/.ts files, hooks/ and bin/ (product code, not CI).
+ */
+import { describe, it, expect } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { scanShell, scanWorkflow, workflowRuns, earlyReader, type Finding, type Rule } from "./_helpers/shell-pipe-scan.js";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+/** A SIGPIPE under pipefail can only turn this match into a miss, and a miss FAILS: a false red, never a false pass. */
+const AFFIRMATIVE = "affirmative check: a SIGPIPE under pipefail can only turn a match into a miss, and a miss fails the check (a false red, never a pass)";
+
+const ALLOWED: { file: string; rule: Rule; line: string; reason: string }[] = [
+  { file: ".github/workflows/ci.yml", rule: "no-pipefail", line: "launchctl list | grep bot-relay", reason: "a diagnostic print inside the leaked-service branch, which exits 1 on the next line whatever it prints" },
+  { file: "scripts/audit-with-retry.sh", rule: "early-reader", line: "echo \"$err\" | grep -qiE 'EAI_AGAIN|ENOTFOUND|ETIMEDOUT|ECONNREFUSED|ENETWORK|ECONNRESET|HTTP 5[0-9][0-9]|HTTP 408|HTTP 429|endpoint is being retired|fetch failed|socket hang up'", reason: "a match means transient (retry); a SIGPIPE makes it not transient, which exits 1 as an unknown failure: fails closed" },
+  { file: "scripts/ci-gitleaks.sh", rule: "early-reader", line: "fake_token() { echo \"ghp_$(head -c 300 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | head -c 36)\"; }", reason: "the status is discarded inside echo's argument; the canary then requires every planted token to be caught, so a short token fails closed" },
+  { file: "scripts/ci-gitleaks.sh", rule: "early-reader", line: "if [ \"$rc\" -ne 1 ] || ! printf '%s\\n' \"$out\" | grep -qF \" $file:\"; then", reason: AFFIRMATIVE },
+  { file: "scripts/pre-publish-check.sh", rule: "early-reader", line: "cur=$(grep -oE '\\*\\*v[0-9]+\\.[0-9]+ \\(current\\)\\*\\*' \"$PROJECT_ROOT/README.md\" | grep -oE '[0-9]+\\.[0-9]+' | head -1)", reason: "an assignment whose status is never read; an empty or wrong value fails the guard (fail=1)" },
+  { file: "scripts/pre-publish-check.sh", rule: "early-reader", line: "if ! printf '%s' \"$pack_out\" | grep -q \"\\\"$f\\\"\"; then", reason: AFFIRMATIVE },
+  { file: "scripts/smoke-25-tools.sh", rule: "early-reader", line: "dataline=$(printf '%s\\n' \"$resp\" | sed -n 's/^data: //p' | head -n 1)", reason: "an assignment whose status is never read; the value then goes through the jq assertions" },
+  { file: "scripts/smoke-25-tools.sh", rule: "early-reader", line: "if printf '%s' \"$OUT\" | grep -q 'SessionStart' \\", reason: AFFIRMATIVE },
+  { file: "scripts/smoke-25-tools.sh", rule: "early-reader", line: "&& printf '%s' \"$OUT\" | grep -q 'PostToolUse' \\", reason: AFFIRMATIVE },
+  { file: "scripts/smoke-25-tools.sh", rule: "early-reader", line: "&& printf '%s' \"$OUT\" | grep -q 'Stop'; then", reason: AFFIRMATIVE },
+  { file: "scripts/smoke-25-tools.sh", rule: "early-reader", line: "if printf '%s' \"$TAR_ENTRIES\" | grep -q 'manifest.json' \\", reason: AFFIRMATIVE },
+  { file: "scripts/smoke-25-tools.sh", rule: "early-reader", line: "&& printf '%s' \"$TAR_ENTRIES\" | grep -q 'relay.db'; then", reason: AFFIRMATIVE },
+  { file: "scripts/smoke-25-tools.sh", rule: "early-reader", line: "if printf '%s' \"$OUT\" | grep -qE 'not registered|DRY RUN|would delete'; then", reason: AFFIRMATIVE },
+  { file: "scripts/smoke-25-tools.sh", rule: "early-reader", line: "if printf '%s' \"$OUT\" | grep -qE 'equals --to|Nothing to do|Re-encrypt plan'; then", reason: AFFIRMATIVE },
+  { file: "scripts/smoke-25-tools.sh", rule: "early-reader", line: "if printf '%s' \"$OUT\" | grep -qE 'equals --to'; then", reason: AFFIRMATIVE },
+];
+
+function scannedFiles(): string[] {
+  const files: string[] = [];
+  for (const f of fs.readdirSync(path.join(ROOT, ".github", "workflows"))) if (/\.ya?ml$/.test(f)) files.push(`.github/workflows/${f}`);
+  const walk = (d: string) => {
+    for (const e of fs.readdirSync(path.join(ROOT, d), { withFileTypes: true })) {
+      const p = `${d}/${e.name}`;
+      if (e.isDirectory()) walk(p);
+      else if (e.name.endsWith(".sh")) files.push(p);
+    }
+  };
+  walk("scripts");
+  return files.sort();
+}
+
+function scanFile(file: string): Finding[] {
+  const src = fs.readFileSync(path.join(ROOT, file), "utf8");
+  return file.endsWith(".sh") ? scanShell(src, false) : scanWorkflow(src, file);
+}
+
+const rules = (fs: Finding[]) => fs.map((f) => `${f.line}:${f.rule}`);
+
+describe("the scanner itself: each shape is caught, and the safe forms are not", () => {
+  it("H1's exact line under pipefail is an early-reader finding; its here-string fix is clean", () => {
+    const h1 = `set -u\nset -o pipefail\nif ! printf '%s' "$OUT" | grep -qE '^ *FAIL '; then\n  echo ok\nfi\n`;
+    expect(rules(scanShell(h1, false))).toEqual(["3:early-reader"]);
+    const fixed = `set -u\nset -o pipefail\nif ! grep -qE '^ *FAIL ' <<<"$OUT"; then\n  echo ok\nfi\n`;
+    expect(scanShell(fixed, false)).toEqual([]);
+  });
+
+  it("(a) a pipe without pipefail is a finding; with pipefail it is not; a plain echo/printf left side is not", () => {
+    expect(rules(scanShell(`set -e\nnpm test | tee log.txt\n`, false))).toEqual(["2:no-pipefail"]);
+    expect(scanShell(`set -eo pipefail\nnpm test | tee log.txt\n`, false)).toEqual([]);
+    expect(scanShell(`printf '%s' "$NEEDS" | node scripts/ci-verdict.mjs all\n`, false)).toEqual([]);
+    expect(scanShell(`if ! echo "$NAME" | grep -qE '^[a-z]+$'; then exit 1; fi\n`, false)).toEqual([]);
+    expect(rules(scanShell(`echo "$(false)" | cat\n`, false)), "a command substitution in the left side can fail").toEqual(["1:no-pipefail"]);
+    expect(rules(scanShell(`a | b | c\n`, false))).toEqual(["1:no-pipefail"]);
+    expect(rules(scanShell(`launchctl list 2>/dev/null | grep -q 'x'\n`, false))).toEqual(["1:no-pipefail"]);
+  });
+
+  it("(b) every early reader under pipefail, negated or not; a reader that reads everything is not", () => {
+    const pf = (body: string) => rules(scanShell(`set -euo pipefail\n${body}\n`, false));
+    expect(pf(`printf '%s' "$x" | grep -q y`)).toEqual(["2:early-reader"]);
+    expect(pf(`x=$(cmd | head -1)`)).toEqual(["2:early-reader"]);
+    expect(pf(`cmd | grep -m1 y`)).toEqual(["2:early-reader"]);
+    expect(pf(`cmd | grep --quiet y`)).toEqual(["2:early-reader"]);
+    expect(pf(`cmd | LC_ALL=C head -c 3`)).toEqual(["2:early-reader"]);
+    expect(pf(`cmd |\n  grep -q y`), "a pipe that ends its line").toEqual(["2:early-reader"]);
+    expect(pf(`cmd | grep -v y | sort`)).toEqual([]);
+    expect(pf(`cmd | grep -nE 'a|b'`)).toEqual([]);
+    expect(pf(`cmd | wc -l | tr -d ' '`)).toEqual([]);
+  });
+
+  it("(c) a process substitution is a finding, read from or written to", () => {
+    expect(rules(scanShell(`while IFS= read -r f; do files+=("$f"); done < <(node x.mjs)\n`, false))).toEqual(["1:procsub"]);
+    expect(rules(scanShell(`diff <(a) <(b)\n`, false))).toEqual(["1:procsub"]);
+    expect(rules(scanShell(`cmd > >(tee log)\n`, false))).toEqual(["1:procsub"]);
+  });
+
+  it("not pipes: ||, quoted bars, regex alternation, case patterns, arithmetic, \${…}, [[ =~ ]], comments, here-docs, here-strings, >|", () => {
+    const body = [
+      `a || b`,
+      `jq -r '.commits | length' f.json`,
+      `grep -E "a|b" f`,
+      `echo "x | y"`,
+      `case "$x" in`,
+      `  pull_request|push|schedule) echo in ;;`,
+      `  (*[!0-9]*|'') echo bad ;;`,
+      `esac`,
+      `n=$(( a | b ))`,
+      `(( a | b ))`,
+      `y=\${x//|/,}`,
+      `[[ $a =~ x|y ]] && echo m`,
+      `# a | b`,
+      `cat <<EOF`,
+      `a | b`,
+      `EOF`,
+      `grep -q x <<<"$y"`,
+      `echo x >| f`,
+      `python3 -c '`,
+      `import sys`,
+      `print(1 | 2)`,
+      `'`,
+    ].join("\n");
+    expect(scanShell(body, false)).toEqual([]);
+    expect(scanShell(body, true)).toEqual([]);
+  });
+
+  it("a pipe in a case BODY still counts; a pipe in \$(…) and in a double-quoted \$(…) counts", () => {
+    expect(rules(scanShell(`case $x in\n  a|b) npm test | tee l ;;\nesac\n`, false))).toEqual(["2:no-pipefail"]);
+    expect(rules(scanShell(`v=$(npm test | tee l)\n`, false))).toEqual(["1:no-pipefail"]);
+    expect(rules(scanShell(`echo "got: $(npm test | tee l)"\n`, false))).toEqual(["1:no-pipefail"]);
+  });
+
+  it("pipefail is followed line by line: set +o turns it off; a commented set -o does not turn it on", () => {
+    expect(rules(scanShell(`set -o pipefail\nset +o pipefail\nnpm test | tee l\n`, false))).toEqual(["3:no-pipefail"]);
+    expect(rules(scanShell(`# set -o pipefail\nnpm test | tee l\n`, false))).toEqual(["2:no-pipefail"]);
+    expect(rules(scanShell(`npm test | tee l\nset -o pipefail\ncmd | head -1\n`, false))).toEqual(["1:no-pipefail", "3:early-reader"]);
+  });
+
+  it("an earlyReader() table check", () => {
+    expect(earlyReader(" grep -qE 'x'")).toBe("grep -qE");
+    expect(earlyReader(" grep -nE 'x'")).toBeNull();
+    expect(earlyReader(" head -n 1")).toBe("head");
+    expect(earlyReader(" read -r line")).toBe("read");
+    expect(earlyReader(" tee f")).toBeNull();
+  });
+
+  it("workflows: the default bash has no pipefail; shell: bash has it; Windows is not scanned; a matrix OS is judged both ways; defaults: is refused", () => {
+    const wf = [
+      "jobs:",
+      "  linux:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - name: default shell",
+      "        run: |",
+      "          npm test | tee l",
+      "      - name: explicit bash",
+      "        shell: bash",
+      "        run: |",
+      "          npm test | tee l",
+      "          if printf '%s' \"$X\" | grep -q y; then exit 1; fi",
+      "      - name: one line",
+      "        run: npm test | tee l",
+      "  win:",
+      "    runs-on: windows-2022",
+      "    steps:",
+      "      - run: npm test | Tee-Object l",
+      "  matrix:",
+      "    runs-on: ${{ matrix.os }}",
+      "    steps:",
+      "      - run: cmd | head -1",
+    ].join("\n");
+    expect(rules(scanWorkflow(wf, "planted.yml"))).toEqual(["7:no-pipefail", "12:early-reader", "14:no-pipefail", "22:early-reader", "22:no-pipefail"]);
+    expect(workflowRuns(wf, "planted.yml").map((r) => r.shell)).toEqual(["bash", "bash-pipefail", "bash", "not-bash", "unknown"]);
+    expect(() => scanWorkflow("defaults:\n  run:\n    shell: bash\n", "d.yml")).toThrow(/defaults/);
+  });
+});
+
+describe("the CI shell surface hides no failing exit (or each such line is allowed, with a reason)", () => {
+  const files = scannedFiles();
+
+  it("scans the workflows and the scripts it names (not vacuous)", () => {
+    expect(files).toContain(".github/workflows/ci.yml");
+    expect(files).toContain("scripts/smoke-25-tools.sh");
+    expect(files).toContain("scripts/pre-publish-check.sh");
+    const runs = workflowRuns(fs.readFileSync(path.join(ROOT, ".github/workflows/ci.yml"), "utf8"), "ci.yml");
+    expect(runs.length).toBeGreaterThan(50);
+  });
+
+  it("every finding is allowed, and every allowance still matches a finding", () => {
+    const found = files.flatMap((file) => scanFile(file).map((f) => ({ file, ...f })));
+    const key = (file: string, rule: string, line: string) => `${file} [${rule}] ${line}`;
+    const allowed = new Map(ALLOWED.map((a) => [key(a.file, a.rule, a.line), a.reason]));
+    const unallowed = found.filter((f) => !allowed.has(key(f.file, f.rule, f.text))).map((f) => `${f.file}:${f.line} [${f.rule}] ${f.text}\n    ${f.detail}`);
+    const foundKeys = new Set(found.map((f) => key(f.file, f.rule, f.text)));
+    const stale = ALLOWED.filter((a) => !foundKeys.has(key(a.file, a.rule, a.line))).map((a) => key(a.file, a.rule, a.line));
+    expect(unallowed, "fix the line (a here-string, a captured status, pipefail), or allow it with a reason").toEqual([]);
+    expect(stale, "an allowance that matches nothing: remove it").toEqual([]);
+    for (const a of ALLOWED) expect(a.reason.length, `${a.file}: a reason`).toBeGreaterThan(20);
+  });
+});
