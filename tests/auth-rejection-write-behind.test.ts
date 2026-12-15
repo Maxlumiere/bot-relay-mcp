@@ -639,8 +639,9 @@ describe("item 6, review R3: the final failure leaves a marker; tombstones; left
     const dead = deadPid();
     const deadTmp = path.join(ROOT, `${nameFor(dead)}.${dead}.0123abcd.tmp`);
     const liveTmp = path.join(ROOT, `${nameFor(process.pid)}.${process.pid}.4567cdef.tmp`);
-    fs.writeFileSync(deadTmp, "{", { mode: 0o600 });
-    fs.writeFileSync(liveTmp, "{", { mode: 0o600 });
+    // a partial write's content (not JSON); no lone brace: the teardown-order scan counts braces in a test's body
+    fs.writeFileSync(deadTmp, "partial", { mode: 0o600 });
+    fs.writeFileSync(liveTmp, "partial", { mode: 0o600 });
     api<() => void>("reconcileAuthRejectionMarker")();
     expect(fs.existsSync(deadTmp), "a dead writer's temp file was left").toBe(false);
     expect(fs.existsSync(liveTmp), "a live writer's temp file was removed").toBe(true);
@@ -765,8 +766,12 @@ describe("item 6, review R4: the reconcile starter, the tombstone's mode", () =>
       const child = spawn(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, RELAY_DB_PATH: path.join(dir, "relay.db"), RELAY_HOME: dir }, stdio: ["ignore", "pipe", "pipe"] });
       let err = "";
       child.stderr!.on("data", (b) => (err += String(b)));
-      const code = await Promise.race([new Promise<number | null>((r) => child.once("exit", (c) => r(c))), sleep(10_000).then(() => "timeout" as const)]);
-      if (code === "timeout") child.kill("SIGKILL");
+      const exited = new Promise<number | null>((r) => child.once("exit", (c) => r(c)));
+      const code = await Promise.race([exited, sleep(10_000).then(() => "timeout" as const)]);
+      if (code === "timeout") {
+        child.kill("SIGKILL");
+        await exited; // stopped before its directory is removed (tests/teardown-stops-before-remove.test.ts)
+      }
       expect(code, `the process did not exit on its own within 10 s with the reconcile timer running: ${err.slice(-1500)}`).toBe(0);
       expect(fs.existsSync(path.join(dir, `auth-rejection-lost.${dead}.json`)), `the timer never ran: ${err.slice(-1500)}`).toBe(true);
     } finally {
@@ -966,7 +971,7 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
       // An admitted request that never completes: its headers and part of a body (Content-Length promises more).
       open = http.request({ host: d.host, port: d.port, path: "/mcp", method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "Content-Length": 1000 } });
       open.on("error", () => {});
-      open.write("{");
+      open.write("["); // a partial body (no lone brace: the teardown-order scan counts braces)
       await sleep(300);
       expect(await refuseOn(d.port, 2)).toEqual(Array(2).fill("AUTH_FAILED"));
       await stopWith(d, "SIGTERM"); // at once: well before the 1 s scheduled flush
