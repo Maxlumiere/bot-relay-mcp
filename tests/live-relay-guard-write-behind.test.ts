@@ -324,3 +324,60 @@ describe("the run-level teardown waits ONE flush interval plus a margin, then re
     expect(String(thrown)).toMatch(/OPERATOR_TRIPWIRE: the LIVE relay changed/);
   });
 });
+
+describe("review R4 rulings (14f3461d): the quarantine read by mtime only, non-regular files, a run as long as the keep", () => {
+  const KEEP = 24 * 3600_000;
+  const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid!;
+  const quarantineName = (pid: number) => `auth-rejection-mismatch.${pid}.json`;
+  const textOf = async (before: { at: string }, timing: Record<string, unknown> = {}) =>
+    ((await (guard as Record<string, any>).guardAfterSettled({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200, ...timing })).lines as string[]).join("\n");
+
+  it("(a2) a QUARANTINED mismatch whose mtime is at or after the run's start: NOT_EVALUATED (pre-run times in its content are never read)", async () => {
+    const dead = deadPid();
+    const pre = iso(Date.now() - 60_000);
+    const f = path.join(root, quarantineName(dead));
+    fs.writeFileSync(f, JSON.stringify({ oldest_pending: pre, newest_pending: pre, pid: dead + 1 }), { mode: 0o600 });
+    const before = guard.snapshotLiveDb(file);
+    const t = (Date.parse(before.at) + 5_000) / 1000;
+    fs.utimesSync(f, t, t);
+    const text = await textOf(before);
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    expect(text).not.toMatch(/CLEAN/);
+  });
+
+  it("(a3) a QUARANTINED mismatch whose mtime is BEFORE the run's start: a NOTE, and skipped (in-run times in its content are never read)", async () => {
+    const dead = deadPid();
+    const later = iso(Date.now() + 60_000);
+    const f = path.join(root, quarantineName(dead));
+    fs.writeFileSync(f, JSON.stringify({ oldest_pending: later, newest_pending: later, pid: dead + 1 }), { mode: 0o600 });
+    const old = (Date.now() - 3_600_000) / 1000;
+    fs.utimesSync(f, old, old);
+    const text = await textOf(guard.snapshotLiveDb(file));
+    expect(text, text).toMatch(/CLEAN .*relay\.db/);
+    expect(text).toMatch(/NOTE .*auth-rejection-mismatch/);
+  });
+
+  it("a SYMLINK at a dead writer's marker name, to a readable stale marker: never followed, read as pending: NOT_EVALUATED, never CLEAN", async () => {
+    const dead = deadPid();
+    const pre = iso(Date.now() - 60_000);
+    const target = path.join(root, `elsewhere-${dead}.json`);
+    fs.writeFileSync(target, JSON.stringify({ oldest_pending: pre, newest_pending: pre, pid: dead }), { mode: 0o600 });
+    fs.symlinkSync(target, path.join(root, markerNameFor(dead)));
+    const text = await textOf(guard.snapshotLiveDb(file));
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db.*not a regular file/);
+    expect(text).not.toMatch(/CLEAN/);
+  });
+
+  it("(c) a run that lasted as long as the tombstone keep (an injected clock): NOT_EVALUATED, with its reason (a tombstone may have been pruned inside it)", async () => {
+    const before = guard.snapshotLiveDb(file);
+    const text = await textOf(before, { now: () => Date.parse(before.at) + KEEP });
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db.*(24 h|keep)/);
+    expect(text).not.toMatch(/CLEAN/);
+  });
+
+  it("(c) control: a run 1 ms shorter than the keep is evaluated normally (CLEAN)", async () => {
+    const before = guard.snapshotLiveDb(file);
+    const text = await textOf(before, { now: () => Date.parse(before.at) + KEEP - 1 });
+    expect(text, text).toMatch(/CLEAN .*relay\.db/);
+  });
+});

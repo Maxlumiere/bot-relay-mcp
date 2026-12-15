@@ -623,10 +623,10 @@ describe("item 6, review R3: the final failure leaves a marker; tombstones; left
     fs.rmSync(tombFor(dead), { force: true });
   });
 
-  it("P3: a marker whose JSON pid does not match its FILE NAME is left alone by the reconcile, with a warn", () => {
-    const deadA = deadPid();
+  it("P3: a marker whose JSON pid does not match its FILE NAME, the name's pid ALIVE, is left alone by the reconcile, with a warn", () => {
+    const live = process.ppid; // ruling 14f3461d (a): only a DEAD name's mismatch is quarantined; a live one's stays
     const deadB = deadPid();
-    const m = path.join(ROOT, nameFor(deadA));
+    const m = path.join(ROOT, nameFor(live));
     fs.writeFileSync(m, JSON.stringify({ oldest_pending: new Date().toISOString(), newest_pending: new Date().toISOString(), pid: deadB }), { mode: 0o600 });
     const warn = vi.spyOn(log, "warn");
     api<() => void>("reconcileAuthRejectionMarker")();
@@ -793,6 +793,122 @@ describe("item 6, review R4: the reconcile starter, the tombstone's mode", () =>
       fs.rmSync(tombFor(dead), { force: true });
       fs.rmSync(m, { force: true });
     }
+  });
+});
+
+describe("item 6, review R4 rulings (14f3461d): mismatch quarantine, non-regular markers, the pid-reuse boundary", () => {
+  const rej = (source: string) => ({ source, transport: "http", reason: "unknown_token", tool: "discover_agents", claimedName: null });
+  const marker = () => path.join(ROOT, api<string>("AUTH_REJECTION_MARKER"));
+  const nameFor = (pid: number) => api<(p: number) => string>("markerNameFor")(pid);
+  const tombFor = (pid: number) => path.join(ROOT, `auth-rejection-lost.${pid}.json`);
+  const quarantineFor = (pid: number) => path.join(ROOT, `auth-rejection-mismatch.${pid}.json`);
+  const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid!;
+  const reconcile = (now?: number) => api<(now?: number) => void>("reconcileAuthRejectionMarker")(now);
+  const KEEP = 24 * 3600_000;
+  const settle = async (before: unknown) =>
+    ((await (guard as Record<string, any>).guardAfterSettled({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 })).lines as string[]).join("\n");
+
+  it("(a1) a mismatch whose FILE NAME's pid is DEAD is QUARANTINED: warned BEFORE the rename, renamed to auth-rejection-mismatch.<pid>.json, 0600, its mtime now", () => {
+    const deadA = deadPid();
+    const deadB = deadPid();
+    const t = new Date().toISOString();
+    const m = path.join(ROOT, nameFor(deadA));
+    fs.writeFileSync(m, JSON.stringify({ oldest_pending: t, newest_pending: t, pid: deadB }), { mode: 0o644 });
+    fs.chmodSync(m, 0o644);
+    const old = (Date.now() - 3_600_000) / 1000;
+    fs.utimesSync(m, old, old);
+    const warn = vi.spyOn(log, "warn");
+    let presentAtWarn: boolean | null = null;
+    warn.mockImplementation((...a: unknown[]) => {
+      if (/does not match|mismatch/i.test(a.join(" ")) && a.join(" ").includes(nameFor(deadA))) presentAtWarn = fs.existsSync(m);
+    });
+    try {
+      reconcile();
+      expect(presentAtWarn, "no warn named the mismatch, or it came after the rename").toBe(true);
+      expect(fs.existsSync(m), "the mismatch is still at its marker name").toBe(false);
+      expect(fs.existsSync(quarantineFor(deadA)), "not quarantined").toBe(true);
+      const st = fs.statSync(quarantineFor(deadA));
+      expect((st.mode & 0o777).toString(8)).toBe("600");
+      expect(Math.abs(st.mtimeMs - Date.now()), "its mtime is not the quarantine time").toBeLessThan(10_000);
+    } finally {
+      fs.rmSync(m, { force: true });
+      fs.rmSync(quarantineFor(deadA), { force: true });
+    }
+  });
+
+  it("(a4, KNOWN-BAD on 8ff1c78f) a dead name's mismatch is quarantined, then PRUNED after the keep: the next run can read CLEAN (it read NOT_EVALUATED forever)", async () => {
+    flush();
+    const deadA = deadPid();
+    const deadB = deadPid();
+    const t = new Date().toISOString();
+    const m = path.join(ROOT, nameFor(deadA));
+    fs.writeFileSync(m, JSON.stringify({ oldest_pending: t, newest_pending: t, pid: deadB }), { mode: 0o600 });
+    try {
+      reconcile(); // quarantined
+      reconcile(Date.now() + KEEP - 60_000); // inside the keep: kept
+      expect(fs.existsSync(m) || fs.existsSync(quarantineFor(deadA)), "the mismatch was removed inside the keep").toBe(true);
+      reconcile(Date.now() + KEEP + 60_000); // the keep has passed: pruned
+      expect(fs.existsSync(quarantineFor(deadA)), "the quarantined mismatch was not pruned after the keep").toBe(false);
+      const before = guard.snapshotLiveDb(DB_PATH); // the NEXT run
+      const text = await settle(before);
+      expect(text, text).toMatch(/CLEAN .*relay\.db/);
+    } finally {
+      fs.rmSync(m, { force: true });
+      fs.rmSync(quarantineFor(deadA), { force: true });
+    }
+  });
+
+  it("a SYMLINK at a dead writer's marker name is left as it is, with a warn: never followed, never renamed", () => {
+    const dead = deadPid();
+    const t = new Date().toISOString();
+    const target = path.join(ROOT, `elsewhere-${dead}.json`);
+    fs.writeFileSync(target, JSON.stringify({ oldest_pending: t, newest_pending: t, pid: dead }), { mode: 0o600 });
+    const link = path.join(ROOT, nameFor(dead));
+    fs.symlinkSync(target, link);
+    const warn = vi.spyOn(log, "warn");
+    try {
+      reconcile();
+      expect(fs.lstatSync(link).isSymbolicLink(), "the link was moved").toBe(true);
+      expect(fs.existsSync(tombFor(dead)), "the link was tombstoned").toBe(false);
+      expect(fs.readFileSync(target, "utf-8")).toContain(t);
+      expect(warn.mock.calls.some((c) => /not a regular file/i.test(c.join(" ")) && c.join(" ").includes(nameFor(dead))), "no warn named the link").toBe(true);
+    } finally {
+      fs.rmSync(link, { force: true });
+      fs.rmSync(target, { force: true });
+      fs.rmSync(tombFor(dead), { force: true });
+    }
+  });
+
+  it("(b1) a LIVE writer's marker tombstoned by mistake (the pid-reuse boundary) while refusals are pending: the next failed flush writes the marker again, and the guard never reads CLEAN at any step", async () => {
+    flush();
+    const before = guard.snapshotLiveDb(DB_PATH);
+    audit.recordAuthRejection(rej("10.40.0.1"));
+    const lock = await holdWriteLock(HOLD_CAP_MS);
+    try {
+      flush(); // fails under the lock: the marker
+      expect(fs.existsSync(marker()), "a failed flush wrote no marker").toBe(true);
+      fs.renameSync(marker(), tombFor(process.pid)); // the mistake: a reconcile took this live writer for a dead one
+      let text = await settle(before);
+      expect(text, `step 1: ${text}`).not.toMatch(/CLEAN/);
+      expect(text).toMatch(/NOT_EVALUATED .*relay\.db/);
+      flush(); // fails again: the marker is written again, UNCONDITIONALLY
+      expect(fs.existsSync(marker()), "the next failed flush did not write the marker again").toBe(true);
+      text = await settle(before);
+      expect(text, `step 2: ${text}`).not.toMatch(/CLEAN/);
+      expect(text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    } finally {
+      await lock.release();
+    }
+    flush(); // written: the marker goes; the tombstone stays
+    const text = await settle(before);
+    expect(text, `step 3: ${text}`).not.toMatch(/CLEAN/);
+    expect(text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    fs.rmSync(tombFor(process.pid), { force: true });
+  }, 30_000);
+
+  it("(c) the keep is ONE shared constant, 24 h, in src/auth-rejection-summary.ts", async () => {
+    const summ = (await import("../src/auth-rejection-summary.js")) as Record<string, unknown>;
+    expect(summ.TOMBSTONE_KEEP_MS, "TOMBSTONE_KEEP_MS is not exported from src/auth-rejection-summary.ts").toBe(KEEP);
   });
 });
 
