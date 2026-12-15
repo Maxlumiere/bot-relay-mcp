@@ -5,9 +5,13 @@
 ### The PostToolUse liveness self-heal says when it could not finish
 
 - **Fixed:** the PostToolUse hook's liveness self-heal no longer skips a step it attempted without saying so.
-  - Before, a slow stored-anchor read (over its 1 s cap: a cold `python3` on a loaded machine), a slow anchor parse on
-    the owner route, or a failed restamp on either route was dropped in silence. The agent's liveness anchor could stay
-    stale with nothing to show for it.
+  - Before, several failures were dropped in silence, and the agent's liveness anchor could stay stale with nothing to
+    show for it:
+    - a slow stored-anchor read (over its 1 s cap: a cold `python3` on a loaded machine);
+    - a slow anchor parse on the owner route;
+    - a failed lookup of the owner endpoint (`relay where`);
+    - a failed or stalled build of the restamp's arguments, which also ran with no time limit;
+    - a failed restamp on either route.
   - Now each prints ONE stderr line: `[bot-relay] liveness self-heal skipped: <step> did not finish within Ns` (cut by
     its time limit), or `… <step> failed`.
 - **Changed:** the anchor read and the anchor parse now get 2 s each (was 1 s). The hook's overall time limit is

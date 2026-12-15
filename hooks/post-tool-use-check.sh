@@ -512,6 +512,18 @@ print(json.dumps({
   return $rc
 }
 
+# liveness_heal_skipped STEP RC: the ONE named stderr line for a self-heal step that was ATTEMPTED and did not complete
+# (ruling a82ff26f). A watchdog cut (124) names its time, in the shape of relay_ps_run's cut; anything else "failed".
+# The self-heal stays silent only when nothing was needed or knowable (no token, no pid, no DB or row, no owner
+# endpoint, or the steady state). The verdict is unchanged: the mail was read, and the self-heal is best-effort.
+liveness_heal_skipped() {
+  if [ "$2" -eq 124 ]; then
+    echo "[bot-relay] liveness self-heal skipped: $1 did not finish within ${RELAY_STEP_SECS}s" >&2
+  else
+    echo "[bot-relay] liveness self-heal skipped: $1 failed" >&2
+  fi
+}
+
 # --- v2.15.0: presence self-heal (narrow, metadata-only) ---
 #
 # Restamp our liveness anchor (agent_pid + start-time) via the narrow
@@ -526,18 +538,6 @@ print(json.dumps({
 # ONLY on a POSITIVELY observed mismatch (the F1 mode rule): no DB read, or no row
 # for this agent, means the anchor is UNKNOWN, which is cannot-judge, and sends
 # nothing.
-# liveness_heal_skipped STEP RC: the ONE named stderr line for a self-heal step that was ATTEMPTED and did not complete
-# (ruling a82ff26f). A watchdog cut (124) names its time, in the shape of relay_ps_run's cut; anything else "failed".
-# The self-heal stays silent only when nothing was needed or knowable (no token, no pid, no DB or row, no owner
-# endpoint, or the steady state). The verdict is unchanged: the mail was read, and the self-heal is best-effort.
-liveness_heal_skipped() {
-  if [ "$2" -eq 124 ]; then
-    echo "[bot-relay] liveness self-heal skipped: $1 did not finish within ${RELAY_STEP_SECS}s" >&2
-  else
-    echo "[bot-relay] liveness self-heal skipped: $1 failed" >&2
-  fi
-}
-
 liveness_self_heal() {
   local db="$1"
   [ -z "$AGENT_TOKEN" ] && return 0
@@ -592,20 +592,36 @@ sys.stdout.write("%s\x1f%s" % (r[0], r[1]))
   # never to a configured endpoint. No valid door (no daemon, or one too old to write its record) = no restamp.
   # The owner endpoint is `relay where`'s line 8: the local read's embedded resolution does not carry it (it sets no
   # verdict either), so ask the resolver unless this run already did.
+  # Review R1 P2-1: a resolver that FAILED (timed out, crashed, answered badly) is named, once; an owner endpoint the
+  # resolver established as absent (no daemon, or one too old to write its record) stays silent: nothing knowable.
   if [ -z "${RELAY_RES_HOOK_DB:-}" ]; then
     relay_budget_for "the resolver" 2 margin || return 0
-    relay_where_load "$RELAY_CLI" "$RELAY_STEP_SECS" || return 0
+    rc=0
+    relay_where_load "$RELAY_CLI" "$RELAY_STEP_SECS" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      case "${RELAY_RES_REASON:-}" in *"timed out"*) rc=124 ;; esac
+      liveness_heal_skipped "the resolver" "$rc"
+      return 0
+    fi
   fi
   [ -n "${RELAY_RES_OWNER_ENDPOINT:-}" ] || return 0
+  # Review R1 P2-2: the restamp's argument builder takes its time from the budget and runs under the watchdog, as every
+  # other step does; a cut or a failure is named.
   local args
-  args=$(AN="$AGENT_NAME" PID="$cur_pid" ST="$cur_start" python3 -c '
+  relay_budget_for "the restamp's arguments" 2 margin || return 0
+  rc=0
+  args=$(relay_run_capture "$RELAY_STEP_SECS" /dev/null env AN="$AGENT_NAME" PID="$cur_pid" ST="$cur_start" python3 -c '
 import json, os
 args = {"agent_name": os.environ["AN"], "agent_pid": int(os.environ["PID"])}
 st = os.environ.get("ST", "")
 if st:
     args["agent_pid_start"] = st
 print(json.dumps(args))
-' 2>/dev/null) || return 0
+' 2>/dev/null) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    liveness_heal_skipped "the restamp's arguments" "$rc"
+    return 0
+  fi
   relay_budget_for "the liveness restamp" 2 margin || return 0
   # Its own output stays discarded (a door reply, a token-free error): ONE named line says the step did not complete.
   rc=0
