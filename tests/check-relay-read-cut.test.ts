@@ -1,0 +1,345 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * SessionStart: a sqlite3 read the watchdog CUT, or that FAILED, is never read as an answer.
+ *
+ * hooks/check-relay.sh runs each sqlite3 read under relay_run_capture (killed at its share of the budget, exit 124).
+ * Its output was captured and its exit status dropped, so a cut read looked like an empty answer:
+ *   - the ANCHOR read (the dead-anchor diagnostic): an empty row reads "unverifiable", and the hook printed the
+ *     TAKEOVER_LIVENESS_UNVERIFIABLE banner with `release-binding --override`, against a binding that may be LIVE.
+ *     That breaks the block's own rule: never a verdict from an anchor that was not read.
+ *   - the LIVENESS read: an empty answer silently read as STALE;
+ *   - the TEAM MAP read (opt-in): an empty answer printed nothing.
+ * The rule: a cut or failed read gets the budget-skip treatment, one named stderr line plus DEGRADED, and nothing
+ * concluded from it. A real row with empty fields ("||") is a READ answer and keeps the unverifiable path.
+ *
+ * The hook runs from a copy (tests/_helpers/hook-budget-tree.ts), with sqlite3 replaced on PATH by a stub that
+ * matches ONE read by its SQL text and makes it slow (3 s, past the read's 1 s cap), fail, or answer a given row.
+ * Every other read goes to the real sqlite3.
+ */
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import fs from "fs";
+import path from "path";
+import os from "os";
+import { spawn, spawnSync } from "child_process";
+import { fileURLToPath } from "url";
+import { budgetTree } from "./_helpers/hook-budget-tree.js";
+import { getFreePort } from "./_helpers/port.js";
+import { mintHeaders } from "./_helpers/mint.js";
+import { stopAndRemove } from "./_helpers/stop-and-remove.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+const REAL_HOOKS = path.join(REPO_ROOT, "hooks");
+const HELPER = path.join(REAL_HOOKS, "_vault-helpers.sh");
+const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
+
+const TEST_ROOT = path.join(os.tmpdir(), "bot-relay-read-cut-test-" + process.pid);
+const TEST_DB_PATH = path.join(TEST_ROOT, "relay.db");
+const HOOK = path.join(TEST_ROOT, "bot-relay-mcp", "hooks", "check-relay.sh");
+const STUB_DIR = path.join(TEST_ROOT, "stub-bin");
+
+const DEAD_PID = 2_147_483_646;
+const LIVE_PID = process.pid;
+
+process.env.RELAY_DB_PATH = TEST_DB_PATH;
+delete process.env.RELAY_AGENT_TOKEN;
+delete process.env.RELAY_AGENT_NAME;
+
+const REAL_SQLITE3 = spawnSync("bash", ["-c", "command -v sqlite3"], { encoding: "utf-8" }).stdout.trim();
+
+/** The SQL text that picks each read out (the stub matches on it). */
+const READS = {
+  anchor: "COALESCE(agent_pid,'')",
+  liveness: "THEN 'LIVE' ELSE 'STALE' END",
+  teamMap: "GROUP_CONCAT(name, ', ')",
+} as const;
+type Read = keyof typeof READS;
+/** slow: past the read's cap (the watchdog cuts it); fail: exit 1, no output; failRow: a full row, then exit 1;
+ *  answer: exit 0 with the given text. */
+type Mode = { kind: "slow" } | { kind: "fail" } | { kind: "failRow"; row: string } | { kind: "answer"; text: string };
+
+function ownGuid(): string {
+  const r = spawnSync("bash", ["-c", `. "$1"; relay_machine_guid`, "bash", HELPER], { encoding: "utf-8" });
+  return (r.stdout ?? "").trim();
+}
+const GUID = ownGuid();
+function pidStart(pid: number): string {
+  const r = spawnSync("bash", ["-c", `. "$1"; relay_pid_start "$2"`, "bash", HELPER, String(pid)], { encoding: "utf-8" });
+  return (r.stdout ?? "").trim();
+}
+
+/** A sqlite3 on PATH: the read whose SQL holds MATCH gets MODE; every other read goes to the real sqlite3. */
+function writeStub(read: Read | null, mode: Mode | null): void {
+  fs.mkdirSync(STUB_DIR, { recursive: true });
+  fs.rmSync(path.join(STUB_DIR, "stub-hits"), { force: true });
+  fs.writeFileSync(path.join(STUB_DIR, "stub-match"), read ? READS[read] : "");
+  fs.writeFileSync(path.join(STUB_DIR, "stub-mode"), mode ? mode.kind : "");
+  fs.writeFileSync(path.join(STUB_DIR, "stub-text"), mode && "row" in mode ? mode.row : mode && "text" in mode ? mode.text : "");
+  const stub = [
+    "#!/bin/bash",
+    `d="${STUB_DIR}"`,
+    'sql=$(cat)',
+    'match=$(cat "$d/stub-match")',
+    'if [ -n "$match" ]; then',
+    '  case "$sql" in',
+    '    *"$match"*)',
+    '      echo hit >> "$d/stub-hits"',
+    '      case "$(cat "$d/stub-mode")" in',
+    '        slow) exec sleep 3 ;;',
+    '        fail) exit 1 ;;',
+    '        failRow) cat "$d/stub-text"; exit 1 ;;',
+    '        answer) cat "$d/stub-text"; exit 0 ;;',
+    '      esac ;;',
+    '  esac',
+    'fi',
+    `exec "${REAL_SQLITE3}" "$@" <<<"$sql"`,
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(STUB_DIR, "sqlite3"), stub, { mode: 0o755 });
+}
+const stubHits = (): number => {
+  const f = path.join(STUB_DIR, "stub-hits");
+  return fs.existsSync(f) ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).length : 0;
+};
+
+async function seedLiveRow(opts: { pid: number | null; start: string | null; host: string | null }): Promise<void> {
+  const { registerAgent, getDb, closeDb } = await import("../src/db.js");
+  registerAgent("stale", "builder", ["tasks"]);
+  getDb()
+    .prepare(
+      "UPDATE agents SET session_id = ?, host_shell_pids = ?, agent_pid = ?, agent_pid_start = ?, " +
+        "host_id = ?, last_seen = ?, agent_status = 'online' WHERE name = ?"
+    )
+    .run("sess-live", "[111,222]", opts.pid, opts.start, opts.host, new Date().toISOString(), "stale");
+  closeDb();
+}
+
+/** The hook's whole environment: nothing inherited but PATH (the stub first). */
+function hookEnv(extraEnv: Record<string, string> = {}): Record<string, string> {
+  return {
+    HOME: TEST_ROOT,
+    RELAY_HOME: TEST_ROOT,
+    PATH: `${STUB_DIR}:${process.env.PATH || "/usr/bin:/bin"}`,
+    RELAY_DB_PATH: TEST_DB_PATH,
+    RELAY_AGENT_NAME: "stale",
+    RELAY_AGENT_ROLE: "builder",
+    RELAY_AGENT_CAPABILITIES: "",
+    RELAY_AGENT_TOKEN: "dummy-token-no-daemon",
+    RELAY_HTTP_HOST: "127.0.0.1",
+    RELAY_HTTP_PORT: "54996", // nothing listening → daemon probes fail fast
+    RELAY_TEST_CLOCK: "0",
+    ...extraEnv,
+  };
+}
+
+function runHook(extraEnv: Record<string, string> = {}): { out: string; stdout: string; stderr: string; status: number } {
+  const r = spawnSync("bash", [HOOK], { encoding: "utf-8", timeout: 15_000, input: "", env: hookEnv(extraEnv) });
+  const stdout = r.stdout ?? "";
+  const stderr = r.stderr ?? "";
+  return { out: `--- stdout\n${stdout}\n--- stderr\n${stderr}`, stdout, stderr, status: r.status ?? -1 };
+}
+
+/**
+ * A real HTTP daemon (registration goes through its owner door, so only a daemon shows whether the hook REGISTERED).
+ * Registration rotates the row's session_id; a skipped registration leaves it. The daemon reads the DB with
+ * better-sqlite3, so the sqlite3 stub touches only the hook's reads.
+ */
+interface Daemon { port: number; root: string; dbPath: string; proc: ReturnType<typeof spawn> }
+async function startDaemon(): Promise<Daemon> {
+  const port = await getFreePort();
+  const root = path.join(TEST_ROOT, "daemon");
+  fs.mkdirSync(path.join(root, "agents"), { recursive: true, mode: 0o700 });
+  const dbPath = path.join(root, "relay.db");
+  const proc = spawn("node", [DIST_INDEX], {
+    env: {
+      ...process.env,
+      RELAY_TRANSPORT: "http",
+      RELAY_HTTP_PORT: String(port),
+      RELAY_HTTP_HOST: "127.0.0.1",
+      RELAY_HOME: root,
+      RELAY_DB_PATH: dbPath,
+      RELAY_CONFIG_PATH: path.join(root, "config.json"),
+      RELAY_AGENT_TOKEN: "",
+      RELAY_AGENT_NAME: "",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const deadline = Date.now() + 8000;
+  for (;;) {
+    try {
+      if ((await fetch(`http://127.0.0.1:${port}/health`)).ok) break;
+    } catch {
+      /* not up yet */
+    }
+    if (Date.now() > deadline) throw new Error(`the daemon on :${port} was not healthy within 8 s`);
+    await new Promise((res) => setTimeout(res, 100));
+  }
+  fs.writeFileSync(path.join(root, ".claude.json"), JSON.stringify({ mcpServers: { "bot-relay": { type: "stdio", command: "node", args: [DIST_INDEX] } } }));
+  return { port, root, dbPath, proc };
+}
+async function registerToken(d: Daemon, name: string): Promise<string> {
+  const resp = await fetch(`http://127.0.0.1:${d.port}/mcp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...mintHeaders(d.dbPath) },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "register_agent", arguments: { name, role: "builder", capabilities: [] } } }),
+  });
+  const text = await resp.text();
+  const dataLine = text.split("\n").map((l) => l.trim()).find((l) => l.startsWith("data:"));
+  const inner = JSON.parse(JSON.parse(dataLine ? dataLine.slice(5).trim() : text.trim()).result.content[0].text);
+  return inner.agent_token as string;
+}
+/** One value from the daemon's DB, read with the REAL sqlite3 (never the stub). */
+function realSql(dbPath: string, query: string): string {
+  const r = spawnSync(REAL_SQLITE3, [dbPath, query], { encoding: "utf-8", timeout: 5000 });
+  if (r.status !== 0) throw new Error(`sqlite3 failed: ${r.stderr}`);
+  return (r.stdout ?? "").trim();
+}
+const SEED_SESSION = "SEED-SESSION-DO-NOT-ROTATE";
+/** A FRESH + LIVE row (a session claimed now, a PID chain): the liveness read returns LIVE and registration is skipped. */
+function seedFreshLive(d: Daemon, name: string): void {
+  realSql(d.dbPath, `UPDATE agents SET session_id='${SEED_SESSION}', last_seen='${new Date().toISOString()}', agent_status='idle', host_shell_pids='[999999]' WHERE name='${name}';`);
+}
+/** A STALE row (last seen 10 minutes ago): the liveness read returns STALE and the hook registers. */
+function seedStale(d: Daemon, name: string): void {
+  realSql(d.dbPath, `UPDATE agents SET session_id='${SEED_SESSION}', last_seen='${new Date(Date.now() - 600_000).toISOString()}', agent_status='idle', host_shell_pids='[999999]' WHERE name='${name}';`);
+}
+
+const verdictLine = (stdout: string): string => stdout.split("\n").filter((l) => l.includes("VERDICT=")).pop() ?? "";
+
+beforeEach(async () => {
+  if (fs.existsSync(TEST_ROOT)) fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+  budgetTree(TEST_ROOT, REAL_HOOKS, path.join(REPO_ROOT, "bin"));
+  fs.chmodSync(TEST_ROOT, 0o700);
+  fs.writeFileSync(path.join(TEST_ROOT, ".claude.json"), JSON.stringify({ mcpServers: { "bot-relay": { type: "stdio", command: "node", args: [DIST_INDEX] } } }));
+  const { closeDb } = await import("../src/db.js");
+  closeDb();
+  process.env.RELAY_DB_PATH = TEST_DB_PATH;
+  expect(fs.existsSync(DIST_INDEX), "dist/index.js missing: run npm run build first").toBe(true);
+  expect(REAL_SQLITE3, "a real sqlite3 on PATH").not.toBe("");
+});
+
+afterEach(async () => {
+  const { closeDb } = await import("../src/db.js");
+  closeDb();
+  if (fs.existsSync(TEST_ROOT)) fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+});
+
+const NAMED_ANCHOR = /\[bot-relay\] the anchor read did not finish \(exit \d+(: not a full row)?\)/;
+const NO_ANCHOR_VERDICT = (out: string, stdout: string): void => {
+  expect(out, "no UNVERIFIABLE banner").not.toMatch(/LIVENESS UNVERIFIABLE/);
+  expect(out, "no --override remedy").not.toMatch(/--override/);
+  expect(out, "no UNWAKEABLE banner").not.toMatch(/UNWAKEABLE: STALE BINDING/);
+  expect(verdictLine(stdout), out).toMatch(/VERDICT=DEGRADED\b/);
+  expect(verdictLine(stdout), out).toMatch(/the anchor read did not finish/);
+};
+
+describe.skipIf(!GUID)("SessionStart: the anchor read (the dead-anchor diagnostic)", () => {
+  it("1. a LIVE anchor whose read is CUT (3 s, past its 1 s cap) → no anchor verdict, no banner, no --override; the named line + DEGRADED", async () => {
+    await seedLiveRow({ pid: LIVE_PID, start: pidStart(LIVE_PID), host: GUID });
+    writeStub("anchor", { kind: "slow" });
+    const r = runHook();
+    expect(stubHits(), "the stub saw the anchor read (the row is not vacuous)").toBe(1);
+    expect(r.stderr, r.out).toMatch(NAMED_ANCHOR);
+    NO_ANCHOR_VERDICT(r.out, r.stdout);
+  }, 60_000);
+  it("2. an anchor read that FAILS (exit 1, no output; or a full live row then exit 1; or exit 0 with a malformed row) → the same: no verdict from it", async () => {
+    await seedLiveRow({ pid: LIVE_PID, start: pidStart(LIVE_PID), host: GUID });
+    for (const mode of [
+      { kind: "fail" } as const,
+      { kind: "failRow", row: `${LIVE_PID}|${pidStart(LIVE_PID)}|${GUID}` } as const,
+      { kind: "answer", text: "not-a-row" } as const,
+      { kind: "answer", text: "" } as const,
+    ]) {
+      writeStub("anchor", mode);
+      const r = runHook();
+      expect(r.stderr, `${mode.kind}: ${r.out}`).toMatch(NAMED_ANCHOR);
+      NO_ANCHOR_VERDICT(`${mode.kind}: ${r.out}`, r.stdout);
+    }
+  }, 60_000);
+  it("3. KNOWN-GOOD: a READ row with empty fields (\"||\": no anchor recorded) keeps the unverifiable path, unchanged", async () => {
+    await seedLiveRow({ pid: null, start: null, host: null });
+    writeStub(null, null);
+    const r = runHook();
+    expect(r.out).toMatch(/LIVENESS UNVERIFIABLE/);
+    expect(r.out).toMatch(/release-binding stale --override/);
+    expect(verdictLine(r.stdout), r.out).toMatch(/VERDICT=TAKEOVER_LIVENESS_UNVERIFIABLE\b/);
+    expect(r.stderr, r.out).not.toMatch(NAMED_ANCHOR);
+  }, 60_000);
+  it("4. KNOWN-GOOD: a DEAD anchor read quickly → UNWAKEABLE, unchanged", async () => {
+    await seedLiveRow({ pid: DEAD_PID, start: null, host: GUID });
+    writeStub(null, null);
+    const r = runHook();
+    expect(r.out).toMatch(/UNWAKEABLE: STALE BINDING/);
+    expect(verdictLine(r.stdout), r.out).toMatch(/VERDICT=UNWAKEABLE\b/);
+    expect(r.stderr, r.out).not.toMatch(NAMED_ANCHOR);
+  }, 60_000);
+});
+
+describe("SessionStart: the liveness read and the team map", () => {
+  it("5. a liveness read that is CUT → the named line + DEGRADED, and registration still runs (the fall-through stays)", async () => {
+    const d = await startDaemon();
+    try {
+      const token = await registerToken(d, "stale");
+      expect(token, "the daemon minted a token").toMatch(/^[A-Za-z0-9_=.-]{8,128}$/);
+      const env = { HOME: d.root, RELAY_HOME: d.root, RELAY_DB_PATH: d.dbPath, RELAY_HTTP_PORT: String(d.port), RELAY_AGENT_TOKEN: token };
+      const session = (): string => realSql(d.dbPath, "SELECT session_id FROM agents WHERE name='stale';");
+      const LIVENESS_CUT = /\[bot-relay\] the liveness read did not finish \(exit \d+\)/;
+      // (a) A STALE row registers, read in time or not. CONTROL: read in time, the session rotates, no new line.
+      seedStale(d, "stale");
+      writeStub(null, null);
+      const staleControl = runHook(env);
+      expect(session(), `control (stale, read in time) registers: ${staleControl.out}`).not.toBe(SEED_SESSION);
+      expect(staleControl.out).not.toMatch(/did not finish/);
+      // The stale row with its liveness read CUT: the named line + DEGRADED, and it STILL registers.
+      seedStale(d, "stale");
+      writeStub("liveness", { kind: "slow" });
+      const cut = runHook(env);
+      expect(stubHits(), "the stub saw the liveness read").toBe(1);
+      expect(cut.stderr, cut.out).toMatch(LIVENESS_CUT);
+      expect(verdictLine(cut.stdout), cut.out).toMatch(/VERDICT=DEGRADED\b.*the liveness read did not finish/);
+      expect(session(), `registration ran (the fall-through stays): the session rotated: ${cut.out}`).not.toBe(SEED_SESSION);
+      // (b) A FRESH LIVE row. CONTROL: read in time, registration is SKIPPED (the session is unchanged).
+      seedFreshLive(d, "stale");
+      writeStub(null, null);
+      const registerCalls = (): number => Number(realSql(d.dbPath, "SELECT COUNT(*) FROM audit_log WHERE tool='register_agent';"));
+      const before = registerCalls();
+      const liveControl = runHook(env);
+      expect(session(), `control (live, read in time) skips registration: ${liveControl.out}`).toBe(SEED_SESSION);
+      expect(registerCalls(), `control: no register_agent call reached the daemon: ${liveControl.out}`).toBe(before);
+      // The live row with its liveness read CUT: nothing is concluded from the read (no anchor diagnostic), the named
+      // line + DEGRADED, and the hook still falls through to register (the daemon refuses a name held by a live
+      // session, so the session does not rotate; the call itself is in the daemon's audit log).
+      seedFreshLive(d, "stale");
+      writeStub("liveness", { kind: "slow" });
+      const liveCut = runHook(env);
+      expect(liveCut.stderr, liveCut.out).toMatch(LIVENESS_CUT);
+      expect(liveCut.out, "no anchor diagnostic from a read that did not finish").not.toMatch(/LIVENESS UNVERIFIABLE|UNWAKEABLE: STALE BINDING/);
+      expect(verdictLine(liveCut.stdout), liveCut.out).toMatch(/VERDICT=DEGRADED\b.*the liveness read did not finish/);
+      expect(registerCalls(), `registration was attempted (the fall-through stays): ${liveCut.out}`).toBe(before + 1);
+    } finally {
+      await stopAndRemove(d.proc, d.root);
+    }
+  }, 60_000);
+  it("6. the opt-in team map read CUT (RELAY_ONBOARD_TOPOLOGY=1) → the named line + the budget-skip treatment", async () => {
+    // A live anchor: the dead-anchor diagnostic stays quiet, so no higher verdict (UNWAKEABLE) hides this one.
+    await seedLiveRow({ pid: LIVE_PID, start: pidStart(LIVE_PID), host: GUID || null });
+    writeStub("teamMap", { kind: "slow" });
+    const r = runHook({ RELAY_ONBOARD_TOPOLOGY: "1" });
+    expect(stubHits(), "the stub saw the team map read").toBe(1);
+    expect(r.stderr, r.out).toMatch(/\[bot-relay\] the team map read did not finish \(exit \d+\)/);
+    expect(verdictLine(r.stdout), r.out).toMatch(/the team map read did not finish/);
+  }, 60_000);
+  it("7. CONTROL: a fast, healthy run (no stub match) → none of the new lines, and the verdict is the same as with no stub at all", async () => {
+    await seedLiveRow({ pid: LIVE_PID, start: pidStart(LIVE_PID), host: GUID || null });
+    writeStub(null, null);
+    const withStub = runHook({ RELAY_ONBOARD_TOPOLOGY: "1" });
+    expect(withStub.out).not.toMatch(/did not finish/);
+    fs.rmSync(STUB_DIR, { recursive: true, force: true });
+    const plain = runHook({ RELAY_ONBOARD_TOPOLOGY: "1" });
+    expect(verdictLine(withStub.stdout), `${withStub.out}\n=== plain\n${plain.out}`).toBe(verdictLine(plain.stdout));
+  }, 60_000);
+});
