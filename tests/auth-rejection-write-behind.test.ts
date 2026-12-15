@@ -1116,17 +1116,43 @@ describe("item 6, review R6: the stdio unregister's ONE budget; withBusyTimeout'
     process.env.RELAY_AGENT_NAME = name;
     const warn = vi.spyOn(log, "warn");
     const BUDGET = 400;
+    // The pattern of ruling 20bc6bff, applied to this row by its precedent (9538ebda): SQLite's busy wait is not wall
+    // time on the macOS runner (786 ms there for ONE 400 ms wait, job 152268210964), so the MECHANISM and the OUTCOME are
+    // pinned on every OS, and Linux keeps the wall bound.
+    const conn = db.getDb() as unknown as { pragma: (q: string, o?: unknown) => unknown; prepare: (q: string) => unknown };
+    const origPragma = conn.pragma.bind(conn);
+    const origPrepare = conn.prepare.bind(conn);
+    const sets: Array<{ ms: number; at: number }> = [];
+    const audits: number[] = [];
+    const pragmaSpy = vi.spyOn(conn, "pragma").mockImplementation(((q: string, o?: unknown) => {
+      const m = /^busy_timeout\s*=\s*(\d+)/.exec(q);
+      if (m) sets.push({ ms: Number(m[1]), at: performance.now() });
+      return origPragma(q, o);
+    }) as never);
+    const prepareSpy = vi.spyOn(conn, "prepare").mockImplementation(((q: string) => {
+      if (/INSERT\s+INTO\s+audit_log/i.test(q)) audits.push(performance.now());
+      return origPrepare(q);
+    }) as never);
     const lock = await holdWriteLock(HOLD_CAP_MS);
     let took = 0;
+    let budget = 0; // the CODE's budget for this step (waitBudgetMs of its ctx), read at the call
+    let endedAt = 0;
+    let stepStart = 0;
     try {
+      const ctx = { reason: "SIGTERM", code: 143, deadlineAt: Date.now() + (sh.BEFORE_FLUSH_RESERVE_MS as number) + BUDGET };
+      stepStart = performance.now(); // the budget is read here: the step's deadline counts from (no earlier than) now
+      budget = (sh.waitBudgetMs as (c: unknown, cap: number) => number)(ctx, 5_000);
       const t0 = performance.now();
       try {
-        await st.endStdioSessionOnShutdown({ reason: "SIGTERM", code: 143, deadlineAt: Date.now() + (sh.BEFORE_FLUSH_RESERVE_MS as number) + BUDGET });
+        await st.endStdioSessionOnShutdown(ctx);
       } catch {
         /* a failed step is the shutdown's to log */
       }
-      took = performance.now() - t0;
+      endedAt = performance.now();
+      took = endedAt - t0;
     } finally {
+      pragmaSpy.mockRestore();
+      prepareSpy.mockRestore();
       await lock.release();
       process.env.RELAY_AGENT_NAME = savedName;
       st._setDetectedAgentProcessForTests(null);
@@ -1134,7 +1160,24 @@ describe("item 6, review R6: the stdio unregister's ONE budget; withBusyTimeout'
       live._resetOwnHostIdForTests();
     }
     expect(warn.mock.calls.some((c) => /session-end failed/.test(c.join(" "))), "the session UPDATE never met the lock (the row exercised nothing)").toBe(true);
-    expect(took, `the UPDATE and its failure audit took ${took.toFixed(0)} ms for a ${BUDGET} ms budget`).toBeLessThan(BUDGET + 250);
+    const budgets = sets.slice(0, -1); // the last set is the restore
+    const first = budgets[0];
+    const rebudget = budgets[budgets.length - 1];
+    const trail = JSON.stringify({ budget, sets, audits });
+    // (a) the MECHANISM (soft: a known-bad reports each): the first set is the code's budget; the failure audit is
+    // re-budgeted AFTER the UPDATE's wait, to what is left (< half).
+    expect.soft(first?.ms, `(a) the first busy_timeout set is not the step's budget: ${trail}`).toBeGreaterThanOrEqual(budget - 50);
+    expect.soft(budgets.length, `(a) the failure audit was never re-budgeted: ${trail}`).toBeGreaterThanOrEqual(2);
+    expect.soft(rebudget && first ? rebudget.at - first.at : 0, `(a) no wait came between the budget and the re-budget: ${trail}`).toBeGreaterThanOrEqual(budget / 2);
+    // Exactly the remaining budget (4994cad4): at most what was left when it was set, + 5 ms.
+    const left = rebudget ? Math.max(0, budget - (rebudget.at - stepStart)) + 5 : -1;
+    expect.soft(rebudget?.ms, `(a) the failure audit's budget is not what was left (≤ ${left.toFixed(0)} ms): ${trail}`).toBeLessThanOrEqual(left);
+    // The OUTCOME: the UPDATE failed (the warn above), the failure audit RAN after its re-budget, and nothing waited a
+    // second budget after it.
+    expect.soft(audits.some((a) => rebudget !== undefined && a >= rebudget.at), `the failure audit never ran after its re-budget: ${trail}`).toBe(true);
+    expect.soft(rebudget ? endedAt - rebudget.at : Infinity, `something waited after the re-budget: ${trail}`).toBeLessThan(budget / 2);
+    // (b) Linux keeps the wall bound (one budget, not one per statement).
+    if (process.platform === "linux") expect.soft(took, `(b) the UPDATE and its failure audit took ${took.toFixed(0)} ms for a ${budget} ms budget`).toBeLessThan(budget + 250);
   }, 30_000);
 
   /** A connection whose busy_timeout pragma fails on the `n`-th SET (1 = the budget, 2 = the restore). */
