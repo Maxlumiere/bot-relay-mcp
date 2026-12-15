@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### A verified health check is audited under the name its token proves
+
+- **Fixed:** a `health_check` whose token checks out now writes its audit row with that agent's name. Before, every
+  `health_check` was audited with no actor (it needs no auth, so the call had no verified caller), and each fleet
+  terminal starting during a test run looked like an outside call to the live-relay guard.
+- Only a token the relay VERIFIES names the row. A wrong, stale, revoked or missing token still leaves it actor-less,
+  and a name claimed in the arguments is never used. `health_check` still needs no auth; its reply and its rate-limit
+  key are unchanged.
+- The live-relay guard is unchanged, apart from one line: under an actor-less `health_check` offender it now names
+  both possible causes, a test leak or a fleet terminal with a stale or revoked token (check `relay doctor`).
+
 ### An auth refusal never waits on a held database lock
 
 - **Fixed:** a refused call (a wrong, unknown or missing token, from anyone) no longer waits on the database. Before,
