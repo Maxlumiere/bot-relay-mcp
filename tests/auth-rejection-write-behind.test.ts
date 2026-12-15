@@ -964,7 +964,7 @@ describe("item 6, review R5: the budget helpers, the quarantine built before it 
   it("(R5 P2-1) WIRING: the stdio auto-unregister runs under withBusyTimeout(waitBudgetMs(ctx, ...)), the stdio in-flight wait and the HTTP drain wait waitBudgetMs(ctx, ...)", () => {
     const stdio = fs.readFileSync(path.join(REPO, "src", "transport", "stdio.ts"), "utf-8");
     const index = fs.readFileSync(path.join(REPO, "src", "index.ts"), "utf-8");
-    expect(stdio).toMatch(/onShutdown\(SHUTDOWN_PHASE\.UNREGISTER,[^\n]*withBusyTimeout\(waitBudgetMs\(ctx, [^)]*\), \(\) => performAutoUnregister\(/);
+    expect(stdio).toMatch(/onShutdown\(SHUTDOWN_PHASE\.UNREGISTER, "the stdio session ended", endStdioSessionOnShutdown\)/); // R6 P2-1: the step is exported and tested by behaviour
     expect(stdio).toMatch(/onShutdown\(SHUTDOWN_PHASE\.IN_FLIGHT,[\s\S]{0,300}waitBudgetMs\(ctx, /);
     expect(index).toMatch(/const drainMs = waitBudgetMs\(ctx, HTTP_DRAIN_MS\);/);
   });
@@ -1052,6 +1052,98 @@ describe("item 6, review R5: the budget helpers, the quarantine built before it 
       fs.rmSync(tombFor(process.pid), { force: true });
     }
   }, 30_000);
+});
+
+describe("item 6, review R6: the stdio unregister's ONE budget; withBusyTimeout's own failures", () => {
+  const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid!;
+
+  it("(R6 P2-1) a DEAD-anchored stdio session under a held write lock: the session UPDATE and its failure audit TOGETHER stay inside ONE budget (not one per statement)", async () => {
+    const st = (await import("../src/transport/stdio.js")) as Record<string, any>;
+    const sh = (await import("../src/shutdown.js")) as Record<string, any>;
+    const live = (await import("../src/liveness.js")) as Record<string, any>;
+    if (typeof st._setDetectedAgentProcessForTests !== "function" || typeof st.endStdioSessionOnShutdown !== "function") {
+      throw new Error("src/transport/stdio.ts does not export _setDetectedAgentProcessForTests / endStdioSessionOnShutdown (item 6, R6)");
+    }
+    const name = "r6-unreg-agent";
+    const host = "r6-test-host";
+    const dead = deadPid();
+    const startedAt = "r6-start-token";
+    db.registerAgent(name, "r", []);
+    const sid = db.getAgentSessionId(name);
+    expect(sid, "the seed has no session").toBeTruthy();
+    live._resetOwnHostIdForTests(host);
+    db.getDb().prepare("UPDATE agents SET host_id = ?, agent_pid = ?, agent_pid_start = ? WHERE name = ?").run(host, dead, startedAt, name);
+    st._setDetectedAgentProcessForTests({ pid: dead, startedAt });
+    st.updateCapturedSessionId(sid);
+    const savedName = process.env.RELAY_AGENT_NAME;
+    process.env.RELAY_AGENT_NAME = name;
+    const warn = vi.spyOn(log, "warn");
+    const BUDGET = 400;
+    const lock = await holdWriteLock(HOLD_CAP_MS);
+    let took = 0;
+    try {
+      const t0 = performance.now();
+      try {
+        await st.endStdioSessionOnShutdown({ reason: "SIGTERM", code: 143, deadlineAt: Date.now() + (sh.BEFORE_FLUSH_RESERVE_MS as number) + BUDGET });
+      } catch {
+        /* a failed step is the shutdown's to log */
+      }
+      took = performance.now() - t0;
+    } finally {
+      await lock.release();
+      process.env.RELAY_AGENT_NAME = savedName;
+      st._setDetectedAgentProcessForTests(null);
+      st.updateCapturedSessionId(null);
+      live._resetOwnHostIdForTests();
+    }
+    expect(warn.mock.calls.some((c) => /session-end failed/.test(c.join(" "))), "the session UPDATE never met the lock (the row exercised nothing)").toBe(true);
+    expect(took, `the UPDATE and its failure audit took ${took.toFixed(0)} ms for a ${BUDGET} ms budget`).toBeLessThan(BUDGET + 250);
+  }, 30_000);
+
+  /** A connection whose busy_timeout pragma fails on the `n`-th SET (1 = the budget, 2 = the restore). */
+  const failingSet = (n: number) => {
+    const conn = db.getDb() as unknown as { pragma: (s: string, o?: unknown) => unknown };
+    const orig = conn.pragma.bind(conn);
+    let sets = 0;
+    return vi.spyOn(conn, "pragma").mockImplementation(((q: string, o?: unknown) => {
+      if (/^busy_timeout\s*=/.test(q) && ++sets === n) throw new Error("injected busy_timeout failure");
+      return orig(q, o);
+    }) as never);
+  };
+
+  it("(R6) withBusyTimeout: when the budget cannot be SET, the call is zero-budget: the function does NOT run on the old timeout, and a warn says so", () => {
+    const run = (db as unknown as Record<string, any>).withBusyTimeout as <T>(ms: number, fn: () => T) => T;
+    const spy = failingSet(1);
+    const warn = vi.spyOn(log, "warn");
+    let ran = false;
+    try {
+      try {
+        run(1_000, () => {
+          ran = true;
+        });
+      } catch {
+        /* a zero-budget call may throw */
+      }
+    } finally {
+      spy.mockRestore();
+    }
+    expect(ran, "the function ran on the OLD busy_timeout").toBe(false);
+    expect(warn.mock.calls.some((c) => /busy_timeout/.test(c.join(" "))), "no warn").toBe(true);
+  });
+
+  it("(R6) withBusyTimeout: a failed RESTORE is warned, never swallowed", () => {
+    const run = (db as unknown as Record<string, any>).withBusyTimeout as <T>(ms: number, fn: () => T) => T;
+    const before = db.getDb().pragma("busy_timeout", { simple: true });
+    const spy = failingSet(2);
+    const warn = vi.spyOn(log, "warn");
+    try {
+      run(1_000, () => 1);
+    } finally {
+      spy.mockRestore();
+      db.getDb().pragma(`busy_timeout = ${before as number}`);
+    }
+    expect(warn.mock.calls.some((c) => /busy_timeout/.test(c.join(" ")) && /restor/i.test(c.join(" "))), "the failed restore was swallowed").toBe(true);
+  });
 });
 
 describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pending audit on a graceful stop", () => {
@@ -1268,9 +1360,14 @@ describe("item 6, review R5 P2-1: a REAL stdio process: the waits before the fin
       expect(line, `no reply to request ${id}: ${err.slice(-1500)}`).toBeTruthy();
       return line as string;
     };
-    rpc(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "r5", version: "0" } });
-    await reply(1);
-    rpc(null, "notifications/initialized");
+    try {
+      rpc(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "r5", version: "0" } });
+      await reply(1);
+      rpc(null, "notifications/initialized");
+    } catch (e) {
+      await stopAndRemove([child], root); // R6 P2-3: a failed start never leaks its process or its directory
+      throw e;
+    }
     return { child, root, rpc, reply, stderr: () => err };
   };
   /** The auth_rejection summaries, read from ANOTHER process (this one never fs-opens a DB file). */
@@ -1283,33 +1380,51 @@ describe("item 6, review R5 P2-1: a REAL stdio process: the waits before the fin
       c.stderr!.on("data", (b) => (e += String(b)));
       c.on("close", (k) => (k === 0 ? resolve(o) : reject(new Error(e))));
     }).then((t) => (JSON.parse(t) as Array<{ params_summary: string }>).map((r) => r.params_summary));
-  const refuse = async (s: Awaited<ReturnType<typeof startStdio>>, id: number) => {
-    s.rpc(id, "tools/call", { name: "discover_agents", arguments: { agent_token: `tok_${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}` } });
-    expect(await s.reply(id)).toMatch(/AUTH_FAILED/);
-  };
-  /** A slow client: it stops reading stdout, then asks for three ~84 KB replies; they cannot all be written: in flight. */
+  /**
+   * A slow client: it stops reading stdout and asks for three ~84 KB replies, then WAITS until the backpressure is
+   * observable (this end's buffer is full, so the server's writes can no longer drain): those replies are in flight.
+   */
   const stallReplies = async (s: Awaited<ReturnType<typeof startStdio>>) => {
-    s.child.stdout!.pause();
+    const out = s.child.stdout!;
+    out.pause();
     for (const id of [101, 102, 103]) s.rpc(id, "tools/list");
-    await sleep(300);
+    const full = await until(() => out.readableLength >= out.readableHighWaterMark, 10_000);
+    expect(full, `no backpressure within 10 s (buffered ${out.readableLength} of ${out.readableHighWaterMark})`).toBeTruthy();
   };
-  const stop = async (s: Awaited<ReturnType<typeof startStdio>>, how: "SIGTERM" | "EOF") => {
+  /** A refusal sent while stdout is held (its reply cannot be read); returns when it was sent. */
+  const refuseHeld = async (s: Awaited<ReturnType<typeof startStdio>>, id: number): Promise<number> => {
+    const at = performance.now();
+    s.rpc(id, "tools/call", { name: "discover_agents", arguments: { agent_token: `tok_${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}` } });
+    await sleep(50); // dispatched (a refusal is recorded before its reply is written)
+    return at;
+  };
+  const stop = async (s: Awaited<ReturnType<typeof startStdio>>, how: "SIGTERM" | "EOF"): Promise<number> => {
     const exited = new Promise<number | null>((r) => s.child.once("exit", (c) => r(c)));
     if (how === "SIGTERM") s.child.kill("SIGTERM");
     else s.child.stdin!.end();
     const code = await Promise.race([exited, sleep(15_000).then(() => "timeout" as const)]);
+    const at = performance.now();
     s.child.stdout!.resume();
     expect(code, `the stdio process did not exit within 15 s of ${how}: ${s.stderr().slice(-1500)}`).not.toBe("timeout");
+    return at;
+  };
+  /** The scheduled flush runs 1 s after the refusal: an exit before that proves the FINAL flush (or its marker) handled it. */
+  const finalPathOrSkip = (ctx: { skip: (note?: string) => void }, sentAt: number, exitAt: number) => {
+    const ms = exitAt - sentAt;
+    if (ms >= interval()) ctx.skip(`the process ended ${ms.toFixed(0)} ms after the refusal, not before the scheduled flush (${interval()} ms): which path wrote it cannot be told (a slow runner)`);
   };
   const markerOf = (s: Awaited<ReturnType<typeof startStdio>>) => path.join(s.root, api<(p: number) => string>("markerNameFor")(s.child.pid!));
 
   for (const how of ["SIGTERM", "EOF"] as const) {
-    it(`(R5 P2-1) ${how}, a 600 ms deadline, a pending refusal, and replies a slow client never reads: the final flush still runs, and the refusal's row is in the DB after exit`, async () => {
+    it(`(R5 P2-1) ${how}, a 600 ms deadline, a pending refusal, and replies a slow client never reads: the final flush still runs, and the refusal's row is in the DB after exit`, async (ctx) => {
       const s = await startStdio(600);
       try {
-        await refuse(s, 2);
         await stallReplies(s);
-        await stop(s, how);
+        const sentAt = await refuseHeld(s, 2);
+        const exitAt = await stop(s, how);
+        finalPathOrSkip(ctx, sentAt, exitAt);
+        expect(s.stderr(), "the in-flight wait was not exercised (no request was still unanswered)").toMatch(/request\(s\) still unanswered after \d+ms/);
+        expect(s.stderr(), "the final flush did not run").toMatch(/\[shutdown\] auth-rejection audit flushed/);
         const got = await summariesOf(path.join(s.root, "relay.db"));
         expect(got.map((x) => Number(/count=(\d+)/.exec(x)?.[1])), `the refusal was lost (no row): ${s.stderr().slice(-1500)}`).toEqual([1]);
       } finally {
@@ -1318,12 +1433,13 @@ describe("item 6, review R5 P2-1: a REAL stdio process: the waits before the fin
     }, 60_000);
   }
 
-  it("(R5 P2-1) a deadline SHORTER than the reserves (250 ms): no time for a write, so the process leaves its pending MARKER (the fallback), never nothing", async () => {
+  it("(R5 P2-1) a deadline SHORTER than the reserves (250 ms): no time for a write, so the process leaves its pending MARKER (the fallback), never nothing", async (ctx) => {
     const s = await startStdio(250);
     try {
-      await refuse(s, 2);
       await stallReplies(s);
-      await stop(s, "SIGTERM");
+      const sentAt = await refuseHeld(s, 2);
+      const exitAt = await stop(s, "SIGTERM");
+      finalPathOrSkip(ctx, sentAt, exitAt);
       expect(fs.existsSync(markerOf(s)), `no row and no marker: the refusal vanished: ${s.stderr().slice(-1500)}`).toBe(true);
       const m = JSON.parse(fs.readFileSync(markerOf(s), "utf-8")) as { pid: number; newest_pending: string };
       expect(m.pid).toBe(s.child.pid);
