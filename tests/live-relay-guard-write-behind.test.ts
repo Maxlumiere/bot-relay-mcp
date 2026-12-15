@@ -14,7 +14,7 @@
  * The stand-in "live" DB is written by this test directly (the guard reads only agents, messages and audit_log). Its
  * summaries use the pinned format (tests/auth-rejection-write-behind.test.ts pins the formatter that writes it).
  */
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -379,5 +379,78 @@ describe("review R4 rulings (14f3461d): the quarantine read by mtime only, non-r
     const before = guard.snapshotLiveDb(file);
     const text = await textOf(before, { now: () => Date.parse(before.at) + KEEP - 1 });
     expect(text, text).toMatch(/CLEAN .*relay\.db/);
+  });
+});
+
+describe("ruling 53a6da3d: the guard reads claims as pending, every tombstone name, and only a STABLE scan", () => {
+  const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid!;
+  const textOf = async (before: { at: string }) =>
+    ((await (guard as Record<string, any>).guardAfterSettled({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 })).lines as string[]).join("\n");
+
+  it("a CLAIM (whatever its content or mtime, even before the run) reads PENDING: NOT_EVALUATED", async () => {
+    const dead = deadPid();
+    const pre = iso(Date.now() - 3_600_000);
+    const c = path.join(root, `auth-rejection-claim.${dead}.${Date.now() - 3_600_000}.0c0ffee0.json`);
+    fs.writeFileSync(c, JSON.stringify({ oldest_pending: pre, newest_pending: pre, pid: dead }), { mode: 0o600 });
+    const old = (Date.now() - 3_600_000) / 1000;
+    fs.utimesSync(c, old, old);
+    const text = await textOf(guard.snapshotLiveDb(file));
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    expect(text).not.toMatch(/CLEAN/);
+  });
+
+  it("a UNIQUE-named tombstone (auth-rejection-lost.<pid>.<nonce>.json) with its newest pending inside the run: NOT_EVALUATED", async () => {
+    const dead = deadPid();
+    const before = guard.snapshotLiveDb(file);
+    const now = iso(Date.now() + 5);
+    fs.writeFileSync(path.join(root, `auth-rejection-lost.${dead}.5eed5eed.json`), JSON.stringify({ oldest_pending: now, newest_pending: now, pid: dead }), { mode: 0o600 });
+    const text = await textOf(before);
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+  });
+
+  it("(iv, KNOWN-BAD) a marker renamed between the guard's listing and its read (claimed mid-scan): a RESCAN finds the claim, never 'absent': NOT_EVALUATED", async () => {
+    const dead = deadPid();
+    const before = guard.snapshotLiveDb(file);
+    const inRun = iso(Date.now() + 5);
+    const mk = path.join(root, markerNameFor(dead));
+    fs.writeFileSync(mk, JSON.stringify({ oldest_pending: inRun, newest_pending: inRun, pid: dead }), { mode: 0o600 });
+    const claim = path.join(root, `auth-rejection-claim.${dead}.${Date.now()}.0c1a1b2d.json`);
+    const realRead = fs.readFileSync;
+    let moved = false;
+    const spy = vi.spyOn(fs, "readFileSync").mockImplementation(((f: unknown, o: unknown) => {
+      if (!moved && String(f) === mk) {
+        moved = true; // a reconciler claims it right now: listed, then gone at the read
+        fs.renameSync(mk, claim);
+      }
+      return (realRead as (a: unknown, b: unknown) => unknown)(f, o);
+    }) as never);
+    let text = "";
+    try {
+      text = await textOf(before);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(moved, "the read of the listed marker was never reached").toBe(true);
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+  });
+
+  it("a directory that never lists the same twice: after its rescans, NOT_EVALUATED with the named reason (a listing is not atomic)", async () => {
+    const before = guard.snapshotLiveDb(file);
+    const ghost = markerNameFor(deadPid());
+    const realReaddir = fs.readdirSync;
+    let flip = false;
+    const spy = vi.spyOn(fs, "readdirSync").mockImplementation(((d: unknown, o: unknown) => {
+      const r = (realReaddir as (a: unknown, b: unknown) => string[])(d, o);
+      if (String(d) !== root) return r;
+      flip = !flip;
+      return flip ? [...r, ghost] : r;
+    }) as never);
+    let text = "";
+    try {
+      text = await textOf(before);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db.*(kept changing|not atomic)/);
   });
 });
