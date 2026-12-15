@@ -912,6 +912,148 @@ describe("item 6, review R4 rulings (14f3461d): mismatch quarantine, non-regular
   });
 });
 
+describe("item 6, review R5: the budget helpers, the quarantine built before it appears, destinations, the final-path b1", () => {
+  const shutdownMod = async () => (await import("../src/shutdown.js")) as Record<string, any>;
+  const dbMod = db as unknown as Record<string, any>;
+  const rej = (source: string) => ({ source, transport: "http", reason: "unknown_token", tool: "discover_agents", claimedName: null });
+  const marker = () => path.join(ROOT, api<string>("AUTH_REJECTION_MARKER"));
+  const nameFor = (pid: number) => api<(p: number) => string>("markerNameFor")(pid);
+  const tombFor = (pid: number) => path.join(ROOT, `auth-rejection-lost.${pid}.json`);
+  const quarantineFor = (pid: number) => path.join(ROOT, `auth-rejection-mismatch.${pid}.json`);
+  const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid!;
+  const reconcile = () => api<() => void>("reconcileAuthRejectionMarker")();
+  const settle = async (before: unknown) =>
+    ((await (guard as Record<string, any>).guardAfterSettled({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 })).lines as string[]).join("\n");
+
+  it("(R5 P2-1) waitBudgetMs: what is left of the deadline less the reserve before the final flush, capped, never negative", async () => {
+    const m = await shutdownMod();
+    expect(typeof m.waitBudgetMs, "src/shutdown.ts does not export waitBudgetMs (item 6, R5)").toBe("function");
+    const reserve = m.BEFORE_FLUSH_RESERVE_MS as number;
+    expect(reserve, "the reserve before the final flush (200 ms for the flush, 300 ms after it)").toBe(500);
+    const now = Date.now();
+    expect(m.waitBudgetMs({ reason: "t", code: 0, deadlineAt: now + 20_000 }, 5_000)).toBe(5_000);
+    const mid = m.waitBudgetMs({ reason: "t", code: 0, deadlineAt: Date.now() + 600 }, 5_000) as number;
+    expect(mid).toBeGreaterThan(0);
+    expect(mid).toBeLessThanOrEqual(100);
+    expect(m.waitBudgetMs({ reason: "t", code: 0, deadlineAt: Date.now() + 250 }, 5_000)).toBe(0);
+  });
+
+  it("(R5 P2-1) withBusyTimeout: a statement under a held write lock waits at most the given budget (not busy_timeout's 5000), and busy_timeout is restored", async () => {
+    const run = dbMod.withBusyTimeout as (<T>(ms: number, fn: () => T) => T) | undefined;
+    if (!run) throw new Error("src/db.ts does not export withBusyTimeout (item 6, R5)");
+    const before = db.getDb().pragma("busy_timeout", { simple: true });
+    const lock = await holdWriteLock(HOLD_CAP_MS);
+    let took = 0;
+    let threw = false;
+    try {
+      const t0 = performance.now();
+      try {
+        run(100, () => db.getDb().prepare("CREATE TABLE IF NOT EXISTS r5_budget_probe (x INTEGER)").run());
+      } catch {
+        threw = true;
+      }
+      took = performance.now() - t0;
+    } finally {
+      await lock.release();
+    }
+    expect(threw, "the statement did not meet the held lock").toBe(true);
+    expect(took, `waited ${took.toFixed(0)} ms`).toBeLessThan(1_500);
+    expect(db.getDb().pragma("busy_timeout", { simple: true })).toBe(before);
+  }, 30_000);
+
+  it("(R5 P2-1) WIRING: the stdio auto-unregister runs under withBusyTimeout(waitBudgetMs(ctx, ...)), the stdio in-flight wait and the HTTP drain wait waitBudgetMs(ctx, ...)", () => {
+    const stdio = fs.readFileSync(path.join(REPO, "src", "transport", "stdio.ts"), "utf-8");
+    const index = fs.readFileSync(path.join(REPO, "src", "index.ts"), "utf-8");
+    expect(stdio).toMatch(/onShutdown\(SHUTDOWN_PHASE\.UNREGISTER,[^\n]*withBusyTimeout\(waitBudgetMs\(ctx, [^)]*\), \(\) => performAutoUnregister\(/);
+    expect(stdio).toMatch(/onShutdown\(SHUTDOWN_PHASE\.IN_FLIGHT,[\s\S]{0,300}waitBudgetMs\(ctx, /);
+    expect(index).toMatch(/const drainMs = waitBudgetMs\(ctx, HTTP_DRAIN_MS\);/);
+  });
+
+  /** Fail every chmod (or utimes) variant on files beside the DB; return a probe that says whether the injection was hit. */
+  const failFs = (kind: "chmod" | "utimes") => {
+    const names = kind === "chmod" ? (["chmodSync", "fchmodSync", "lchmodSync"] as const) : (["utimesSync", "futimesSync", "lutimesSync"] as const);
+    const spies = names.filter((n) => typeof (fs as Record<string, unknown>)[n] === "function").map((n) =>
+      vi.spyOn(fs as any, n).mockImplementation(() => {
+        throw Object.assign(new Error(`injected ${n} failure`), { code: "EPERM" });
+      }),
+    );
+    return { hit: () => spies.some((sp) => sp.mock.calls.length > 0), restore: () => spies.forEach((sp) => sp.mockRestore()) };
+  };
+
+  for (const kind of ["chmod", "utimes"] as const) {
+    it(`(R5 P2-2) an injected ${kind} failure while quarantining a mismatch: no quarantine with the OLD mtime appears, the evidence stays pending, and the next guard run is never CLEAN`, async () => {
+      flush();
+      const deadA = deadPid();
+      const deadB = deadPid();
+      const t = new Date().toISOString();
+      const m = path.join(ROOT, nameFor(deadA));
+      fs.writeFileSync(m, JSON.stringify({ oldest_pending: t, newest_pending: t, pid: deadB }), { mode: 0o600 });
+      const old = (Date.now() - 3_600_000) / 1000;
+      fs.utimesSync(m, old, old); // the evidence's own mtime: BEFORE the next run
+      const f = failFs(kind);
+      try {
+        reconcile();
+        expect(f.hit(), `the ${kind} injection was never reached`).toBe(true);
+      } finally {
+        f.restore();
+      }
+      try {
+        const q = quarantineFor(deadA);
+        if (fs.existsSync(q)) expect(fs.statSync(q).mtimeMs, "a quarantine appeared with the OLD mtime").toBeGreaterThan(Date.now() - 60_000);
+        expect(fs.existsSync(m) || fs.existsSync(q), "the evidence vanished").toBe(true);
+        const text = await settle(guard.snapshotLiveDb(DB_PATH)); // the NEXT run, from now
+        expect(text, text).not.toMatch(/CLEAN .*auth-rej-wb/);
+      } finally {
+        fs.rmSync(m, { force: true });
+        fs.rmSync(quarantineFor(deadA), { force: true });
+      }
+    });
+  }
+
+  for (const dest of ["tombstone", "quarantine"] as const) {
+    it(`(R5 P2-3) a SYMLINK already at the ${dest} name is never replaced: left as it is, with a warn, and the source stays pending`, () => {
+      const deadA = deadPid();
+      const t = new Date().toISOString();
+      const m = path.join(ROOT, nameFor(deadA));
+      const claimed = dest === "tombstone" ? deadA : deadPid();
+      fs.writeFileSync(m, JSON.stringify({ oldest_pending: t, newest_pending: t, pid: claimed }), { mode: 0o600 });
+      const target = path.join(ROOT, `elsewhere-dest-${deadA}.json`);
+      fs.writeFileSync(target, "kept", { mode: 0o600 });
+      const d = dest === "tombstone" ? tombFor(deadA) : quarantineFor(deadA);
+      fs.symlinkSync(target, d);
+      const warn = vi.spyOn(log, "warn");
+      try {
+        reconcile();
+        expect(fs.lstatSync(d).isSymbolicLink(), `the ${dest} symlink was replaced`).toBe(true);
+        expect(fs.readFileSync(target, "utf-8")).toBe("kept");
+        expect(fs.existsSync(m), "the source was moved").toBe(true);
+        expect(warn.mock.calls.some((c) => /not a regular file/i.test(c.join(" ")) && c.join(" ").includes(path.basename(d))), "no warn named the destination").toBe(true);
+      } finally {
+        fs.rmSync(d, { force: true });
+        fs.rmSync(target, { force: true });
+        fs.rmSync(m, { force: true });
+      }
+    });
+  }
+
+  it("(R5 P3, b1 on the FINAL path) a live writer's marker tombstoned by mistake, then a FAILED FINAL flush: the marker is written again", async () => {
+    flush();
+    audit.recordAuthRejection(rej("10.50.0.1"));
+    const lock = await holdWriteLock(HOLD_CAP_MS);
+    try {
+      flush(); // a failed scheduled flush: the marker
+      expect(fs.existsSync(marker()), "a failed flush wrote no marker").toBe(true);
+      fs.renameSync(marker(), tombFor(process.pid)); // the mistake (pid reuse)
+      api<(o: { final: boolean; budgetMs: number }) => void>("flushAuthRejectionAudit")({ final: true, budgetMs: 100 });
+      expect(fs.existsSync(marker()), "the failed FINAL flush did not write the marker again").toBe(true);
+    } finally {
+      await lock.release();
+      flush();
+      fs.rmSync(tombFor(process.pid), { force: true });
+    }
+  }, 30_000);
+});
+
 describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pending audit on a graceful stop", () => {
   /** A real HTTP daemon from dist, READY by its own listening record (tests/_helpers/spawn-daemon-ready.ts, #512). */
   const startDaemon = (root: string, extraEnv: Record<string, string> = {}): Promise<ReadyDaemon> => {
@@ -1098,4 +1240,97 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
       await stopAndRemove([d.child], root);
     }
   }, 60_000);
+});
+
+describe("item 6, review R5 P2-1: a REAL stdio process: the waits before the final flush are budgeted against the stop's deadline", () => {
+  /** A stdio server from dist, in its own HOME and DB dir, initialized; `rpc` writes one request. */
+  const startStdio = async (deadlineMs: number, extra: Record<string, string> = {}) => {
+    expect(fs.existsSync(DIST_INDEX), "run `npm run build` first").toBe(true);
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-stdio-")));
+    const child = spawn(process.execPath, [DIST_INDEX], {
+      env: { ...process.env, HOME: root, RELAY_HOME: root, RELAY_TRANSPORT: "stdio", RELAY_DB_PATH: path.join(root, "relay.db"), RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "", RELAY_SHUTDOWN_DEADLINE_MS: String(deadlineMs), ...extra },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout!.on("data", (b) => (out += String(b)));
+    child.stderr!.on("data", (b) => (err += String(b)));
+    const rpc = (id: number | null, method: string, params?: unknown) => child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", ...(id === null ? {} : { id }), method, ...(params === undefined ? {} : { params }) }) + "\n");
+    const reply = async (id: number): Promise<string> => {
+      const isReply = (l: string) => {
+        try {
+          return (JSON.parse(l) as { id?: unknown }).id === id;
+        } catch {
+          return false;
+        }
+      };
+      const line = await until(() => out.split("\n").find(isReply), 15_000);
+      expect(line, `no reply to request ${id}: ${err.slice(-1500)}`).toBeTruthy();
+      return line as string;
+    };
+    rpc(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "r5", version: "0" } });
+    await reply(1);
+    rpc(null, "notifications/initialized");
+    return { child, root, rpc, reply, stderr: () => err };
+  };
+  /** The auth_rejection summaries, read from ANOTHER process (this one never fs-opens a DB file). */
+  const summariesOf = (dbPath: string): Promise<string[]> =>
+    new Promise<string>((resolve, reject) => {
+      const c = spawn(process.execPath, ["-e", `const D=require(${JSON.stringify(BSQ)});const c=new D(${JSON.stringify(dbPath)},{readonly:true});process.stdout.write(JSON.stringify(c.prepare("SELECT params_summary FROM audit_log WHERE tool='auth_rejection'").all()));c.close();`], { stdio: ["ignore", "pipe", "pipe"] });
+      let o = "";
+      let e = "";
+      c.stdout!.on("data", (b) => (o += String(b)));
+      c.stderr!.on("data", (b) => (e += String(b)));
+      c.on("close", (k) => (k === 0 ? resolve(o) : reject(new Error(e))));
+    }).then((t) => (JSON.parse(t) as Array<{ params_summary: string }>).map((r) => r.params_summary));
+  const refuse = async (s: Awaited<ReturnType<typeof startStdio>>, id: number) => {
+    s.rpc(id, "tools/call", { name: "discover_agents", arguments: { agent_token: `tok_${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}` } });
+    expect(await s.reply(id)).toMatch(/AUTH_FAILED/);
+  };
+  /** A slow client: it stops reading stdout, then asks for three ~84 KB replies; they cannot all be written: in flight. */
+  const stallReplies = async (s: Awaited<ReturnType<typeof startStdio>>) => {
+    s.child.stdout!.pause();
+    for (const id of [101, 102, 103]) s.rpc(id, "tools/list");
+    await sleep(300);
+  };
+  const stop = async (s: Awaited<ReturnType<typeof startStdio>>, how: "SIGTERM" | "EOF") => {
+    const exited = new Promise<number | null>((r) => s.child.once("exit", (c) => r(c)));
+    if (how === "SIGTERM") s.child.kill("SIGTERM");
+    else s.child.stdin!.end();
+    const code = await Promise.race([exited, sleep(15_000).then(() => "timeout" as const)]);
+    s.child.stdout!.resume();
+    expect(code, `the stdio process did not exit within 15 s of ${how}: ${s.stderr().slice(-1500)}`).not.toBe("timeout");
+  };
+  const markerOf = (s: Awaited<ReturnType<typeof startStdio>>) => path.join(s.root, api<(p: number) => string>("markerNameFor")(s.child.pid!));
+
+  for (const how of ["SIGTERM", "EOF"] as const) {
+    it(`(R5 P2-1) ${how}, a 600 ms deadline, a pending refusal, and replies a slow client never reads: the final flush still runs, and the refusal's row is in the DB after exit`, async () => {
+      const s = await startStdio(600);
+      try {
+        await refuse(s, 2);
+        await stallReplies(s);
+        await stop(s, how);
+        const got = await summariesOf(path.join(s.root, "relay.db"));
+        expect(got.map((x) => Number(/count=(\d+)/.exec(x)?.[1])), `the refusal was lost (no row): ${s.stderr().slice(-1500)}`).toEqual([1]);
+      } finally {
+        await stopAndRemove([s.child], s.root);
+      }
+    }, 60_000);
+  }
+
+  it("(R5 P2-1) a deadline SHORTER than the reserves (250 ms): no time for a write, so the process leaves its pending MARKER (the fallback), never nothing", async () => {
+    const s = await startStdio(250);
+    try {
+      await refuse(s, 2);
+      await stallReplies(s);
+      await stop(s, "SIGTERM");
+      expect(fs.existsSync(markerOf(s)), `no row and no marker: the refusal vanished: ${s.stderr().slice(-1500)}`).toBe(true);
+      const m = JSON.parse(fs.readFileSync(markerOf(s), "utf-8")) as { pid: number; newest_pending: string };
+      expect(m.pid).toBe(s.child.pid);
+      expect(m.newest_pending, "the marker does not carry the refusal's time").toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+    } finally {
+      await stopAndRemove([s.child], s.root);
+    }
+  }, 60_000);
+
 });
