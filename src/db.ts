@@ -4781,6 +4781,31 @@ export function closeAgentSession(
 }
 
 /**
+ * Item 6 (review R5 P2-1): run `fn` with this connection's busy_timeout set to `ms` (a step that must not outlast a
+ * deadline), then restore it. A statement that meets a held lock then waits at most `ms`, and fails (SQLITE_BUSY) after.
+ * The wasm driver ignores busy_timeout (one owner, no other writer); a failed pragma leaves the timeout as it was.
+ */
+export function withBusyTimeout<T>(ms: number, fn: () => T): T {
+  const db = getDb();
+  let prev: unknown;
+  try {
+    prev = db.pragma("busy_timeout", { simple: true });
+    db.pragma(`busy_timeout = ${Math.max(0, Math.floor(ms))}`);
+  } catch {
+    prev = undefined;
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      if (typeof prev === "number") db.pragma(`busy_timeout = ${prev}`);
+    } catch {
+      /* report only */
+    }
+  }
+}
+
+/**
  * v2.15.2 — signal-only session teardown for the stdio signal handler
  * (`performAutoUnregister`). Supersedes `closeAgentSession`/`markAgentOffline`
  * on THAT path only (spawn's offline pre-register keeps `markAgentOffline`).

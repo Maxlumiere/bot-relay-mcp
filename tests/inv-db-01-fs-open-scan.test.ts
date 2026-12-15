@@ -67,6 +67,7 @@ const INVENTORY: Record<string, Entry> = {
   "src/backup.ts::importRelayState::readFileSync": { n: 1, source: "manifest.json in staging" },
   // --- the auth-rejection audit (item 6) ---
   "src/auth-rejection-audit.ts::writeMarker::openSync": { n: 1, source: "a FRESH temp file for this process's auth-rejection pending marker, created O_CREAT|O_EXCL|O_NOFOLLOW (0600, never a DB-family name), then renamed over the marker's name: an existing marker inode is never opened" },
+  "src/auth-rejection-audit.ts::publishBeside::openSync": { n: 1, source: "a FRESH temp file (O_CREAT|O_EXCL|O_NOFOLLOW, 0600, a marker-temp name, never a DB-family name) holding a dead writer's marker content, chmod'd and stamped, then renamed to its tombstone or quarantine name: an existing inode is never opened" },
   "src/auth-rejection-audit.ts::reconcileAuthRejectionMarker::readFileSync": { n: 1, source: "an auth-rejection pending marker (a name matching AUTH_REJECTION_MARKER_RE, never a DB-family name), read at startup to judge whether its writer still runs" },
   // --- config, keys, tokens, instance metadata ---
   "src/convert-journal.ts::writeDriverDeclaration::readFileSync": { n: 1, source: "the instance config.json beside the database (its canonical referent)" },

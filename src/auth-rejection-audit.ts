@@ -347,8 +347,10 @@ export function reconcileAuthRejectionMarker(now: number = Date.now()): void {
       let oldest = "an unreadable time";
       let newest = "an unreadable time";
       let claimed: unknown = undefined;
+      let raw: string | undefined;
       try {
-        const m = JSON.parse(fs.readFileSync(p, "utf-8")) as { pid?: unknown; oldest_pending?: unknown; newest_pending?: unknown };
+        raw = fs.readFileSync(p, "utf-8");
+        const m = JSON.parse(raw) as { pid?: unknown; oldest_pending?: unknown; newest_pending?: unknown };
         claimed = m.pid;
         if (typeof m.oldest_pending === "string") oldest = m.oldest_pending;
         if (typeof m.newest_pending === "string") newest = m.newest_pending;
@@ -360,24 +362,69 @@ export function reconcileAuthRejectionMarker(now: number = Date.now()): void {
           log.warn(`[auth-rejection-audit] the marker ${name} records pid ${String(claimed)}, which does not match its file name: left as it is (process ${writer} is running)`);
           continue;
         }
-        // Ruling 14f3461d (a): the name's process is not running: QUARANTINED, logged first. Its times are never trusted.
-        const q = path.join(dbDir(), mismatchNameFor(writer));
+        // Ruling 14f3461d (a): the name's process is not running: QUARANTINED, logged first. Its times are never trusted:
+        // the guard reads the quarantine's mtime (its quarantine time) only, so it appears only fully set up (R5 P2-2).
         log.warn(`[auth-rejection-audit] the marker ${name} records pid ${String(claimed)}, which does not match its file name, and process ${writer} is not running: quarantined as ${mismatchNameFor(writer)} (its times are not trusted; kept 24 h)`);
-        fs.renameSync(p, q);
-        fs.chmodSync(q, 0o600);
-        fs.utimesSync(q, now / 1000, now / 1000); // the quarantine time: the only time the guard reads
+        publishBeside(p, mismatchNameFor(writer), raw!, now);
         continue;
       }
       if (writer === process.pid || pidAlive(writer)) continue;
       log.warn(`[auth-rejection-audit] a previous run ended with unflushed auth-rejection audit since ${oldest} (its newest pending refusal ${newest}; process ${writer} is not running; its marker ${name}): those refusals were never written`);
-      const tomb = path.join(dbDir(), tombstoneNameFor(writer));
-      fs.renameSync(p, tomb); // atomic
-      fs.chmodSync(tomb, 0o600); // R4: a rename keeps the old mode, whatever wrote the marker
-      fs.utimesSync(tomb, now / 1000, now / 1000); // the 24 h keep counts from the reconcile
+      if (raw === undefined) {
+        // R5: a tombstone is built from the marker's content; one that cannot be read stays where it is (the guard reads it
+        // as pending, NOT_EVALUATED: never CLEAN).
+        log.warn(`[auth-rejection-audit] the marker ${name} cannot be read: left as it is`);
+        continue;
+      }
+      publishBeside(p, tombstoneNameFor(writer), raw, now); // the 24 h keep counts from the reconcile
     } catch (err) {
       log.debug(`[auth-rejection-audit] reconcile: ${name}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+}
+
+/**
+ * Review R5 P2-2 / P2-3: move a marker's evidence to `destName` beside the DB as a FULLY set-up file, never half-done. An
+ * exclusive temp (O_EXCL | O_NOFOLLOW, 0600) is written, chmod'd 0600 and stamped `now` first, then renamed into place;
+ * only then is `src` removed. A failure before the rename leaves `src` where it was (still pending); one after it leaves
+ * both (`src` still pending: the next reconcile publishes again). An existing destination that is not a regular file (a
+ * link, a directory) is never replaced: a warn, and `src` stays. Throws on a failure (the reconcile's catch reports it).
+ * NAMED BOUNDARY: a process that can write the DB's directory can swap a name between the lstat and the rename.
+ */
+function publishBeside(src: string, destName: string, text: string, now: number): void {
+  const dest = path.join(dbDir(), destName);
+  try {
+    if (!fs.lstatSync(dest).isFile()) {
+      log.warn(`[auth-rejection-audit] ${destName} beside the DB is not a regular file: never replaced; ${path.basename(src)} stays pending`);
+      return;
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  // The temp's name is a marker temp of THIS process: a crash leaves it to the reconcile's dead-writer cleanup.
+  const tmp = path.join(dbDir(), `${markerNameFor(process.pid)}.${process.pid}.${uuidv4()}.tmp`);
+  let published = false;
+  try {
+    const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+    try {
+      fs.writeSync(fd, text, 0);
+      fs.fchmodSync(fd, 0o600); // a umask can only narrow the create mode; say it outright
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.utimesSync(tmp, now / 1000, now / 1000);
+    fs.renameSync(tmp, dest);
+    published = true;
+  } finally {
+    if (!published) {
+      try {
+        fs.unlinkSync(tmp); // our own exclusive temp, never renamed into place
+      } catch {
+        /* report only */
+      }
+    }
+  }
+  fs.unlinkSync(src);
 }
 
 /** How often a process that serves the instance reconciles (the production default; ruling 629da266: never faster than REJECTION_WINDOW_MS). */

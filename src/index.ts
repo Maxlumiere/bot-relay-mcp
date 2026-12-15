@@ -16,7 +16,7 @@ import { registerConfigSecret } from "./secret-registry.js";
 import { closeDb, initializeDb } from "./db.js";
 import { markInstanceServer, markStdioServer, ownedDbPath } from "./sqlite-compat.js";
 import { OWNER_PEEK_HOST } from "./owner-endpoint.js";
-import { onShutdown, shutdown, SHUTDOWN_PHASE } from "./shutdown.js";
+import { onShutdown, shutdown, SHUTDOWN_PHASE, waitBudgetMs } from "./shutdown.js";
 import { flushAuthRejectionAudit, reconcileAuthRejectionMarker, startAuthRejectionReconcile } from "./auth-rejection-audit.js";
 import { assertInstanceResolution } from "./instance.js";
 import { startOutboxTail, stopOutboxTail } from "./outbox-tail.js";
@@ -338,14 +338,14 @@ async function main(): Promise<void> {
   // Review R2 P2-d: the final flush's synchronous SQLite wait is capped by what is left of the shutdown's deadline, less
   // this reserve for the steps after it (the DB close, the output drain): a timer cannot interrupt it.
   const AFTER_FLUSH_RESERVE_MS = 300;
-  // Review R4 P2-1: the drain is budgeted against the same deadline, keeping this much for the final flush itself, so a
-  // short deadline (RELAY_SHUTDOWN_DEADLINE_MS) never lets the hard exit beat the flush.
-  const FINAL_FLUSH_RESERVE_MS = 200;
+  // Review R4 P2-1: the drain is budgeted against the same deadline (src/shutdown.ts waitBudgetMs keeps the reserve for
+  // the final flush and the steps after it), so a short deadline (RELAY_SHUTDOWN_DEADLINE_MS) never lets the hard exit
+  // beat the flush.
   onShutdown(SHUTDOWN_PHASE.LISTENERS, "listeners closed", async (ctx) => {
     stopOutboxTail();
     // Item 6 (review R1 #2): stop admission and DRAIN the requests in flight (bounded) BEFORE the auth-rejection audit's
     // final flush below: a refusal they record must be in memory when that flush runs.
-    const drainMs = Math.max(0, Math.min(HTTP_DRAIN_MS, ctx.deadlineAt - Date.now() - AFTER_FLUSH_RESERVE_MS - FINAL_FLUSH_RESERVE_MS));
+    const drainMs = waitBudgetMs(ctx, HTTP_DRAIN_MS);
     await Promise.all([drainHttpServer(httpServer, drainMs), drainHttpServer(ownerPeekServer, drainMs)]);
   });
   // Item 6: the auth-rejection audit is written behind the refusal; a graceful stop writes what is still pending. In the

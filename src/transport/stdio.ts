@@ -3,12 +3,12 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE for full terms.
 
-import { onShutdown, SHUTDOWN_PHASE } from "../shutdown.js";
+import { onShutdown, SHUTDOWN_PHASE, waitBudgetMs } from "../shutdown.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import type { Readable, Writable } from "node:stream";
 import { createServer } from "../server.js";
-import { endAgentSessionOnSignal, getAgentSessionId, logAudit, recordOwnConnector, setAgentLivenessAnchor, scheduleForeignKeyAudit } from "../db.js";
+import { endAgentSessionOnSignal, getAgentSessionId, logAudit, recordOwnConnector, setAgentLivenessAnchor, scheduleForeignKeyAudit, withBusyTimeout } from "../db.js";
 import { detectAgentProcess, setOwnDetectedAgent, type AgentProcess } from "../liveness.js";
 import { LOADED_BUILD } from "../loaded-build.js";
 import { log } from "../logger.js";
@@ -232,7 +232,9 @@ function installAutoUnregister(): void {
   // SIGTERM and SIGHUP (v2.8: a tab close or an ssh disconnect), and a client closing stdin, all reach it through the
   // shutdown, which then answers in-flight requests, closes the listeners and the DB, drains stdout and exits (130 /
   // 143 / 129 for the signals, as before; 0 for EOF).
-  onShutdown(SHUTDOWN_PHASE.UNREGISTER, "the stdio session ended", (ctx) => performAutoUnregister(process.env.RELAY_AGENT_NAME, capturedSessionId, ctx.reason));
+  // Item 6 (review R5 P2-1): it runs BEFORE the auth-rejection audit's final flush, and its write (only when its window's
+  // anchor is positively dead) can meet a held lock: its SQLite wait is budgeted against the stop's deadline.
+  onShutdown(SHUTDOWN_PHASE.UNREGISTER, "the stdio session ended", (ctx) => withBusyTimeout(waitBudgetMs(ctx, 5_000), () => performAutoUnregister(process.env.RELAY_AGENT_NAME, capturedSessionId, ctx.reason)));
 }
 
 /**
@@ -348,13 +350,16 @@ function trackInFlight(transport: StdioServerTransport): void {
       }
     }
   };
-  onShutdown(SHUTDOWN_PHASE.IN_FLIGHT, "in-flight requests answered", () => {
+  // Item 6 (review R5 P2-1): this wait runs BEFORE the auth-rejection audit's final flush: it is budgeted against the
+  // stop's deadline (at most 5 s), so a client that stops reading never lets the hard exit beat the flush.
+  onShutdown(SHUTDOWN_PHASE.IN_FLIGHT, "in-flight requests answered", (ctx) => {
     if (inFlight.size === 0) return;
+    const boundMs = waitBudgetMs(ctx, 5_000);
     return new Promise<void>((resolve) => {
       const t = setTimeout(() => {
-        log.warn(`[shutdown] ${inFlight.size} request(s) still unanswered after 5000ms: not waiting for them`);
+        log.warn(`[shutdown] ${inFlight.size} request(s) still unanswered after ${boundMs}ms: not waiting for them`);
         resolve();
-      }, 5_000);
+      }, boundMs);
       t.unref();
       idleWaiters.push(() => {
         clearTimeout(t);
