@@ -24,7 +24,7 @@ import type { Server as HttpServer } from "http";
 import { spawn, spawnSync } from "child_process";
 import { Worker } from "worker_threads";
 import { createRequire } from "module";
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 import { monitorEventLoopDelay, performance } from "perf_hooks";
 import { spawnDaemonReady, type ReadyDaemon } from "./_helpers/spawn-daemon-ready.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
@@ -50,6 +50,7 @@ const BSQ = createRequire(import.meta.url).resolve("better-sqlite3");
 
 const db = await import("../src/db.js");
 const audit: Record<string, any> = await import("../src/auth-rejection-audit.js");
+const compat: Record<string, any> = await import("../src/sqlite-compat.js");
 const { log } = await import("../src/logger.js");
 const { startHttpServer } = await import("../src/transport/http.js");
 
@@ -673,6 +674,7 @@ describe("item 6, review R3: the final failure leaves a marker; tombstones; left
   });
 
   it("P3 (ruling 629da266): the PERIODIC reconcile (an injected 200 ms interval, the test seam) tombstones a writer that died meanwhile, on an unref'd timer", async () => {
+    compat._setInstanceServerForTests(true); // R4: the starter checks the role itself; this process runs as an HTTP owner
     const stop = api<(ms?: number) => () => void>("startAuthRejectionReconcile")(200);
     try {
       const dead = deadPid();
@@ -685,6 +687,7 @@ describe("item 6, review R3: the final failure leaves a marker; tombstones; left
       fs.rmSync(tombFor(dead), { force: true });
     } finally {
       stop();
+      compat._setInstanceServerForTests(false);
     }
   }, 30_000);
 
@@ -695,6 +698,96 @@ describe("item 6, review R3: the final failure leaves a marker; tombstones; left
   it("P3: a process that serves the instance starts the periodic reconcile at the PRODUCTION default, right after its startup reconcile (src/index.ts)", () => {
     const src = fs.readFileSync(path.join(REPO, "src", "index.ts"), "utf-8");
     expect(src).toMatch(/if \(config\.transport !== "stdio" \|\| ownedDbPath\(\) !== null\) \{\s*reconcileAuthRejectionMarker\(\);\s*startAuthRejectionReconcile\(\);\s*\}/);
+  });
+});
+
+describe("item 6, review R4: the reconcile starter, the tombstone's mode", () => {
+  const nameFor = (pid: number) => api<(p: number) => string>("markerNameFor")(pid);
+  const tombFor = (pid: number) => path.join(ROOT, `auth-rejection-lost.${pid}.json`);
+  const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid!;
+  const start = (ms?: number) => api<(ms?: number) => () => void>("startAuthRejectionReconcile")(ms);
+
+  it("R4: the starter is IDEMPOTENT: a second start in the same process starts no second timer; after its stop, a start works again", () => {
+    compat._setInstanceServerForTests(true);
+    const spy = vi.spyOn(globalThis, "setInterval");
+    const stops: Array<() => void> = [];
+    try {
+      stops.push(start(200), start(200));
+      expect(spy.mock.calls.length, "a second start made a second timer").toBe(1);
+      stops.forEach((s) => s());
+      stops.push(start(200));
+      expect(spy.mock.calls.length, "no timer after a stop and a new start").toBe(2);
+    } finally {
+      stops.forEach((s) => s());
+      spy.mockRestore();
+      compat._setInstanceServerForTests(false);
+    }
+  });
+
+  it("R4: the starter checks the ROLE itself: a process that is not an instance server starts NO timer", () => {
+    compat._setInstanceServerForTests(false);
+    const spy = vi.spyOn(globalThis, "setInterval");
+    try {
+      start(200)();
+      expect(spy.mock.calls.length, "a non-server process started the periodic reconcile").toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("R4: a STDIO server that does not own its DB starts NO timer either (only an HTTP daemon or the wasm owner reconciles)", () => {
+    const setStdio = compat._setStdioServerForTests as ((on: boolean) => void) | undefined;
+    if (!setStdio) throw new Error("src/sqlite-compat.ts does not export _setStdioServerForTests (item 6, R4)");
+    compat._setInstanceServerForTests(true);
+    setStdio(true);
+    const spy = vi.spyOn(globalThis, "setInterval");
+    try {
+      start(200)();
+      expect(spy.mock.calls.length, "a non-owning stdio server started the periodic reconcile").toBe(0);
+    } finally {
+      spy.mockRestore();
+      setStdio(false);
+      compat._setInstanceServerForTests(false);
+    }
+  });
+
+  it("R4 (P3-5): with the periodic reconcile RUNNING, a process still exits on its own (the timer is unref'd): a child from dist", async () => {
+    expect(fs.existsSync(DIST_INDEX), "run `npm run build` first").toBe(true);
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-unref-")));
+    try {
+      const dead = deadPid();
+      const t = new Date().toISOString();
+      fs.writeFileSync(path.join(dir, nameFor(dead)), JSON.stringify({ oldest_pending: t, newest_pending: t, pid: dead }), { mode: 0o600 });
+      const url = (f: string) => JSON.stringify(pathToFileURL(path.join(REPO, "dist", f)).href);
+      // An HTTP-role process: it starts the timer, then keeps itself alive ~1 s with a REF'd timeout so the reconcile
+      // ticks (the tombstone proves it ran); after that only the reconcile's timer is left: it must not hold the process.
+      const script = `const c = await import(${url("sqlite-compat.js")}); c.markInstanceServer(); const a = await import(${url("auth-rejection-audit.js")}); a.startAuthRejectionReconcile(200); setTimeout(() => {}, 1000);`;
+      const child = spawn(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, RELAY_DB_PATH: path.join(dir, "relay.db"), RELAY_HOME: dir }, stdio: ["ignore", "pipe", "pipe"] });
+      let err = "";
+      child.stderr!.on("data", (b) => (err += String(b)));
+      const code = await Promise.race([new Promise<number | null>((r) => child.once("exit", (c) => r(c))), sleep(10_000).then(() => "timeout" as const)]);
+      if (code === "timeout") child.kill("SIGKILL");
+      expect(code, `the process did not exit on its own within 10 s with the reconcile timer running: ${err.slice(-1500)}`).toBe(0);
+      expect(fs.existsSync(path.join(dir, `auth-rejection-lost.${dead}.json`)), `the timer never ran: ${err.slice(-1500)}`).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("R4: the TOMBSTONE is 0600 even when the dead writer's marker was not (a rename keeps the old mode)", () => {
+    const dead = deadPid();
+    const t = new Date().toISOString();
+    const m = path.join(ROOT, nameFor(dead));
+    fs.writeFileSync(m, JSON.stringify({ oldest_pending: t, newest_pending: t, pid: dead }), { mode: 0o644 });
+    fs.chmodSync(m, 0o644); // the umask may have narrowed the create mode
+    api<() => void>("reconcileAuthRejectionMarker")();
+    try {
+      expect(fs.existsSync(tombFor(dead)), "no tombstone").toBe(true);
+      expect((fs.statSync(tombFor(dead)).mode & 0o777).toString(8)).toBe("600");
+    } finally {
+      fs.rmSync(tombFor(dead), { force: true });
+      fs.rmSync(m, { force: true });
+    }
   });
 });
 
@@ -861,6 +954,26 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
       expect(d.stderr(), d.stderr().slice(-2000)).toMatch(/pending refusals by reason: unknown_token count=2\b/);
     } finally {
       await w?.terminate();
+      await stopAndRemove([d.child], root);
+    }
+  }, 60_000);
+
+  it("(#513 review R4 P2-1) a SHORT shutdown deadline (600 ms), a pending refusal, and a request whose body never completes: the drain is budgeted, so the final flush still runs and the refusal's row is in the DB after exit", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-drainbudget-")));
+    const d = await startDaemon(root, { RELAY_SHUTDOWN_DEADLINE_MS: "600" });
+    let open: http.ClientRequest | null = null;
+    try {
+      // An admitted request that never completes: its headers and part of a body (Content-Length promises more).
+      open = http.request({ host: d.host, port: d.port, path: "/mcp", method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "Content-Length": 1000 } });
+      open.on("error", () => {});
+      open.write("{");
+      await sleep(300);
+      expect(await refuseOn(d.port, 2)).toEqual(Array(2).fill("AUTH_FAILED"));
+      await stopWith(d, "SIGTERM"); // at once: well before the 1 s scheduled flush
+      const got = await auditSummaries(path.join(root, "relay.db"));
+      expect(got.map((s) => Number(/count=(\d+)/.exec(s)?.[1])), `the refusals were lost (no row) at a short deadline: ${d.stderr().slice(-1500)}`).toEqual([2]);
+    } finally {
+      open?.destroy();
       await stopAndRemove([d.child], root);
     }
   }, 60_000);

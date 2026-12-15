@@ -113,19 +113,33 @@ describe("review R1 (ruling 80a4ceb6): the daemon's pending marker, and the (ove
     expect(verdict.lines.join("\n")).toMatch(/auth_rejection/);
   });
 
-  it("R2 P2-a: a marker that EXISTS but cannot be read (EACCES) reads NOT_EVALUATED, never CLEAN (only ENOENT means absent)", async () => {
-    const name = await MARKER();
-    const p = path.join(root, name!);
+  it("R2 P2-a: a marker that EXISTS but cannot be read (EACCES) reads NOT_EVALUATED, never CLEAN (only ENOENT means absent)", async (ctx) => {
+    // R4 P3-5: a DEAD writer's marker with complete PRE-RUN times: READABLE, it would be skipped (CLEAN), so only the read
+    // error can make this verdict NOT_EVALUATED; and the row first proves that the read error happens here.
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    const p = path.join(root, markerNameFor(dead));
+    const pre = new Date(Date.now() - 60_000).toISOString();
+    fs.writeFileSync(p, JSON.stringify({ oldest_pending: pre, newest_pending: pre, pid: dead }), { mode: 0o600 });
     const before = guard.snapshotLiveDb(file);
-    fs.writeFileSync(p, JSON.stringify({ oldest_pending: new Date(Date.now() - 500).toISOString(), pid: process.pid }), { mode: 0o600 });
     fs.chmodSync(p, 0o000);
     try {
+      let code: string | undefined;
+      try {
+        fs.readFileSync(p);
+      } catch (err) {
+        code = (err as NodeJS.ErrnoException).code;
+      }
+      if (code !== "EACCES") {
+        ctx.skip(`EACCES cannot be produced here: the read gave ${code ?? "no error"} (elevated privileges?)`);
+        return;
+      }
       const verdict = await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 });
       const text = verdict.lines.join("\n");
-      expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+      expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db.*unreadable.*EACCES/);
       expect(text).not.toMatch(/CLEAN/);
     } finally {
       fs.chmodSync(p, 0o600);
+      fs.rmSync(p, { force: true });
     }
   });
 
@@ -142,7 +156,8 @@ describe("review R1 (ruling 80a4ceb6): the daemon's pending marker, and the (ove
   it("R2 P2-b: a DEAD writer's marker with its oldest pending INSIDE the run: NOT_EVALUATED, never CLEAN", async () => {
     const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
     const before = guard.snapshotLiveDb(file);
-    fs.writeFileSync(path.join(root, markerNameFor(dead)), JSON.stringify({ oldest_pending: new Date(Date.now()).toISOString(), pid: dead }), { mode: 0o600 });
+    const inRun = new Date(Date.now()).toISOString(); // R4 P3-5: a COMPLETE marker: both times, in the run
+    fs.writeFileSync(path.join(root, markerNameFor(dead)), JSON.stringify({ oldest_pending: inRun, newest_pending: inRun, pid: dead }), { mode: 0o600 });
     const verdict = await settledOf()({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 });
     const text = verdict.lines.join("\n");
     expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
@@ -177,6 +192,33 @@ describe("review R1 (ruling 80a4ceb6): the daemon's pending marker, and the (ove
   it("R3 P2-b: a DEAD writer's marker whose newest_pending is not a canonical ISO time (\"\") stays pending: NOT_EVALUATED, never CLEAN", async () => {
     const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
     fs.writeFileSync(path.join(root, markerNameFor(dead)), JSON.stringify({ oldest_pending: "", newest_pending: "", pid: dead }), { mode: 0o600 });
+    const text = await settleText(guard.snapshotLiveDb(file));
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    expect(text).not.toMatch(/CLEAN/);
+  });
+
+  it("R4 P2-2: a DEAD writer's marker with a valid PRE-RUN newest but an INVALID oldest (\"\"): NOT_EVALUATED (a skip needs BOTH times canonical)", async () => {
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    const pre = new Date(Date.now() - 60_000).toISOString();
+    fs.writeFileSync(path.join(root, markerNameFor(dead)), JSON.stringify({ oldest_pending: "", newest_pending: pre, pid: dead }), { mode: 0o600 });
+    const text = await settleText(guard.snapshotLiveDb(file));
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    expect(text).not.toMatch(/CLEAN/);
+  });
+
+  it("R4 P2-2: a DEAD writer's marker with a valid PRE-RUN oldest but an INVALID newest (\"\"): NOT_EVALUATED", async () => {
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    const pre = new Date(Date.now() - 60_000).toISOString();
+    fs.writeFileSync(path.join(root, markerNameFor(dead)), JSON.stringify({ oldest_pending: pre, newest_pending: "", pid: dead }), { mode: 0o600 });
+    const text = await settleText(guard.snapshotLiveDb(file));
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    expect(text).not.toMatch(/CLEAN/);
+  });
+
+  it("R4 P2-2: a TOMBSTONE with a valid PRE-RUN newest but an INVALID oldest: NOT_EVALUATED", async () => {
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    const pre = new Date(Date.now() - 60_000).toISOString();
+    fs.writeFileSync(path.join(root, `auth-rejection-lost.${dead}.json`), JSON.stringify({ oldest_pending: "not a time", newest_pending: pre, pid: dead }), { mode: 0o600 });
     const text = await settleText(guard.snapshotLiveDb(file));
     expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
     expect(text).not.toMatch(/CLEAN/);

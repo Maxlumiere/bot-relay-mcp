@@ -121,10 +121,16 @@ async function expiredGraceAgent(name: string): Promise<string> {
 }
 
 describe("item 6, review R1 #6: the piggyback tick runs after authentication and never waits on a held lock", () => {
-  it("an expired grace row, the counter at the sweep, and a held write lock: an unknown-token refusal returns AUTH_FAILED without waiting (< 100 ms)", async () => {
+  // R4 P3-6: an HTTP round trip measures the scheduler and the loopback too, not only a lock wait. The broken behaviour
+  // waits busy_timeout (5000 ms) on the held lock; the bound is 1000 ms (5x below that, far above a loaded runner's
+  // round trip), and the row prints an unlocked CONTROL call's time beside the measured one.
+  const NO_WAIT_BOUND_MS = 1_000;
+  it(`an expired grace row, the counter at the sweep, and a held write lock: an unknown-token refusal returns AUTH_FAILED without waiting (< ${NO_WAIT_BOUND_MS} ms; busy_timeout is 5000)`, async () => {
     await expiredGraceAgent("graced-a");
     _resetPiggybackCounterForTests();
-    for (let i = 0; i < 4; i++) expect((await call("discover_agents", {}, unknownToken())).code).toBe("AUTH_FAILED");
+    for (let i = 0; i < 3; i++) expect((await call("discover_agents", {}, unknownToken())).code).toBe("AUTH_FAILED");
+    const control = await call("discover_agents", {}, unknownToken()); // the 4th: no lock held
+    expect(control.code).toBe("AUTH_FAILED");
     const lock = await holdWriteLock(6_000);
     let r: { code: string; ms: number };
     try {
@@ -133,7 +139,7 @@ describe("item 6, review R1 #6: the piggyback tick runs after authentication and
       await lock.release();
     }
     expect(r.code).toBe("AUTH_FAILED");
-    expect(r.ms).toBeLessThan(100);
+    expect(r.ms, `under the lock ${r.ms.toFixed(0)} ms; the unlocked control ${control.ms.toFixed(0)} ms`).toBeLessThan(NO_WAIT_BOUND_MS);
   }, 30_000);
 
   it("unauthenticated traffic drives NO writes: refusals past the tick period leave an expired grace row unswept", async () => {
@@ -177,8 +183,13 @@ describe("item 6, review R1 #6: the piggyback tick runs after authentication and
     await sleep(200); // a retry the tick DID start would have failed and been recorded by now
     expect(untouched(), `the tick waited for the lock and then claimed (it must have been skipped): ${JSON.stringify(claimed())}`).toBe(true);
     for (let i = 0; i < 5; i++) await call("discover_agents", {}, tok); // the lock is gone: the next tick claims
-    await sleep(200);
-    const after = claimed();
-    expect(after.claimed_at !== null || after.retry_count > 1 || after.terminal_status !== null, JSON.stringify(after)).toBe(true);
+    // R4 P3-6: the retry runs asynchronously: poll its progress to a bounded deadline (not one fixed wait).
+    const progressed = () => {
+      const a = claimed();
+      return a.claimed_at !== null || a.retry_count > 1 || a.terminal_status !== null;
+    };
+    const end = performance.now() + 5_000;
+    while (!progressed() && performance.now() < end) await sleep(25);
+    expect(progressed(), `the retries did not resume within 5 s: ${JSON.stringify(claimed())}`).toBe(true);
   }, 30_000);
 });
