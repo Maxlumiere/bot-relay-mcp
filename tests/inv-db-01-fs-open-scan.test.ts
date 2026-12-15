@@ -68,6 +68,7 @@ const INVENTORY: Record<string, Entry> = {
   // --- the auth-rejection audit (item 6) ---
   "src/auth-rejection-audit.ts::writeMarker::openSync": { n: 1, source: "a FRESH temp file for this process's auth-rejection pending marker, created O_CREAT|O_EXCL|O_NOFOLLOW (0600, never a DB-family name), then renamed over the marker's name: an existing marker inode is never opened" },
   "src/auth-rejection-audit.ts::publishEvidence::openSync": { n: 1, source: "a FRESH temp file (O_CREAT|O_EXCL|O_NOFOLLOW, 0600, a marker-temp name, never a DB-family name) holding a claimed marker's content, fchmod'd and futimes'd, then link()ed to its UNIQUE tombstone or quarantine name (EEXIST is an error): an existing inode is never opened" },
+  "src/auth-rejection-audit.ts::probeMarkerDir::openSync": { n: 1, source: "a FRESH temp file (O_CREAT|O_EXCL|O_NOFOLLOW, 0600, a marker-temp name, never a DB-family name), created and removed at startup to prove its directory can take a pending marker (ruling 84addac6)" },
   "src/auth-rejection-audit.ts::processClaim::openSync": { n: 1, source: "an auth-rejection CLAIM (a name matching AUTH_REJECTION_CLAIM_RE, never a DB-family name), opened O_RDONLY|O_NOFOLLOW and fstat'd as a regular file, then read through that fd (ruling 53a6da3d: no path-based read)" },
   // --- config, keys, tokens, instance metadata ---
   "src/convert-journal.ts::writeDriverDeclaration::readFileSync": { n: 1, source: "the instance config.json beside the database (its canonical referent)" },

@@ -17,7 +17,7 @@ import { closeDb, initializeDb } from "./db.js";
 import { markInstanceServer, markStdioServer, ownedDbPath } from "./sqlite-compat.js";
 import { OWNER_PEEK_HOST } from "./owner-endpoint.js";
 import { onShutdown, shutdown, SHUTDOWN_PHASE, waitBudgetMs } from "./shutdown.js";
-import { flushAuthRejectionAudit, reconcileAuthRejectionMarker, startAuthRejectionReconcile } from "./auth-rejection-audit.js";
+import { flushAuthRejectionAudit, probeMarkerDir, reconcileAuthRejectionMarker, startAuthRejectionReconcile } from "./auth-rejection-audit.js";
 import { assertInstanceResolution } from "./instance.js";
 import { startOutboxTail, stopOutboxTail } from "./outbox-tail.js";
 import { log } from "./logger.js";
@@ -266,6 +266,9 @@ async function main(): Promise<void> {
     reconcileAuthRejectionMarker();
     startAuthRejectionReconcile();
   }
+  // Review R8 (ruling 84addac6): every server process records refusals: prove its DB dir can take a marker (a loud warn
+  // if not; it never refuses to start).
+  probeMarkerDir();
 
   let httpServer: HttpServer | null = null;
 

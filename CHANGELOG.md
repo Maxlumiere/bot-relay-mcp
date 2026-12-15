@@ -38,6 +38,9 @@
     ones keep runs NOT_EVALUATED until an operator acts, and how to recover.
   - Any process exit with refusals still pending (the stop's own deadline timer included) leaves this process's pending
     marker, written synchronously on the way out. Only SIGKILL or a native crash skips it.
+  - A pending marker that cannot be written (the database's directory not writable) is never silent: it is warned, and
+    on the way out one stderr line says which refusals were not recorded. Every relay checks at startup that the
+    directory can take a marker, and warns loudly if not (it still starts).
   - A stdio session's unregister at shutdown shares one deadline across all its writes, and is skipped when none is left.
   - The claim was "nothing is lost if the process dies". It is now: a crash (for example SIGKILL) loses what is not
     yet flushed. In steady state that is one flush interval. Under a sustained lock it is everything since the last

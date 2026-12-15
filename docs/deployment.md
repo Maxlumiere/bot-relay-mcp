@@ -101,3 +101,4 @@ To recover, confirm that the process whose pid is in its name is not running (fo
 - a process that can write the database's directory can forge a file or its modification time;
 - a wall-clock jump makes a run's measured length wrong;
 - SIGKILL or a native crash skips the process's last write: what was pending since its last flush is lost.
+- the database's directory made unwritable while a relay runs AND restored before the guard's verdict, by a same-user process: a false CLEAN is possible. The relay's stderr records it ("auth-rejection audit: marker NOT written (...)"). A directory that is not writable at the run's start or at its verdict reads NOT_EVALUATED, and a relay whose directory is not writable at startup warns loudly. Root bypasses this check, but then the writes succeed too.

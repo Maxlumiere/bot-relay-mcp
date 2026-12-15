@@ -235,11 +235,17 @@ function markerPath(): string {
  * never opened, so nothing linked to it (a hard link, a symlink) is ever written through, and the marker is always a
  * new 0600 file.
  */
-function writeMarker(pending: Window[], now: number): void {
+/**
+ * Write (replace) this process's pending marker. Returns null when written, else the failure's code. Review R8 (ruling
+ * 84addac6): a failure is NEVER silent: it warns, unless `quiet` (the exit listener, which writes its own synchronous
+ * stderr line instead: an asynchronous log write can be lost at exit).
+ */
+function writeMarker(pending: Window[], now: number, opts: { quiet?: boolean } = {}): string | null {
   const target = markerPath();
   const tmp = `${target}.${process.pid}.${uuidv4()}.tmp`;
   let fd: number | null = null;
   let created = false;
+  let failure: string | null = null;
   try {
     fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
     created = true;
@@ -251,7 +257,10 @@ function writeMarker(pending: Window[], now: number): void {
     fs.renameSync(tmp, target);
     created = false;
   } catch (err) {
-    log.debug(`[auth-rejection-audit] the pending marker could not be written: ${err instanceof Error ? err.message : String(err)}`);
+    failure = (err as NodeJS.ErrnoException).code ?? (err instanceof Error ? err.message : String(err));
+    if (!opts.quiet) {
+      log.warn(`[auth-rejection-audit] the pending marker could not be written (${failure}): refusals pending since ${oldestPendingIso(pending)} have no record beside the DB (${err instanceof Error ? err.message : String(err)})`);
+    }
   } finally {
     if (fd !== null) {
       try {
@@ -268,7 +277,16 @@ function writeMarker(pending: Window[], now: number): void {
       }
     }
   }
+  return failure;
 }
+/** The oldest unwritten refusal of `pending`, as ISO (for the warns about a marker that could not be written). */
+const oldestPendingIso = (pending: Window[]): string => {
+  try {
+    return iso(Math.min(...pending.map(unwrittenSince)));
+  } catch {
+    return "an unknown time";
+  }
+};
 function removeMarker(): void {
   try {
     // unlinkSync, never rmSync: it removes the path itself, a link included (rmSync leaves a dangling link in place).
@@ -488,9 +506,34 @@ function publishEvidence(text: string, destName: string, now: number): void {
 export function writeMarkerOnExit(): void {
   try {
     const pending = pendingWindows();
-    if (pending.length > 0) writeMarker(pending, Date.now());
+    if (pending.length === 0) return;
+    const failure = writeMarker(pending, Date.now(), { quiet: true });
+    if (failure !== null) {
+      // Review R8 (ruling 84addac6): never silent. ONE synchronous line: the process is exiting, a log write could be lost.
+      fs.writeSync(2, `auth-rejection audit: marker NOT written (${failure}); refusals pending since ${oldestPendingIso(pending)} were not recorded\n`);
+    }
   } catch {
-    /* the exit path: report nothing, write nothing more */
+    /* the exit path: nothing more can be done */
+  }
+}
+
+/**
+ * Review R8 (ruling 84addac6): at startup, prove the DB's directory can take a marker: create and remove an exclusive
+ * temp there. If it cannot, WARN loudly and go on (it never refuses to start): a process that later ends with refusals
+ * not yet written could not leave the pending marker that records them. Returns whether the directory is writable.
+ */
+export function probeMarkerDir(): boolean {
+  const dir = dbDir();
+  const tmp = path.join(dir, `${markerNameFor(process.pid)}.${process.pid}.${uuidv4()}.tmp`);
+  try {
+    const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+    fs.closeSync(fd);
+    fs.unlinkSync(tmp); // our own exclusive temp
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? (err instanceof Error ? err.message : String(err));
+    log.warn(`[auth-rejection-audit] the DB directory ${dir} is not writable (${code}): if this process ends with auth refusals not yet written to the audit, it cannot leave the pending marker that records them. Startup continues.`);
+    return false;
   }
 }
 process.on("exit", writeMarkerOnExit);

@@ -158,6 +158,16 @@ export function fixtureNamesIn(dir, readdirSync = fs.readdirSync, readFileSync =
   return names;
 }
 
+/** Can this directory take a new file (W_OK)? Root bypasses it, but then the writes succeed too. */
+function dirWritable(dir) {
+  try {
+    fs.accessSync(dir, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** One live DB, before the run. */
 export function snapshotLiveDb(file) {
   // The run's start on the wall clock, taken BEFORE the read: a refusal at or after it is the run's (item 6). The live
@@ -168,7 +178,8 @@ export function snapshotLiveDb(file) {
     const names = db.prepare("SELECT name FROM agents").all().map((r) => r.name);
     const audit = db.prepare("SELECT COALESCE(MAX(rowid), 0) AS m FROM audit_log").get().m;
     const msgs = db.prepare("SELECT COALESCE(MAX(rowid), 0) AS m FROM messages").get().m;
-    return { file, at, names, auditMax: audit, msgMax: msgs, dirList: fs.readdirSync(path.dirname(file)).sort() };
+    // Review R8 (ruling 84addac6): whether the DB's dir could take a pending marker at the run's start.
+    return { file, at, names, auditMax: audit, msgMax: msgs, dirList: fs.readdirSync(path.dirname(file)).sort(), dirWritable: dirWritable(path.dirname(file)) };
   } finally {
     db.close();
   }
@@ -541,6 +552,13 @@ export async function guardAfterSettled(state, opts, timing = {}) {
   const runEnd = (timing.now ?? Date.now)();
   const incomplete = new Map();
   for (const b of state.evaluated) {
+    // Review R8 (ruling 84addac6): a DB dir not writable at the run's start or at this verdict: a relay's pending marker
+    // could not have been written, so the absence of one proves nothing. NAMED BOUNDARY: made unwritable mid-run and
+    // restored before both reads, by a same-user process (the relay's own stderr line records it).
+    if (b.dirWritable === false || !dirWritable(path.dirname(b.file))) {
+      incomplete.set(b.file, "the relay's db dir is not writable, so a pending marker could not have been written");
+      continue;
+    }
     const start = typeof b.at === "string" ? Date.parse(b.at) : NaN;
     if (Number.isFinite(start) && runEnd - start >= TOMBSTONE_KEEP_MS) {
       incomplete.set(b.file, `the run lasted ${((runEnd - start) / 3_600_000).toFixed(1)} h, at least the 24 h keep of the auth-rejection tombstones (TOMBSTONE_KEEP_MS): one made and pruned inside it cannot be seen, so this read cannot be complete`);
