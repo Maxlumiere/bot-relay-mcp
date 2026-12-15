@@ -163,6 +163,13 @@ relay_budget_skipped() {
   command -v relay_verdict_raise >/dev/null 2>&1 || return 0
   relay_verdict_raise "DEGRADED" "no time budget left for $1 (${SECONDS}s spent)" " agent=\"${AGENT_NAME:-}\"" other
 }
+# relay_read_cut STEP RC [WHY] — a read the watchdog CUT (124) or that FAILED is a concluded fault, exactly like a step
+# skipped for budget: one named stderr line and DEGRADED. Its caller concludes NOTHING from what it printed.
+relay_read_cut() {
+  echo "[bot-relay] $1 did not finish (exit $2${3:+: $3}): nothing is concluded from it." >&2
+  command -v relay_verdict_raise >/dev/null 2>&1 || return 0
+  relay_verdict_raise "DEGRADED" "$1 did not finish" " agent=\"${AGENT_NAME:-}\"" other
+}
 
 RELAY_HOOK_PAYLOAD=""
 if [ ! -t 0 ] && relay_budget_for "the hook payload read" 2; then
@@ -1080,7 +1087,9 @@ elif [ -n "${RELAY_AGENT_TOKEN:-}" ]; then
   LIVENESS=""
   # INV-DB-01 slice 3: every sqlite3 read is gated on the relay's DB verdict (relay_hook_db_native_ok: a wasm
   # instance's DB has one opener, its owner; the skip is named once). A skipped read here falls through to register.
-  relay_hook_db_native_ok && relay_budget_for "the liveness read" 1 && LIVENESS=$(relay_run_capture "$RELAY_STEP_SECS" /dev/stdin sqlite3 "$DB_PATH" <<SQL 2>/dev/null
+  # A read that was cut or failed is named + DEGRADED and read as nothing: it falls through to register.
+  if relay_hook_db_native_ok && relay_budget_for "the liveness read" 1; then
+    LIVENESS=$(relay_run_capture "$RELAY_STEP_SECS" /dev/stdin sqlite3 "$DB_PATH" <<SQL 2>/dev/null
 .parameter set :name '$AGENT_NAME'
 SELECT CASE
   WHEN session_id IS NOT NULL AND session_id != ''
@@ -1090,6 +1099,12 @@ SELECT CASE
 FROM agents WHERE name = :name LIMIT 1;
 SQL
 )
+    RELAY_READ_RC=$?
+    if [ "$RELAY_READ_RC" -ne 0 ]; then
+      relay_read_cut "the liveness read" "$RELAY_READ_RC"
+      LIVENESS=""
+    fi
+  fi
   if [ "$LIVENESS" = "LIVE" ]; then
     SKIP_REGISTER=1
 
@@ -1128,11 +1143,23 @@ SELECT COALESCE(agent_pid,''), COALESCE(agent_pid_start,''), COALESCE(host_id,''
 FROM agents WHERE name = :name LIMIT 1;
 SQL
 )
-      RELAY_A_PID="${RELAY_ANCHOR_ROW%%|*}"
-      RELAY_A_REST="${RELAY_ANCHOR_ROW#*|}"
-      RELAY_A_START="${RELAY_A_REST%%|*}"
-      RELAY_A_HOST="${RELAY_A_REST##*|}"
-      RELAY_ANCHOR_VERDICT=$(relay_anchor_liveness "$RELAY_A_PID" "$RELAY_A_START" "$RELAY_A_HOST" "$RELAY_OWN_GUID")
+      RELAY_READ_RC=$?
+      # A row the read did not finish (cut, failed, or not exactly three fields) is NOT an anchor: an empty host there
+      # would read "unverifiable" and name --override against a binding that may be live. Named + DEGRADED, and the
+      # verdict stays empty, so no branch below fires. A READ row with empty fields ("||") keeps the unverifiable path.
+      RELAY_ANCHOR_PIPES="${RELAY_ANCHOR_ROW//[!|]/}"
+      RELAY_ANCHOR_VERDICT=""
+      if [ "$RELAY_READ_RC" -ne 0 ]; then
+        relay_read_cut "the anchor read" "$RELAY_READ_RC"
+      elif [ "${#RELAY_ANCHOR_PIPES}" -ne 2 ]; then
+        relay_read_cut "the anchor read" "$RELAY_READ_RC" "not a full row"
+      else
+        RELAY_A_PID="${RELAY_ANCHOR_ROW%%|*}"
+        RELAY_A_REST="${RELAY_ANCHOR_ROW#*|}"
+        RELAY_A_START="${RELAY_A_REST%%|*}"
+        RELAY_A_HOST="${RELAY_A_REST##*|}"
+        RELAY_ANCHOR_VERDICT=$(relay_anchor_liveness "$RELAY_A_PID" "$RELAY_A_START" "$RELAY_A_HOST" "$RELAY_OWN_GUID")
+      fi
 
       # The exact remedy command, path-quoted (the repo path can contain spaces).
       RELAY_BIN_ABS="$(cd "$HOOKS_DIR/.." 2>/dev/null && pwd)/bin/relay"
@@ -1620,6 +1647,11 @@ GROUP BY class
 ORDER BY CASE class WHEN 'orchestrator' THEN 0 WHEN 'builder' THEN 1 WHEN 'advisory' THEN 2 WHEN 'auditor' THEN 3 ELSE 4 END;
 SQL
 )
+  RELAY_READ_RC=$?
+  if [ "$RELAY_READ_RC" -ne 0 ]; then
+    relay_read_cut "the team map read" "$RELAY_READ_RC"
+    TOPOLOGY=""
+  fi
   if [ -n "$TOPOLOGY" ]; then
     echo "[RELAY] Team (by class):"
     echo "$TOPOLOGY"
