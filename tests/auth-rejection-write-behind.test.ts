@@ -392,14 +392,37 @@ describe("item 6, review R1 (ruling 80a4ceb6): overflow, the bounded final drain
     for (let i = 0; i < 2; i++) audit.recordAuthRejection(rej("10.8.0.2", "unknown_token"));
     for (let i = 0; i < 4; i++) audit.recordAuthRejection(rej("10.8.0.3", "missing_token"));
     const warn = vi.spyOn(log, "warn");
+    // Ruling 20bc6bff (R1 #3 on macOS, 15 Dec): SQLite's busy wait is not wall time on the macOS runner (this row's old
+    // 3000 ms wall bound read 3268 ms there, lock release included). The row pins the MECHANISM, bounds the flush call
+    // alone by the BROKEN value (the session's own busy_timeout, read here), proves the flush GAVE UP (its marker, no
+    // rows), and keeps the old tight wall-clock bound on Linux.
+    const conn = db.getDb() as unknown as { pragma: (q: string, o?: unknown) => unknown };
+    const drain = api<number>("AUTH_REJECTION_FINAL_DRAIN_MS");
+    const sessionBusy = conn.pragma("busy_timeout", { simple: true }) as number;
+    expect(sessionBusy, `precondition: the session busy_timeout (${sessionBusy} ms) must be at least 2 x the final drain (${drain} ms), or a drain cannot be told from the default wait`).toBeGreaterThanOrEqual(2 * drain);
+    const orig = conn.pragma.bind(conn);
+    const sets: string[] = [];
+    const spy = vi.spyOn(conn, "pragma").mockImplementation(((q: string, o?: unknown) => {
+      if (/^busy_timeout\s*=/.test(q)) sets.push(q);
+      return orig(q, o);
+    }) as never);
     const lock = await holdWriteLock(HOLD_CAP_MS);
+    let flushMs = 0;
     const t0 = performance.now();
     try {
       api<(o: { final: boolean }) => void>("flushAuthRejectionAudit")({ final: true });
+      flushMs = performance.now() - t0;
     } finally {
+      spy.mockRestore();
       await lock.release();
     }
-    expect(performance.now() - t0).toBeLessThan(api<number>("AUTH_REJECTION_FINAL_DRAIN_MS") + 1_000);
+    const wallMs = performance.now() - t0;
+    // (a) and (b) are SOFT: a known-bad (the default wait) reports both, not only the first (ruling 20bc6bff, condition 3).
+    expect.soft(sets[0], `(a) the final flush did not set its wait to the drain (${drain} ms): ${sets.join(", ") || "no busy_timeout set"}`).toMatch(new RegExp(`^busy_timeout\\s*=\\s*${drain}$`));
+    expect.soft(flushMs, `(b) the final flush took ${flushMs.toFixed(0)} ms: not under the session's busy_timeout (${sessionBusy} ms)`).toBeLessThan(sessionBusy);
+    expect(fs.existsSync(marker()), "the final flush did not give up (no marker)").toBe(true);
+    expect(rows(), "the final flush wrote under the held lock").toEqual([]);
+    if (process.platform === "linux") expect(wallMs, `wall ${wallMs.toFixed(0)} ms (Linux keeps the old bound)`).toBeLessThan(drain + 1_000);
     const lines = warn.mock.calls.map((c) => c.join(" ")).filter((l) => /auth.rejection/i.test(l));
     expect(lines, lines.join("\n")).toHaveLength(1);
     expect(lines[0]).toMatch(/unknown_token count=5\b/);

@@ -42,6 +42,9 @@ export const MACOS_PR_ALWAYS = [
   "tests/webhook-delivery-prelog.test.ts",
   "tests/webhook-delivery-deadline.test.ts",
   "tests/webhook-delivery-failover.test.ts",
+  // Item 6: the auth-rejection write-behind's final drain and shutdown deadlines (ruling 20bc6bff: its R1 #3 wall bound
+  // read 3268 ms on macOS the first time the file ran there).
+  "tests/auth-rejection-write-behind.test.ts",
   // Address families differ: BSD lets 127.0.0.1:P bind beside a 0.0.0.0:P listener, Linux refuses; and "localhost"
   // resolution picks ::1 or 127.0.0.1 per OS. spawnDaemonReady's readiness must hold on both.
   "tests/spawn-daemon-ready.test.ts",
