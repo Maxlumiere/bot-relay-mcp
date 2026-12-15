@@ -104,7 +104,8 @@ async function holdWriteLock(capMs: number): Promise<{ release: () => Promise<vo
 
 /**
  * Another thread holds `dbPath`'s write lock (BEGIN IMMEDIATE on its own connection) until release() or `capMs`.
- * It TAKES the lock with a bounded wait (HOLDER_ACQUIRE_WAIT_MS), then says "held". A writer busy at that instant
+ * It TAKES the lock by retrying (every 5 ms, for at most HOLDER_ACQUIRE_WAIT_MS), reports its first BUSY attempt
+ * (`onBusy`), then says "held". A writer busy at that instant
  * delays it; it no longer fails it. A just-started daemon is such a writer: its READY line comes before its one-time
  * foreign key audit's UPDATE (the #513 flake: job 152465333799).
  */
@@ -114,7 +115,22 @@ async function holdWriteLockOn(dbPath: string, capMs: number, opts: { onBusy?: (
      const Database = require(workerData.bsq);
      const c = new Database(workerData.db);
      c.pragma("busy_timeout = 0");
-     c.exec("BEGIN IMMEDIATE");
+     const nap = new Int32Array(new SharedArrayBuffer(4));
+     const until = Date.now() + workerData.acquireWait;
+     let reported = false;
+     for (;;) {
+       try {
+         c.exec("BEGIN IMMEDIATE");
+         break;
+       } catch (e) {
+         if (e.code !== "SQLITE_BUSY" || Date.now() >= until) throw e;
+         if (!reported) {
+           reported = true;
+           parentPort.postMessage("busy");
+         }
+         Atomics.wait(nap, 0, 0, 5);
+       }
+     }
      parentPort.postMessage("held");
      let done = false;
      const release = () => { if (done) return; done = true; try { c.exec("ROLLBACK"); c.close(); } catch {} parentPort.postMessage("released"); };
