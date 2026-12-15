@@ -29,15 +29,26 @@ export const markerNameFor = (pid: number): string => `auth-rejection-pending.${
  * A TOMBSTONE (review R3, ruling 629da266): a dead writer's marker, RENAMED by a reconcile (never deleted), so a guard
  * run that spans the reconcile still sees what was lost. Same JSON. The owner prunes tombstones older than 24 h.
  */
-export const AUTH_REJECTION_TOMBSTONE_RE = /^auth-rejection-lost\.(\d+)\.json$/;
-export const tombstoneNameFor = (pid: number): string => `auth-rejection-lost.${pid}.json`;
+export const AUTH_REJECTION_TOMBSTONE_RE = /^auth-rejection-lost\.(\d+)(?:\.([0-9a-f-]+))?\.json$/;
+/** Ruling 53a6da3d: a tombstone's name is UNIQUE (its nonce) and never overwritten; the nonce-less form is still read. */
+export const tombstoneNameFor = (pid: number, nonce?: string): string => (nonce ? `auth-rejection-lost.${pid}.${nonce}.json` : `auth-rejection-lost.${pid}.json`);
 /**
  * A QUARANTINED mismatch (review R4, ruling 14f3461d (a)): a marker whose recorded pid does not match its file name's,
  * the name's process not running, RENAMED by a reconcile. Its content is never trusted: the guard reads it by its mtime
  * (the quarantine time) only. NAMED BOUNDARY: a process that can write the DB's directory can forge an mtime.
  */
-export const AUTH_REJECTION_MISMATCH_RE = /^auth-rejection-mismatch\.(\d+)\.json$/;
-export const mismatchNameFor = (pid: number): string => `auth-rejection-mismatch.${pid}.json`;
+export const AUTH_REJECTION_MISMATCH_RE = /^auth-rejection-mismatch\.(\d+)(?:\.([0-9a-f-]+))?\.json$/;
+export const mismatchNameFor = (pid: number, nonce?: string): string => (nonce ? `auth-rejection-mismatch.${pid}.${nonce}.json` : `auth-rejection-mismatch.${pid}.json`);
+/**
+ * A CLAIM (ruling 53a6da3d): a dead writer's marker, atomically RENAMED by the reconcile that moves it, before anything
+ * reads it: auth-rejection-claim.<writer pid>.<claim time ms>.<nonce>.json. The guard reads every file that starts with
+ * the prefix as PENDING, whatever its content or mtime. One whose claim time is more than ORPHAN_CLAIM_MS old is an
+ * orphan any reconciler may finish.
+ */
+export const AUTH_REJECTION_CLAIM_PREFIX = "auth-rejection-claim.";
+export const AUTH_REJECTION_CLAIM_RE = /^auth-rejection-claim\.(\d+)\.(\d+)\.([0-9a-f-]+)\.json$/;
+export const claimNameFor = (pid: number, ms: number, nonce: string): string => `auth-rejection-claim.${pid}.${ms}.${nonce}.json`;
+export const ORPHAN_CLAIM_MS = 5 * 60_000;
 /**
  * How long a tombstone or a quarantined mismatch is kept (the ONE site: the reconcile prunes by it, the guard reads a run
  * this long as NOT_EVALUATED, since a file lost inside such a run may already be pruned). Ruling 14f3461d (c).

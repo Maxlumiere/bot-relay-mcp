@@ -26,12 +26,16 @@
     before that write (HTTP requests in flight, a stdio client's unanswered requests, and the stdio session's own
     unregister) is budgeted against the same deadline, so a short deadline still leaves time for it, or for the
     marker when there is none.
-  - A relay that serves the database also checks, every minute, for markers whose writer has stopped running. It logs
-    each loss, then renames the marker to a 0600 tombstone (`auth-rejection-lost.<pid>.json`), never deletes it.
-    Tombstones are pruned after 24 hours, and a stopped writer's leftover temp file is removed.
-  - A marker whose recorded process does not match its file name, when that process has stopped, is quarantined as
-    `auth-rejection-mismatch.<pid>.json` (0600, logged first) and pruned after 24 hours. A link or anything else that is
-    not a regular file is left as it is, with a warning.
+  - A relay that serves the database also checks, every minute, for markers whose writer has stopped running. It first
+    claims such a marker by renaming it (`auth-rejection-claim.<pid>.<time>.<nonce>.json`), and reads it only then.
+    It logs the loss, publishes a 0600 tombstone under a unique name (`auth-rejection-lost.<pid>.<nonce>.json`, never
+    over an existing file), and only then removes the claim. It never deletes evidence by name. Tombstones are pruned
+    after 24 hours, a claim left by a relay that stopped mid-way is finished after 5 minutes, and a stopped writer's
+    leftover temp file is removed.
+  - A marker whose recorded process does not match its file name, when that process has stopped, is quarantined the
+    same way (`auth-rejection-mismatch.<pid>.<nonce>.json`, logged first) and pruned after 24 hours. A link or anything
+    else that is not a regular file is left as it is, with a warning. docs/deployment.md says what these files are, and
+    how to recover from one that cannot be read.
   - The claim was "nothing is lost if the process dies". It is now: a crash (for example SIGKILL) loses what is not
     yet flushed. In steady state that is one flush interval. Under a sustained lock it is everything since the last
     pending-totals warning (about 60 s at most), whose totals the log keeps. No verdict depends on the audit.

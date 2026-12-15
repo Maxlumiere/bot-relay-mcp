@@ -55,7 +55,7 @@ import { getDb, getDbPath } from "./db.js";
 import { servesTheInstance } from "./sqlite-compat.js";
 import { encryptContent } from "./encryption.js";
 import { log } from "./logger.js";
-import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, AUTH_REJECTION_MARKER_TMP_RE, AUTH_REJECTION_MISMATCH_RE, AUTH_REJECTION_TOMBSTONE_RE, REJECTION_WINDOW_MS, TOMBSTONE_KEEP_MS, formatRejectionSummary, markerNameFor, mismatchNameFor, tombstoneNameFor } from "./auth-rejection-summary.js";
+import { AUTH_REJECTION_CLAIM_PREFIX, AUTH_REJECTION_CLAIM_RE, AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, AUTH_REJECTION_MARKER_TMP_RE, AUTH_REJECTION_MISMATCH_RE, AUTH_REJECTION_TOMBSTONE_RE, ORPHAN_CLAIM_MS, REJECTION_WINDOW_MS, TOMBSTONE_KEEP_MS, claimNameFor, formatRejectionSummary, markerNameFor, mismatchNameFor, tombstoneNameFor } from "./auth-rejection-summary.js";
 
 export { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, AUTH_REJECTION_MISMATCH_RE, AUTH_REJECTION_TOMBSTONE_RE, REJECTION_WINDOW_MS, TOMBSTONE_KEEP_MS, formatRejectionSummary, markerNameFor, mismatchNameFor, parseRejectionSummary, tombstoneNameFor } from "./auth-rejection-summary.js";
 /** THIS process's pending-marker file name (one per process: src/auth-rejection-summary.ts). */
@@ -287,27 +287,37 @@ const pidAlive = (pid: number): boolean => {
   }
 };
 
+/** The nonce of a claim or a tombstone's unique name (a test seam: _setTombstoneNonceForTests). */
+let nonceFor: () => string = () => uuidv4();
+/** TEST ONLY (ruling 53a6da3d (vi)): fix the nonce, to make a unique name collide; null restores the random one. */
+export function _setTombstoneNonceForTests(f: (() => string) | null): void {
+  nonceFor = f ?? (() => uuidv4());
+}
+
 /**
- * The reconcile (R2 P2-b, R3; rulings 95d16285, 629da266), run by a process that serves the instance (src/index.ts): at
- * startup, then on a timer (startAuthRejectionReconcile). For each process's pending marker beside the DB:
- *   - before acting on any file, it lstats it: a file that is not a regular file (a link, a directory) is left as it
- *     is, with a warn (the guard reads it as pending);
- *   - its FILE NAME's pid is authoritative. A JSON pid that does not match: if the name's process is running, the file
- *     stays (the guard reads it as pending); if not, it is QUARANTINED (ruling 14f3461d (a)): warned, then renamed to
- *     auth-rejection-mismatch.<pid>.json, 0600, its mtime now (the guard reads it by that mtime only);
- *   - a marker whose writer is running (or is this process) is never touched;
- *   - a dead writer's marker: its loss is LOGGED (its oldest and newest pending refusal) BEFORE it is RENAMED to a 0600
- *     TOMBSTONE (auth-rejection-lost.<pid>.json), never deleted, so a guard run that spans the reconcile still sees it.
- * Also: a dead writer's leftover temp file (a crash between create and rename) is removed, and tombstones and quarantined
- * mismatches older than TOMBSTONE_KEEP_MS (24 h) are pruned. Every rename into a tombstone or a quarantine is chmod 0600.
- * Every step is caught; nothing here is on the refusal path.
+ * The reconcile (R2 P2-b, R3, R4, R6; rulings 95d16285, 629da266, 14f3461d, 53a6da3d), run by a process that serves the
+ * instance (src/index.ts): at startup, then on a timer (startAuthRejectionReconcile). Beside the DB:
+ *   - each file is lstat'd first: one that is not a regular file (a link, a directory) is left as it is, with a warn (the
+ *     guard reads it as pending);
+ *   - a marker: its FILE NAME's pid is authoritative. A running writer's (or this process's) marker is never touched,
+ *     and never read. A dead writer's is CLAIMED (claimMarker: an atomic rename to a claim name) BEFORE anything reads
+ *     it, then processClaim reads it from the claim's own fd, logs the loss, publishes its tombstone (or, for a marker
+ *     whose recorded pid differs from its name, its quarantine) under a UNIQUE name, and only then removes the claim;
+ *   - a claim older than ORPHAN_CLAIM_MS (its claimer died) is finished the same way, by any reconciler; a younger one is
+ *     left to its claimer; one whose name cannot be parsed stays, with a warn (it reads as pending);
+ *   - a dead writer's leftover temp file is removed; tombstones and quarantines older than TOMBSTONE_KEEP_MS are pruned,
+ *     each by its own mtime.
+ * Every step is caught (a failure is warned; the evidence it holds stays where it is, read as pending). Nothing here is
+ * on the refusal path. An unreadable marker or claim stays pending: the operator's recovery is in docs/deployment.md
+ * ("Files beside the database").
  * NAMED BOUNDARIES:
  *   - a reused PID reads as alive, so that marker stays (the guard then reads NOT_EVALUATED, never CLEAN);
- *   - PID REUSE BETWEEN THE CHECK AND THE RENAME (ruling 14f3461d (b)): a new process with the dead writer's pid can
- *     write its own marker after the liveness check, and the rename then tombstones a LIVE writer's marker (a false loss
- *     in the log). No generation identity guards it: that writer's next failed flush writes its marker again
- *     (writeMarker is unconditional), and the guard reads the tombstone by its times, so a run never reads CLEAN over it;
- *   - a process that can write the DB's directory can forge a file or an mtime.
+ *   - PID REUSE between the liveness check and the claim (ruling 53a6da3d): a new process with the dead writer's pid may
+ *     write its own marker in that gap. The claim then moves THAT marker, which is read after the claim, so its tombstone
+ *     carries its own times; nothing is deleted by name. Its next failed flush writes a new marker (writeMarker is
+ *     unconditional). A run never reads CLEAN over it;
+ *   - a process that can write the DB's directory can swap a name between the lstat and the claim, or forge a file or an
+ *     mtime.
  */
 export function reconcileAuthRejectionMarker(now: number = Date.now()): void {
   let names: string[];
@@ -322,9 +332,11 @@ export function reconcileAuthRejectionMarker(now: number = Date.now()): void {
       const tmp = AUTH_REJECTION_MARKER_TMP_RE.exec(name);
       const kept = AUTH_REJECTION_TOMBSTONE_RE.test(name) || AUTH_REJECTION_MISMATCH_RE.test(name);
       const m0 = AUTH_REJECTION_MARKER_RE.exec(name);
-      if (!tmp && !kept && !m0) continue;
+      const isClaim = name.startsWith(AUTH_REJECTION_CLAIM_PREFIX);
+      if (!tmp && !kept && !m0 && !isClaim) continue;
       // Ruling 14f3461d: lstat before acting on any of them; a link or a directory is never followed, renamed or removed.
-      if (!fs.lstatSync(p).isFile()) {
+      const st = fs.lstatSync(p);
+      if (!st.isFile()) {
         log.warn(`[auth-rejection-audit] ${name} beside the DB is not a regular file: left as it is`);
         continue;
       }
@@ -337,94 +349,134 @@ export function reconcileAuthRejectionMarker(now: number = Date.now()): void {
         continue;
       }
       if (kept) {
-        if (now - fs.lstatSync(p).mtimeMs > TOMBSTONE_KEEP_MS) {
+        if (now - st.mtimeMs > TOMBSTONE_KEEP_MS) {
           fs.unlinkSync(p);
           log.debug(`[auth-rejection-audit] pruned ${name}: older than the keep (24 h)`);
         }
         continue;
       }
-      const writer = Number(m0![1]);
-      let oldest = "an unreadable time";
-      let newest = "an unreadable time";
-      let claimed: unknown = undefined;
-      let raw: string | undefined;
-      try {
-        raw = fs.readFileSync(p, "utf-8");
-        const m = JSON.parse(raw) as { pid?: unknown; oldest_pending?: unknown; newest_pending?: unknown };
-        claimed = m.pid;
-        if (typeof m.oldest_pending === "string") oldest = m.oldest_pending;
-        if (typeof m.newest_pending === "string") newest = m.newest_pending;
-      } catch {
-        /* unreadable: judged by its file name, reported as such */
-      }
-      if (claimed !== undefined && claimed !== writer) {
-        if (writer === process.pid || pidAlive(writer)) {
-          log.warn(`[auth-rejection-audit] the marker ${name} records pid ${String(claimed)}, which does not match its file name: left as it is (process ${writer} is running)`);
+      if (isClaim) {
+        const c = AUTH_REJECTION_CLAIM_RE.exec(name);
+        if (!c) {
+          log.warn(`[auth-rejection-audit] ${name} is a claim whose name cannot be parsed: left as it is (it reads as pending)`);
           continue;
         }
-        // Ruling 14f3461d (a): the name's process is not running: QUARANTINED, logged first. Its times are never trusted:
-        // the guard reads the quarantine's mtime (its quarantine time) only, so it appears only fully set up (R5 P2-2).
-        log.warn(`[auth-rejection-audit] the marker ${name} records pid ${String(claimed)}, which does not match its file name, and process ${writer} is not running: quarantined as ${mismatchNameFor(writer)} (its times are not trusted; kept 24 h)`);
-        publishBeside(p, mismatchNameFor(writer), raw!, now);
+        if (now - Number(c[2]) <= ORPHAN_CLAIM_MS) continue; // its claimer may still be at work
+        processClaim(p, now); // an orphan: its claimer died between the claim and the publish
         continue;
       }
+      const writer = Number(m0![1]);
       if (writer === process.pid || pidAlive(writer)) continue;
-      log.warn(`[auth-rejection-audit] a previous run ended with unflushed auth-rejection audit since ${oldest} (its newest pending refusal ${newest}; process ${writer} is not running; its marker ${name}): those refusals were never written`);
-      if (raw === undefined) {
-        // R5: a tombstone is built from the marker's content; one that cannot be read stays where it is (the guard reads it
-        // as pending, NOT_EVALUATED: never CLEAN).
-        log.warn(`[auth-rejection-audit] the marker ${name} cannot be read: left as it is`);
-        continue;
-      }
-      publishBeside(p, tombstoneNameFor(writer), raw, now); // the 24 h keep counts from the reconcile
+      const claim = claimMarker(name, now);
+      if (claim) processClaim(claim, now);
     } catch (err) {
-      log.debug(`[auth-rejection-audit] reconcile: ${name}: ${err instanceof Error ? err.message : String(err)}`);
+      log.warn(`[auth-rejection-audit] reconcile: ${name}: ${err instanceof Error ? err.message : String(err)}: what it holds stays where it is (read as pending)`);
     }
   }
 }
 
 /**
- * Review R5 P2-2 / P2-3: move a marker's evidence to `destName` beside the DB as a FULLY set-up file, never half-done. An
- * exclusive temp (O_EXCL | O_NOFOLLOW, 0600) is written, chmod'd 0600 and stamped `now` first, then renamed into place;
- * only then is `src` removed. A failure before the rename leaves `src` where it was (still pending); one after it leaves
- * both (`src` still pending: the next reconcile publishes again). An existing destination that is not a regular file (a
- * link, a directory) is never replaced: a warn, and `src` stays. Throws on a failure (the reconcile's catch reports it).
- * NAMED BOUNDARY: a process that can write the DB's directory can swap a name between the lstat and the rename.
+ * Ruling 53a6da3d: CLAIM a dead writer's marker by an atomic rename to a claim name, before anything reads it. Returns
+ * the claim's path, or null when the marker is gone (another reconciler claimed it).
  */
-function publishBeside(src: string, destName: string, text: string, now: number): void {
-  const dest = path.join(dbDir(), destName);
+export function claimMarker(name: string, now: number = Date.now()): string | null {
+  const m = AUTH_REJECTION_MARKER_RE.exec(name);
+  if (!m) throw new Error(`not a marker name: ${name}`);
+  const claim = path.join(dbDir(), claimNameFor(Number(m[1]), now, nonceFor()));
   try {
-    if (!fs.lstatSync(dest).isFile()) {
-      log.warn(`[auth-rejection-audit] ${destName} beside the DB is not a regular file: never replaced; ${path.basename(src)} stays pending`);
-      return;
-    }
+    fs.renameSync(path.join(dbDir(), name), claim);
+    return claim;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
   }
-  // The temp's name is a marker temp of THIS process: a crash leaves it to the reconcile's dead-writer cleanup.
+}
+
+/** All of an fd's bytes, as text (amendment 1: a claim is read through its own fd, never by its path). */
+function readAllFromFd(fd: number): string {
+  const chunks: Buffer[] = [];
+  const buf = Buffer.alloc(64 * 1024);
+  for (;;) {
+    const n = fs.readSync(fd, buf, 0, buf.length, null);
+    if (n <= 0) break;
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+  }
+  return Buffer.concat(chunks).toString("utf-8");
+}
+
+/**
+ * Ruling 53a6da3d: finish a claim. Read it through its own fd (O_NOFOLLOW; it must be a regular file), log the loss,
+ * publish its evidence as a tombstone (a quarantine when its recorded pid differs from its name's) under a UNIQUE name,
+ * then remove the claim: claim → tombstone published → claim removed, always in that order. Throws on a failure: the
+ * claim then stays (read as pending) and an orphan pass finishes it later.
+ */
+export function processClaim(claimPath: string, now: number = Date.now()): void {
+  const base = path.basename(claimPath);
+  const c = AUTH_REJECTION_CLAIM_RE.exec(base);
+  if (!c) throw new Error(`not a claim name: ${base}`);
+  const writer = Number(c[1]);
+  const fd = fs.openSync(claimPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  let raw: string;
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error(`${base} is not a regular file`);
+    raw = readAllFromFd(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  let claimed: unknown = undefined;
+  let oldest = "an unreadable time";
+  let newest = "an unreadable time";
+  try {
+    const m = JSON.parse(raw) as { pid?: unknown; oldest_pending?: unknown; newest_pending?: unknown };
+    claimed = m.pid;
+    if (typeof m.oldest_pending === "string") oldest = m.oldest_pending;
+    if (typeof m.newest_pending === "string") newest = m.newest_pending;
+  } catch {
+    /* unparseable: judged by its name, reported as such */
+  }
+  const marker = markerNameFor(writer);
+  const mismatch = claimed !== undefined && claimed !== writer;
+  if (mismatch) {
+    // Ruling 14f3461d (a): QUARANTINED. Its times are never trusted: the guard reads the quarantine's mtime only.
+    log.warn(`[auth-rejection-audit] the marker ${marker} (claimed as ${base}) records pid ${String(claimed)}, which does not match its file name, and process ${writer} is not running: quarantined (its times are not trusted; kept 24 h)`);
+  } else {
+    log.warn(`[auth-rejection-audit] a previous run ended with unflushed auth-rejection audit since ${oldest} (its newest pending refusal ${newest}; process ${writer} is not running; its marker ${marker}, claimed as ${base}): those refusals were never written`);
+  }
+  publishEvidence(raw, mismatch ? mismatchNameFor(writer, nonceFor()) : tombstoneNameFor(writer, nonceFor()), now);
+  fs.unlinkSync(claimPath);
+}
+
+/**
+ * Publish `text` as `destName` beside the DB, FULLY set up and never over anything (rulings 53a6da3d, R5 P2-2/P2-3).
+ * It is built through its own fd: an exclusive temp (O_EXCL | O_NOFOLLOW, 0600) is written, fchmod'd 0600 and futimes'd
+ * `now`; then link(temp, dest) publishes it, and an existing `dest` (any kind of file) is an error (EEXIST), never an
+ * overwrite. The temp is removed either way. Its name is a marker temp of THIS process, so a crash leaves it to the
+ * reconcile's dead-writer cleanup.
+ */
+function publishEvidence(text: string, destName: string, now: number): void {
+  const dest = path.join(dbDir(), destName);
   const tmp = path.join(dbDir(), `${markerNameFor(process.pid)}.${process.pid}.${uuidv4()}.tmp`);
-  let published = false;
+  let created = false;
   try {
     const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+    created = true;
     try {
       fs.writeSync(fd, text, 0);
       fs.fchmodSync(fd, 0o600); // a umask can only narrow the create mode; say it outright
+      fs.futimesSync(fd, now / 1000, now / 1000); // the 24 h keep (and a quarantine's only time) counts from here
     } finally {
       fs.closeSync(fd);
     }
-    fs.utimesSync(tmp, now / 1000, now / 1000);
-    fs.renameSync(tmp, dest);
-    published = true;
+    fs.linkSync(tmp, dest); // EEXIST: an error, never an overwrite
   } finally {
-    if (!published) {
+    if (created) {
       try {
-        fs.unlinkSync(tmp); // our own exclusive temp, never renamed into place
+        fs.unlinkSync(tmp); // our own exclusive temp
       } catch {
         /* report only */
       }
     }
   }
-  fs.unlinkSync(src);
 }
 
 /** How often a process that serves the instance reconciles (the production default; ruling 629da266: never faster than REJECTION_WINDOW_MS). */

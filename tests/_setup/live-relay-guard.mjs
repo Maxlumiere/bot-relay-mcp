@@ -67,7 +67,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, AUTH_REJECTION_MISMATCH_RE, AUTH_REJECTION_TOMBSTONE_RE, REJECTION_WINDOW_MS, TOMBSTONE_KEEP_MS, isCanonicalIso, parseRejectionSummary } from "../../src/auth-rejection-summary.ts";
+import { AUTH_REJECTION_CLAIM_PREFIX, AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, AUTH_REJECTION_MISMATCH_RE, AUTH_REJECTION_TOMBSTONE_RE, REJECTION_WINDOW_MS, TOMBSTONE_KEEP_MS, isCanonicalIso, parseRejectionSummary } from "../../src/auth-rejection-summary.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -387,28 +387,42 @@ export async function guardAfterSettled(state, opts, timing = {}) {
       return err?.code === "EPERM";
     }
   };
-  const markersOf = (before) => {
+  const relevant = (n) => AUTH_REJECTION_MARKER_RE.test(n) || AUTH_REJECTION_TOMBSTONE_RE.test(n) || AUTH_REJECTION_MISMATCH_RE.test(n) || n.startsWith(AUTH_REJECTION_CLAIM_PREFIX);
+  /**
+   * ONE scan of the files beside a DB (ruling 53a6da3d): list, examine every file, list again. It is STABLE only if both
+   * listings name the same files and no file vanished between the listing and its read.
+   */
+  const scanOnce = (before) => {
     const dir = path.dirname(before.file);
     const notes = [];
     let names;
     try {
-      names = fs.readdirSync(dir).filter((n) => AUTH_REJECTION_MARKER_RE.test(n) || AUTH_REJECTION_TOMBSTONE_RE.test(n) || AUTH_REJECTION_MISMATCH_RE.test(n));
+      names = fs.readdirSync(dir).filter(relevant).sort();
     } catch (err) {
-      return { pending: `an unlistable directory (${err?.code ?? err})`, notes };
+      return { stable: true, pending: `an unlistable directory (${err?.code ?? err})`, notes };
     }
     let pending = null;
+    let vanished = false;
     for (const n of names) {
       // Ruling 14f3461d: lstat first; a link or a directory is never followed: pending.
       let st;
       try {
         st = fs.lstatSync(path.join(dir, n));
       } catch (err) {
-        if (err?.code === "ENOENT") continue; // removed or renamed meanwhile: absent
+        if (err?.code === "ENOENT") {
+          vanished = true; // listed, then gone: a rescan, never "absent" (ruling 53a6da3d)
+          continue;
+        }
         pending ??= `${n}, whose file cannot be examined (${err?.code ?? err})`;
         continue;
       }
       if (!st.isFile()) {
         pending ??= `${n}, which is not a regular file (never followed)`;
+        continue;
+      }
+      if (n.startsWith(AUTH_REJECTION_CLAIM_PREFIX)) {
+        // Ruling 53a6da3d: a CLAIM is pending whatever its content or mtime (a reconcile is moving it, or died doing so).
+        pending ??= `${n}, a claimed marker not yet published as a tombstone`;
         continue;
       }
       if (AUTH_REJECTION_MISMATCH_RE.test(n)) {
@@ -427,7 +441,10 @@ export async function guardAfterSettled(state, opts, timing = {}) {
       try {
         text = fs.readFileSync(path.join(dir, n), "utf-8");
       } catch (err) {
-        if (err?.code === "ENOENT") continue; // removed or renamed meanwhile: absent
+        if (err?.code === "ENOENT") {
+          vanished = true;
+          continue;
+        }
         pending ??= `an unreadable ${tomb ? "tombstone" : "marker"} ${n} (${err?.code ?? err})`;
         continue;
       }
@@ -446,10 +463,9 @@ export async function guardAfterSettled(state, opts, timing = {}) {
       const oldest = isCanonicalIso(m?.oldest_pending) ? m.oldest_pending : null;
       const newest = isCanonicalIso(m?.newest_pending) ? m.newest_pending : null;
       if (tomb || !pidAlive(writer)) {
-        // A TOMBSTONE (ruling 629da266) or a DEAD writer's marker: skipped ONLY if its NEWEST pending refusal is before
-        // the run's start (ruling 45c1bea3); a marker without a valid one is never skipped. NAMED BOUNDARY: refusals made
-        // after its last failed flush and before it died are crash loss (≤ one interval), not in any marker.
-        // R4 P2-2: BOTH times must be canonical before any skip (an invalid oldest is as unreadable as an invalid newest).
+        // A TOMBSTONE (ruling 629da266; every one is read, ruling 53a6da3d) or a DEAD writer's marker: skipped ONLY if its
+        // NEWEST pending refusal is before the run's start (ruling 45c1bea3) and BOTH its times are canonical (R4 P2-2).
+        // NAMED BOUNDARY: refusals made after its last failed flush and before it died are crash loss (≤ one interval).
         if (oldest !== null && newest !== null && typeof before.at === "string" && newest < before.at) {
           notes.push(`live-relay guard: NOTE ${before.file}: a stale auth-rejection ${tomb ? "tombstone" : "marker"} ${n} (its writer, process ${writer}, is not running; newest pending ${newest}, before this run): ignored`);
           continue;
@@ -460,7 +476,24 @@ export async function guardAfterSettled(state, opts, timing = {}) {
       // A LIVE writer's marker always means: wait within the bound, then NOT_EVALUATED, whatever its times.
       pending ??= oldest ?? `an unreadable time in ${n}`;
     }
-    return { pending, notes };
+    let again;
+    try {
+      again = fs.readdirSync(dir).filter(relevant).sort();
+    } catch (err) {
+      return { stable: true, pending: `an unlistable directory (${err?.code ?? err})`, notes };
+    }
+    const stable = !vanished && again.length === names.length && again.every((n, k) => n === names[k]);
+    return { stable, pending, notes };
+  };
+  /** One scan, then at most SCAN_RETRIES rescans until one is stable; else NOT_EVALUATED, with its reason (ruling 53a6da3d). */
+  const SCAN_RETRIES = 3;
+  const markersOf = (before) => {
+    for (let k = 0; k <= SCAN_RETRIES; k++) {
+      const r = scanOnce(before);
+      if (r.stable) return { pending: r.pending, notes: r.notes };
+    }
+    // NAMED BOUNDARY: a directory listing is not atomic, and a file can be claimed or renamed between it and its read.
+    return { pending: `files that kept changing across ${SCAN_RETRIES + 1} scans (a directory listing is not atomic; a file can be claimed or renamed between the listing and its read)`, notes: [] };
   };
   const readAll = () => new Map(state.evaluated.map((b) => [b.file, markersOf(b)]));
   let read = readAll();

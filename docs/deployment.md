@@ -73,3 +73,16 @@ An install whose stamp does not match its own content (a plain `tsc` rebuild, a 
 **Known limits, both in the safe direction:**
 - A native addon that a process loads later, not at start (the SQLite driver loads on first use), and that changed on disk after the process started, reads as stale although the process may have loaded the new one. A restart resolves it.
 - If a different npm version rewrites the record of an identical tree in a different format, the processes started before read as stale. A restart resolves it.
+
+## Files beside the database: the auth-rejection audit's evidence
+
+A relay writes the audit row for an auth refusal behind the refusal. When it cannot write it, it leaves evidence beside the database, and the test suite's live-relay guard reads that evidence to decide whether a run against a live relay can be called CLEAN:
+
+- `auth-rejection-pending.<pid>.json`: refusals that process could not write yet (its marker).
+- `auth-rejection-claim.<pid>.<time>.<nonce>.json`: a marker being moved by a relay that serves the database (a claim). Always read as pending.
+- `auth-rejection-lost.<pid>.<nonce>.json`: refusals a process that is no longer running never wrote (a tombstone). Kept 24 hours.
+- `auth-rejection-mismatch.<pid>.<nonce>.json`: a marker whose recorded process does not match its name (a quarantine). Kept 24 hours.
+
+Never delete one of these to make a run CLEAN: each is the only record of refusals that were never written.
+
+**A marker or claim that cannot be read** (its permissions changed, say) keeps every later run NOT_EVALUATED. To recover, confirm that the process whose pid is in its name is not running, then MOVE the file out of the database's directory (keep it; never delete it). The next run is evaluated; earlier runs stay NOT_EVALUATED.
