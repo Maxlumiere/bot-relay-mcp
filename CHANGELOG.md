@@ -10,6 +10,9 @@
 - Only a token the relay VERIFIES names the row. A wrong, stale, revoked or missing token still leaves it actor-less,
   and a name claimed in the arguments is never used. `health_check` still needs no auth; its reply and its rate-limit
   key are unchanged.
+- **Fixed:** the calls of one legacy HTTP batch no longer share what each call records about its own auth (its
+  verified caller, its auth verdict, its verified identity). Each call starts from the request's inputs alone, so one
+  call's verified identity can never name another call's audit row.
 - The live-relay guard is unchanged, apart from one line: under an actor-less `health_check` offender it now names
   both possible causes, a test leak or a fleet terminal with a stale or revoked token (check `relay doctor`).
 

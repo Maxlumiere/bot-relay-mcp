@@ -74,7 +74,7 @@ import { getDb, logAudit, getAuthGeneration, abandonPrecondition, checkAndRecord
 import { AuthStampBusyError } from "./db.js";
 import { loadConfig } from "./config.js";
 import { log } from "./logger.js";
-import { currentContext, requestContext } from "./request-context.js";
+import { currentContext, requestContext, type RequestContext } from "./request-context.js";
 import { revalidate, type AuthVerdict } from "./auth-verdict.js";
 import { ERROR_CODES, type ErrorCode } from "./error-codes.js";
 import { ZodError } from "zod/v3";
@@ -1472,8 +1472,23 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     // from a single source regardless of transport. HTTP already wraps each
     // request in requestContext.run(...); stdio does not — this makes both
     // paths equivalent for handler-layer consumers.
+    //
+    // Item 8 review R1 P2: the store is ALWAYS this call's own. One HTTP request can carry several calls (a legacy
+    // batch, whose handlers the SDK starts without awaiting each in turn), and the request's store is shared by all of
+    // them. So only the REQUEST'S INPUTS are copied (an allowlist: a field added later is call-local unless listed
+    // here); everything a call records for itself (callerName, authVerdict, the verified hashes, the verified
+    // health_check identity) starts empty, and no other call of the same request can read it.
     const existingStore = requestContext.getStore();
-    const callStore = existingStore ?? { transport: opts.transport ?? ("stdio" as const) };
+    const callStore: RequestContext = existingStore
+      ? {
+          transport: existingStore.transport,
+          sourceIp: existingStore.sourceIp,
+          authenticated: existingStore.authenticated,
+          pureLoopback: existingStore.pureLoopback,
+          headerAgentToken: existingStore.headerAgentToken,
+          presentedSecret: existingStore.presentedSecret,
+        }
+      : { transport: opts.transport ?? ("stdio" as const) };
     try {
       return await requestContext.run(callStore, () => runCall(request));
     } catch (err) {
