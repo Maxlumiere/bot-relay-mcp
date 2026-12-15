@@ -24,10 +24,10 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
-import { spawn, spawnSync } from "child_process";
+import { spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
@@ -148,41 +148,29 @@ function runHook(extraEnv: Record<string, string> = {}): { out: string; stdout: 
  * Registration rotates the row's session_id; a skipped registration leaves it. The daemon reads the DB with
  * better-sqlite3, so the sqlite3 stub touches only the hook's reads.
  */
-interface Daemon { port: number; root: string; dbPath: string; proc: ReturnType<typeof spawn> }
+interface Daemon { port: number; baseUrl: string; root: string; dbPath: string; proc: ChildProcess }
+/** Ready = the daemon's OWN listening line (spawnDaemonReady), never "something answered /health on the port". */
 async function startDaemon(): Promise<Daemon> {
-  const port = await getFreePort();
   const root = path.join(TEST_ROOT, "daemon");
   fs.mkdirSync(path.join(root, "agents"), { recursive: true, mode: 0o700 });
   const dbPath = path.join(root, "relay.db");
-  const proc = spawn("node", [DIST_INDEX], {
+  const { child, port, baseUrl } = await spawnDaemonReady({
+    args: [DIST_INDEX],
     env: {
       ...process.env,
       RELAY_TRANSPORT: "http",
-      RELAY_HTTP_PORT: String(port),
-      RELAY_HTTP_HOST: "127.0.0.1",
       RELAY_HOME: root,
       RELAY_DB_PATH: dbPath,
       RELAY_CONFIG_PATH: path.join(root, "config.json"),
       RELAY_AGENT_TOKEN: "",
       RELAY_AGENT_NAME: "",
     },
-    stdio: ["ignore", "pipe", "pipe"],
   });
-  const deadline = Date.now() + 8000;
-  for (;;) {
-    try {
-      if ((await fetch(`http://127.0.0.1:${port}/health`)).ok) break;
-    } catch {
-      /* not up yet */
-    }
-    if (Date.now() > deadline) throw new Error(`the daemon on :${port} was not healthy within 8 s`);
-    await new Promise((res) => setTimeout(res, 100));
-  }
   fs.writeFileSync(path.join(root, ".claude.json"), JSON.stringify({ mcpServers: { "bot-relay": { type: "stdio", command: "node", args: [DIST_INDEX] } } }));
-  return { port, root, dbPath, proc };
+  return { port, baseUrl, root, dbPath, proc: child };
 }
 async function registerToken(d: Daemon, name: string): Promise<string> {
-  const resp = await fetch(`http://127.0.0.1:${d.port}/mcp`, {
+  const resp = await fetch(`${d.baseUrl}/mcp`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...mintHeaders(d.dbPath) },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "register_agent", arguments: { name, role: "builder", capabilities: [] } } }),
