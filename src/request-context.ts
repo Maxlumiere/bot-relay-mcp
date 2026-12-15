@@ -43,6 +43,13 @@ export interface RequestContext {
    */
   callerName?: string;
   /**
+   * Item 8 (ruling on the flake triage, 13 Dec): set by health_check's own token check ONLY when it VERIFIED the presented
+   * token (src/tools/status.ts checkToken): the verified agent name, for that call's AUDIT row alone. health_check is
+   * TOOLS_NO_AUTH, so callerName stays unset; never a claimed or located-but-unverified name. The dispatcher clears it
+   * before each health_check dispatch.
+   */
+  healthCheckVerifiedAgent?: string;
+  /**
    * v2.1 (Phase 7p HIGH #2): the exact `recovery_token_hash` value the
    * dispatcher verified for a recovery_pending → active transition. Passed
    * through to `registerAgent` so the CAS UPDATE pins to the HASH the caller

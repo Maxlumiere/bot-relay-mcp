@@ -243,6 +243,9 @@ async function checkToken(token: string): Promise<TokenCheckResult> {
     // health_check still self-excludes from the orphan-GC. This diagnostic path
     // re-verifies and never touches the cache, so it must stamp explicitly.
     markAgentAuthenticated(name, { basis: result.verdict.basis, hash: result.verdict.hash });
+    // Item 8: the identity this token PROVES, for this call's audit row only (the dispatcher reads it after dispatch).
+    // Only this branch: a refused, unmatched or unconfirmed token never sets it.
+    currentContext().healthCheckVerifiedAgent = name;
     return { auth_error: false, agent_name: name, auth_state: freshState };
   }
   if (!result.ok && (result.refusal === "throttled" || result.refusal === "busy")) {
