@@ -1567,6 +1567,24 @@ describe("item 6, review R7: every unregister statement on one deadline; none wi
     expect(tl.at(/INSERT INTO audit_log/), "an audit ran with no budget left").toBeUndefined();
   });
 
+  it("(R7 P2-2) the deadline ENDS with the step: after it, an ordinary audit write runs on the session's own busy_timeout (no stale budget, no skip)", async () => {
+    const s = await deadSession("r7-after-agent");
+    const before = db.getDb().pragma("busy_timeout", { simple: true });
+    try {
+      try {
+        await s.m.st.endStdioSessionOnShutdown({ reason: "SIGTERM", code: 143, deadlineAt: Date.now() + (s.m.sh.BEFORE_FLUSH_RESERVE_MS as number) + 50 });
+      } catch {
+        /* a failed step is the shutdown's to log */
+      }
+    } finally {
+      s.cleanup();
+    }
+    await sleep(120); // the step's deadline is now in the past
+    expect(db.getDb().pragma("busy_timeout", { simple: true }), "the session's busy_timeout was not restored").toBe(before);
+    expect(() => db.logAudit(null, "r7.after_the_step", null, true, null, "test"), "an ordinary audit write met the step's expired deadline").not.toThrow();
+    expect(db.getDb().prepare("SELECT COUNT(*) AS n FROM audit_log WHERE tool = 'r7.after_the_step'").get()).toEqual({ n: 1 });
+  });
+
   it("(R7 P2-3, ruling c151a242) the exit listener is registered ONCE, and writes this process's marker only when something is pending, with no SQLite", () => {
     const onExit = audit.writeMarkerOnExit as (() => void) | undefined;
     if (!onExit) throw new Error("src/auth-rejection-audit.ts does not export writeMarkerOnExit (ruling c151a242)");

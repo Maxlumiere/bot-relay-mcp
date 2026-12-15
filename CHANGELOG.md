@@ -34,8 +34,11 @@
     leftover temp file is removed.
   - A marker whose recorded process does not match its file name, when that process has stopped, is quarantined the
     same way (`auth-rejection-mismatch.<pid>.<nonce>.json`, logged first) and pruned after 24 hours. A link or anything
-    else that is not a regular file is left as it is, with a warning. docs/deployment.md says what these files are, and
-    how to recover from one that cannot be read.
+    else that is not a regular file is left as it is, with a warning. docs/deployment.md says what these files are, which
+    ones keep runs NOT_EVALUATED until an operator acts, and how to recover.
+  - Any process exit with refusals still pending (the stop's own deadline timer included) leaves this process's pending
+    marker, written synchronously on the way out. Only SIGKILL or a native crash skips it.
+  - A stdio session's unregister at shutdown shares one deadline across all its writes, and is skipped when none is left.
   - The claim was "nothing is lost if the process dies". It is now: a crash (for example SIGKILL) loses what is not
     yet flushed. In steady state that is one flush interval. Under a sustained lock it is everything since the last
     pending-totals warning (about 60 s at most), whose totals the log keeps. No verdict depends on the audit.

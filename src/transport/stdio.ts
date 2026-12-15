@@ -8,7 +8,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import type { Readable, Writable } from "node:stream";
 import { createServer } from "../server.js";
-import { endAgentSessionOnSignal, getAgentSessionId, logAudit, recordOwnConnector, setAgentLivenessAnchor, scheduleForeignKeyAudit, withBusyDeadline } from "../db.js";
+import { endAgentSessionOnSignal, getAgentSessionId, logAudit, recordOwnConnector, setAgentLivenessAnchor, scheduleForeignKeyAudit, withBusyDeadline, NoBudgetLeftError } from "../db.js";
 import { detectAgentProcess, setOwnDetectedAgent, type AgentProcess } from "../liveness.js";
 import { LOADED_BUILD } from "../loaded-build.js";
 import { log } from "../logger.js";
@@ -128,9 +128,6 @@ export function performAutoUnregister(
   name: string | undefined,
   capturedSid: string | null,
   signal: string,
-  // Item 6 (review R6 P2-1): called before each statement that may block on a held lock (the shutdown step passes its
-  // ONE deadline's re-budget: src/db.ts withBusyDeadline). A throw means no budget: that statement is not run.
-  beforeStatement: () => void = () => {},
 ): void {
   if (!name || name === "default") return;
   if (!capturedSid) {
@@ -166,7 +163,6 @@ export function performAutoUnregister(
     const ownAnchor = detectedAgentProcess?.startedAt
       ? { pid: detectedAgentProcess.pid, startedAt: detectedAgentProcess.startedAt }
       : null;
-    beforeStatement();
     const { changed } = endAgentSessionOnSignal(name, capturedSid, signalKind, ownAnchor);
     if (changed) {
       log.info(`[stdio] ended session for agent "${name}" (session=${capturedSid}) on ${signal} — liveness now governs presence`);
@@ -192,7 +188,6 @@ export function performAutoUnregister(
       // write an audit_log entry even though this path bypasses the
       // MCP dispatcher. Source='stdio' distinguishes from dispatcher calls.
       try {
-        beforeStatement();
         logAudit(
           name,
           "stdio.session_ended_on_signal",
@@ -217,7 +212,6 @@ export function performAutoUnregister(
     // fallback that could re-pollute); best-effort log + audit only.
     log.warn(`[stdio] session-end failed for "${name}" — no terminal status written:`, err);
     try {
-      beforeStatement();
       logAudit(
         name,
         "stdio.session_end_failed",
@@ -241,7 +235,14 @@ export function performAutoUnregister(
  */
 export function endStdioSessionOnShutdown(ctx: ShutdownContext): void {
   const deadlineAt = Date.now() + waitBudgetMs(ctx, 5_000);
-  withBusyDeadline(deadlineAt, (beforeStatement) => performAutoUnregister(process.env.RELAY_AGENT_NAME, capturedSessionId, ctx.reason, beforeStatement));
+  try {
+    // R7 P2-2: every blocking statement inside re-budgets to what is left (src/db.ts beforeBlockingStatement); R7 P2-3
+    // (ruling c151a242): with nothing left, a statement is skipped, never run.
+    withBusyDeadline(deadlineAt, () => performAutoUnregister(process.env.RELAY_AGENT_NAME, capturedSessionId, ctx.reason));
+  } catch (err) {
+    if (!(err instanceof NoBudgetLeftError)) throw err;
+    log.info("[shutdown] the stdio session's unregister was skipped: no budget left before the auth-rejection audit's final flush");
+  }
 }
 
 function installAutoUnregister(): void {

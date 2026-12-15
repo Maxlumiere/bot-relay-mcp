@@ -390,7 +390,8 @@ export async function guardAfterSettled(state, opts, timing = {}) {
   const relevant = (n) => AUTH_REJECTION_MARKER_RE.test(n) || AUTH_REJECTION_TOMBSTONE_RE.test(n) || AUTH_REJECTION_MISMATCH_RE.test(n) || n.startsWith(AUTH_REJECTION_CLAIM_PREFIX);
   /**
    * ONE scan of the files beside a DB (ruling 53a6da3d): list, examine every file, list again. It is STABLE only if both
-   * listings name the same files and no file vanished between the listing and its read.
+   * listings name the same files, no file vanished between the listing and its read, and every name is still the same
+   * FILE (dev, ino) as the one examined (R7 P2-1: a same-name replacement).
    */
   const scanOnce = (before) => {
     const dir = path.dirname(before.file);
@@ -403,6 +404,7 @@ export async function guardAfterSettled(state, opts, timing = {}) {
     }
     let pending = null;
     let vanished = false;
+    const ids = new Map(); // R7 P2-1: each name's identity (dev, ino) as examined, re-checked after the second listing
     for (const n of names) {
       // Ruling 14f3461d: lstat first; a link or a directory is never followed: pending.
       let st;
@@ -416,6 +418,7 @@ export async function guardAfterSettled(state, opts, timing = {}) {
         pending ??= `${n}, whose file cannot be examined (${err?.code ?? err})`;
         continue;
       }
+      ids.set(n, `${st.dev}:${st.ino}`);
       if (!st.isFile()) {
         pending ??= `${n}, which is not a regular file (never followed)`;
         continue;
@@ -437,9 +440,12 @@ export async function guardAfterSettled(state, opts, timing = {}) {
       const tomb = AUTH_REJECTION_TOMBSTONE_RE.exec(n);
       // R3: the FILE NAME's pid is authoritative; a JSON pid that differs makes the file unparseable (never trusted).
       const writer = Number((tomb ?? AUTH_REJECTION_MARKER_RE.exec(n))[1]);
+      // R7 P2-1: read through an fd whose identity is the one examined (O_NOFOLLOW): a file replaced in between is a
+      // changed scan, never read as the old one.
       let text;
+      let fd;
       try {
-        text = fs.readFileSync(path.join(dir, n), "utf-8");
+        fd = fs.openSync(path.join(dir, n), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
       } catch (err) {
         if (err?.code === "ENOENT") {
           vanished = true;
@@ -447,6 +453,19 @@ export async function guardAfterSettled(state, opts, timing = {}) {
         }
         pending ??= `an unreadable ${tomb ? "tombstone" : "marker"} ${n} (${err?.code ?? err})`;
         continue;
+      }
+      try {
+        const fst = fs.fstatSync(fd);
+        if (`${fst.dev}:${fst.ino}` !== ids.get(n)) {
+          vanished = true; // replaced between its lstat and its open
+          continue;
+        }
+        text = fs.readFileSync(fd, "utf-8");
+      } catch (err) {
+        pending ??= `an unreadable ${tomb ? "tombstone" : "marker"} ${n} (${err?.code ?? err})`;
+        continue;
+      } finally {
+        fs.closeSync(fd);
       }
       let m;
       try {
@@ -482,7 +501,18 @@ export async function guardAfterSettled(state, opts, timing = {}) {
     } catch (err) {
       return { stable: true, pending: `an unlistable directory (${err?.code ?? err})`, notes };
     }
-    const stable = !vanished && again.length === names.length && again.every((n, k) => n === names[k]);
+    // R7 P2-1: the same NAMES are not enough: each must still be the same FILE (a same-name replacement, e.g. a reused
+    // pid's fresh marker renamed over the old one, changes its inode).
+    let replaced = false;
+    for (const [n, id] of ids) {
+      try {
+        const st2 = fs.lstatSync(path.join(dir, n));
+        if (`${st2.dev}:${st2.ino}` !== id) replaced = true;
+      } catch {
+        replaced = true;
+      }
+    }
+    const stable = !vanished && !replaced && again.length === names.length && again.every((n, k) => n === names[k]);
     return { stable, pending, notes };
   };
   /** One scan, then at most SCAN_RETRIES rescans until one is stable; else NOT_EVALUATED, with its reason (ruling 53a6da3d). */

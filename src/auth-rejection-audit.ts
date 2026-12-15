@@ -479,6 +479,22 @@ function publishEvidence(text: string, destName: string, now: number): void {
   }
 }
 
+/**
+ * Review R7 P2-3 (ruling c151a242): on ANY process exit (a graceful stop, a failed one, the shutdown's hard deadline
+ * timer, a direct process.exit) with refusals still pending, write this process's marker, synchronously, with NO
+ * SQLite: the guard then reads NOT_EVALUATED, never CLEAN. With nothing pending it does nothing. Registered ONCE, when
+ * this module loads. NAMED BOUNDARY: SIGKILL or a native crash skips 'exit' (the crash loss already named).
+ */
+export function writeMarkerOnExit(): void {
+  try {
+    const pending = pendingWindows();
+    if (pending.length > 0) writeMarker(pending, Date.now());
+  } catch {
+    /* the exit path: report nothing, write nothing more */
+  }
+}
+process.on("exit", writeMarkerOnExit);
+
 /** How often a process that serves the instance reconciles (the production default; ruling 629da266: never faster than REJECTION_WINDOW_MS). */
 export const AUTH_REJECTION_RECONCILE_MS = REJECTION_WINDOW_MS;
 

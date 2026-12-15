@@ -3584,6 +3584,7 @@ export function purgeOldAuditLog(retentionDays: number): { purged: number } {
   if (retentionDays <= 0) return { purged: 0 };
   const db = getDb();
   const cutoff = new Date(Date.now() - retentionDays * 86_400_000).toISOString();
+  beforeBlockingStatement();
   const r = db.prepare("DELETE FROM audit_log WHERE created_at < ?").run(cutoff);
   return { purged: r.changes };
 }
@@ -3658,6 +3659,7 @@ export function logAudit(
     : paramsSummary
       ? encryptContent(JSON.stringify({ legacy_summary: paramsSummary }))
       : null;
+  beforeBlockingStatement();
   db.prepare(
     "INSERT INTO audit_log (id, agent_name, tool, params_summary, params_json, success, error, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
   ).run(uuidv4(), agentName, tool, paramsSummary, paramsJson, success ? 1 : 0, error, source, now());
@@ -4792,6 +4794,7 @@ export function closeAgentSession(
  */
 export function withBusyDeadline<T>(deadlineAt: number, fn: (beforeStatement: () => void) => T): T {
   const db = getDb();
+  const outer = statementBudget;
   let prev: unknown;
   try {
     prev = db.pragma("busy_timeout", { simple: true });
@@ -4800,7 +4803,10 @@ export function withBusyDeadline<T>(deadlineAt: number, fn: (beforeStatement: ()
     prev = undefined;
   }
   const beforeStatement = (): void => {
-    const ms = Math.max(0, Math.floor(deadlineAt - Date.now()));
+    const left = Math.floor(deadlineAt - Date.now());
+    // Review R7 P2-3 (ruling c151a242): no budget left → the statement is SKIPPED, never run on a zero wait.
+    if (left <= 0) throw new NoBudgetLeftError();
+    const ms = left;
     try {
       db.pragma(`busy_timeout = ${ms}`);
     } catch (err) {
@@ -4810,9 +4816,11 @@ export function withBusyDeadline<T>(deadlineAt: number, fn: (beforeStatement: ()
     }
   };
   beforeStatement();
+  statementBudget = beforeStatement; // R7 P2-2: every blocking statement inside (beforeBlockingStatement) re-budgets
   try {
     return fn(beforeStatement);
   } finally {
+    statementBudget = outer;
     if (typeof prev === "number") {
       try {
         db.pragma(`busy_timeout = ${prev}`);
@@ -4821,6 +4829,26 @@ export function withBusyDeadline<T>(deadlineAt: number, fn: (beforeStatement: ()
       }
     }
   }
+}
+
+/** Thrown before a statement when its deadline has no time left (withBusyDeadline): that statement is not run. */
+export class NoBudgetLeftError extends Error {
+  constructor() {
+    super("no budget left before the deadline: the statement was skipped");
+    this.name = "NoBudgetLeftError";
+  }
+}
+
+/** The re-budget of the withBusyDeadline call in progress, or null (then beforeBlockingStatement does nothing). */
+let statementBudget: (() => void) | null = null;
+
+/**
+ * Review R7 P2-2: called IMMEDIATELY before each statement that may block on a held lock (the stdio session's UPDATE,
+ * logAudit's INSERT, the audit retention DELETE). Inside withBusyDeadline it sets busy_timeout to what is left of the
+ * ONE deadline, or throws NoBudgetLeftError (the statement is skipped); elsewhere it does nothing.
+ */
+export function beforeBlockingStatement(): void {
+  statementBudget?.();
 }
 
 /** One budget of `ms` for `fn`'s SQLite waits (withBusyDeadline from now). */
@@ -4899,6 +4927,7 @@ export function endAgentSessionOnSignal(
       return { changed: false };
     }
     if (anchorLivenessVerdict(row, hostId, undefined, kill) !== "dead") return { changed: false };
+    beforeBlockingStatement(); // R7 P2-2: the re-budget IMMEDIATELY before the UPDATE (after the SELECT and liveness work)
     const r = db.prepare(
       "UPDATE agents SET session_id = NULL, agent_status = 'idle', busy_expires_at = NULL, " +
       "signal_received_at = ?, signal_kind = ?, " +

@@ -85,4 +85,19 @@ A relay writes the audit row for an auth refusal behind the refusal. When it can
 
 Never delete one of these to make a run CLEAN: each is the only record of refusals that were never written.
 
-**A marker or claim that cannot be read** (its permissions changed, say) keeps every later run NOT_EVALUATED. To recover, confirm that the process whose pid is in its name is not running, then MOVE the file out of the database's directory (keep it; never delete it). The next run is evaluated; earlier runs stay NOT_EVALUATED.
+**Files that keep every later run NOT_EVALUATED** until an operator acts:
+
+- a marker or claim that cannot be read (its permissions changed, say);
+- a claim whose tombstone cannot be published (a `link()` that keeps failing, for example on a filesystem without hard links);
+- a claim whose name cannot be parsed;
+- anything at one of these names that is not a regular file (a link, a directory).
+
+To recover, confirm that the process whose pid is in its name is not running (for a claim, also that its time is more than 5 minutes old), then MOVE the file out of the database's directory (keep it; never delete it). The next run is evaluated; earlier runs stay NOT_EVALUATED.
+
+**Named boundaries**, which the guard cannot see past:
+
+- a directory listing is not atomic: a file can change between the listing and its read (the guard rescans, then reads NOT_EVALUATED);
+- a reused process id reads as running;
+- a process that can write the database's directory can forge a file or its modification time;
+- a wall-clock jump makes a run's measured length wrong;
+- SIGKILL or a native crash skips the process's last write: what was pending since its last flush is lost.
