@@ -196,6 +196,10 @@ function claimedName(paramsSummary) {
   }
 }
 
+/** Item 8 (ruling 9f07e9f0): the two causes of an actor-less health_check row, printed under its offender line. */
+export const HEALTH_CHECK_HINT =
+  "actor-less health_check: a test leak, OR a fleet terminal with a stale/revoked token started during the run (check `relay doctor` for stale tokens)";
+
 /**
  * What appeared in `file` since `before` that the pre-run fleet does not explain. Each offender:
  * { kind, id, detail, class: "CERTAIN" | "LIKELY" | "POSSIBLE" }.
@@ -261,6 +265,9 @@ export function liveOffenders(before, { fixtureNames = new Set(), nonce = "" } =
           o.collision = `fleet-name collision: ${r.agent_name} is a live agent AND a test fixture; verified by its token; last_seen ${seen?.last_seen ?? "<unknown>"}; row ${r.rid}, tool ${r.tool}. Check whether that agent was active during the run.`;
         }
         if (r.fallback) o.fallback = r.fallback;
+        // Item 8 (ruling 9f07e9f0): a VERIFIED health_check is attributed, so an actor-less one has two possible causes.
+        // The verdict is unchanged (POSSIBLE, a FAIL); only this line helps the operator tell them apart.
+        if (r.tool === "health_check" && actors.length === 0) o.hint = HEALTH_CHECK_HINT;
         out.push(o);
       }
     }
@@ -367,6 +374,7 @@ export function guardAfter(state, opts, pendingByFile = new Map(), incompleteByF
       lines.push(`  ${o.class} ${o.kind} ${o.id}: ${o.detail}`);
       if (o.collision) lines.push(`    ${o.collision}`);
       if (o.fallback) lines.push(`    ${o.fallback}`);
+      if (o.hint) lines.push(`    ${o.hint}`);
     }
   }
   return { fail, lines };

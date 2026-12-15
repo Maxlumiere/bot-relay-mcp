@@ -74,7 +74,7 @@ import { getDb, logAudit, getAuthGeneration, abandonPrecondition, checkAndRecord
 import { AuthStampBusyError } from "./db.js";
 import { loadConfig } from "./config.js";
 import { log } from "./logger.js";
-import { currentContext, requestContext } from "./request-context.js";
+import { currentContext, requestContext, type RequestContext } from "./request-context.js";
 import { revalidate, type AuthVerdict } from "./auth-verdict.js";
 import { ERROR_CODES, type ErrorCode } from "./error-codes.js";
 import { ZodError } from "zod/v3";
@@ -1472,8 +1472,23 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     // from a single source regardless of transport. HTTP already wraps each
     // request in requestContext.run(...); stdio does not — this makes both
     // paths equivalent for handler-layer consumers.
+    //
+    // Item 8 review R1 P2: the store is ALWAYS this call's own. One HTTP request can carry several calls (a legacy
+    // batch, whose handlers the SDK starts without awaiting each in turn), and the request's store is shared by all of
+    // them. So only the REQUEST'S INPUTS are copied (an allowlist: a field added later is call-local unless listed
+    // here); everything a call records for itself (callerName, authVerdict, the verified hashes, the verified
+    // health_check identity) starts empty, and no other call of the same request can read it.
     const existingStore = requestContext.getStore();
-    const callStore = existingStore ?? { transport: opts.transport ?? ("stdio" as const) };
+    const callStore: RequestContext = existingStore
+      ? {
+          transport: existingStore.transport,
+          sourceIp: existingStore.sourceIp,
+          authenticated: existingStore.authenticated,
+          pureLoopback: existingStore.pureLoopback,
+          headerAgentToken: existingStore.headerAgentToken,
+          presentedSecret: existingStore.presentedSecret,
+        }
+      : { transport: opts.transport ?? ("stdio" as const) };
     try {
       return await requestContext.run(callStore, () => runCall(request));
     } catch (err) {
@@ -1664,6 +1679,12 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     // call regardless of whether the tool itself fires webhooks. Prevents
     // due retries from stalling when subsequent traffic lands on tools with
     // no matching subscriptions (e.g. discover_agents, get_messages).
+    // Item 8 (ruling on the flake triage, 13 Dec): a health_check whose OWN token check succeeded is audited under the
+    // name it VERIFIED (ctx.healthCheckVerifiedAgent, set only in that branch). Audit attribution only: the rate-limit
+    // key above, the response and TOOLS_NO_AUTH are unchanged; a claimed name is never used. Cleared before the dispatch,
+    // so nothing from another call in the same request can carry over.
+    if (name === "health_check") ctx.healthCheckVerifiedAgent = undefined;
+    const auditAgent = (): string | null => verifiedAgent ?? (name === "health_check" ? (ctx.healthCheckVerifiedAgent ?? null) : null);
     const baseStructured = {
       tool: name,
       agent_name: verifiedAgent,
@@ -1674,7 +1695,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     try {
       const result = await authorizedDispatch(authVerdict!, name, args);
       const isError = (result as any).isError === true;
-      logAudit(verifiedAgent, name, summary, !isError, null, ctx.transport, { ...baseStructured, result: isError ? "error" : "success" });
+      logAudit(auditAgent(), name, summary, !isError, null, ctx.transport, { ...baseStructured, agent_name: auditAgent(), result: isError ? "error" : "success" });
       // v2.4.0 Part D.1 — traffic capture. Off by default; enabled by
       // RELAY_RECORD_TRAFFIC=<path>. Never throws; swallow failures so
       // capture can't break a tool call.
@@ -1701,7 +1722,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
         const isPayload = err.issues.some((i) => /RELAY_MAX_PAYLOAD_BYTES/.test(i.message));
         const code = isPayload ? ERROR_CODES.PAYLOAD_TOO_LARGE : ERROR_CODES.VALIDATION;
         const flat = err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");
-        logAudit(verifiedAgent, name, summary, false, flat, ctx.transport, { ...baseStructured, result: "validation", error_code: code });
+        logAudit(auditAgent(), name, summary, false, flat, ctx.transport, { ...baseStructured, agent_name: auditAgent(), result: "validation", error_code: code });
         return {
           content: [
             {
@@ -1712,7 +1733,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
           isError: true,
         };
       }
-      logAudit(verifiedAgent, name, summary, false, msg, ctx.transport, { ...baseStructured, result: "exception", error_message: msg });
+      logAudit(auditAgent(), name, summary, false, msg, ctx.transport, { ...baseStructured, agent_name: auditAgent(), result: "exception", error_message: msg });
       throw err;
     }
   }

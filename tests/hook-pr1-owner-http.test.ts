@@ -31,6 +31,8 @@ import { getFreePort } from "./_helpers/port.js";
 import { sandboxEnv } from "./_helpers/sandbox-env.js";
 import { runHookRealBudgetAsync, REAL_BUDGET_OPTIN } from "./_helpers/hook-real-budget.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
+import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
+import * as guard from "./_setup/live-relay-guard.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DIST_INDEX = path.join(REPO, "dist", "index.js");
@@ -1954,4 +1956,128 @@ describe("a listener is identified by its (host, port) PAIR, never by the port n
     expect(distinctListener({ host: "[::1]", port: 4000 }, { host: "::1", port: 4000 })).toBe(false);
     expect(distinctListener({ host: "127.0.0.1", port: 4000 }, { host: "127.0.0.1", port: 4001 })).toBe(true);
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Item 8 (ruling on the flake triage, 13 Dec; 9f07e9f0): the REAL session-start hook against a scratch relay, the
+// live-relay guard armed with the terminal's agent in the pre-run fleet. Its writes must be fleet-attributed (CLEAN);
+// an actor-less health_check (a leak, or a stale/revoked token) must still FAIL, as POSSIBLE, with the two-cause hint.
+describe.skipIf(WIN_NO_BASH_HOOKS)("item 8: the REAL check-relay.sh against a scratch relay, the guard armed", () => {
+  const HINT = "actor-less health_check: a test leak, OR a fleet terminal with a stale/revoked token started during the run (check `relay doctor` for stale tokens)";
+  /**
+   * A native HTTP daemon, settled: it writes its owner record just AFTER it starts listening, so the guard's snapshot
+   * waits for that file (a live fleet daemon's record exists long before any run; it is not a write of the hook).
+   */
+  const startNative = async (c: Case) => {
+    const d = await spawnDaemonReady({ args: [DIST_INDEX], env: baseEnv(c, { RELAY_TRANSPORT: "http" }) });
+    const end = Date.now() + 10_000;
+    while (!fs.existsSync(c.record) && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+    expect(fs.existsSync(c.record), `the native daemon never wrote its owner record: ${d.stderr().slice(-1500)}`).toBe(true);
+    return d;
+  };
+  /**
+   * The health_check audit actors after `afterRowid`, read by ANOTHER process (read-only), and its newest rowid.
+   * R1 P3: a KNOWN-GOOD control must show the hook's health_check row itself, never only its absence as an offender.
+   */
+  const healthCheckActors = (dbFile: string, afterRowid: number): { actors: Array<string | null>; max: number } => {
+    const r = spawnSync(
+      process.execPath,
+      ["-e", `const D=require("better-sqlite3");const c=new D(${JSON.stringify(dbFile)},{readonly:true,fileMustExist:true});const rows=c.prepare("SELECT agent_name AS a FROM audit_log WHERE tool='health_check' AND rowid>?").all(${afterRowid});const m=c.prepare("SELECT COALESCE(MAX(rowid),0) AS m FROM audit_log").get().m;c.close();process.stdout.write(JSON.stringify({actors:rows.map((x)=>x.a),max:m}));`],
+      { encoding: "utf-8", cwd: process.cwd(), timeout: 30_000 },
+    );
+    expect(r.status, `the audit read failed: ${r.stderr}`).toBe(0);
+    return JSON.parse(r.stdout) as { actors: Array<string | null>; max: number };
+  };
+  const settle = async (before: unknown) => {
+    const v = (await (guard as Record<string, any>).guardAfterSettled({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" })) as { fail: boolean; lines: string[] };
+    return { fail: v.fail, text: v.lines.join("\n") };
+  };
+
+  it("KNOWN-GOOD, the curl route: a native daemon, the agent in the pre-run fleet, the real hook with its token → CLEAN (its health_check is attributed)", async () => {
+    const c = newCase("i8-native");
+    const token = seedNativeDb(c);
+    const d = await startNative(c);
+    procs.push(d.child);
+    try {
+      const before = guard.snapshotLiveDb(c.db);
+      const from = healthCheckActors(c.db, 0).max;
+      const r = await runHook(c, "check-relay.sh", { RELAY_AGENT_TOKEN: token, RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(d.port), RELAY_HOOK_DEBUG: "1" });
+      expect(r.out, "precondition: the hook made its registration call").toMatch(/register_agent reply:/);
+      const hc = healthCheckActors(c.db, from).actors;
+      expect(hc.length, `the hook wrote no NEW health_check row (curl route): ${r.out.slice(-1500)}`).toBeGreaterThan(0);
+      expect(hc, "a health_check row of the hook is not attributed to its verified agent (curl route)").toEqual(hc.map(() => AGENT));
+      const v = await settle(before);
+      expect(v.fail, v.text).toBe(false);
+      expect(v.text, v.text).toMatch(/CLEAN .*relay\.db/);
+    } finally {
+      await stopDaemon(d.child);
+    }
+  }, 120_000);
+
+  it("KNOWN-GOOD, the door route: the wasm owner, the agent in the pre-run fleet, the real hook with its token → CLEAN", async () => {
+    const c = newCase("i8-door");
+    const token = seedWasmDb(c, "item 8 door mail");
+    fs.writeFileSync(c.cfg, JSON.stringify({ sqlite_driver: "wasm" }), { mode: 0o600 });
+    const d = await startOwnerDaemon(c);
+    try {
+      const before = guard.snapshotLiveDb(c.db);
+      const from = healthCheckActors(c.db, 0).max;
+      const r = await runHook(c, "check-relay.sh", { RELAY_AGENT_TOKEN: token, RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(d.port), RELAY_HOOK_DEBUG: "1" });
+      expect(r.argv, "precondition: the health_check went through the door").toMatch(/owner tool health_check/);
+      const hc = healthCheckActors(c.db, from).actors;
+      expect(hc.length, `the hook wrote no NEW health_check row (door route): ${r.argv.slice(-1500)}`).toBeGreaterThan(0);
+      expect(hc, "a health_check row of the hook is not attributed to its verified agent (door route)").toEqual(hc.map(() => AGENT));
+      const v = await settle(before);
+      expect(v.fail, v.text).toBe(false);
+      expect(v.text, v.text).toMatch(/CLEAN .*relay\.db/);
+    } finally {
+      await stopDaemon(d.child);
+    }
+  }, 120_000);
+
+  it("KNOWN-BAD: an actor-less health_check (no token) from an outside process during the run → still FAIL, as POSSIBLE, with the two-cause hint", async () => {
+    const c = newCase("i8-bad");
+    seedNativeDb(c);
+    const d = await startNative(c);
+    procs.push(d.child);
+    try {
+      const before = guard.snapshotLiveDb(c.db);
+      const res = await fetch(`${d.baseUrl}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "health_check", arguments: {} } }),
+      });
+      expect(res.ok).toBe(true);
+      const v = await settle(before);
+      expect(v.fail, v.text).toBe(true);
+      expect(v.text, v.text).toMatch(/POSSIBLE audit rowid \d+: health_check .*actor=<none>/);
+      expect(v.text).toContain(HINT);
+    } finally {
+      await stopDaemon(d.child);
+    }
+  }, 120_000);
+
+  it("(ruling 9f07e9f0: FAIL is intended) a terminal with a STALE token starts during the run: its actor-less health_check → FAIL, POSSIBLE, with the two-cause hint (never the unverified located name)", async () => {
+    const c = newCase("i8-stale");
+    const old = seedNativeDb(c);
+    const rot = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", `const db = await import(${JSON.stringify(DIST_DB)}); const h = db.getDb().prepare("SELECT token_hash FROM agents WHERE name = ?").get(${JSON.stringify(AGENT)}).token_hash; db.rotateAgentToken(${JSON.stringify(AGENT)}, h, { graceSeconds: 0 }); db.closeDb();`],
+      { encoding: "utf-8", env: baseEnv(c) },
+    );
+    expect(rot.status, rot.stderr).toBe(0);
+    const d = await startNative(c);
+    procs.push(d.child);
+    try {
+      const before = guard.snapshotLiveDb(c.db);
+      await runHook(c, "check-relay.sh", { RELAY_AGENT_TOKEN: old, RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(d.port), RELAY_HOOK_DEBUG: "1" });
+      const v = await settle(before);
+      expect(v.fail, v.text).toBe(true);
+      expect(v.text, v.text).toMatch(/POSSIBLE audit rowid \d+: health_check .*actor=<none>/);
+      expect(v.text).toContain(HINT);
+      expect(v.text, "the unverified located name was trusted").not.toMatch(new RegExp(`health_check [^\\n]*actor=${AGENT}`));
+    } finally {
+      await stopDaemon(d.child);
+    }
+  }, 120_000);
 });
