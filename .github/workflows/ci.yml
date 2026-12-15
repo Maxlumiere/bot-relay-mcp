@@ -661,11 +661,11 @@ jobs:
             echo "Unexpected: a bot-relay launchd service already exists on the runner"; exit 1
           fi
 
+      # The list is captured first: a `< <(…)` process substitution dropped the script's exit 1 (an empty subset,
+      # or a missing MACOS_PR_ALWAYS file), and vitest given no files ran the whole suite.
       - name: Run the macOS PR subset (hooks, darwin/launchctl, runInit/launchd)
         if: github.event_name == 'pull_request'
         # #235: cap workers (timing-sensitive spawn tests).
-        # The list is captured first: a `< <(…)` process substitution dropped the script's exit 1 (an empty subset,
-        # or a missing MACOS_PR_ALWAYS file), and vitest given no files ran the whole suite.
         run: |
           list=$(node scripts/ci-macos-pr-subset.mjs) || { echo "FAIL: ci-macos-pr-subset.mjs exited $?"; exit 1; }
           files=()
