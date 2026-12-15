@@ -31,6 +31,18 @@ export const markerNameFor = (pid: number): string => `auth-rejection-pending.${
  */
 export const AUTH_REJECTION_TOMBSTONE_RE = /^auth-rejection-lost\.(\d+)\.json$/;
 export const tombstoneNameFor = (pid: number): string => `auth-rejection-lost.${pid}.json`;
+/**
+ * A QUARANTINED mismatch (review R4, ruling 14f3461d (a)): a marker whose recorded pid does not match its file name's,
+ * the name's process not running, RENAMED by a reconcile. Its content is never trusted: the guard reads it by its mtime
+ * (the quarantine time) only. NAMED BOUNDARY: a process that can write the DB's directory can forge an mtime.
+ */
+export const AUTH_REJECTION_MISMATCH_RE = /^auth-rejection-mismatch\.(\d+)\.json$/;
+export const mismatchNameFor = (pid: number): string => `auth-rejection-mismatch.${pid}.json`;
+/**
+ * How long a tombstone or a quarantined mismatch is kept (the ONE site: the reconcile prunes by it, the guard reads a run
+ * this long as NOT_EVALUATED, since a file lost inside such a run may already be pruned). Ruling 14f3461d (c).
+ */
+export const TOMBSTONE_KEEP_MS = 24 * 3600_000;
 /** A marker's temp file (written, then renamed over the marker): `<marker name>.<pid>.<uuid>.tmp`. */
 export const AUTH_REJECTION_MARKER_TMP_RE = /^auth-rejection-pending\.(\d+)\.json\.(\d+)\.[0-9a-f-]+\.tmp$/;
 /** A canonical ISO time (exactly what Date#toISOString writes), the only form a marker time is judged by. */

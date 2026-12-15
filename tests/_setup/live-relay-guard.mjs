@@ -67,7 +67,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, AUTH_REJECTION_TOMBSTONE_RE, REJECTION_WINDOW_MS, isCanonicalIso, parseRejectionSummary } from "../../src/auth-rejection-summary.ts";
+import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, AUTH_REJECTION_MISMATCH_RE, AUTH_REJECTION_TOMBSTONE_RE, REJECTION_WINDOW_MS, TOMBSTONE_KEEP_MS, isCanonicalIso, parseRejectionSummary } from "../../src/auth-rejection-summary.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -324,7 +324,7 @@ export function collisionWarnings(state, fixtureNames, allowed = ALLOWED_COLLISI
  * still marks refusals pending from before the run's end reads NOT_EVALUATED, never CLEAN (item 6, review R1 #4). It
  * does not fail the run by itself; offenders found in the same read still do.
  */
-export function guardAfter(state, opts, pendingByFile = new Map()) {
+export function guardAfter(state, opts, pendingByFile = new Map(), incompleteByFile = new Map()) {
   const lines = [];
   let fail = false;
   if (state.evaluated.length === 0) lines.push(`live-relay guard: NOT_EVALUATED (no live relay DB held by a daemon was found${state.notEvaluated.length ? `; ${state.notEvaluated.map((n) => `${n.file}: ${n.why}`).join("; ")}` : ""})`);
@@ -344,8 +344,10 @@ export function guardAfter(state, opts, pendingByFile = new Map()) {
     if (pending) {
       lines.push(`live-relay guard: NOT_EVALUATED ${before.file}: an auth-rejection audit beside it still has refusals pending since ${pending} (a pending marker did not clear within the bounded wait), so this read cannot be complete`);
     }
+    const incomplete = incompleteByFile.get(before.file);
+    if (incomplete) lines.push(`live-relay guard: NOT_EVALUATED ${before.file}: ${incomplete}`);
     if (offenders.length === 0) {
-      if (!pending) lines.push(`live-relay guard: CLEAN ${before.file}`);
+      if (!pending && !incomplete) lines.push(`live-relay guard: CLEAN ${before.file}`);
       continue;
     }
     fail = true;
@@ -390,12 +392,34 @@ export async function guardAfterSettled(state, opts, timing = {}) {
     const notes = [];
     let names;
     try {
-      names = fs.readdirSync(dir).filter((n) => AUTH_REJECTION_MARKER_RE.test(n) || AUTH_REJECTION_TOMBSTONE_RE.test(n));
+      names = fs.readdirSync(dir).filter((n) => AUTH_REJECTION_MARKER_RE.test(n) || AUTH_REJECTION_TOMBSTONE_RE.test(n) || AUTH_REJECTION_MISMATCH_RE.test(n));
     } catch (err) {
       return { pending: `an unlistable directory (${err?.code ?? err})`, notes };
     }
     let pending = null;
     for (const n of names) {
+      // Ruling 14f3461d: lstat first; a link or a directory is never followed: pending.
+      let st;
+      try {
+        st = fs.lstatSync(path.join(dir, n));
+      } catch (err) {
+        if (err?.code === "ENOENT") continue; // removed or renamed meanwhile: absent
+        pending ??= `${n}, whose file cannot be examined (${err?.code ?? err})`;
+        continue;
+      }
+      if (!st.isFile()) {
+        pending ??= `${n}, which is not a regular file (never followed)`;
+        continue;
+      }
+      if (AUTH_REJECTION_MISMATCH_RE.test(n)) {
+        // Ruling 14f3461d (a): a QUARANTINED mismatch is read by its mtime (the quarantine time) only, never its content.
+        if (typeof before.at === "string" && st.mtimeMs < Date.parse(before.at)) {
+          notes.push(`live-relay guard: NOTE ${before.file}: a quarantined auth-rejection mismatch ${n} from before this run (its mtime ${new Date(st.mtimeMs).toISOString()}): ignored`);
+          continue;
+        }
+        pending ??= `${n}, a mismatched marker quarantined during this run (its content is not trusted)`;
+        continue;
+      }
       const tomb = AUTH_REJECTION_TOMBSTONE_RE.exec(n);
       // R3: the FILE NAME's pid is authoritative; a JSON pid that differs makes the file unparseable (never trusted).
       const writer = Number((tomb ?? AUTH_REJECTION_MARKER_RE.exec(n))[1]);
@@ -449,7 +473,17 @@ export async function guardAfterSettled(state, opts, timing = {}) {
     read = readAll();
   }
   const pending = new Map([...read].filter(([, r]) => r.pending !== null).map(([f, r]) => [f, r.pending]));
-  const verdict = guardAfter(state, opts, pending);
+  // Ruling 14f3461d (c): a run as long as the keep may have seen a tombstone made AND pruned inside it: never CLEAN.
+  // NAMED BOUNDARY: a wall-clock jump makes this length wrong. `timing.now` is a test seam (an injected clock).
+  const runEnd = (timing.now ?? Date.now)();
+  const incomplete = new Map();
+  for (const b of state.evaluated) {
+    const start = typeof b.at === "string" ? Date.parse(b.at) : NaN;
+    if (Number.isFinite(start) && runEnd - start >= TOMBSTONE_KEEP_MS) {
+      incomplete.set(b.file, `the run lasted ${((runEnd - start) / 3_600_000).toFixed(1)} h, at least the 24 h keep of the auth-rejection tombstones (TOMBSTONE_KEEP_MS): one made and pruned inside it cannot be seen, so this read cannot be complete`);
+    }
+  }
+  const verdict = guardAfter(state, opts, pending, incomplete);
   verdict.lines.unshift(...[...read.values()].flatMap((r) => r.notes));
   verdict.lines.unshift(`live-relay guard: waited ${waitMs}ms (the auth-rejection audit's flush interval plus a margin) before the final read${polled ? `, then up to ${pollMs}ms more for its pending markers` : ""}`);
   return verdict;

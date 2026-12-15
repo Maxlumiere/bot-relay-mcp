@@ -55,9 +55,9 @@ import { getDb, getDbPath } from "./db.js";
 import { servesTheInstance } from "./sqlite-compat.js";
 import { encryptContent } from "./encryption.js";
 import { log } from "./logger.js";
-import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, AUTH_REJECTION_MARKER_TMP_RE, AUTH_REJECTION_TOMBSTONE_RE, REJECTION_WINDOW_MS, formatRejectionSummary, markerNameFor, tombstoneNameFor } from "./auth-rejection-summary.js";
+import { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, AUTH_REJECTION_MARKER_TMP_RE, AUTH_REJECTION_MISMATCH_RE, AUTH_REJECTION_TOMBSTONE_RE, REJECTION_WINDOW_MS, TOMBSTONE_KEEP_MS, formatRejectionSummary, markerNameFor, mismatchNameFor, tombstoneNameFor } from "./auth-rejection-summary.js";
 
-export { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, AUTH_REJECTION_TOMBSTONE_RE, REJECTION_WINDOW_MS, formatRejectionSummary, markerNameFor, parseRejectionSummary, tombstoneNameFor } from "./auth-rejection-summary.js";
+export { AUTH_REJECTION_FLUSH_MS, AUTH_REJECTION_MARKER_RE, AUTH_REJECTION_MISMATCH_RE, AUTH_REJECTION_TOMBSTONE_RE, REJECTION_WINDOW_MS, TOMBSTONE_KEEP_MS, formatRejectionSummary, markerNameFor, mismatchNameFor, parseRejectionSummary, tombstoneNameFor } from "./auth-rejection-summary.js";
 /** THIS process's pending-marker file name (one per process: src/auth-rejection-summary.ts). */
 export const AUTH_REJECTION_MARKER = markerNameFor(process.pid);
 export type { RejectionSummary } from "./auth-rejection-summary.js";
@@ -68,8 +68,6 @@ export const AUTH_REJECTION_WARN_AFTER = 3;
 export const AUTH_REJECTION_FINAL_DRAIN_MS = 2_000;
 const MAX_NAMES = 5;
 const MAX_KEYS = 1_000;
-/** Tombstones are pruned once older than this (ruling 629da266). */
-const TOMBSTONE_KEEP_MS = 24 * 3600_000;
 const OVERFLOW_SOURCE = "(overflow)";
 
 interface Window {
@@ -292,14 +290,24 @@ const pidAlive = (pid: number): boolean => {
 /**
  * The reconcile (R2 P2-b, R3; rulings 95d16285, 629da266), run by a process that serves the instance (src/index.ts): at
  * startup, then on a timer (startAuthRejectionReconcile). For each process's pending marker beside the DB:
- *   - its FILE NAME's pid is authoritative. A JSON pid that does not match is left alone, with a warn (the guard reads it
- *     NOT_EVALUATED);
+ *   - before acting on any file, it lstats it: a file that is not a regular file (a link, a directory) is left as it
+ *     is, with a warn (the guard reads it as pending);
+ *   - its FILE NAME's pid is authoritative. A JSON pid that does not match: if the name's process is running, the file
+ *     stays (the guard reads it as pending); if not, it is QUARANTINED (ruling 14f3461d (a)): warned, then renamed to
+ *     auth-rejection-mismatch.<pid>.json, 0600, its mtime now (the guard reads it by that mtime only);
  *   - a marker whose writer is running (or is this process) is never touched;
  *   - a dead writer's marker: its loss is LOGGED (its oldest and newest pending refusal) BEFORE it is RENAMED to a 0600
  *     TOMBSTONE (auth-rejection-lost.<pid>.json), never deleted, so a guard run that spans the reconcile still sees it.
- * Also: a dead writer's leftover temp file (a crash between create and rename) is removed, and tombstones older than
- * 24 h are pruned. Every step is caught; nothing here is on the refusal path.
- * NAMED BOUNDARY: a reused PID reads as alive, so that marker stays (the guard then reads NOT_EVALUATED, never CLEAN).
+ * Also: a dead writer's leftover temp file (a crash between create and rename) is removed, and tombstones and quarantined
+ * mismatches older than TOMBSTONE_KEEP_MS (24 h) are pruned. Every rename into a tombstone or a quarantine is chmod 0600.
+ * Every step is caught; nothing here is on the refusal path.
+ * NAMED BOUNDARIES:
+ *   - a reused PID reads as alive, so that marker stays (the guard then reads NOT_EVALUATED, never CLEAN);
+ *   - PID REUSE BETWEEN THE CHECK AND THE RENAME (ruling 14f3461d (b)): a new process with the dead writer's pid can
+ *     write its own marker after the liveness check, and the rename then tombstones a LIVE writer's marker (a false loss
+ *     in the log). No generation identity guards it: that writer's next failed flush writes its marker again
+ *     (writeMarker is unconditional), and the guard reads the tombstone by its times, so a run never reads CLEAN over it;
+ *   - a process that can write the DB's directory can forge a file or an mtime.
  */
 export function reconcileAuthRejectionMarker(now: number = Date.now()): void {
   let names: string[];
@@ -312,6 +320,14 @@ export function reconcileAuthRejectionMarker(now: number = Date.now()): void {
     const p = path.join(dbDir(), name);
     try {
       const tmp = AUTH_REJECTION_MARKER_TMP_RE.exec(name);
+      const kept = AUTH_REJECTION_TOMBSTONE_RE.test(name) || AUTH_REJECTION_MISMATCH_RE.test(name);
+      const m0 = AUTH_REJECTION_MARKER_RE.exec(name);
+      if (!tmp && !kept && !m0) continue;
+      // Ruling 14f3461d: lstat before acting on any of them; a link or a directory is never followed, renamed or removed.
+      if (!fs.lstatSync(p).isFile()) {
+        log.warn(`[auth-rejection-audit] ${name} beside the DB is not a regular file: left as it is`);
+        continue;
+      }
       if (tmp) {
         const owner = Number(tmp[2]);
         if (owner !== process.pid && !pidAlive(owner)) {
@@ -320,17 +336,14 @@ export function reconcileAuthRejectionMarker(now: number = Date.now()): void {
         }
         continue;
       }
-      if (AUTH_REJECTION_TOMBSTONE_RE.test(name)) {
-        const st = fs.lstatSync(p);
-        if (st.isFile() && now - st.mtimeMs > TOMBSTONE_KEEP_MS) {
+      if (kept) {
+        if (now - fs.lstatSync(p).mtimeMs > TOMBSTONE_KEEP_MS) {
           fs.unlinkSync(p);
-          log.debug(`[auth-rejection-audit] pruned ${name}: a tombstone older than 24 h`);
+          log.debug(`[auth-rejection-audit] pruned ${name}: older than the keep (24 h)`);
         }
         continue;
       }
-      const m0 = AUTH_REJECTION_MARKER_RE.exec(name);
-      if (!m0) continue;
-      const writer = Number(m0[1]);
+      const writer = Number(m0![1]);
       let oldest = "an unreadable time";
       let newest = "an unreadable time";
       let claimed: unknown = undefined;
@@ -343,7 +356,16 @@ export function reconcileAuthRejectionMarker(now: number = Date.now()): void {
         /* unreadable: judged by its file name, reported as such */
       }
       if (claimed !== undefined && claimed !== writer) {
-        log.warn(`[auth-rejection-audit] the marker ${name} records pid ${String(claimed)}, which does not match its file name: left as it is`);
+        if (writer === process.pid || pidAlive(writer)) {
+          log.warn(`[auth-rejection-audit] the marker ${name} records pid ${String(claimed)}, which does not match its file name: left as it is (process ${writer} is running)`);
+          continue;
+        }
+        // Ruling 14f3461d (a): the name's process is not running: QUARANTINED, logged first. Its times are never trusted.
+        const q = path.join(dbDir(), mismatchNameFor(writer));
+        log.warn(`[auth-rejection-audit] the marker ${name} records pid ${String(claimed)}, which does not match its file name, and process ${writer} is not running: quarantined as ${mismatchNameFor(writer)} (its times are not trusted; kept 24 h)`);
+        fs.renameSync(p, q);
+        fs.chmodSync(q, 0o600);
+        fs.utimesSync(q, now / 1000, now / 1000); // the quarantine time: the only time the guard reads
         continue;
       }
       if (writer === process.pid || pidAlive(writer)) continue;
@@ -453,11 +475,14 @@ export function flushAuthRejectionAudit(opts: { final?: boolean; now?: number; b
   failStreak++;
   const why = failure instanceof Error ? failure.message : String(failure);
   if (final) {
-    // R3 P2-a: the marker too, so a guard never reads CLEAN over refusals this process could not write.
+    // R3 P2-a: the marker too, so a guard never reads CLEAN over refusals this process could not write. UNCONDITIONAL
+    // (ruling 14f3461d (b)): a reconcile may have tombstoned this live writer's marker (pid reuse): it is written again.
     writeMarker(pending, now);
     log.warn(`[auth-rejection-audit] the final flush could not write the pending audit (${why}): NOT written. ${totalsText(pending)}`);
     return;
   }
+  // UNCONDITIONAL on every failed flush (ruling 14f3461d (b)): a reconcile may have tombstoned this live writer's marker
+  // (pid reuse between its liveness check and its rename): the marker is written again here.
   writeMarker(pending, now);
   if (!isBusy(failure) && failStreak === 1) log.warn(`[auth-rejection-audit] flush failed (${why}): retried at the next flush`);
   if (failStreak >= AUTH_REJECTION_WARN_AFTER && (lastTotalsWarnAt === null || now - lastTotalsWarnAt >= REJECTION_WINDOW_MS)) {
