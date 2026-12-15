@@ -387,6 +387,44 @@ describe("ruling 53a6da3d: the guard reads claims as pending, every tombstone na
   const textOf = async (before: { at: string }) =>
     ((await (guard as Record<string, any>).guardAfterSettled({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 })).lines as string[]).join("\n");
 
+  it("(R7 P2-1, KNOWN-BAD) a marker REPLACED at the SAME name after the guard read it (a reused pid's fresh evidence): its identity changed, so the guard rescans, never CLEAN", async () => {
+    const dead = deadPid();
+    const mk = path.join(root, markerNameFor(dead));
+    const pre = iso(Date.now() - 60_000);
+    fs.writeFileSync(mk, JSON.stringify({ oldest_pending: pre, newest_pending: pre, pid: dead }), { mode: 0o600 });
+    const before = guard.snapshotLiveDb(file); // the OLD marker is before the run: read alone, it is skipped
+    const fresh = iso(Date.now() + 5);
+    let replaced = false;
+    const replaceAfterRead = (f: unknown) => {
+      if (replaced || String(f) !== mk) return;
+      replaced = true; // a new process with this pid writes its own marker: a temp, then a rename over the name
+      const tmp = `${mk}.r7-tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ oldest_pending: fresh, newest_pending: fresh, pid: dead }), { mode: 0o600 });
+      fs.renameSync(tmp, mk);
+    };
+    const realRead = fs.readFileSync;
+    const realOpen = fs.openSync;
+    const spyRead = vi.spyOn(fs, "readFileSync").mockImplementation(((f: unknown, o: unknown) => {
+      const out = (realRead as (a: unknown, b: unknown) => unknown)(f, o); // the OLD content is read first
+      replaceAfterRead(f);
+      return out;
+    }) as never);
+    const spyOpen = vi.spyOn(fs, "openSync").mockImplementation(((f: unknown, fl: unknown, m: unknown) => {
+      const fd = (realOpen as (a: unknown, b: unknown, c: unknown) => unknown)(f, fl, m); // the OLD inode is open
+      replaceAfterRead(f);
+      return fd;
+    }) as never);
+    let text = "";
+    try {
+      text = await textOf(before);
+    } finally {
+      spyRead.mockRestore();
+      spyOpen.mockRestore();
+    }
+    expect(replaced, "the guard never read the marker").toBe(true);
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+  });
+
   it("a CLAIM (whatever its content or mtime, even before the run) reads PENDING: NOT_EVALUATED", async () => {
     const dead = deadPid();
     const pre = iso(Date.now() - 3_600_000);
@@ -416,19 +454,28 @@ describe("ruling 53a6da3d: the guard reads claims as pending, every tombstone na
     fs.writeFileSync(mk, JSON.stringify({ oldest_pending: inRun, newest_pending: inRun, pid: dead }), { mode: 0o600 });
     const claim = path.join(root, `auth-rejection-claim.${dead}.${Date.now()}.0c1a1b2d.json`);
     const realRead = fs.readFileSync;
+    const realOpen = fs.openSync;
     let moved = false;
-    const spy = vi.spyOn(fs, "readFileSync").mockImplementation(((f: unknown, o: unknown) => {
+    const claimNow = (f: unknown) => {
       if (!moved && String(f) === mk) {
         moved = true; // a reconciler claims it right now: listed, then gone at the read
         fs.renameSync(mk, claim);
       }
+    };
+    const spy = vi.spyOn(fs, "readFileSync").mockImplementation(((f: unknown, o: unknown) => {
+      claimNow(f);
       return (realRead as (a: unknown, b: unknown) => unknown)(f, o);
+    }) as never);
+    const spyOpen = vi.spyOn(fs, "openSync").mockImplementation(((f: unknown, fl: unknown, m: unknown) => {
+      claimNow(f);
+      return (realOpen as (a: unknown, b: unknown, c: unknown) => unknown)(f, fl, m);
     }) as never);
     let text = "";
     try {
       text = await textOf(before);
     } finally {
       spy.mockRestore();
+      spyOpen.mockRestore();
     }
     expect(moved, "the read of the listed marker was never reached").toBe(true);
     expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);

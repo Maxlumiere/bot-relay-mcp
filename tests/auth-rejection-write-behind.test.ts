@@ -61,6 +61,11 @@ function api<T = any>(name: string): T {
   return f as T;
 }
 const flush = (): void => api<() => void>("flushAuthRejectionAudit")();
+/** Put an env var back as it was: `process.env.X = undefined` would store the STRING "undefined" (and children inherit it). */
+const restoreEnv = (key: string, saved: string | undefined): void => {
+  if (saved === undefined) delete process.env[key];
+  else process.env[key] = saved;
+};
 /** Every tombstone ("lost") or quarantine ("mismatch") of `pid` in `dir`: the fixed name AND the unique form (ruling 53a6da3d). */
 const evidenceFiles = (dir: string, kind: "lost" | "mismatch", pid: number): string[] =>
   fs.readdirSync(dir).filter((n) => new RegExp(`^auth-rejection-${kind}\\.${pid}(?:\\.[0-9a-f-]+)?\\.json$`).test(n)).map((n) => path.join(dir, n));
@@ -1115,6 +1120,10 @@ describe("item 6, review R6: the stdio unregister's ONE budget; withBusyTimeout'
     const savedName = process.env.RELAY_AGENT_NAME;
     process.env.RELAY_AGENT_NAME = name;
     const warn = vi.spyOn(log, "warn");
+    const warnTimes: Array<{ at: number; text: string }> = [];
+    warn.mockImplementation((...a: unknown[]) => {
+      warnTimes.push({ at: performance.now(), text: a.map(String).join(" ") });
+    });
     const BUDGET = 400;
     // The pattern of ruling 20bc6bff, applied to this row by its precedent (9538ebda): SQLite's busy wait is not wall
     // time on the macOS runner (786 ms there for ONE 400 ms wait, job 152268210964), so the MECHANISM and the OUTCOME are
@@ -1154,7 +1163,7 @@ describe("item 6, review R6: the stdio unregister's ONE budget; withBusyTimeout'
       pragmaSpy.mockRestore();
       prepareSpy.mockRestore();
       await lock.release();
-      process.env.RELAY_AGENT_NAME = savedName;
+      restoreEnv("RELAY_AGENT_NAME", savedName);
       st._setDetectedAgentProcessForTests(null);
       st.updateCapturedSessionId(null);
       live._resetOwnHostIdForTests();
@@ -1162,20 +1171,19 @@ describe("item 6, review R6: the stdio unregister's ONE budget; withBusyTimeout'
     expect(warn.mock.calls.some((c) => /session-end failed/.test(c.join(" "))), "the session UPDATE never met the lock (the row exercised nothing)").toBe(true);
     const budgets = sets.slice(0, -1); // the last set is the restore
     const first = budgets[0];
-    const rebudget = budgets[budgets.length - 1];
     const trail = JSON.stringify({ budget, sets, audits });
-    // (a) the MECHANISM (soft: a known-bad reports each): the first set is the code's budget; the failure audit is
-    // re-budgeted AFTER the UPDATE's wait, to what is left (< half).
+    // (a) the MECHANISM (soft: a known-bad reports each): the first set is the code's budget, and EVERY set is exactly
+    // what was left of it at that moment (4994cad4): at most max(0, budget - elapsed) + 5 ms.
     expect.soft(first?.ms, `(a) the first busy_timeout set is not the step's budget: ${trail}`).toBeGreaterThanOrEqual(budget - 50);
-    expect.soft(budgets.length, `(a) the failure audit was never re-budgeted: ${trail}`).toBeGreaterThanOrEqual(2);
-    expect.soft(rebudget && first ? rebudget.at - first.at : 0, `(a) no wait came between the budget and the re-budget: ${trail}`).toBeGreaterThanOrEqual(budget / 2);
-    // Exactly the remaining budget (4994cad4): at most what was left when it was set, + 5 ms.
-    const left = rebudget ? Math.max(0, budget - (rebudget.at - stepStart)) + 5 : -1;
-    expect.soft(rebudget?.ms, `(a) the failure audit's budget is not what was left (≤ ${left.toFixed(0)} ms): ${trail}`).toBeLessThanOrEqual(left);
-    // The OUTCOME: the UPDATE failed (the warn above), the failure audit RAN after its re-budget, and nothing waited a
-    // second budget after it.
-    expect.soft(audits.some((a) => rebudget !== undefined && a >= rebudget.at), `the failure audit never ran after its re-budget: ${trail}`).toBe(true);
-    expect.soft(rebudget ? endedAt - rebudget.at : Infinity, `something waited after the re-budget: ${trail}`).toBeLessThan(budget / 2);
+    for (const x of budgets) {
+      const left = Math.max(0, budget - (x.at - stepStart)) + 5;
+      expect.soft(x.ms, `(a) a statement's budget is not what was left (≤ ${left.toFixed(0)} ms): ${trail}`).toBeLessThanOrEqual(left);
+    }
+    // The OUTCOME: the UPDATE failed under the held lock (its warn above), and NOTHING waited after it: the failure audit
+    // runs on what is left, or is skipped when nothing is (ruling c151a242).
+    const failedAt = warnTimes.find((w) => w.text.includes("session-end failed"))?.at;
+    expect.soft(failedAt !== undefined ? endedAt - failedAt : Infinity, `something waited after the UPDATE failed: ${trail}`).toBeLessThan(budget / 2);
+    expect.soft(audits.every((a) => failedAt === undefined || a >= failedAt), `an audit before the UPDATE's failure: ${trail}`).toBe(true);
     // (b) Linux keeps the wall bound (one budget, not one per statement).
     if (process.platform === "linux") expect.soft(took, `(b) the UPDATE and its failure audit took ${took.toFixed(0)} ms for a ${budget} ms budget`).toBeLessThan(budget + 250);
   }, 30_000);
@@ -1377,6 +1385,206 @@ describe("item 6, ruling 53a6da3d (R6 P2-2): claim by rename, read after the cla
   it("amendment 1: the reconcile reads no path and stamps no path (no readFileSync, no utimesSync in src/auth-rejection-audit.ts): every read and stamp goes through its own fd", () => {
     const src = fs.readFileSync(path.join(REPO, "src", "auth-rejection-audit.ts"), "utf-8").replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
     expect(src).not.toMatch(/\bfs\.(readFileSync|utimesSync)\(/);
+  });
+});
+
+describe("item 6, review R7: every unregister statement on one deadline; none without budget; the exit listener", () => {
+  const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid!;
+  const marker = () => path.join(ROOT, api<string>("AUTH_REJECTION_MARKER"));
+  const rej = (source: string) => ({ source, transport: "http", reason: "unknown_token", tool: "discover_agents", claimedName: null });
+  type Mods = { st: Record<string, any>; sh: Record<string, any>; live: Record<string, any> };
+  const mods = async (): Promise<Mods> => ({
+    st: (await import("../src/transport/stdio.js")) as Record<string, any>,
+    sh: (await import("../src/shutdown.js")) as Record<string, any>,
+    live: (await import("../src/liveness.js")) as Record<string, any>,
+  });
+  /** A dead-anchored stdio session (a dead pid, this host's pinned id, its captured session), as the unregister needs. */
+  const deadSession = async (name: string) => {
+    const m = await mods();
+    const host = "r7-test-host";
+    const dead = deadPid();
+    const startedAt = "r7-start-token";
+    db.registerAgent(name, "r", []);
+    const sid = db.getAgentSessionId(name);
+    m.live._resetOwnHostIdForTests(host);
+    db.getDb().prepare("UPDATE agents SET host_id = ?, agent_pid = ?, agent_pid_start = ? WHERE name = ?").run(host, dead, startedAt, name);
+    m.st._setDetectedAgentProcessForTests({ pid: dead, startedAt });
+    m.st.updateCapturedSessionId(sid);
+    const savedName = process.env.RELAY_AGENT_NAME;
+    process.env.RELAY_AGENT_NAME = name;
+    return {
+      m,
+      cleanup: () => {
+        restoreEnv("RELAY_AGENT_NAME", savedName);
+        m.st._setDetectedAgentProcessForTests(null);
+        m.st.updateCapturedSessionId(null);
+        m.live._resetOwnHostIdForTests();
+      },
+    };
+  };
+  /** Every busy_timeout set and every prepared statement, timed; `onPrepare` runs a hook when a statement matches. */
+  const timeline = (onPrepare: Array<{ re: RegExp; run: () => void; once?: boolean }> = []) => {
+    const conn = db.getDb() as unknown as { pragma: (q: string, o?: unknown) => unknown; prepare: (q: string) => unknown };
+    const origPragma = conn.pragma.bind(conn);
+    const origPrepare = conn.prepare.bind(conn);
+    const sets: Array<{ ms: number; at: number }> = [];
+    const prepared: Array<{ sql: string; at: number }> = [];
+    const fired = new Set<number>();
+    const p1 = vi.spyOn(conn, "pragma").mockImplementation(((q: string, o?: unknown) => {
+      const m = /^busy_timeout\s*=\s*(\d+)/.exec(q);
+      if (m) sets.push({ ms: Number(m[1]), at: performance.now() });
+      return origPragma(q, o);
+    }) as never);
+    const p2 = vi.spyOn(conn, "prepare").mockImplementation(((q: string) => {
+      prepared.push({ sql: q, at: performance.now() });
+      onPrepare.forEach((h, k) => {
+        if (h.re.test(q) && !fired.has(k)) {
+          fired.add(k);
+          h.run();
+        }
+      });
+      return origPrepare(q);
+    }) as never);
+    return {
+      sets,
+      prepared,
+      at: (re: RegExp) => prepared.find((x) => re.test(x.sql))?.at,
+      restore: () => {
+        p1.mockRestore();
+        p2.mockRestore();
+      },
+    };
+  };
+  /**
+   * A write lock taken SYNCHRONOUSLY from inside a spy: a worker BEGINs IMMEDIATE and signals through shared memory
+   * (Atomics); it releases after `holdMs` on ITS OWN clock, while this thread may be blocked in SQLite's busy wait.
+   */
+  const syncLockTaker = async () => {
+    const flag = new Int32Array(new SharedArrayBuffer(4));
+    const w = new Worker(
+      `const { parentPort, workerData } = require("worker_threads");
+       const Database = require(workerData.bsq);
+       const flag = new Int32Array(workerData.sab);
+       parentPort.on("message", (m) => {
+         const c = new Database(workerData.db);
+         c.pragma("busy_timeout = 0");
+         c.exec("BEGIN IMMEDIATE");
+         Atomics.store(flag, 0, 1);
+         Atomics.notify(flag, 0);
+         setTimeout(() => { try { c.exec("ROLLBACK"); c.close(); } catch {} Atomics.store(flag, 0, 2); Atomics.notify(flag, 0); }, m.holdMs);
+       });
+       parentPort.postMessage("ready");`,
+      { eval: true, workerData: { db: DB_PATH, bsq: BSQ, sab: flag.buffer } },
+    );
+    await new Promise<void>((resolve, reject) => {
+      w.once("error", reject);
+      w.once("message", () => resolve());
+    });
+    return {
+      take: (holdMs: number) => {
+        Atomics.store(flag, 0, 0);
+        w.postMessage({ holdMs });
+        if (Atomics.wait(flag, 0, 0, 5_000) === "timed-out") throw new Error("the worker never took the lock");
+      },
+      close: async () => {
+        await until(() => Atomics.load(flag, 0) !== 1, 10_000); // its own release first: never kill a lock holder
+        await w.terminate();
+      },
+    };
+  };
+
+  it("(R7 P2-2) the UPDATE's re-budget comes IMMEDIATELY before the UPDATE, after its SELECT and liveness work", async () => {
+    const s = await deadSession("r7-order-agent");
+    const tl = timeline();
+    try {
+      await s.m.st.endStdioSessionOnShutdown({ reason: "SIGTERM", code: 143, deadlineAt: Date.now() + (s.m.sh.BEFORE_FLUSH_RESERVE_MS as number) + 400 });
+    } finally {
+      tl.restore();
+      s.cleanup();
+    }
+    const sel = tl.at(/SELECT host_id, agent_pid, agent_pid_start FROM agents/);
+    const upd = tl.at(/UPDATE agents SET session_id = NULL/);
+    expect(sel !== undefined && upd !== undefined, `the SELECT and the UPDATE both ran: ${JSON.stringify(tl.prepared.map((x) => x.sql.slice(0, 40)))}`).toBe(true);
+    const lastSet = tl.sets.filter((x) => x.at <= upd!).pop();
+    expect(lastSet && lastSet.at >= sel!, `the UPDATE's re-budget came before its SELECT: ${JSON.stringify({ sel, upd, sets: tl.sets })}`).toBe(true);
+  });
+
+  it("(R7 P2-2) the audit INSERT succeeds late (a lock released mid-wait), then the retention DELETE meets a held lock: the DELETE is re-budgeted to what is LEFT", async () => {
+    const s = await deadSession("r7-purge-agent");
+    const taker = await syncLockTaker();
+    const savedInterval = process.env.RELAY_AUDIT_LOG_PURGE_INTERVAL;
+    process.env.RELAY_AUDIT_LOG_PURGE_INTERVAL = "1"; // this insert drives the piggyback purge
+    (db as unknown as Record<string, any>)._resetAuditPurgeCounterForTests();
+    const BUDGET = 600;
+    const tl = timeline([
+      { re: /INSERT INTO audit_log/, run: () => taker.take(250) }, // the INSERT waits ~250 ms, then succeeds
+      { re: /DELETE FROM audit_log WHERE created_at/, run: () => taker.take(1_500) }, // the DELETE meets a held lock
+    ]);
+    let stepStart = 0;
+    let endedAt = 0;
+    let budget = 0;
+    try {
+      const ctx = { reason: "SIGTERM", code: 143, deadlineAt: Date.now() + (s.m.sh.BEFORE_FLUSH_RESERVE_MS as number) + BUDGET };
+      stepStart = performance.now();
+      budget = (s.m.sh.waitBudgetMs as (c: unknown, cap: number) => number)(ctx, 5_000);
+      try {
+        await s.m.st.endStdioSessionOnShutdown(ctx);
+      } catch {
+        /* a failed step is the shutdown's to log */
+      }
+      endedAt = performance.now();
+    } finally {
+      tl.restore();
+      restoreEnv("RELAY_AUDIT_LOG_PURGE_INTERVAL", savedInterval);
+      s.cleanup();
+      await taker.close();
+    }
+    const ins = tl.at(/INSERT INTO audit_log/);
+    const del = tl.at(/DELETE FROM audit_log WHERE created_at/);
+    const trail = JSON.stringify({ budget, ins, del, sets: tl.sets });
+    expect(ins !== undefined && del !== undefined, `the INSERT and the purge DELETE both ran: ${trail}`).toBe(true);
+    const rebudget = tl.sets.filter((x) => x.at > ins! && x.at <= del!).pop();
+    expect(rebudget, `the DELETE was never re-budgeted (it waited the INSERT's budget again): ${trail}`).toBeDefined();
+    const left = Math.max(0, budget - (rebudget!.at - stepStart)) + 5;
+    expect(rebudget!.ms, `the DELETE's budget is not what was left (≤ ${left.toFixed(0)} ms): ${trail}`).toBeLessThanOrEqual(left);
+    if (process.platform === "linux") expect(endedAt - stepStart, `the step took ${(endedAt - stepStart).toFixed(0)} ms for a ${budget} ms budget`).toBeLessThan(budget + 250);
+  }, 30_000);
+
+  it("(R7 P2-3, ruling c151a242) no unregister budget left: the unregister is SKIPPED (no statement runs), straight on to the final flush", async () => {
+    const s = await deadSession("r7-skip-agent");
+    const tl = timeline();
+    try {
+      try {
+        await s.m.st.endStdioSessionOnShutdown({ reason: "SIGTERM", code: 143, deadlineAt: Date.now() + (s.m.sh.BEFORE_FLUSH_RESERVE_MS as number) - 1 });
+      } catch {
+        /* a skipped step may throw */
+      }
+    } finally {
+      tl.restore();
+      s.cleanup();
+    }
+    expect(tl.at(/UPDATE agents SET session_id = NULL/), `an UPDATE ran with no budget left: ${JSON.stringify(tl.sets)}`).toBeUndefined();
+    expect(tl.at(/INSERT INTO audit_log/), "an audit ran with no budget left").toBeUndefined();
+  });
+
+  it("(R7 P2-3, ruling c151a242) the exit listener is registered ONCE, and writes this process's marker only when something is pending, with no SQLite", () => {
+    const onExit = audit.writeMarkerOnExit as (() => void) | undefined;
+    if (!onExit) throw new Error("src/auth-rejection-audit.ts does not export writeMarkerOnExit (ruling c151a242)");
+    expect(process.listeners("exit").filter((l) => l === onExit).length, "registered once").toBe(1);
+    flush();
+    onExit();
+    expect(fs.existsSync(marker()), "a marker with nothing pending").toBe(false);
+    audit.recordAuthRejection(rej("10.70.0.1"));
+    const conn = db.getDb() as unknown as { prepare: (q: string) => unknown };
+    const spy = vi.spyOn(conn, "prepare");
+    try {
+      onExit();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fs.existsSync(marker()), "no marker with a refusal pending").toBe(true);
+    expect(spy, "the exit listener touched SQLite").not.toHaveBeenCalled();
+    flush();
   });
 });
 
@@ -1666,6 +1874,33 @@ describe("item 6, review R5 P2-1: a REAL stdio process: the waits before the fin
       }
     }, 60_000);
   }
+
+  it("(R7 P2-3 i, KNOWN-BAD on c5eb4707) the HARD deadline fires before the final flush (1 ms, a pending refusal, replies in flight): the exit listener leaves the marker, and the guard reads NOT_EVALUATED", async (ctx) => {
+    const s = await startStdio(1);
+    try {
+      const before = guard.snapshotLiveDb(path.join(s.root, "relay.db"));
+      await stallReplies(s);
+      const sentAt = await refuseHeld(s, 2);
+      const exitAt = await stop(s, "SIGTERM");
+      finalPathOrSkip(ctx, sentAt, exitAt);
+      expect(s.stderr(), "the hard deadline did not fire").toMatch(/did not finish within 1ms/);
+      expect(fs.existsSync(markerOf(s)), `the hard exit left no marker: the refusal vanished: ${s.stderr().slice(-1500)}`).toBe(true);
+      const text = ((await (guard as Record<string, any>).guardAfterSettled({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 })).lines as string[]).join("\n");
+      expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    } finally {
+      await stopAndRemove([s.child], s.root);
+    }
+  }, 60_000);
+
+  it("(R7 P2-3 iii) a normal exit with NOTHING pending leaves no marker", async () => {
+    const s = await startStdio(600);
+    try {
+      await stop(s, "SIGTERM");
+      expect(fs.existsSync(markerOf(s)), "a marker with nothing pending").toBe(false);
+    } finally {
+      await stopAndRemove([s.child], s.root);
+    }
+  }, 60_000);
 
   it("(R5 P2-1) a deadline SHORTER than the reserves (250 ms): no time for a write, so the process leaves its pending MARKER (the fallback), never nothing", async (ctx) => {
     const s = await startStdio(250);
