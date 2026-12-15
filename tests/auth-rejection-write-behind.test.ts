@@ -90,25 +90,33 @@ type Row = { id: string; agent_name: string | null; error: string; params_summar
 const rows = (): Row[] => db.getDb().prepare("SELECT id, agent_name, error, params_summary, params_json, created_at FROM audit_log WHERE tool = 'auth_rejection' ORDER BY created_at, id").all() as Row[];
 const countOf = (r: Row): number => Number(/count=(\d+)/.exec(r.params_summary)?.[1] ?? NaN);
 
+/** The lock holder's bounded wait for a writer busy at its start: under every hold cap and row timeout here. */
+const HOLDER_ACQUIRE_WAIT_MS = 10_000;
+
 /** Another thread holds the DB's write lock (BEGIN IMMEDIATE on its own connection) until release() or `capMs`. */
 async function holdWriteLock(capMs: number): Promise<{ release: () => Promise<void> }> {
   return holdWriteLockOn(DB_PATH, capMs);
 }
 
-/** Another thread holds `dbPath`'s write lock (BEGIN IMMEDIATE on its own connection) until release() or `capMs`. */
+/**
+ * Another thread holds `dbPath`'s write lock (BEGIN IMMEDIATE on its own connection) until release() or `capMs`.
+ * It TAKES the lock with a bounded wait (HOLDER_ACQUIRE_WAIT_MS), then says "held". A writer busy at that instant
+ * delays it; it no longer fails it. A just-started daemon is such a writer: its READY line comes before its one-time
+ * foreign key audit's UPDATE (the #513 flake: job 152465333799).
+ */
 async function holdWriteLockOn(dbPath: string, capMs: number): Promise<{ release: () => Promise<void> }> {
   const w = new Worker(
     `const { parentPort, workerData } = require("worker_threads");
      const Database = require(workerData.bsq);
      const c = new Database(workerData.db);
-     c.pragma("busy_timeout = 0");
+     c.pragma("busy_timeout = " + workerData.acquireWait);
      c.exec("BEGIN IMMEDIATE");
      parentPort.postMessage("held");
      let done = false;
      const release = () => { if (done) return; done = true; try { c.exec("ROLLBACK"); c.close(); } catch {} parentPort.postMessage("released"); };
      const t = setTimeout(release, workerData.cap);
      parentPort.on("message", (m) => { if (m === "release") { clearTimeout(t); release(); } });`,
-    { eval: true, workerData: { db: dbPath, cap: capMs, bsq: BSQ } },
+    { eval: true, workerData: { db: dbPath, cap: capMs, bsq: BSQ, acquireWait: HOLDER_ACQUIRE_WAIT_MS } },
   );
   let released!: () => void;
   const releasedP = new Promise<void>((r) => (released = r));
