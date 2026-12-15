@@ -526,6 +526,18 @@ print(json.dumps({
 # ONLY on a POSITIVELY observed mismatch (the F1 mode rule): no DB read, or no row
 # for this agent, means the anchor is UNKNOWN, which is cannot-judge, and sends
 # nothing.
+# liveness_heal_skipped STEP RC: the ONE named stderr line for a self-heal step that was ATTEMPTED and did not complete
+# (ruling a82ff26f). A watchdog cut (124) names its time, in the shape of relay_ps_run's cut; anything else "failed".
+# The self-heal stays silent only when nothing was needed or knowable (no token, no pid, no DB or row, no owner
+# endpoint, or the steady state). The verdict is unchanged: the mail was read, and the self-heal is best-effort.
+liveness_heal_skipped() {
+  if [ "$2" -eq 124 ]; then
+    echo "[bot-relay] liveness self-heal skipped: $1 did not finish within ${RELAY_STEP_SECS}s" >&2
+  else
+    echo "[bot-relay] liveness self-heal skipped: $1 failed" >&2
+  fi
+}
+
 liveness_self_heal() {
   local db="$1"
   [ -z "$AGENT_TOKEN" ] && return 0
@@ -542,8 +554,8 @@ liveness_self_heal() {
   # interpolated into sqlite command text. One read for both fields.
   # Every blocking step here takes what is LEFT of the budget (relay_budget_for),
   # the read under the watchdog; a skipped step is a skipped self-heal.
-  local stored
-  relay_budget_for "the liveness read" 1 margin || return 0
+  local stored rc=0
+  relay_budget_for "the liveness read" 2 margin || return 0
   stored=$(relay_run_capture "$RELAY_STEP_SECS" /dev/null env AN="$AGENT_NAME" DBP="$db" RELAY_STEP_SECS="$RELAY_STEP_SECS" python3 -c '
 import os, sqlite3, sys, urllib.parse
 try:
@@ -552,9 +564,15 @@ try:
 except Exception:
     sys.exit(1)
 if not r:
-    sys.exit(1)
+    sys.exit(3)
 sys.stdout.write("%s\x1f%s" % (r[0], r[1]))
-' 2>/dev/null) || return 0
+' 2>/dev/null) || rc=$?
+  # No row for this agent (3): the anchor is UNKNOWN here, nothing to judge, silent. A cut or a failed read: named.
+  [ "$rc" -eq 3 ] && return 0
+  if [ "$rc" -ne 0 ]; then
+    liveness_heal_skipped "the liveness read" "$rc"
+    return 0
+  fi
   stored_pid="${stored%%$'\x1f'*}"
   stored_start="${stored#*$'\x1f'}"
   [ "$stored_pid" = "$stored" ] && stored_start=""
@@ -589,7 +607,10 @@ if st:
 print(json.dumps(args))
 ' 2>/dev/null) || return 0
   relay_budget_for "the liveness restamp" 2 margin || return 0
-  RELAY_AGENT_TOKEN="$AGENT_TOKEN" relay_owner_tool "$RELAY_CLI" "$RELAY_STEP_SECS" report_liveness "$args" >/dev/null 2>&1 || return 0
+  # Its own output stays discarded (a door reply, a token-free error): ONE named line says the step did not complete.
+  rc=0
+  RELAY_AGENT_TOKEN="$AGENT_TOKEN" relay_owner_tool "$RELAY_CLI" "$RELAY_STEP_SECS" report_liveness "$args" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] && liveness_heal_skipped "the liveness restamp" "$rc"
   return 0
 }
 
@@ -605,8 +626,8 @@ liveness_self_heal_owner() {
   [ "${RELAY_RES_HOOK_DB:-}" = http ] || return 0
   command -v relay_agent_pid >/dev/null 2>&1 || return 0
   relay_whole_match "$AGENT_NAME" '^[A-Za-z0-9_.-]{1,64}$' || return 0
-  local stored stored_pid stored_start cur_pid cur_start need=0
-  relay_budget_for "the stored anchor's parse" 1 margin || return 0
+  local stored stored_pid stored_start cur_pid cur_start need=0 rc=0
+  relay_budget_for "the stored anchor's parse" 2 margin || return 0
   stored=$(printf '%s' "${RELAY_OWNER_OUT:-}" | relay_run_streamed "$RELAY_STEP_SECS" python3 -c '
 import json, sys
 try:
@@ -614,10 +635,16 @@ try:
 except Exception:
     sys.exit(1)
 if not isinstance(a, dict):
-    sys.exit(1)
+    sys.exit(3)
 pid, st = a.get("agent_pid"), a.get("agent_pid_start")
 sys.stdout.write("%s\x1f%s" % ("" if pid is None else int(pid), "" if st is None else st))
-' 2>/dev/null) || return 0
+' 2>/dev/null) || rc=$?
+  # An older owner whose peek carries no anchor (3): nothing knowable, silent. A cut or a failed parse: named.
+  [ "$rc" -eq 3 ] && return 0
+  if [ "$rc" -ne 0 ]; then
+    liveness_heal_skipped "the stored anchor's parse" "$rc"
+    return 0
+  fi
   stored_pid="${stored%%$'\x1f'*}"
   stored_start="${stored#*$'\x1f'}"
   # The walkers' stderr is relay_ps's NAMED cut (nothing else): never discarded.
@@ -631,7 +658,9 @@ sys.stdout.write("%s\x1f%s" % ("" if pid is None else int(pid), "" if st is None
   fi
   [ "$need" -eq 0 ] && return 0
   relay_budget_for "the liveness restamp" 2 margin || return 0
-  relay_owner_liveness "$RELAY_CLI" "$AGENT_NAME" "$RELAY_STEP_SECS" "$cur_pid" "$cur_start" || return 0
+  rc=0
+  relay_owner_liveness "$RELAY_CLI" "$AGENT_NAME" "$RELAY_STEP_SECS" "$cur_pid" "$cur_start" || rc=$?
+  [ "$rc" -ne 0 ] && liveness_heal_skipped "the liveness restamp" "$rc"
   return 0
 }
 
