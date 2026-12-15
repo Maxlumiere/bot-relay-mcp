@@ -1,0 +1,341 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * A static scan for shell constructs that can hide a failing command's exit status (tests/shell-pipe-mask-scan.test.ts).
+ *
+ * Three rules, each a finding unless the test's allow-list names the line with a reason:
+ *  - "no-pipefail":  a pipe while pipefail is OFF. The pipeline's status is its LAST command's, so a failing earlier
+ *                    command is lost. A left side that is one plain `echo`/`printf` with no command substitution is not
+ *                    flagged (it can fail only on a write error).
+ *  - "early-reader": a pipe into a reader that can exit before its input ends (`grep -q`, `grep -m`, `head`, `read`,
+ *                    `true`, `:`) while pipefail is ON. The writer then dies of SIGPIPE (141) and pipefail returns it,
+ *                    so the reader's own answer is replaced: `! printf … | grep -q X` PASSES an output holding X.
+ *  - "procsub":      a process substitution `<(…)` / `>(…)`. Its command's exit status is never seen by the shell.
+ *
+ * The lexer knows quotes (across lines), comments, `\` escapes, `$(…)`, `$((…))`, `${…}`, backticks, `[[ … ]]`,
+ * here-documents (`<<`, `<<-`; `<<<` is a here-string), and `case` pattern alternation. It does NOT evaluate: pipefail
+ * is followed LEXICALLY (a `set -o pipefail` / `set +o pipefail` line, outside comments), and a sourced file is judged
+ * as written, on its own. Readers that exit early through their script (`sed …q`, `awk … exit`) are not recognised.
+ */
+
+export type Rule = "no-pipefail" | "early-reader" | "procsub";
+export interface Finding {
+  line: number; // 1-based line in the scanned text
+  rule: Rule;
+  text: string; // that line, trimmed
+  detail: string;
+}
+
+const EARLY_READERS = new Set(["head", "read", "true", ":"]);
+
+/** Is `reader` (the command text after a pipe) one that may exit before reading all of its input? */
+export function earlyReader(reader: string): string | null {
+  const words = reader.trim().split(/\s+/).filter(Boolean);
+  while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift(); // VAR=value prefixes
+  if (words[0] === "!" ) words.shift();
+  const cmd = words[0] ?? "";
+  if (EARLY_READERS.has(cmd)) return cmd;
+  if (cmd === "grep" || cmd === "egrep" || cmd === "fgrep") {
+    for (const w of words.slice(1)) {
+      if (w === "--") break;
+      if (/^--(quiet|silent|max-count)(=|$)/.test(w)) return `grep ${w}`;
+      if (/^-[A-Za-z]*[qm]/.test(w) && !w.startsWith("--")) return `grep ${w}`;
+    }
+  }
+  return null;
+}
+
+interface PipeEvent { idx: number; left: string; reader: string; }
+interface Lexed { pipes: PipeEvent[]; procsubs: number[]; }
+
+/** Lex shell source: every unquoted pipe (with its pipeline's left text and its reader) and every process substitution. */
+export function lex(src: string): Lexed {
+  const pipes: PipeEvent[] = [];
+  const procsubs: number[] = [];
+  const n = src.length;
+  // Start of the current pipeline (after a separator), for the left-side text.
+  let cmdStart = 0;
+  const pendingHeredocs: { word: string; strip: boolean }[] = [];
+  // case handling: a stack of modes.
+  const caseStack: ("pre-in" | "pattern" | "body")[] = [];
+
+  const isWordStart = (k: number) => k === 0 || /[\s;&|()`{}!]/.test(src[k - 1]);
+  const skipSingle = (k: number) => { // k at the opening '
+    const e = src.indexOf("'", k + 1);
+    return e === -1 ? n : e + 1;
+  };
+  // Skip a double-quoted string; code inside $(…) and `…` is lexed (pipes there are real).
+  const skipDouble = (k: number): number => {
+    let j = k + 1;
+    while (j < n) {
+      const c = src[j];
+      if (c === "\\") { j += 2; continue; }
+      if (c === '"') return j + 1;
+      if (c === "$" && src[j + 1] === "(" && src[j + 2] === "(") { j = skipArith(j); continue; }
+      if (c === "$" && src[j + 1] === "(") { j = code(j + 2, ")"); continue; }
+      if (c === "$" && src[j + 1] === "{") { j = skipBrace(j + 1); continue; }
+      if (c === "`") { j = code(j + 1, "`"); continue; }
+      j++;
+    }
+    return n;
+  };
+  const skipBrace = (k: number): number => { // k at '{' of ${
+    let depth = 0;
+    let j = k;
+    while (j < n) {
+      const c = src[j];
+      if (c === "\\") { j += 2; continue; }
+      if (c === "'") { j = skipSingle(j); continue; }
+      if (c === '"') { j = skipDouble(j); continue; }
+      if (c === "{") depth++;
+      else if (c === "}") { depth--; if (depth === 0) return j + 1; }
+      j++;
+    }
+    return n;
+  };
+  const skipArith = (k: number): number => { // k at '$' of $((
+    let depth = 0;
+    let j = k + 1;
+    while (j < n) {
+      if (src[j] === "(") depth++;
+      else if (src[j] === ")") { depth--; if (depth === 0) return j + 1; }
+      j++;
+    }
+    return n;
+  };
+  const skipTest = (k: number): number => { // k at '[' of [[
+    let j = k + 2;
+    while (j < n) {
+      const c = src[j];
+      if (c === "\\") { j += 2; continue; }
+      if (c === "'") { j = skipSingle(j); continue; }
+      if (c === '"') { j = skipDouble(j); continue; }
+      if (c === "]" && src[j + 1] === "]") return j + 2;
+      j++;
+    }
+    return n;
+  };
+  const readerText = (k: number): string => { // text after a pipe up to the next control operator on that line
+    let j = k;
+    while (j < n && /[\s\\]/.test(src[j])) j++; // a pipe may end its line: the reader is on the next one
+    let out = "";
+    while (j < n) {
+      const c = src[j];
+      if (c === "\n" || c === ";" || c === "|" || c === "&" || c === ")" || c === "}") break;
+      if (c === "'" ) { const e = skipSingle(j); out += src.slice(j, e); j = e; continue; }
+      if (c === '"') { const e = skipDouble(j); out += src.slice(j, e); j = e; continue; }
+      if (c === "\\" && src[j + 1] === "\n") { j += 2; out += " "; continue; }
+      out += c;
+      j++;
+    }
+    return out;
+  };
+
+  /** Lex code from k until `term` (")" for $( and <( , "`" for backticks, "" for the whole text). Returns the index after it. */
+  function code(k: number, term: string): number {
+    let j = k;
+    let depth = 0; // bare ( … ) subshells inside this context
+    const savedStart = cmdStart;
+    cmdStart = j;
+    while (j < n) {
+      const c = src[j];
+      if (term && c === term && depth === 0 && !(term === ")" && caseStack.length && caseStack[caseStack.length - 1] === "pattern")) {
+        cmdStart = savedStart;
+        return j + 1;
+      }
+      if (c === "\\") { j += 2; continue; }
+      if (c === "'") { j = skipSingle(j); continue; }
+      if (c === '"') { j = skipDouble(j); continue; }
+      if (c === "`") { j = code(j + 1, "`"); continue; }
+      if (c === "#" && isWordStart(j)) { const e = src.indexOf("\n", j); j = e === -1 ? n : e; continue; }
+      if (c === "$" && src[j + 1] === "(" && src[j + 2] === "(") { j = skipArith(j); continue; }
+      if (c === "$" && src[j + 1] === "(") { j = code(j + 2, ")"); continue; }
+      if (c === "$" && src[j + 1] === "{") { j = skipBrace(j + 1); continue; }
+      if (c === "(" && src[j + 1] === "(" && isWordStart(j)) { j = skipArith(j - 1); continue; } // (( … )) arithmetic
+      if (c === "[" && src[j + 1] === "[" && isWordStart(j)) { j = skipTest(j); continue; }
+      if ((c === "<" || c === ">") && src[j + 1] === "(") { procsubs.push(j); j = code(j + 2, ")"); continue; }
+      if (c === "<" && src[j + 1] === "<" && src[j + 2] === "<") { j += 3; continue; } // here-string
+      if (c === "<" && src[j + 1] === "<") {
+        const m = /^<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/.exec(src.slice(j, j + 80));
+        if (m) { pendingHeredocs.push({ word: m[3], strip: m[1] === "-" }); j += m[0].length; continue; }
+      }
+      if (c === "\n") {
+        j++;
+        cmdStart = j;
+        while (pendingHeredocs.length) { // skip each here-document body, in order
+          const h = pendingHeredocs.shift()!;
+          for (;;) {
+            if (j >= n) break;
+            const e = src.indexOf("\n", j);
+            const line = src.slice(j, e === -1 ? n : e);
+            j = e === -1 ? n : e + 1;
+            if ((h.strip ? line.replace(/^\t+/, "") : line) === h.word) break;
+          }
+          cmdStart = j;
+        }
+        continue;
+      }
+      // case … in pattern) body ;; esac
+      if (/[a-z]/.test(c) && isWordStart(j)) {
+        const w = /^[a-z]+/.exec(src.slice(j, j + 8))![0];
+        const after = src[j + w.length];
+        const isWord = after === undefined || /[\s;)]/.test(after);
+        if (isWord && w === "case") { caseStack.push("pre-in"); j += 4; continue; }
+        if (isWord && w === "in" && caseStack.length && caseStack[caseStack.length - 1] === "pre-in") { caseStack[caseStack.length - 1] = "pattern"; j += 2; continue; }
+        if (isWord && w === "esac" && caseStack.length) { caseStack.pop(); j += 4; cmdStart = j; continue; }
+        j += w.length;
+        continue;
+      }
+      const mode = caseStack.length ? caseStack[caseStack.length - 1] : null;
+      if (mode === "pattern") {
+        if (c === ")") { caseStack[caseStack.length - 1] = "body"; j++; cmdStart = j; continue; }
+        j++; // a `|` here is pattern alternation
+        continue;
+      }
+      if (mode === "body" && c === ";" && src[j + 1] === ";") { caseStack[caseStack.length - 1] = "pattern"; j += src[j + 2] === "&" ? 3 : 2; continue; }
+      if (mode === "body" && c === ";" && src[j + 1] === "&") { caseStack[caseStack.length - 1] = "pattern"; j += 2; continue; }
+      if (c === "(") { depth++; j++; cmdStart = j; continue; }
+      if (c === ")") { depth--; j++; cmdStart = j; continue; }
+      if (c === "|" && src[j + 1] === "|") { j += 2; cmdStart = j; continue; }
+      if (c === "&" && src[j + 1] === "&") { j += 2; cmdStart = j; continue; }
+      if (c === ">" && src[j + 1] === "|") { j += 2; continue; } // >| clobber
+      if (c === "|") {
+        const k2 = src[j + 1] === "&" ? j + 2 : j + 1;
+        pipes.push({ idx: j, left: src.slice(cmdStart, j), reader: readerText(k2) });
+        j = k2;
+        continue;
+      }
+      if (c === ";" || c === "&" || c === "{" || c === "}") { j++; cmdStart = j; continue; }
+      j++;
+    }
+    cmdStart = savedStart;
+    return n;
+  }
+  code(0, "");
+  return { pipes, procsubs };
+}
+
+const PIPEFAIL_ON = /^\s*set\s+(?:-[A-Za-z]*o\s+pipefail|-o\s+pipefail)\b/;
+const PIPEFAIL_OFF = /^\s*set\s+\+[A-Za-z]*o\s+pipefail\b/;
+
+/** Is `left` one plain echo/printf (no command substitution, no earlier pipe)? */
+function plainEcho(left: string): boolean {
+  const t = left.replace(/^(?:\s+|!|(?:if|then|do|else|elif|while|until)(?=\s))+/, "").trim();
+  return /^(echo|printf)\b/.test(t) && !t.includes("$(") && !t.includes("`") && !t.includes("|");
+}
+
+/** Scan shell text. `pipefailAtStart`: true when the runner starts it with pipefail on; "both" judges it both ways. */
+export function scanShell(src: string, pipefailAtStart: boolean | "both"): Finding[] {
+  const lines = src.split("\n");
+  const lineStarts: number[] = [];
+  let off = 0;
+  for (const l of lines) { lineStarts.push(off); off += l.length + 1; }
+  const lineOf = (idx: number) => { let lo = 0, hi = lineStarts.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (lineStarts[mid] <= idx) lo = mid; else hi = mid - 1; } return lo; };
+  // Lexical pipefail toggles: [line index, on].
+  const toggles: [number, boolean][] = [];
+  lines.forEach((l, k) => {
+    if (l.trimStart().startsWith("#")) return;
+    if (PIPEFAIL_ON.test(l)) toggles.push([k, true]);
+    else if (PIPEFAIL_OFF.test(l)) toggles.push([k, false]);
+  });
+  const pipefailAt = (k: number, start: boolean) => { let s = start; for (const [tk, on] of toggles) if (tk < k) s = on; return s; };
+
+  const { pipes, procsubs } = lex(src);
+  const out: Finding[] = [];
+  const starts = pipefailAtStart === "both" ? [false, true] : [pipefailAtStart];
+  for (const p of pipes) {
+    const k = lineOf(p.idx);
+    for (const start of starts) {
+      const pf = pipefailAt(k, start);
+      if (!pf && !plainEcho(p.left)) out.push({ line: k + 1, rule: "no-pipefail", text: lines[k].trim(), detail: `a pipe without pipefail; left side: ${p.left.trim().slice(-80)}` });
+      const r = earlyReader(p.reader);
+      if (pf && r) out.push({ line: k + 1, rule: "early-reader", text: lines[k].trim(), detail: `under pipefail, '${r}' can exit early; the writer's SIGPIPE (141) replaces its answer` });
+    }
+  }
+  for (const idx of procsubs) {
+    const k = lineOf(idx);
+    out.push({ line: k + 1, rule: "procsub", text: lines[k].trim(), detail: "a process substitution: its command's exit status is never checked" });
+  }
+  // One finding per (line, rule).
+  const seen = new Set<string>();
+  return out.filter((f) => { const key = `${f.line}:${f.rule}`; if (seen.has(key)) return false; seen.add(key); return true; }).sort((a, b) => a.line - b.line || a.rule.localeCompare(b.rule));
+}
+
+export interface RunBlock { line: number; body: string; shell: "bash-pipefail" | "bash" | "unknown" | "not-bash"; }
+
+/**
+ * Every `run:` body of a GitHub Actions workflow, with the shell it runs under. Text-based: a block scalar (`run: |`)
+ * or a one-line value. The shell: the step's own `shell:`, else the runner's default (`bash -e {0}`, NO pipefail, on
+ * Linux and macOS; pwsh on Windows); with `runs-on` from an expression, "unknown" (judged both ways). A `defaults:`
+ * key anywhere is refused (this extractor does not model it).
+ */
+export function workflowRuns(yaml: string, file: string): RunBlock[] {
+  const lines = yaml.split("\n");
+  if (lines.some((l) => /^\s*defaults:\s*$/.test(l))) throw new Error(`${file}: a 'defaults:' key: the scan does not model a default shell; extend tests/_helpers/shell-pipe-scan.ts`);
+  const indent = (l: string) => l.length - l.trimStart().length;
+  const out: RunBlock[] = [];
+  for (let k = 0; k < lines.length; k++) {
+    const m = /^(\s*)(-\s+)?run:\s*(.*)$/.exec(lines[k]);
+    if (!m) continue;
+    const keyIndent = m[1].length + (m[2] ? m[2].length : 0);
+    const value = m[3].replace(/\s+#.*$/, "");
+    let body: string;
+    let bodyLine: number;
+    if (/^[|>][-+]?\s*$/.test(value)) {
+      const blk: string[] = [];
+      let j = k + 1;
+      let blockIndent = -1;
+      for (; j < lines.length; j++) {
+        const l = lines[j];
+        if (l.trim() === "") { blk.push(""); continue; }
+        if (indent(l) <= keyIndent) break;
+        if (blockIndent === -1) blockIndent = indent(l);
+        blk.push(l.slice(blockIndent));
+      }
+      while (blk.length && blk[blk.length - 1] === "") blk.pop();
+      body = blk.join("\n");
+      bodyLine = k + 2;
+    } else {
+      body = value.replace(/^'(.*)'$/, (_s, x: string) => x.replace(/''/g, "'")).replace(/^"(.*)"$/, "$1");
+      bodyLine = k + 1;
+    }
+    // The step: up to its `- ` (dash at keyIndent - 2, or this line) and down to the next one.
+    let top = k;
+    if (!m[2]) { while (top > 0 && !(new RegExp(`^\\s{${Math.max(keyIndent - 2, 0)}}-\\s`).test(lines[top]))) top--; }
+    let bottom = k + 1;
+    while (bottom < lines.length && !(lines[bottom].trim() !== "" && indent(lines[bottom]) < keyIndent) && !(new RegExp(`^\\s{${Math.max(keyIndent - 2, 0)}}-\\s`).test(lines[bottom]))) bottom++;
+    const stepLines = lines.slice(top, bottom);
+    const shellLine = stepLines.find((l) => new RegExp(`^\\s{${keyIndent}}shell:|^\\s{${Math.max(keyIndent - 2, 0)}}-\\s+shell:`).test(l));
+    let shell: RunBlock["shell"];
+    if (shellLine) {
+      const s = shellLine.replace(/^.*shell:\s*/, "").replace(/\s+#.*$/, "").trim();
+      if (s === "bash" || /pipefail/.test(s)) shell = "bash-pipefail";
+      else if (/^(bash|sh)\b/.test(s)) shell = "bash";
+      else shell = "not-bash";
+    } else {
+      // The job's runs-on: the nearest `runs-on:` above this step.
+      let r = k;
+      while (r >= 0 && !/^\s*runs-on:/.test(lines[r])) r--;
+      const runsOn = r >= 0 ? lines[r].replace(/^\s*runs-on:\s*/, "").trim() : "";
+      if (/\$\{\{/.test(runsOn)) shell = "unknown";
+      else if (/windows/i.test(runsOn)) shell = "not-bash";
+      else shell = "bash";
+    }
+    out.push({ line: bodyLine, body, shell });
+  }
+  return out;
+}
+
+/** Scan a workflow: findings with workflow line numbers. pwsh/cmd bodies are not scanned. */
+export function scanWorkflow(yaml: string, file: string): Finding[] {
+  const out: Finding[] = [];
+  for (const run of workflowRuns(yaml, file)) {
+    if (run.shell === "not-bash") continue;
+    const start = run.shell === "bash-pipefail" ? true : run.shell === "bash" ? false : "both";
+    for (const f of scanShell(run.body, start)) out.push({ ...f, line: run.line + f.line - 1 });
+  }
+  return out;
+}
