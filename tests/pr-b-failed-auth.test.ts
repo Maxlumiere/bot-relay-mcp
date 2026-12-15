@@ -1572,6 +1572,39 @@ describe("the timing-bar decision rule (pure; always runs; not matched by the is
     }
     expect(msg, "a final NOT_EVALUATED is labelled as such: it never asserts a code failure").not.toMatch(/\bFAIL\b/);
   });
+  it("PER-BAR ATTEMPTS (ruling 1a52b25c): on macOS the noisy unknown-provenance bar gets 4 attempts; every other bar, and every bar on Linux and Windows, keeps 3", async () => {
+    const UP = "unknown-provenance, token-only";
+    const scripted = async (label: string, platform: NodeJS.Platform, statuses: Outcome["status"][]) => {
+      let calls = 0;
+      const lines: string[] = [];
+      const real = console.log;
+      console.log = (...a: unknown[]) => void lines.push(a.map(String).join(" "));
+      try {
+        const a = await untilEvaluated(label, async (n) => (calls++, n), (n) => ({ status: statuses[n - 1], why: [`scripted ${statuses[n - 1]}`] }), platform);
+        return { ...a, calls, lines };
+      } finally {
+        console.log = real;
+      }
+    };
+    const NE = "NOT_EVALUATED" as const;
+    const noisy = [NE, NE, NE, NE, NE, NE];
+    // macOS, the noisy bar: a 4th attempt runs, and decides.
+    const mac = await scripted(UP, "darwin", noisy);
+    expect([mac.calls, mac.final.status], "macOS unknown-provenance: 4 attempts, then a FINAL NOT_EVALUATED (never a 5th)").toEqual([4, NE]);
+    const macLate = await scripted(UP, "darwin", [NE, NE, NE, "EVALUATED"]);
+    expect([macLate.calls, macLate.final.status], "the 4th attempt is a real attempt: it decides when it is evaluated").toEqual([4, "EVALUATED"]);
+    expect(macLate.lines.filter((l) => /ATTEMPT \d unknown-provenance, token-only NOT_EVALUATED .* of 4$/.test(l)), macLate.lines.join("\n")).toHaveLength(3);
+    // Every other OS keeps 3 for the same bar.
+    for (const os of ["linux", "win32"] as NodeJS.Platform[]) {
+      const other = await scripted(UP, os, noisy);
+      expect([other.calls, other.final.status], `${os} unknown-provenance keeps 3`).toEqual([3, NE]);
+    }
+    // Every other bar keeps 3 on macOS.
+    for (const label of ["A/A control vs control", "(b) wrong token, register_agent", "(c) wrong token, get_messages", "(d) unknown token, token-only", "scripted"]) {
+      const other = await scripted(label, "darwin", noisy);
+      expect([other.calls, other.final.status], `macOS ${label} keeps 3`).toEqual([3, NE]);
+    }
+  });
   it("THE RETRY SELF-TEST (ruling R1), REPLAYING CI run 38701178186 a1 (macOS) under the (6) rule: attempt 1 planted and covered; attempt 2 UNPLANTED (517.6 ms, the sentinel 176.4 ms inside it: 341.2 ms uncovered, so NOT_EVALUATED now); attempt 3 an unplanted natural breach the sentinel does not overlap at all (FAIL). The old self-test asserted the live verdict and goes red; the new one asserts the retry machinery and REPORTS the FAIL", async () => {
     const r = (o: Partial<Reading> = {}): Reading => ({ healthMax: 60, eldMax: 60, eldHist: 60, mainGapCount: 0, tickerBusy: 0, shed: 0, breaches: [], sentinelGaps: [], sentinelMax: 0, loadGapMax: 0, gcMax: 0, windowFrom: 0, procWhy: "a replayed reading (CI run 38701178186's logged values, or a synthetic one of their shape), which carries no counters", ...o });
     const controlHealth = [63.2, 150.8, 127.8, 73.8, 64.9, 58.5, 61.8, 37.4, 98.3]; // attempt 2's control arm, as logged
