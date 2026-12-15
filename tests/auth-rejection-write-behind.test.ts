@@ -90,7 +90,11 @@ type Row = { id: string; agent_name: string | null; error: string; params_summar
 const rows = (): Row[] => db.getDb().prepare("SELECT id, agent_name, error, params_summary, params_json, created_at FROM audit_log WHERE tool = 'auth_rejection' ORDER BY created_at, id").all() as Row[];
 const countOf = (r: Row): number => Number(/count=(\d+)/.exec(r.params_summary)?.[1] ?? NaN);
 
-/** The lock holder's bounded wait for a writer busy at its start: under every hold cap and row timeout here. */
+/**
+ * How long the lock holder keeps trying for the lock, while a writer busy at its start holds it, before it fails. A
+ * bound only: the writers it can meet (a just-started daemon's one-time write, an in-process flush) hold the lock for
+ * milliseconds. Each hold cap (`capMs`) counts from the acquisition, never from this wait.
+ */
 const HOLDER_ACQUIRE_WAIT_MS = 10_000;
 
 /** Another thread holds the DB's write lock (BEGIN IMMEDIATE on its own connection) until release() or `capMs`. */
@@ -104,12 +108,12 @@ async function holdWriteLock(capMs: number): Promise<{ release: () => Promise<vo
  * delays it; it no longer fails it. A just-started daemon is such a writer: its READY line comes before its one-time
  * foreign key audit's UPDATE (the #513 flake: job 152465333799).
  */
-async function holdWriteLockOn(dbPath: string, capMs: number): Promise<{ release: () => Promise<void> }> {
+async function holdWriteLockOn(dbPath: string, capMs: number, opts: { onBusy?: () => void } = {}): Promise<{ release: () => Promise<void> }> {
   const w = new Worker(
     `const { parentPort, workerData } = require("worker_threads");
      const Database = require(workerData.bsq);
      const c = new Database(workerData.db);
-     c.pragma("busy_timeout = " + workerData.acquireWait);
+     c.pragma("busy_timeout = 0");
      c.exec("BEGIN IMMEDIATE");
      parentPort.postMessage("held");
      let done = false;
@@ -123,6 +127,7 @@ async function holdWriteLockOn(dbPath: string, capMs: number): Promise<{ release
   await new Promise<void>((resolve, reject) => {
     w.once("error", reject);
     w.on("message", (m) => {
+      if (m === "busy") opts.onBusy?.();
       if (m === "held") resolve();
       if (m === "released") released();
     });
@@ -1841,13 +1846,26 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
 describe("the tests' own lock holder (the #513 flake: run 49522478802, job 152465333799)", () => {
   it("takes the lock when another connection is writing at its start: it waits for that writer, then holds", async () => {
     // A daemon reports READY on its "listening" line, BEFORE its one-time foreign key audit's UPDATE (setImmediate):
-    // a holder started at once can meet that write. Here the writer is forced: another holder, for 400 ms.
+    // a holder started at once can meet that write. Here the meeting is FORCED, whatever the worker start-up time:
+    // the blocker holds the lock until the contender has reported a BUSY attempt, and only then lets go (review R1 P2).
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-holder-")));
     const dbPath = path.join(root, "holder.db");
-    const busy = await holdWriteLockOn(dbPath, 400);
+    const busy = await holdWriteLockOn(dbPath, 10_000); // released below once BUSY is seen; 10 s caps the cleanup
     let lock: { release: () => Promise<void> } | null = null;
     try {
-      lock = await holdWriteLockOn(dbPath, 5_000);
+      let sawBusy!: () => void;
+      const busySeen = new Promise<void>((r) => (sawBusy = r));
+      const contender = holdWriteLockOn(dbPath, 5_000, { onBusy: () => sawBusy() });
+      const first = await Promise.race([
+        busySeen.then(() => "busy"),
+        contender.then(
+          () => "held while the blocker still held the lock",
+          (e: Error) => `failed: ${e.message}`,
+        ),
+      ]);
+      expect(first, "the contender did not WAIT for the busy writer").toBe("busy");
+      await busy.release();
+      lock = await contender;
       // It holds: a third connection cannot take the write lock now.
       const probe = spawnSync(process.execPath, ["-e", `const D=require(${JSON.stringify(BSQ)});const c=new D(${JSON.stringify(dbPath)});c.pragma("busy_timeout = 0");try{c.exec("BEGIN IMMEDIATE");c.exec("ROLLBACK");process.stdout.write("free")}catch(e){process.stdout.write(e.code)}c.close();`], { encoding: "utf8" });
       expect(probe.stdout, probe.stderr).toBe("SQLITE_BUSY");
