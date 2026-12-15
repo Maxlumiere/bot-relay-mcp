@@ -92,6 +92,11 @@ const countOf = (r: Row): number => Number(/count=(\d+)/.exec(r.params_summary)?
 
 /** Another thread holds the DB's write lock (BEGIN IMMEDIATE on its own connection) until release() or `capMs`. */
 async function holdWriteLock(capMs: number): Promise<{ release: () => Promise<void> }> {
+  return holdWriteLockOn(DB_PATH, capMs);
+}
+
+/** Another thread holds `dbPath`'s write lock (BEGIN IMMEDIATE on its own connection) until release() or `capMs`. */
+async function holdWriteLockOn(dbPath: string, capMs: number): Promise<{ release: () => Promise<void> }> {
   const w = new Worker(
     `const { parentPort, workerData } = require("worker_threads");
      const Database = require(workerData.bsq);
@@ -103,7 +108,7 @@ async function holdWriteLock(capMs: number): Promise<{ release: () => Promise<vo
      const release = () => { if (done) return; done = true; try { c.exec("ROLLBACK"); c.close(); } catch {} parentPort.postMessage("released"); };
      const t = setTimeout(release, workerData.cap);
      parentPort.on("message", (m) => { if (m === "release") { clearTimeout(t); release(); } });`,
-    { eval: true, workerData: { db: DB_PATH, cap: capMs, bsq: BSQ } },
+    { eval: true, workerData: { db: dbPath, cap: capMs, bsq: BSQ } },
   );
   let released!: () => void;
   const releasedP = new Promise<void>((r) => (released = r));
@@ -1720,28 +1725,15 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
   it("(#513 review R1 #3) a write lock held THROUGH SIGTERM: the final drain fails, bounded, and the daemon's warn carries the EXACT per-reason pending totals", async () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-lock-")));
     const d = await startDaemon(root);
-    let w: Worker | null = null;
+    let lock: { release: () => Promise<void> } | null = null;
     try {
       // The daemon's DB is held from ANOTHER thread here (its own connection), through the signal and the drain.
-      w = new Worker(
-        `const { parentPort, workerData } = require("worker_threads");
-         const Database = require(workerData.bsq);
-         const c = new Database(workerData.db);
-         c.pragma("busy_timeout = 0");
-         c.exec("BEGIN IMMEDIATE");
-         parentPort.postMessage("held");
-         setTimeout(() => { try { c.exec("ROLLBACK"); c.close(); } catch {} }, 12000);`,
-        { eval: true, workerData: { db: path.join(root, "relay.db"), bsq: BSQ } },
-      );
-      await new Promise<void>((resolve, reject) => {
-        w!.once("error", reject);
-        w!.once("message", () => resolve());
-      });
+      lock = await holdWriteLockOn(path.join(root, "relay.db"), 12_000);
       expect(await refuseOn(d.port, 3)).toEqual(Array(3).fill("AUTH_FAILED"));
       await stopWith(d, "SIGTERM");
       expect(d.stderr(), d.stderr().slice(-3000)).toMatch(/the final flush could not write the pending audit .*pending refusals by reason: unknown_token count=3 first_at=\S+ last_at=\S+\./);
     } finally {
-      await w?.terminate();
+      await lock?.release();
       await stopAndRemove([d.child], root);
     }
   }, 60_000);
@@ -1802,22 +1794,9 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
   it("(#513 review R2 P2-d) a SHORT shutdown deadline (600 ms) and a write lock held through SIGTERM: the final flush waits only its remaining budget, the daemon exits well before the full 2 s drain, and its warn carries the totals", async () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-budget-")));
     const d = await startDaemon(root, { RELAY_SHUTDOWN_DEADLINE_MS: "600" });
-    let w: Worker | null = null;
+    let lock: { release: () => Promise<void> } | null = null;
     try {
-      w = new Worker(
-        `const { parentPort, workerData } = require("worker_threads");
-         const Database = require(workerData.bsq);
-         const c = new Database(workerData.db);
-         c.pragma("busy_timeout = 0");
-         c.exec("BEGIN IMMEDIATE");
-         parentPort.postMessage("held");
-         setTimeout(() => { try { c.exec("ROLLBACK"); c.close(); } catch {} }, 12000);`,
-        { eval: true, workerData: { db: path.join(root, "relay.db"), bsq: BSQ } },
-      );
-      await new Promise<void>((resolve, reject) => {
-        w!.once("error", reject);
-        w!.once("message", () => resolve());
-      });
+      lock = await holdWriteLockOn(path.join(root, "relay.db"), 12_000);
       expect(await refuseOn(d.port, 2)).toEqual(Array(2).fill("AUTH_FAILED"));
       const t0 = performance.now();
       await stopWith(d, "SIGTERM");
@@ -1825,7 +1804,7 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
       expect(took, `exit took ${took.toFixed(0)} ms: ${d.stderr().slice(-1500)}`).toBeLessThan(1_500);
       expect(d.stderr(), d.stderr().slice(-2000)).toMatch(/pending refusals by reason: unknown_token count=2\b/);
     } finally {
-      await w?.terminate();
+      await lock?.release();
       await stopAndRemove([d.child], root);
     }
   }, 60_000);
@@ -1849,6 +1828,27 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
       await stopAndRemove([d.child], root);
     }
   }, 60_000);
+});
+
+describe("the tests' own lock holder (the #513 flake: run 49522478802, job 152465333799)", () => {
+  it("takes the lock when another connection is writing at its start: it waits for that writer, then holds", async () => {
+    // A daemon reports READY on its "listening" line, BEFORE its one-time foreign key audit's UPDATE (setImmediate):
+    // a holder started at once can meet that write. Here the writer is forced: another holder, for 400 ms.
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-holder-")));
+    const dbPath = path.join(root, "holder.db");
+    const busy = await holdWriteLockOn(dbPath, 400);
+    let lock: { release: () => Promise<void> } | null = null;
+    try {
+      lock = await holdWriteLockOn(dbPath, 5_000);
+      // It holds: a third connection cannot take the write lock now.
+      const probe = spawnSync(process.execPath, ["-e", `const D=require(${JSON.stringify(BSQ)});const c=new D(${JSON.stringify(dbPath)});c.pragma("busy_timeout = 0");try{c.exec("BEGIN IMMEDIATE");c.exec("ROLLBACK");process.stdout.write("free")}catch(e){process.stdout.write(e.code)}c.close();`], { encoding: "utf8" });
+      expect(probe.stdout, probe.stderr).toBe("SQLITE_BUSY");
+    } finally {
+      await lock?.release();
+      await busy.release();
+      await stopAndRemove([], root);
+    }
+  }, 30_000);
 });
 
 describe("item 6, review R5 P2-1: a REAL stdio process: the waits before the final flush are budgeted against the stop's deadline", () => {
