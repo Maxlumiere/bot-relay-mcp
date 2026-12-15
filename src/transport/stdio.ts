@@ -3,12 +3,12 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE for full terms.
 
-import { onShutdown, SHUTDOWN_PHASE, waitBudgetMs } from "../shutdown.js";
+import { onShutdown, SHUTDOWN_PHASE, waitBudgetMs, type ShutdownContext } from "../shutdown.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import type { Readable, Writable } from "node:stream";
 import { createServer } from "../server.js";
-import { endAgentSessionOnSignal, getAgentSessionId, logAudit, recordOwnConnector, setAgentLivenessAnchor, scheduleForeignKeyAudit, withBusyTimeout } from "../db.js";
+import { endAgentSessionOnSignal, getAgentSessionId, logAudit, recordOwnConnector, setAgentLivenessAnchor, scheduleForeignKeyAudit, withBusyDeadline } from "../db.js";
 import { detectAgentProcess, setOwnDetectedAgent, type AgentProcess } from "../liveness.js";
 import { LOADED_BUILD } from "../loaded-build.js";
 import { log } from "../logger.js";
@@ -128,6 +128,9 @@ export function performAutoUnregister(
   name: string | undefined,
   capturedSid: string | null,
   signal: string,
+  // Item 6 (review R6 P2-1): called before each statement that may block on a held lock (the shutdown step passes its
+  // ONE deadline's re-budget: src/db.ts withBusyDeadline). A throw means no budget: that statement is not run.
+  beforeStatement: () => void = () => {},
 ): void {
   if (!name || name === "default") return;
   if (!capturedSid) {
@@ -163,6 +166,7 @@ export function performAutoUnregister(
     const ownAnchor = detectedAgentProcess?.startedAt
       ? { pid: detectedAgentProcess.pid, startedAt: detectedAgentProcess.startedAt }
       : null;
+    beforeStatement();
     const { changed } = endAgentSessionOnSignal(name, capturedSid, signalKind, ownAnchor);
     if (changed) {
       log.info(`[stdio] ended session for agent "${name}" (session=${capturedSid}) on ${signal} — liveness now governs presence`);
@@ -188,6 +192,7 @@ export function performAutoUnregister(
       // write an audit_log entry even though this path bypasses the
       // MCP dispatcher. Source='stdio' distinguishes from dispatcher calls.
       try {
+        beforeStatement();
         logAudit(
           name,
           "stdio.session_ended_on_signal",
@@ -212,6 +217,7 @@ export function performAutoUnregister(
     // fallback that could re-pollute); best-effort log + audit only.
     log.warn(`[stdio] session-end failed for "${name}" — no terminal status written:`, err);
     try {
+      beforeStatement();
       logAudit(
         name,
         "stdio.session_end_failed",
@@ -227,14 +233,23 @@ export function performAutoUnregister(
   }
 }
 
+/**
+ * The stdio session's shutdown step (the UNREGISTER phase). Item 6 (review R5 P2-1, R6 P2-1): it runs BEFORE the
+ * auth-rejection audit's final flush, and its writes (only when its window's anchor is positively dead) can meet a held
+ * lock. ALL of them share ONE budget against the stop's deadline: the deadline is fixed here, and the remaining time is
+ * recomputed before each statement (the session UPDATE, then its audit or its failure audit).
+ */
+export function endStdioSessionOnShutdown(ctx: ShutdownContext): void {
+  const deadlineAt = Date.now() + waitBudgetMs(ctx, 5_000);
+  withBusyDeadline(deadlineAt, (beforeStatement) => performAutoUnregister(process.env.RELAY_AGENT_NAME, capturedSessionId, ctx.reason, beforeStatement));
+}
+
 function installAutoUnregister(): void {
   // #423 R2 P2-3: the auto-unregister is the ONE shutdown's first step (src/shutdown.ts), never its own exit. SIGINT,
   // SIGTERM and SIGHUP (v2.8: a tab close or an ssh disconnect), and a client closing stdin, all reach it through the
   // shutdown, which then answers in-flight requests, closes the listeners and the DB, drains stdout and exits (130 /
   // 143 / 129 for the signals, as before; 0 for EOF).
-  // Item 6 (review R5 P2-1): it runs BEFORE the auth-rejection audit's final flush, and its write (only when its window's
-  // anchor is positively dead) can meet a held lock: its SQLite wait is budgeted against the stop's deadline.
-  onShutdown(SHUTDOWN_PHASE.UNREGISTER, "the stdio session ended", (ctx) => withBusyTimeout(waitBudgetMs(ctx, 5_000), () => performAutoUnregister(process.env.RELAY_AGENT_NAME, capturedSessionId, ctx.reason)));
+  onShutdown(SHUTDOWN_PHASE.UNREGISTER, "the stdio session ended", endStdioSessionOnShutdown);
 }
 
 /**

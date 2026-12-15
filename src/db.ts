@@ -4781,28 +4781,51 @@ export function closeAgentSession(
 }
 
 /**
- * Item 6 (review R5 P2-1): run `fn` with this connection's busy_timeout set to `ms` (a step that must not outlast a
- * deadline), then restore it. A statement that meets a held lock then waits at most `ms`, and fails (SQLITE_BUSY) after.
- * The wasm driver ignores busy_timeout (one owner, no other writer); a failed pragma leaves the timeout as it was.
+ * Item 6 (review R5 P2-1, R6): run `fn` under ONE deadline for its SQLite waits. busy_timeout is set to what is left of
+ * the deadline before `fn` runs, and again by `beforeStatement` (which `fn` calls before each statement that may block),
+ * so two statements can never wait a budget each. Then the timeout is restored.
+ *   - A budget that cannot be SET makes the call zero-budget: a warn, and an error instead of running on the old
+ *     timeout (`beforeStatement` throws the same way, so that statement does not run).
+ *   - A failed restore is warned, never swallowed.
+ * The wasm driver ignores busy_timeout (one owner, no other writer): its pragma reads nothing and there is nothing to
+ * restore.
  */
-export function withBusyTimeout<T>(ms: number, fn: () => T): T {
+export function withBusyDeadline<T>(deadlineAt: number, fn: (beforeStatement: () => void) => T): T {
   const db = getDb();
   let prev: unknown;
   try {
     prev = db.pragma("busy_timeout", { simple: true });
-    db.pragma(`busy_timeout = ${Math.max(0, Math.floor(ms))}`);
-  } catch {
+  } catch (err) {
+    log.warn(`[db] busy_timeout could not be read (${err instanceof Error ? err.message : String(err)}): it is not restored after this call`);
     prev = undefined;
   }
-  try {
-    return fn();
-  } finally {
+  const beforeStatement = (): void => {
+    const ms = Math.max(0, Math.floor(deadlineAt - Date.now()));
     try {
-      if (typeof prev === "number") db.pragma(`busy_timeout = ${prev}`);
-    } catch {
-      /* report only */
+      db.pragma(`busy_timeout = ${ms}`);
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err);
+      log.warn(`[db] busy_timeout could not be set to ${ms} ms (${why}): the call is zero-budget, never run on the old timeout`);
+      throw new Error(`busy_timeout budget could not be set: ${why}`);
+    }
+  };
+  beforeStatement();
+  try {
+    return fn(beforeStatement);
+  } finally {
+    if (typeof prev === "number") {
+      try {
+        db.pragma(`busy_timeout = ${prev}`);
+      } catch (err) {
+        log.warn(`[db] busy_timeout could not be restored to ${prev} ms (${err instanceof Error ? err.message : String(err)})`);
+      }
     }
   }
+}
+
+/** One budget of `ms` for `fn`'s SQLite waits (withBusyDeadline from now). */
+export function withBusyTimeout<T>(ms: number, fn: () => T): T {
+  return withBusyDeadline(Date.now() + ms, () => fn());
 }
 
 /**
