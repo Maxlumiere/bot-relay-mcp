@@ -1592,6 +1592,80 @@ describe.skipIf(WIN_NO_BASH_HOOKS)("hook PR 3 (as ruled): EVERY local credential
     await stopDaemon(d.child);
   }, 120_000);
 
+  /**
+   * A PATH dir whose python3 sleeps `secs` before it runs the real one, ONLY for the liveness self-heal's anchor scripts
+   * (their text names agent_pid_start: the stored-anchor read or parse, and the restamp's args). The mail renderer runs
+   * at full speed, so the mail read and the verdict never depend on the delay.
+   */
+  const slowAnchorPython = (c: Case, secs: number): string => {
+    const real = spawnSync("bash", ["-c", "command -v python3"], { encoding: "utf-8" }).stdout.trim();
+    expect(real, "precondition: a python3 on PATH").not.toBe("");
+    const dir = path.join(c.home, `slow-anchor-python3-${secs}`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "python3"), `#!/bin/bash\ncase "$*" in *agent_pid_start*) sleep ${secs} ;; esac\nexec ${JSON.stringify(real)} "$@"\n`, { mode: 0o755 });
+    return `${dir}:${STUBS}:${process.env.PATH ?? ""}`;
+  };
+  const HEALTHY = /\[RELAY\] VERDICT=HEALTHY /;
+  const SKIPPED = /liveness self-heal skipped/;
+
+  // Ruling a82ff26f (the macOS flake, job 152568933722): the self-heal is silent ONLY when nothing was needed or
+  // knowable. Once a step is ATTEMPTED and fails, ONE named stderr line says which; the verdict is unchanged (HEALTHY).
+  it("(a82ff26f row 1) a SLOW anchor read (python3 1.5 s; the clock PINNED, RELAY_TEST_CLOCK=0): the read's own cap is 2 s, so the restamp still goes through the door; HEALTHY", async () => {
+    const c = newCase("ptu-slow-read");
+    const token = seedNativeDb(c);
+    const d = await startOwnerDaemon(c);
+    const spy = await recorder();
+    const r = await runHook(c, "post-tool-use-check.sh", { RELAY_AGENT_TOKEN: token, RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(spy.port), RELAY_TEST_CLOCK: "0", PATH: slowAnchorPython(c, 1.5) }, inputFor("post-tool-use-check.sh"));
+    noCredential(spy, token);
+    expect(r.argv, `the restamp went through the door\n${r.out}`).toMatch(/owner tool report_liveness/);
+    expect(r.out, "no skip line when the read finished").not.toMatch(SKIPPED);
+    expect(r.out).toMatch(HEALTHY);
+    await stopDaemon(d.child);
+  }, 120_000);
+
+  it("(a82ff26f row 2) an anchor read slower than its cap (python3 3 s): the read is CUT, the cut is NAMED, and no restamp is sent; HEALTHY", async () => {
+    const c = newCase("ptu-cut-read");
+    const token = seedNativeDb(c);
+    const d = await startOwnerDaemon(c);
+    const spy = await recorder();
+    const r = await runHook(c, "post-tool-use-check.sh", { RELAY_AGENT_TOKEN: token, RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(spy.port), RELAY_TEST_CLOCK: "0", PATH: slowAnchorPython(c, 3) }, inputFor("post-tool-use-check.sh"));
+    noCredential(spy, token);
+    expect(r.argv, "a cut read sends no restamp").not.toMatch(/owner tool report_liveness/);
+    expect(r.out, `the cut was silent\n${r.out}`).toMatch(/liveness self-heal skipped: the liveness read did not finish within \d+s/);
+    expect(r.out).toMatch(HEALTHY);
+    await stopDaemon(d.child);
+  }, 120_000);
+
+  it("(a82ff26f row 3) the restamp's door FAILS (the record's port answered by a listener without the key): the failure is NAMED; no credential reaches it; HEALTHY", async () => {
+    const c = newCase("ptu-restamp-fails");
+    const token = seedNativeDb(c);
+    const d = await startOwnerDaemon(c);
+    const thief = await recorder();
+    fs.writeFileSync(c.record, JSON.stringify({ ...readRecord(c), port: thief.port }), { mode: 0o600 });
+    const r = await runHook(c, "post-tool-use-check.sh", { RELAY_AGENT_TOKEN: token, RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(thief.port) }, inputFor("post-tool-use-check.sh"));
+    expect(r.argv, `precondition: the restamp was attempted\n${r.out}`).toMatch(/owner tool report_liveness/);
+    noCredential(thief, token);
+    expect(r.out, `the failed restamp was silent\n${r.out}`).toMatch(/liveness self-heal skipped: the liveness restamp (failed|did not finish within \d+s)/);
+    expect(r.out).toMatch(HEALTHY);
+    await stopDaemon(d.child);
+  }, 120_000);
+
+  it("(a82ff26f row 5, KNOWN-GOOD) the STEADY state (a fast read, the stored anchor already this agent's): no restamp and NO line; HEALTHY", async () => {
+    const c = newCase("ptu-steady");
+    const token = seedNativeDb(c);
+    const d = await startOwnerDaemon(c);
+    const spy = await recorder();
+    const env = { RELAY_AGENT_TOKEN: token, RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(spy.port) };
+    const first = await runHook(c, "post-tool-use-check.sh", env, inputFor("post-tool-use-check.sh"));
+    expect(first.argv, `precondition: the first run restamped\n${first.out}`).toMatch(/owner tool report_liveness/);
+    const r = await runHook(c, "post-tool-use-check.sh", env, inputFor("post-tool-use-check.sh"));
+    noCredential(spy, token);
+    expect(r.argv, "the steady state sends no restamp").not.toMatch(/owner tool report_liveness/);
+    expect(r.out, `a line in the steady state\n${r.out}`).not.toMatch(SKIPPED);
+    expect(r.out).toMatch(HEALTHY);
+    await stopDaemon(d.child);
+  }, 120_000);
+
   it.each([["the SAME session (launch-bound)", true], ["a DIFFERENT session", false]] as const)("codex-session-start.sh on the door route, a launch marker naming %s: the handoff check asks the door (/owner/v1/session), and the register is %s", async (_what, same) => {
     const c = newCase(`p3-codex-handoff-${same ? "same" : "diff"}`);
     const token = seedNativeDb(c);

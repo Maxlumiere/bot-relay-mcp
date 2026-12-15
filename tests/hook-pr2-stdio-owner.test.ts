@@ -367,6 +367,32 @@ describe.skipIf(WIN_NO_BASH_HOOKS)("hook PR 2: the hooks read a stdio owner's ma
     expect((await anchorOf(c, AGENT)).agent_pid, "the anchor is the hook's agent pid (this test process)").toBe(process.pid);
   }, 150_000);
 
+  /**
+   * A PATH dir whose python3 sleeps `secs` before it runs the real one, ONLY for the liveness self-heal's anchor scripts
+   * (their text names agent_pid_start: the stored-anchor read or parse, and the restamp's args). The mail renderer runs
+   * at full speed, so the mail read and the verdict never depend on the delay.
+   */
+  const slowAnchorPython = (c: Case, secs: number): string => {
+    const real = spawnSync("bash", ["-c", "command -v python3"], { encoding: "utf-8" }).stdout.trim();
+    expect(real, "precondition: a python3 on PATH").not.toBe("");
+    const dir = path.join(c.home, `slow-anchor-python3-${secs}`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "python3"), `#!/bin/bash\ncase "$*" in *agent_pid_start*) sleep ${secs} ;; esac\nexec ${JSON.stringify(real)} "$@"\n`, { mode: 0o755 });
+    return `${dir}:${STUBS}:${process.env.PATH ?? ""}`;
+  };
+
+  it("(a82ff26f row 4) the owner route: the stored anchor's PARSE slower than its cap (python3 3 s) is CUT and NAMED; no liveness call; HEALTHY", async () => {
+    const c = newCase("live-parse-cut");
+    const { token } = seedWasmDb(c, "pr2 parse-cut mail");
+    const o = await startStdioOwner(c);
+    const r = await runHook(c, "post-tool-use-check.sh", { RELAY_AGENT_TOKEN: token, PATH: slowAnchorPython(c, 3) }, PTU);
+    expect(r.peekCalls, `precondition: the mail was read through the door\n${r.out}`).toBeGreaterThanOrEqual(1);
+    expect(r.livenessCalls, `a cut parse sends no liveness call\n${r.out}`).toBe(0);
+    expect(r.out, `the cut was silent\n${r.out}`).toMatch(/liveness self-heal skipped: the stored anchor's parse did not finish within \d+s/);
+    expect(r.out).toMatch(/\[RELAY\] VERDICT=HEALTHY /);
+    await stop(o.child);
+  }, 150_000);
+
   it("THE BUDGET-SKIP PATH (the REAL 5 s hook, the RULED condition: 2 s of 5 s spent when the restamp budgets, its normal own cap): the skip line is printed and ZERO liveness calls are made", async () => {
     const c = newCase("budget-skip");
     const { token } = seedWasmDb(c, "pr2 skip mail");
