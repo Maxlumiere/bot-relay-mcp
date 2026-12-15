@@ -83,7 +83,7 @@ describe("INVARIANT 1: no await between the final authorization check and the wr
     }
   });
 
-  it("ONE contiguous block (architect 6f35008c #5/#6): authorizedDispatch is EXACTLY [now, revalidate, refuse-or, dispatch]; runCall dispatches ONLY through it, after its auth await, with the piggyback tick BEFORE auth", () => {
+  it("ONE contiguous block (ruling 6f35008c #5/#6): authorizedDispatch is EXACTLY [now, revalidate, refuse-or, dispatch]; runCall dispatches ONLY through it, after its auth await, with the piggyback tick AFTER auth and before authorizedDispatch (item 6, review R1 #6)", () => {
     const file = path.join(SRC, "server.ts");
     const sf = ts.createSourceFile(file, fs.readFileSync(file, "utf-8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
     // revalidate is the binding imported from ./auth-verdict.js, not a look-alike.
@@ -143,7 +143,11 @@ describe("INVARIANT 1: no await between the final authorization check and the wr
     expect(at("dispatch"), "runCall never calls dispatch directly").toEqual([]);
     expect(at("authorizedDispatch"), "runCall dispatches through authorizedDispatch exactly once").toHaveLength(1);
     expect(at("enforceAuth"), "auth runs once (no generation-retry loop)").toHaveLength(1);
-    expect(at("maybePiggybackWebhookRetries")[0], "the piggyback tick runs before auth").toBeLessThan(at("enforceAuth")[0]);
+    // Item 6, review R1 #6 (ruling 80a4ceb6, a RULED change of the placement, not a fix-to-pass): the tick runs AFTER
+    // auth (unauthenticated traffic drives no writes) and still BEFORE authorizedDispatch, so nothing ever runs between
+    // the revalidation and the handler (the property 6f35008c #5 protects).
+    expect(at("maybePiggybackWebhookRetries")[0], "the piggyback tick runs after auth").toBeGreaterThan(at("enforceAuth")[0]);
+    expect(at("maybePiggybackWebhookRetries")[0], "the piggyback tick runs before authorizedDispatch (never between the revalidation and the handler)").toBeLessThan(at("authorizedDispatch")[0]);
     expect(at("authorizedDispatch")[0], "authorizedDispatch runs after auth").toBeGreaterThan(at("enforceAuth")[0]);
   });
 

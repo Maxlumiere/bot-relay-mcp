@@ -25,6 +25,7 @@ import { Worker } from "worker_threads";
 import { AsyncLocalStorage } from "async_hooks";
 import childProcess, { spawn } from "child_process";
 import { installSyncRecorder, type SyncRecorder } from "./_helpers/sync-call-recorder.js";
+import { barStartsText, barsTest, sysLine } from "./_helpers/timing-sysline.js";
 import { LAPSE_MAX_BUSY, OCCUPANCY_FLOOR, lapseReport, lapsedPool, occupancy, type PoolOccupancy, type PoolWork } from "./_helpers/pool-occupancy.js";
 
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pr-b-")));
@@ -413,7 +414,8 @@ export function barScope<T>(testSignal: AbortSignal, body: () => Promise<T>): Pr
   else testSignal.addEventListener("abort", () => c.abort(), { once: true });
   return barSignalStore.run(c.signal, body);
 }
-const barIt = (name: string, body: () => Promise<void>, timeout?: number) => it(name, (ctx) => barScope(ctx.signal, body), timeout);
+// Item 6's timing-bars line: the first bar test announces BARS START, a failed one BARS RED (tests/_helpers/timing-sysline.ts).
+const barIt = (name: string, body: () => Promise<void>, timeout?: number) => barsTest(it, name, (ctx) => barScope(ctx.signal, body), (l) => announce(l), timeout);
 /** A late or aborted attempt: recorded, then it STOPS (a promise that never settles: no reading, no install, no rejection). */
 function refuseLate(label: string, why: string): Promise<never> {
   diagLateRefusals.push(`${label}: ${why}`);
@@ -1093,6 +1095,8 @@ export async function untilEvaluated<T>(label: string, attempt: (n: number) => P
     const result = await attempt(n);
     const o = outcome(result);
     history.push(o);
+    // item 6: the system's state at EVERY stall or noisy attempt, the final one included (report only)
+    if (o.status === "NOT_EVALUATED") announce(sysLine("NOT_EVALUATED", label));
     if (o.status !== "NOT_EVALUATED" || n >= MAX_ATTEMPTS) {
       if (n > 1 || o.status === "NOT_EVALUATED") {
         announce(`ATTEMPTS ${label} | ${history.map((h, i) => `#${i + 1} ${verdictOf(h.status)}`).join(", ")} | decided by attempt ${n}: ${verdictOf(o.status)}`);
@@ -1365,6 +1369,7 @@ async function runBarMeasured(label: string, port: number, load: Load, opts: Bar
   const measureRaw = opts.measureImpl ?? measureWindow;
   // Every reading is gated by the bar's lifetime: an aborted attempt takes NO further reading.
   const measure: typeof measureWindow = (...a) => (signal.aborted ? refuseLate(label, "a reading after its test ended (refused)") : measureRaw(...a));
+  const barStart = performance.timeOrigin + performance.now(); // item 6: the bar's start on the worker clock (report only)
   _resetAuthThrottleForTests();
   await measure(port, controlLoad(load.n), undefined, opts.poolControl); // WARM-UP, discarded: a fresh daemon's first burst pays one-off costs
   const control: Reading[] = [];
@@ -1398,6 +1403,7 @@ async function runBarMeasured(label: string, port: number, load: Load, opts: Bar
       ` | eld (histogram, report only) auth ${list(auth.map((r) => r.eldHist))} control ${list(control.map((r) => r.eldHist))} control' ${list(control2.map((r) => r.eldHist))}` +
       ` | main ticker (report only) gaps per window max ${Math.max(...[...auth, ...control, ...control2].map((r) => r.mainGapCount))}, own busy ms per window auth ${list(auth.map((r) => r.tickerBusy))} control ${list(control.map((r) => r.tickerBusy))}` +
       ` | main-thread GC max pause (report only) auth ${list(auth.map((r) => r.gcMax))} control ${list(control.map((r) => r.gcMax))} control' ${list(control2.map((r) => r.gcMax))}` +
+      ` | ${barStartsText(barStart, control, control2, auth)}` +
       exactTail({ auth, control, control2, health, eld }),
   );
   for (const line of breachDiagnostics(label, { auth, control, control2 })) announce(line); // T-A, report only
@@ -1501,6 +1507,29 @@ function expectTrips(b: BarStats): void {
 
 describe("the timing-bar decision rule (pure; always runs; not matched by the isolated step's name filter): the claimed 50 ms resolution, pinned both ways", () => {
   const flat = (v: number) => Array(K).fill(v);
+  it("item 6 timing-bars line: every NOT_EVALUATED attempt (a stall or noise) prints the system line (uptime, meminfo, …) with the bar's label", async () => {
+    const logged: string[] = [];
+    const real = console.log;
+    console.log = (...a: unknown[]) => void logged.push(a.map(String).join(" "));
+    try {
+      const outcomes = [{ status: "NOT_EVALUATED" as const, why: ["host stall"] }, { status: "EVALUATED" as const, why: [] }];
+      await untilEvaluated("sysline bar", async (n) => n, (n) => outcomes[n - 1]);
+    } finally {
+      console.log = real;
+    }
+    expect(logged.filter((l) => /BARS NOT_EVALUATED sysline bar \| .*uptime .*meminfo Dirty/.test(l)), logged.join("\n")).toHaveLength(1);
+  });
+  it("item 6 timing-bars line (#513 review #5): the FINAL NOT_EVALUATED attempt prints its system line too: MAX_ATTEMPTS NOT_EVALUATED outcomes give MAX_ATTEMPTS lines", async () => {
+    const logged: string[] = [];
+    const real = console.log;
+    console.log = (...a: unknown[]) => void logged.push(a.map(String).join(" "));
+    try {
+      await untilEvaluated("sysline final", async (n) => n, () => ({ status: "NOT_EVALUATED" as const, why: ["host stall"] }));
+    } finally {
+      console.log = real;
+    }
+    expect(logged.filter((l) => /BARS NOT_EVALUATED sysline final \| .*uptime/.test(l)), logged.join("\n")).toHaveLength(MAX_ATTEMPTS);
+  });
   it("a regression of 80 ms per round → FAIL; of 20 ms → PASS (with resolution 50 ms stated, never finer)", () => {
     expect(judge(flat(130), flat(50), flat(52)).verdict).toBe("FAIL");
     expect(judge(flat(70), flat(50), flat(52)).verdict).toBe("PASS");
@@ -2516,6 +2545,9 @@ describe("Q4: rejections are audited BOUNDED, one row per (source, reason, windo
     await withDaemon(async (port) => {
       for (let i = 0; i < 50; i++) await rpc(port, "discover_agents", {}, randomToken());
     });
+    // Item 6 (ruled behaviour change, not a fix-to-pass): the row is written BEHIND the refusals, by the scheduled flush;
+    // run that flush now, then read. Every assertion below is unchanged.
+    (await import("../src/auth-rejection-audit.js")).flushAuthRejectionAudit();
     const rows = db.getDb().prepare("SELECT agent_name, error, params_json FROM audit_log WHERE tool = 'auth_rejection'").all() as Array<{ agent_name: string | null; error: string; params_json: string }>;
     expect(rows).toHaveLength(1);
     expect(rows[0].agent_name).toBeNull();

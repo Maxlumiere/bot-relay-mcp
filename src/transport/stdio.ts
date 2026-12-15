@@ -3,12 +3,12 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE for full terms.
 
-import { onShutdown, SHUTDOWN_PHASE } from "../shutdown.js";
+import { onShutdown, SHUTDOWN_PHASE, waitBudgetMs, type ShutdownContext } from "../shutdown.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import type { Readable, Writable } from "node:stream";
 import { createServer } from "../server.js";
-import { endAgentSessionOnSignal, getAgentSessionId, logAudit, recordOwnConnector, setAgentLivenessAnchor, scheduleForeignKeyAudit } from "../db.js";
+import { endAgentSessionOnSignal, getAgentSessionId, logAudit, recordOwnConnector, setAgentLivenessAnchor, scheduleForeignKeyAudit, withBusyDeadline, NoBudgetLeftError } from "../db.js";
 import { detectAgentProcess, setOwnDetectedAgent, type AgentProcess } from "../liveness.js";
 import { LOADED_BUILD } from "../loaded-build.js";
 import { log } from "../logger.js";
@@ -227,12 +227,30 @@ export function performAutoUnregister(
   }
 }
 
+/**
+ * The stdio session's shutdown step (the UNREGISTER phase). Item 6 (review R5 P2-1, R6 P2-1): it runs BEFORE the
+ * auth-rejection audit's final flush, and its writes (only when its window's anchor is positively dead) can meet a held
+ * lock. ALL of them share ONE budget against the stop's deadline: the deadline is fixed here, and the remaining time is
+ * recomputed before each statement (the session UPDATE, then its audit or its failure audit).
+ */
+export function endStdioSessionOnShutdown(ctx: ShutdownContext): void {
+  const deadlineAt = Date.now() + waitBudgetMs(ctx, 5_000);
+  try {
+    // R7 P2-2: every blocking statement inside re-budgets to what is left (src/db.ts beforeBlockingStatement); R7 P2-3
+    // (ruling c151a242): with nothing left, a statement is skipped, never run.
+    withBusyDeadline(deadlineAt, () => performAutoUnregister(process.env.RELAY_AGENT_NAME, capturedSessionId, ctx.reason));
+  } catch (err) {
+    if (!(err instanceof NoBudgetLeftError)) throw err;
+    log.info("[shutdown] the stdio session's unregister was skipped: no budget left before the auth-rejection audit's final flush");
+  }
+}
+
 function installAutoUnregister(): void {
   // #423 R2 P2-3: the auto-unregister is the ONE shutdown's first step (src/shutdown.ts), never its own exit. SIGINT,
   // SIGTERM and SIGHUP (v2.8: a tab close or an ssh disconnect), and a client closing stdin, all reach it through the
   // shutdown, which then answers in-flight requests, closes the listeners and the DB, drains stdout and exits (130 /
   // 143 / 129 for the signals, as before; 0 for EOF).
-  onShutdown(SHUTDOWN_PHASE.UNREGISTER, "the stdio session ended", (ctx) => performAutoUnregister(process.env.RELAY_AGENT_NAME, capturedSessionId, ctx.reason));
+  onShutdown(SHUTDOWN_PHASE.UNREGISTER, "the stdio session ended", endStdioSessionOnShutdown);
 }
 
 /**
@@ -348,13 +366,16 @@ function trackInFlight(transport: StdioServerTransport): void {
       }
     }
   };
-  onShutdown(SHUTDOWN_PHASE.IN_FLIGHT, "in-flight requests answered", () => {
+  // Item 6 (review R5 P2-1): this wait runs BEFORE the auth-rejection audit's final flush: it is budgeted against the
+  // stop's deadline (at most 5 s), so a client that stops reading never lets the hard exit beat the flush.
+  onShutdown(SHUTDOWN_PHASE.IN_FLIGHT, "in-flight requests answered", (ctx) => {
     if (inFlight.size === 0) return;
+    const boundMs = waitBudgetMs(ctx, 5_000);
     return new Promise<void>((resolve) => {
       const t = setTimeout(() => {
-        log.warn(`[shutdown] ${inFlight.size} request(s) still unanswered after 5000ms: not waiting for them`);
+        log.warn(`[shutdown] ${inFlight.size} request(s) still unanswered after ${boundMs}ms: not waiting for them`);
         resolve();
-      }, 5_000);
+      }, boundMs);
       t.unref();
       idleWaiters.push(() => {
         clearTimeout(t);

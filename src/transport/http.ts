@@ -747,6 +747,28 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
 
   const app = express();
   let boundPort = port; // the port actually bound (set once listening: port 0 is the kernel's pick)
+  // Item 6 (review R1 #2): the graceful stop DRAINS requests before the audit's final flush and the DB close. Every
+  // request is counted while in flight, except GET /mcp (a long-lived SSE stream: never awaited); once draining, a new
+  // request is refused (503, Connection: close). drainHttpServer() below waits, bounded, for the count to reach 0.
+  const drain = { inFlight: 0, draining: false };
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (drain.draining) {
+      res.setHeader("Connection", "close");
+      res.status(503).json({ error: "Service Unavailable", hint: "the relay is shutting down" });
+      return;
+    }
+    if (req.method === "GET" && req.path === "/mcp") return next();
+    drain.inFlight++;
+    let counted = true;
+    const done = () => {
+      if (!counted) return;
+      counted = false;
+      drain.inFlight--;
+    };
+    res.once("finish", done);
+    res.once("close", done);
+    next();
+  });
   // The FIRST middleware, so every response carries it, early refusals included (the owner-peek 403, a 429, a 421).
   // No page may frame the relay (clickjacking): a page on another localhost port is same-site, so a framed dashboard
   // would carry the operator's cookie AND the relay's own Origin on every click. Set on every response (no route frames
@@ -2725,5 +2747,31 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     }
   }
 
+  drainStates.set(server, drain);
   return server;
+}
+
+/** Item 6 (review R1 #2): each listener's in-flight count and admission state (startHttpServer). */
+const drainStates = new WeakMap<Server, { inFlight: number; draining: boolean }>();
+
+/**
+ * Item 6 (review R1 #2): a graceful stop's HTTP step. Stop admission (new connections, and any new request on a kept
+ * connection gets 503 Connection: close), then wait, bounded by `boundMs`, for the requests already in flight to be
+ * answered: a refusal they record is then in the audit's memory BEFORE its final flush. Long-lived GET /mcp streams
+ * are not awaited. Never throws; a request still in flight at the bound is named in a warn.
+ */
+export async function drainHttpServer(server: Server | null | undefined, boundMs: number): Promise<void> {
+  if (!server) return;
+  const st = drainStates.get(server);
+  try {
+    server.close(); // stop accepting connections (its callback waits for every connection, long-lived ones too: never awaited)
+    server.closeIdleConnections?.();
+  } catch {
+    /* already closed */
+  }
+  if (!st) return;
+  st.draining = true;
+  const end = Date.now() + boundMs;
+  while (st.inFlight > 0 && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
+  if (st.inFlight > 0) log.warn(`[shutdown] ${st.inFlight} HTTP request(s) still in flight after ${boundMs} ms: the stop goes on without them`);
 }

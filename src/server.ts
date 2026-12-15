@@ -107,16 +107,30 @@ let webhookRetryCallCounter = 0;
 function piggybackTick(): void {
   webhookRetryCallCounter++;
   if (webhookRetryCallCounter % WEBHOOK_RETRY_PIGGYBACK_EVERY !== 0) return;
+  // Item 6, review R1 #6 (ruling 80a4ceb6): the tick NEVER WAITS ON A HELD LOCK. Its synchronous statements (the retry
+  // claim, the grace sweep) run with busy_timeout 0, restored right after; a BUSY tick is skipped and a later one retries.
+  // Skipping the sweep extends no token: grace expiry is enforced at verify time (src/auth.ts). The retries it starts
+  // write nothing before their first await, so they run with the normal timeout.
+  let db: ReturnType<typeof getDb>;
+  let prev: unknown;
   try {
-    processDueWebhookRetries();
+    db = getDb();
+    prev = db.pragma("busy_timeout", { simple: true });
+    db.pragma("busy_timeout = 0");
+  } catch {
+    return;
+  }
+  try {
+    processDueWebhookRetries({ quietBusy: true });
     // v2.1 Phase 4b.2: shared piggyback tick — one counter, two sweeps.
     // Expired rotation_grace rows auto-transition back to `active` +
     // clear previous_token_hash / rotation_grace_expires_at. Idempotent;
     // rows already cleaned up match no WHERE clause.
     sweepExpiredRotationGrace();
   } catch {
-    // processDueWebhookRetries is fire-and-forget + swallows its own errors.
-    // Belt-and-suspenders: never let a piggyback failure block a tool call.
+    // A BUSY sweep is skipped (a later tick retries). Belt-and-suspenders: never let a piggyback failure block a call.
+  } finally {
+    if (typeof prev === "number") db.pragma(`busy_timeout = ${prev}`);
   }
 }
 
@@ -1568,9 +1582,8 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     // against the FRESH row and starts the handler in the same synchronous block. There is NO generation-retry loop:
     // the global generation is only the verdict cache's invalidation key, so unrelated auth mutations (a flood of
     // registrations included) can no longer churn another agent's call.
-    // The piggyback tick (webhook retries, the rotation-grace sweep) runs HERE, BEFORE auth, never between the
-    // revalidation and the handler (Codex #5).
-    maybePiggybackWebhookRetries();
+    // The piggyback tick (webhook retries, the rotation-grace sweep) runs AFTER authentication (item 6, review R1 #6:
+    // unauthenticated traffic drives no writes), below, and never between the revalidation and the handler (Codex #5).
     {
       const store = requestContext.getStore();
       if (store) store.authVerdict = undefined;
@@ -1595,6 +1608,9 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
       });
       return authBlock;
     }
+    // Item 6, review R1 #6: the piggyback tick, only for a TOKEN-VERIFIED caller, and before authorizedDispatch's
+    // revalidation (never between it and the handler, Codex #5). Its statements never wait on a held lock.
+    if (currentContext().callerName) maybePiggybackWebhookRetries();
 
     // v2.1 Phase 4q MED #3: auth passed — `verifiedAgent` is the identity
     // vouched for by enforceAuth's token check (exposed via request-context

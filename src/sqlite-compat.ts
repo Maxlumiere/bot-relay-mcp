@@ -64,6 +64,8 @@ export interface CompatDatabase {
   exec(sql: string): this;
   pragma(source: string, options?: any): any;
   transaction<T>(fn: () => T): () => T;
+  /** Is a transaction open on this connection? (both drivers) */
+  readonly inTransaction: boolean;
   close(): void;
   /**
    * #171: atomic in-memory serialization of the DB image (wasm driver). Present
@@ -159,6 +161,17 @@ export function markStdioServer(): void {
 /** Test-only: run as (or stop running as) an instance server. */
 export function _setInstanceServerForTests(on: boolean): void {
   instanceServer = on;
+}
+/** Test-only: run as (or stop running as) a stdio server. */
+export function _setStdioServerForTests(on: boolean): void {
+  stdioServer = on;
+}
+/**
+ * Item 6 (review R4): does this process SERVE the instance's DB, the one place that owns its housekeeping? An instance
+ * server that is not a stdio server (the HTTP daemon, `both` included), or a stdio server that owns its wasm DB.
+ */
+export function servesTheInstance(): boolean {
+  return instanceServer && (!stdioServer || ownedDbPath() !== null);
 }
 
 /**
@@ -811,6 +824,10 @@ class WasmDatabase implements CompatDatabase {
   private db: any;
   private dbPath: string;
   private txDepth = 0;
+  /** Is a transaction open on this connection? (better-sqlite3's own property; item 6's audit flush defers on it) */
+  get inTransaction(): boolean {
+    return this.txDepth > 0;
+  }
   /**
    * Committed row changes not yet written back. sql.js's export() closes and reopens the database, which resets
    * SQLite's total_changes() (MEASURED), so total_changes() read just BEFORE an export is the changes since the previous

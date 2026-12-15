@@ -2,6 +2,73 @@
 
 ## Unreleased
 
+### An auth refusal never waits on a held database lock
+
+- **Fixed:** a refused call (a wrong, unknown or missing token, from anyone) no longer waits on the database. Before,
+  its audit write ran in the request: if another connection held the write lock, the refusal waited `busy_timeout`
+  (5 s), froze the daemon thread for that time, and then answered `-32603` instead of `AUTH_FAILED`. Now the refusal
+  answers `AUTH_FAILED` at once.
+- **Changed (BEHAVIOUR):** the `auth_rejection` audit row is written BEHIND the refusal.
+  - A scheduled flush, at most 1 s later, writes it outside any request, one transaction per flush.
+  - The flush never waits on a held lock: it retries at the next flush, and warns after 3 failed flushes in a row.
+  - A graceful stop (SIGTERM, SIGINT, the end of stdin) first drains the HTTP requests already in flight (up to 3 s;
+    new ones get 503), then writes what is still pending, waiting at most 2 s for a lock. If that final write fails,
+    one warning keeps the per-reason totals (reason, source, count, first and last times; never tools or claimed
+    names).
+  - No count is dropped. Past 1,000 pending windows, a further window is folded into one `(overflow)` row per reason:
+    its count is kept, its source detail is lost, and a warning says how many were folded.
+  - A failed flush writes a pending marker beside the database (one per process, 0600), with the oldest pending
+    refusal's time. It is replaced through a fresh file and a rename, never written in place. The next successful
+    flush, empty or not, removes it. A relay that starts beside a marker left by a process no longer running logs
+    that loss, then removes it.
+  - The final write at a graceful stop never waits on a lock past what is left of the stop's own deadline. That bounds
+    the lock wait only, not a slow disk. If the write fails, it leaves this process's pending marker. Every wait
+    before that write (HTTP requests in flight, a stdio client's unanswered requests, and the stdio session's own
+    unregister) is budgeted against the same deadline, so a short deadline still leaves time for it, or for the
+    marker when there is none.
+  - A relay that serves the database also checks, every minute, for markers whose writer has stopped running. It first
+    claims such a marker by renaming it (`auth-rejection-claim.<pid>.<time>.<nonce>.json`), and reads it only then.
+    It logs the loss, publishes a 0600 tombstone under a unique name (`auth-rejection-lost.<pid>.<nonce>.json`, never
+    over an existing file), and only then removes the claim. It never deletes evidence by name. Tombstones are pruned
+    after 24 hours, a claim left by a relay that stopped mid-way is finished after 5 minutes, and a stopped writer's
+    leftover temp file is removed.
+  - A marker whose recorded process does not match its file name, when that process has stopped, is quarantined the
+    same way (`auth-rejection-mismatch.<pid>.<nonce>.json`, logged first) and pruned after 24 hours. A link or anything
+    else that is not a regular file is left as it is, with a warning. docs/deployment.md says what these files are, which
+    ones keep runs NOT_EVALUATED until an operator acts, and how to recover.
+  - Any process exit with refusals still pending (the stop's own deadline timer included) leaves this process's pending
+    marker, written synchronously on the way out. Only SIGKILL or a native crash skips it.
+  - A pending marker that cannot be written (the database's directory not writable) is never silent: it is warned, and
+    on the way out one stderr line says which refusals were not recorded. Every relay checks at startup that the
+    directory can take a marker, and warns loudly if not (it still starts).
+  - A stdio session's unregister at shutdown shares one deadline across all its writes, and is skipped when none is left.
+  - The claim was "nothing is lost if the process dies". It is now: a crash (for example SIGKILL) loses what is not
+    yet flushed. In steady state that is one flush interval. Under a sustained lock it is everything since the last
+    pending-totals warning (about 60 s at most), whose totals the log keeps. No verdict depends on the audit.
+  - The claim is "never waits on a held lock", not "never blocks": the flush's commit can still trigger the WAL
+    checkpoint.
+- **Changed:** the row's plaintext `params_summary` now also carries `first_at` and `last_at`, the times of the window's
+  first and last refusals (never the time it was written). The test suite's live-relay guard attributes a refusal by
+  `last_at`.
+  - This also closes a miss the guard already had. A refusal during a run that updated a window opened just before
+    the run was not seen.
+  - The guard's one final wait also reads every pending marker beside the database. A running writer's marker that is
+    still there after a bounded re-poll makes that database read NOT_EVALUATED, never CLEAN. So does an unreadable
+    marker. This does not fail the run by itself; offenders found in the same read still do.
+  - A marker whose writer is no longer running is ignored, with a note, only when its newest pending refusal is before
+    the run's start.
+- **Fixed:** a refused call could still wait on a held lock through the periodic maintenance tick (due webhook
+  retries and the expired rotation-grace sweep), which ran on every fifth call before authentication.
+  - The tick now runs only for token-verified calls, after authentication. Unauthenticated traffic drives no writes.
+  - Its statements never wait: a locked database skips the tick, and a later tick retries.
+  - Skipping the sweep extends no token: grace expiry is enforced when a token is verified.
+- **Changed (CI):** the timing bars print one system line, reported only, so a red can be read from its log alone.
+  - It is printed at the start, on every red, and at every NOT_EVALUATED attempt.
+  - It carries `/proc/uptime`, meminfo `Dirty` and `Writeback`, `loadavg` and `pressure`, and whether this is the
+    job's first vitest invocation.
+  - The BAR line adds each bar's and each round's start, on the same clock.
+  - Outside Linux, each field reads "unavailable", never zero.
+
 ### An agent's capabilities go with its registration (schema v30)
 
 - **Fixed:** `relay purge-agents` deleted an agent and left its capabilities behind. Capability-routed mail (`post_to_capability`) kept going to the purged name, and the next agent registered under that name inherited the old capabilities and the mail meant for the old holder. Now every way an agent is deleted removes its capabilities with it, including any way added later (a foreign key from `agent_capabilities` to `agents`, ON DELETE CASCADE).

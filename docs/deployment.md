@@ -73,3 +73,34 @@ An install whose stamp does not match its own content (a plain `tsc` rebuild, a 
 **Known limits, both in the safe direction:**
 - A native addon that a process loads later, not at start (the SQLite driver loads on first use), and that changed on disk after the process started, reads as stale although the process may have loaded the new one. A restart resolves it.
 - If a different npm version rewrites the record of an identical tree in a different format, the processes started before read as stale. A restart resolves it.
+
+## Files beside the database: the auth-rejection audit's evidence
+
+A relay writes the audit row for an auth refusal behind the refusal. When it cannot write it, it leaves evidence beside the database, and the test suite's live-relay guard reads that evidence to decide whether a run against a live relay can be called CLEAN:
+
+- `auth-rejection-pending.<pid>.json`: refusals that process could not write yet (its marker).
+- `auth-rejection-claim.<pid>.<time>.<nonce>.json`: a marker being moved by a relay that serves the database (a claim). Always read as pending.
+- `auth-rejection-lost.<pid>.<nonce>.json`: refusals a process that is no longer running never wrote (a tombstone). Kept 24 hours.
+- `auth-rejection-mismatch.<pid>.<nonce>.json`: a marker whose recorded process does not match its name (a quarantine). Kept 24 hours.
+
+Never delete one of these to make a run CLEAN: each is the only record of refusals that were never written.
+
+**Files that keep every later run NOT_EVALUATED** until an operator acts:
+
+- a marker or claim that cannot be read (its permissions changed, say);
+- a claim whose tombstone cannot be published (a `link()` that keeps failing, for example on a filesystem without hard links);
+- a claim whose name cannot be parsed;
+- anything at one of these names that is not a regular file (a link, a directory).
+
+To recover, confirm that the process whose pid is in its name is not running (for a claim, also that its time is more than 5 minutes old), then MOVE the file out of the database's directory (keep it; never delete it). The next run is evaluated; earlier runs stay NOT_EVALUATED.
+
+**Named boundaries**, which the guard cannot see past:
+
+- a directory listing is not atomic: a file can change between the listing and its read (the guard rescans, then reads NOT_EVALUATED);
+- a reused process id reads as running;
+- a process that can write the database's directory can forge a file or its modification time;
+- a wall-clock jump makes a run's measured length wrong;
+- SIGKILL or a native crash skips the process's last write: what was pending since its last flush is lost.
+- the database's directory made unwritable while a relay runs AND restored before the guard's verdict, by a same-user process: a false CLEAN is possible. The relay's stderr records it ("auth-rejection audit: marker NOT written (...)"). A directory that is not writable at the run's start or at its verdict reads NOT_EVALUATED, and a relay whose directory is not writable at startup warns loudly. Root bypasses this check, but then the writes succeed too. Recovery: keep the stderr as evidence of lost refusals, restore the directory's permissions and re-run; do not certify the earlier run from CLEAN alone.
+- a relay whose stderr is unavailable at exit (its file descriptor closed, or the pipe refusing writes) loses that exit line; the relay does not crash. Recovery: restore a working stderr destination and keep the supervisor's logs before re-running; a directory that is still not writable keeps the guard NOT_EVALUATED.
+- the startup probe can create its temp file and then fail to close or remove it: an empty file named like a marker's temp stays beside the database, and the probe's warning reads as if the directory were not writable. The guard does not read such files, and the reconcile removes a temp left by a process that is no longer running. Recovery: restore access to the filesystem; the reconcile removes the dead process's temp.

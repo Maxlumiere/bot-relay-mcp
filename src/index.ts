@@ -10,13 +10,14 @@
 import "./deps-snapshot.js";
 import { loadConfig, validateConfigAndEnv, InvalidConfigError, readConfigFileKeys, getConfigPath } from "./config.js";
 import { startStdioServer } from "./transport/stdio.js";
-import { startHttpServer } from "./transport/http.js";
+import { drainHttpServer, startHttpServer } from "./transport/http.js";
 import { installDeadHandleExit } from "./dead-handle.js";
 import { registerConfigSecret } from "./secret-registry.js";
 import { closeDb, initializeDb } from "./db.js";
 import { markInstanceServer, markStdioServer, ownedDbPath } from "./sqlite-compat.js";
 import { OWNER_PEEK_HOST } from "./owner-endpoint.js";
-import { onShutdown, shutdown, SHUTDOWN_PHASE } from "./shutdown.js";
+import { onShutdown, shutdown, SHUTDOWN_PHASE, waitBudgetMs } from "./shutdown.js";
+import { flushAuthRejectionAudit, probeMarkerDir, reconcileAuthRejectionMarker, startAuthRejectionReconcile } from "./auth-rejection-audit.js";
 import { assertInstanceResolution } from "./instance.js";
 import { startOutboxTail, stopOutboxTail } from "./outbox-tail.js";
 import { log } from "./logger.js";
@@ -257,6 +258,17 @@ async function main(): Promise<void> {
   // Pre-initialize the DB so schema + purge run up front.
   // v1.11: async init supports both native (sync under hood) and wasm (async wasm load).
   await initializeDb();
+  // Review R2 P2-b (ruling 95d16285): a process that serves the instance (an HTTP daemon, or the wasm single owner)
+  // reconciles the auth-rejection pending markers left by processes no longer running: each loss is logged, then removed.
+  // Review R3 (ruling 629da266): and again on an unref'd timer at the production default, so a long-running daemon also
+  // tombstones the markers of writers that die while it runs.
+  if (config.transport !== "stdio" || ownedDbPath() !== null) {
+    reconcileAuthRejectionMarker();
+    startAuthRejectionReconcile();
+  }
+  // Review R8 (ruling 84addac6): every server process records refusals: prove its DB dir can take a marker (a loud warn
+  // if not; it never refuses to start).
+  probeMarkerDir();
 
   let httpServer: HttpServer | null = null;
 
@@ -324,11 +336,26 @@ async function main(): Promise<void> {
 
   // #423 R2 P2-3: the ONE shutdown (src/shutdown.ts). This process's own steps, in its phases; the stdio session's
   // auto-unregister and its in-flight requests registered theirs in startStdioServer.
-  onShutdown(SHUTDOWN_PHASE.LISTENERS, "listeners closed", () => {
+  /** Item 6 (review R1 #2): how long a graceful stop waits, at most, for HTTP requests in flight. */
+  const HTTP_DRAIN_MS = 3_000;
+  // Review R2 P2-d: the final flush's synchronous SQLite wait is capped by what is left of the shutdown's deadline, less
+  // this reserve for the steps after it (the DB close, the output drain): a timer cannot interrupt it.
+  const AFTER_FLUSH_RESERVE_MS = 300;
+  // Review R4 P2-1: the drain is budgeted against the same deadline (src/shutdown.ts waitBudgetMs keeps the reserve for
+  // the final flush and the steps after it), so a short deadline (RELAY_SHUTDOWN_DEADLINE_MS) never lets the hard exit
+  // beat the flush.
+  onShutdown(SHUTDOWN_PHASE.LISTENERS, "listeners closed", async (ctx) => {
     stopOutboxTail();
-    httpServer?.close();
-    ownerPeekServer?.close();
+    // Item 6 (review R1 #2): stop admission and DRAIN the requests in flight (bounded) BEFORE the auth-rejection audit's
+    // final flush below: a refusal they record must be in memory when that flush runs.
+    const drainMs = waitBudgetMs(ctx, HTTP_DRAIN_MS);
+    await Promise.all([drainHttpServer(httpServer, drainMs), drainHttpServer(ownerPeekServer, drainMs)]);
   });
+  // Item 6: the auth-rejection audit is written behind the refusal; a graceful stop writes what is still pending. In the
+  // LISTENERS phase AFTER the listeners closed (steps of a phase keep their registration order), so no new refusal can
+  // arrive after it, and before the DB closes.
+  // Review R2 P2-d: its synchronous SQLite wait is capped (AFTER_FLUSH_RESERVE_MS above).
+  onShutdown(SHUTDOWN_PHASE.LISTENERS, "auth-rejection audit flushed", (ctx) => flushAuthRejectionAudit({ final: true, budgetMs: ctx.deadlineAt - Date.now() - AFTER_FLUSH_RESERVE_MS }));
   onShutdown(SHUTDOWN_PHASE.DB, "database closed", () => closeDb());
   // The exit codes are each transport's, unchanged: a process with a stdio session (stdio, both) exits 130 / 143 / 129
   // (its auto-unregister's POSIX convention, v2.8); an HTTP-only daemon exits 0 on SIGINT / SIGTERM (a graceful stop)

@@ -23,6 +23,8 @@ export type ShutdownPhase = (typeof SHUTDOWN_PHASE)[keyof typeof SHUTDOWN_PHASE]
 export interface ShutdownContext {
   reason: string;
   code: number;
+  /** When the hard deadline ends the process (ms since the epoch): a step that may block synchronously budgets to it. */
+  deadlineAt: number;
 }
 type Step = { phase: ShutdownPhase; name: string; run: (ctx: ShutdownContext) => void | Promise<void> };
 
@@ -30,6 +32,20 @@ const steps: Step[] = [];
 let running: Promise<never> | null = null;
 /** The default hard deadline for the whole shutdown; RELAY_SHUTDOWN_DEADLINE_MS may only SHORTEN it. */
 const DEFAULT_DEADLINE_MS = 10_000;
+
+/**
+ * Item 6 (review R4 P2-1, R5 P2-1): the time kept at the end of a stop for the auth-rejection audit's final flush (200 ms)
+ * and the steps after it (300 ms: the DB close, the output drain). Every wait BEFORE that flush is budgeted with it.
+ */
+export const BEFORE_FLUSH_RESERVE_MS = 500;
+/**
+ * How long a step that runs BEFORE the final flush may wait: what is left of the stop's deadline less
+ * BEFORE_FLUSH_RESERVE_MS, at most `capMs`, never negative. A short RELAY_SHUTDOWN_DEADLINE_MS then never lets the hard
+ * exit beat the flush.
+ */
+export function waitBudgetMs(ctx: ShutdownContext, capMs: number): number {
+  return Math.max(0, Math.min(capMs, ctx.deadlineAt - Date.now() - BEFORE_FLUSH_RESERVE_MS));
+}
 
 /** Register a step. `name` is the "[shutdown] <name>" line printed once it has run. */
 export function onShutdown(phase: ShutdownPhase, name: string, run: Step["run"]): void {
@@ -72,7 +88,7 @@ export function drained(stream: NodeJS.WriteStream | NodeJS.WritableStream, ms: 
  */
 export function shutdown(code: number, reason: string): Promise<never> {
   if (running) return running;
-  const ctx: ShutdownContext = { reason, code };
+  const ctx: ShutdownContext = { reason, code, deadlineAt: Date.now() + deadlineMs() };
   running = (async (): Promise<never> => {
     const hard = setTimeout(() => {
       process.stderr.write(`[bot-relay] [shutdown] did not finish within ${deadlineMs()}ms (${reason}): exiting ${code}.\n`);
