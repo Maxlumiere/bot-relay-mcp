@@ -1606,6 +1606,63 @@ describe("item 6, review R7: every unregister statement on one deadline; none wi
   });
 });
 
+describe("item 6, review R8 (ruling 84addac6): never silent when the marker cannot be written; the startup probe", () => {
+  const rej = (source: string) => ({ source, transport: "http", reason: "unknown_token", tool: "discover_agents", claimedName: null });
+  const cannotProduce = (): string | null =>
+    process.platform === "win32" ? "a 0500 dir is still writable on Windows" : process.getuid?.() === 0 ? "root bypasses the dir's permissions" : null;
+
+  it("(R8) a failed flush whose MARKER cannot be written (an unwritable db dir) WARNS, never a silent debug line", async (ctx) => {
+    const why = cannotProduce();
+    if (why) {
+      ctx.skip(why);
+      return;
+    }
+    flush();
+    audit.recordAuthRejection(rej("10.80.0.1"));
+    const warn = vi.spyOn(log, "warn");
+    const lock = await holdWriteLock(HOLD_CAP_MS);
+    fs.chmodSync(ROOT, 0o500);
+    try {
+      flush(); // fails under the lock; its marker cannot be created
+    } finally {
+      fs.chmodSync(ROOT, 0o700);
+      await lock.release();
+    }
+    expect(warn.mock.calls.some((c) => /marker/i.test(c.join(" ")) && /could not be written|NOT written/i.test(c.join(" ")) && /EACCES/.test(c.join(" "))), JSON.stringify(warn.mock.calls.map((c) => c.join(" ")))).toBe(true);
+    flush();
+  }, 30_000);
+
+  it("(R8 iii) the startup probe: an unwritable db dir is WARNED loudly, and the process goes on (it returns, it never throws); a writable one is silent and leaves nothing behind", (ctx) => {
+    const why = cannotProduce();
+    if (why) {
+      ctx.skip(why);
+      return;
+    }
+    const probe = audit.probeMarkerDir as (() => boolean) | undefined;
+    if (!probe) throw new Error("src/auth-rejection-audit.ts does not export probeMarkerDir (ruling 84addac6)");
+    const warn = vi.spyOn(log, "warn");
+    fs.chmodSync(ROOT, 0o500);
+    let r: boolean | undefined;
+    try {
+      r = probe();
+    } finally {
+      fs.chmodSync(ROOT, 0o700);
+    }
+    expect(r, "the probe did not report the unwritable dir").toBe(false);
+    expect(warn.mock.calls.some((c) => /not writable/i.test(c.join(" ")) && c.join(" ").includes(ROOT)), "no loud warn naming the dir").toBe(true);
+    warn.mockClear();
+    const listed = fs.readdirSync(ROOT).sort();
+    expect(probe(), "a writable dir failed the probe").toBe(true);
+    expect(warn.mock.calls.length, "a writable dir was warned about").toBe(0);
+    expect(fs.readdirSync(ROOT).sort(), "the probe left a file behind").toEqual(listed);
+  });
+
+  it("(R8 iii) WIRING: every server process runs the startup probe once its DB is open (src/index.ts), and never refuses to start on it", () => {
+    const index = fs.readFileSync(path.join(REPO, "src", "index.ts"), "utf-8");
+    expect(index).toMatch(/await initializeDb\(\);[\s\S]{0,1200}\n  probeMarkerDir\(\);/);
+  });
+});
+
 describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pending audit on a graceful stop", () => {
   /** A real HTTP daemon from dist, READY by its own listening record (tests/_helpers/spawn-daemon-ready.ts, #512). */
   const startDaemon = (root: string, extraEnv: Record<string, string> = {}): Promise<ReadyDaemon> => {
@@ -1905,6 +1962,31 @@ describe("item 6, review R5 P2-1: a REAL stdio process: the waits before the fin
       expect(fs.existsSync(markerOf(s)), `the hard exit left no marker: the refusal vanished: ${s.stderr().slice(-1500)}`).toBe(true);
       const text = ((await (guard as Record<string, any>).guardAfterSettled({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 })).lines as string[]).join("\n");
       expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db/);
+    } finally {
+      await stopAndRemove([s.child], s.root);
+    }
+  }, 60_000);
+
+  it("(R8 ii, ruling 84addac6) the db dir made UNWRITABLE while refusals are pending, then restored before any verdict: the hard exit cannot write the marker, and says so in ONE stderr line (the named boundary's record)", async (ctx) => {
+    const why = process.platform === "win32" ? "a 0500 dir is still writable on Windows" : process.getuid?.() === 0 ? "root bypasses the dir's permissions" : null;
+    if (why) {
+      ctx.skip(why);
+      return;
+    }
+    const s = await startStdio(1);
+    try {
+      await stallReplies(s);
+      const sentAt = await refuseHeld(s, 2);
+      fs.chmodSync(s.root, 0o500);
+      let exitAt = 0;
+      try {
+        exitAt = await stop(s, "SIGTERM");
+      } finally {
+        fs.chmodSync(s.root, 0o700); // restored before any verdict
+      }
+      finalPathOrSkip(ctx, sentAt, exitAt);
+      expect(fs.existsSync(markerOf(s)), "a marker was written into an unwritable dir").toBe(false);
+      expect(s.stderr(), s.stderr().slice(-1500)).toMatch(/auth-rejection audit: marker NOT written \(EACCES\); refusals pending since \d{4}-\d\d-\d\dT\S+Z were not recorded/);
     } finally {
       await stopAndRemove([s.child], s.root);
     }

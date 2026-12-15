@@ -501,3 +501,47 @@ describe("ruling 53a6da3d: the guard reads claims as pending, every tombstone na
     expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db.*(kept changing|not atomic)/);
   });
 });
+
+describe("review R8 (ruling 84addac6): the guard reads an UNWRITABLE db dir as NOT_EVALUATED", () => {
+  const textOf = async (before: { at: string }) =>
+    ((await (guard as Record<string, any>).guardAfterSettled({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" }, { waitMs: 20, pollMs: 200 })).lines as string[]).join("\n");
+  /** chmod cannot make a dir unwritable for root (it bypasses W_OK), nor on Windows: those rows cannot be produced there. */
+  const cannotProduce = (): string | null =>
+    process.platform === "win32" ? "a 0500 dir is still writable on Windows" : process.getuid?.() === 0 ? "root bypasses W_OK" : null;
+
+  it("(R8 i, KNOWN-BAD on 436e2378) the db dir NOT WRITABLE at the verdict (0500): NOT_EVALUATED, never CLEAN (a pending marker could not have been written)", async (ctx) => {
+    const why = cannotProduce();
+    if (why) {
+      ctx.skip(why);
+      return;
+    }
+    const before = guard.snapshotLiveDb(file);
+    fs.chmodSync(root, 0o500);
+    let text = "";
+    try {
+      text = await textOf(before);
+    } finally {
+      fs.chmodSync(root, 0o700);
+    }
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db.*not writable/);
+    expect(text).not.toMatch(/CLEAN/);
+  });
+
+  it("(R8) the db dir NOT WRITABLE at the before-snapshot (writable again by the verdict): NOT_EVALUATED", async (ctx) => {
+    const why = cannotProduce();
+    if (why) {
+      ctx.skip(why);
+      return;
+    }
+    fs.chmodSync(root, 0o500);
+    let before: { at: string };
+    try {
+      before = guard.snapshotLiveDb(file);
+    } finally {
+      fs.chmodSync(root, 0o700);
+    }
+    const text = await textOf(before!);
+    expect(text, text).toMatch(/NOT_EVALUATED .*relay\.db.*not writable/);
+    expect(text).not.toMatch(/CLEAN/);
+  });
+});
