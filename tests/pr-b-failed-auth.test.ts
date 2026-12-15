@@ -950,6 +950,17 @@ const BOUNDARY_PASS_MS = 20;
 const BLOCK_CAP_MS = 200;
 /** (4) A NOT_EVALUATED bar is re-run up to this many attempts IN TOTAL; the first evaluated attempt decides. */
 const MAX_ATTEMPTS = 3;
+/**
+ * (4) The per-bar exception, macOS only (ruling 1a52b25c, applied by its pre-registered rule: p = the per-attempt
+ * NOT_EVALUATED rate on macOS; p <= 0.6 → the smallest n with p^n <= 0.02, capped at 6; a bar that is not noisy keeps
+ * MAX_ATTEMPTS). MEASURED over the 32 latest macOS timing-bars executions (14-15 Dec): unknown-provenance 13 of 43
+ * attempts NOT_EVALUATED (p = 0.302 → n = 4); every other bar 0 of 32. TRIPWIRE: >= 3 FINAL NOT_EVALUATED in any
+ * rolling 30 macOS runs sends this bar back to design review (n = 5, or the bar's own design).
+ */
+export const MAX_ATTEMPTS_MACOS: Readonly<Record<string, number>> = { "unknown-provenance, token-only": 4 };
+/** The attempts a gated bar gets: its macOS exception on darwin, MAX_ATTEMPTS everywhere else. */
+export const maxAttemptsFor = (label: string, platform: NodeJS.Platform = process.platform): number =>
+  platform === "darwin" ? (MAX_ATTEMPTS_MACOS[label] ?? MAX_ATTEMPTS) : MAX_ATTEMPTS;
 const healthClaim = (controlMedian: number) =>
   `AVAILABILITY: a paired effect >= ${EFFECT_MS} ms is detected; the discrimination block = ${BOUNDARY_FAIL_MS} ms + this run's median control /health max (${controlMedian.toFixed(1)} ms) = ${(BOUNDARY_FAIL_MS + controlMedian).toFixed(1)} ms`;
 const loopClaim = (controlMedian: number) =>
@@ -1089,21 +1100,22 @@ export interface Attempts<T> {
 /** An attempt's VERDICT, in words: an evaluated attempt that held is a PASS (EVALUATED is its status, not its verdict). */
 export const verdictOf = (status: Outcome["status"]): "PASS" | "FAIL" | "NOT_EVALUATED" => (status === "EVALUATED" ? "PASS" : status);
 
-export async function untilEvaluated<T>(label: string, attempt: (n: number) => Promise<T>, outcome: (t: T) => Outcome): Promise<Attempts<T>> {
+export async function untilEvaluated<T>(label: string, attempt: (n: number) => Promise<T>, outcome: (t: T) => Outcome, platform: NodeJS.Platform = process.platform): Promise<Attempts<T>> {
   const history: Outcome[] = [];
+  const max = maxAttemptsFor(label, platform);
   for (let n = 1; ; n++) {
     const result = await attempt(n);
     const o = outcome(result);
     history.push(o);
     // item 6: the system's state at EVERY stall or noisy attempt, the final one included (report only)
     if (o.status === "NOT_EVALUATED") announce(sysLine("NOT_EVALUATED", label));
-    if (o.status !== "NOT_EVALUATED" || n >= MAX_ATTEMPTS) {
+    if (o.status !== "NOT_EVALUATED" || n >= max) {
       if (n > 1 || o.status === "NOT_EVALUATED") {
         announce(`ATTEMPTS ${label} | ${history.map((h, i) => `#${i + 1} ${verdictOf(h.status)}`).join(", ")} | decided by attempt ${n}: ${verdictOf(o.status)}`);
       }
       return { result, attempts: n, final: o, history };
     }
-    announce(`ATTEMPT ${n} ${label} NOT_EVALUATED (${o.why.join("; ")}): re-run, attempt ${n + 1} of ${MAX_ATTEMPTS}`);
+    announce(`ATTEMPT ${n} ${label} NOT_EVALUATED (${o.why.join("; ")}): re-run, attempt ${n + 1} of ${max}`);
   }
 }
 
@@ -1604,6 +1616,10 @@ describe("the timing-bar decision rule (pure; always runs; not matched by the is
       const other = await scripted(label, "darwin", noisy);
       expect([other.calls, other.final.status], `macOS ${label} keeps 3`).toEqual([3, NE]);
     }
+    // A key that names no gated bar would silently change nothing: each one must be a gatedBar label in this file.
+    expect(Object.keys(MAX_ATTEMPTS_MACOS)).toEqual([UP]);
+    const src = fs.readFileSync(new URL(import.meta.url), "utf8");
+    for (const k of Object.keys(MAX_ATTEMPTS_MACOS)) expect(src.includes(`gatedBar("${k}", `), `gatedBar("${k}", …) exists`).toBe(true);
   });
   it("THE RETRY SELF-TEST (ruling R1), REPLAYING CI run 38701178186 a1 (macOS) under the (6) rule: attempt 1 planted and covered; attempt 2 UNPLANTED (517.6 ms, the sentinel 176.4 ms inside it: 341.2 ms uncovered, so NOT_EVALUATED now); attempt 3 an unplanted natural breach the sentinel does not overlap at all (FAIL). The old self-test asserted the live verdict and goes red; the new one asserts the retry machinery and REPORTS the FAIL", async () => {
     const r = (o: Partial<Reading> = {}): Reading => ({ healthMax: 60, eldMax: 60, eldHist: 60, mainGapCount: 0, tickerBusy: 0, shed: 0, breaches: [], sentinelGaps: [], sentinelMax: 0, loadGapMax: 0, gcMax: 0, windowFrom: 0, procWhy: "a replayed reading (CI run 38701178186's logged values, or a synthetic one of their shape), which carries no counters", ...o });
