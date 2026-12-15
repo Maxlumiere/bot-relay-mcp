@@ -4799,9 +4799,8 @@ export function withBusyDeadline<T>(deadlineAt: number, fn: (beforeStatement: ()
     log.warn(`[db] busy_timeout could not be read (${err instanceof Error ? err.message : String(err)}): it is not restored after this call`);
     prev = undefined;
   }
-  const firstBudget = deadlineAt - Date.now();
   const beforeStatement = (): void => {
-    const ms = Math.max(0, Math.floor(firstBudget));
+    const ms = Math.max(0, Math.floor(deadlineAt - Date.now()));
     try {
       db.pragma(`busy_timeout = ${ms}`);
     } catch (err) {

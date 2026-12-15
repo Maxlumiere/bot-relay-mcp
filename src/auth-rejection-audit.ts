@@ -543,7 +543,7 @@ export function flushAuthRejectionAudit(opts: { final?: boolean; now?: number; b
       throw new Error("a transaction is open on the shared connection");
     }
     const prev = db.pragma("busy_timeout", { simple: true });
-    if (!final) db.pragma(`busy_timeout = ${waitMs}`); // KNOWN-BAD: the final flush waits the default
+    db.pragma(`busy_timeout = ${waitMs}`);
     try {
       db.transaction(() => {
         for (const w of pending) writeWindow(db, w);
