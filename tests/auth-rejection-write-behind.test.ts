@@ -109,13 +109,21 @@ async function holdWriteLock(capMs: number): Promise<{ release: () => Promise<vo
  * delays it; it no longer fails it. A just-started daemon is such a writer: its READY line comes before its one-time
  * foreign key audit's UPDATE (the #513 flake: job 152465333799).
  */
-async function holdWriteLockOn(dbPath: string, capMs: number, opts: { onBusy?: () => void } = {}): Promise<{ release: () => Promise<void> }> {
+/** Every holder worker until its thread exits (review R2: a leaked holder is visible to a row). */
+const liveHolderWorkers = new Set<Worker>();
+
+async function holdWriteLockOn(
+  dbPath: string,
+  capMs: number,
+  opts: { onBusy?: () => void; startDelayMs?: number; exitAfterHeld?: boolean } = {},
+): Promise<{ release: () => Promise<void> }> {
   const w = new Worker(
     `const { parentPort, workerData } = require("worker_threads");
      const Database = require(workerData.bsq);
      const c = new Database(workerData.db);
      c.pragma("busy_timeout = 0");
      const nap = new Int32Array(new SharedArrayBuffer(4));
+     if (workerData.startDelay > 0) Atomics.wait(nap, 0, 0, workerData.startDelay); // a test seam: a slow start
      const until = Date.now() + workerData.acquireWait;
      let reported = false;
      for (;;) {
@@ -132,12 +140,15 @@ async function holdWriteLockOn(dbPath: string, capMs: number, opts: { onBusy?: (
        }
      }
      parentPort.postMessage("held");
+     if (workerData.exitAfterHeld) process.exit(0); // a test seam: the holder dies holding the lock
      let done = false;
      const release = () => { if (done) return; done = true; try { c.exec("ROLLBACK"); c.close(); } catch {} parentPort.postMessage("released"); };
      const t = setTimeout(release, workerData.cap);
      parentPort.on("message", (m) => { if (m === "release") { clearTimeout(t); release(); } });`,
-    { eval: true, workerData: { db: dbPath, cap: capMs, bsq: BSQ, acquireWait: HOLDER_ACQUIRE_WAIT_MS } },
+    { eval: true, workerData: { db: dbPath, cap: capMs, bsq: BSQ, acquireWait: HOLDER_ACQUIRE_WAIT_MS, startDelay: opts.startDelayMs ?? 0, exitAfterHeld: opts.exitAfterHeld === true } },
   );
+  liveHolderWorkers.add(w);
+  w.once("exit", () => liveHolderWorkers.delete(w));
   let released!: () => void;
   const releasedP = new Promise<void>((r) => (released = r));
   await new Promise<void>((resolve, reject) => {
@@ -1860,18 +1871,17 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
 });
 
 describe("the tests' own lock holder (the #513 flake: run 49522478802, job 152465333799)", () => {
-  it("takes the lock when another connection is writing at its start: it waits for that writer, then holds", async () => {
-    // A daemon reports READY on its "listening" line, BEFORE its one-time foreign key audit's UPDATE (setImmediate):
-    // a holder started at once can meet that write. Here the meeting is FORCED, whatever the worker start-up time:
-    // the blocker holds the lock until the contender has reported a BUSY attempt, and only then lets go (review R1 P2).
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-holder-")));
-    const dbPath = path.join(root, "holder.db");
-    const busy = await holdWriteLockOn(dbPath, 10_000); // released below once BUSY is seen; 10 s caps the cleanup
+  /**
+   * The forced meeting: a blocker holds `dbPath`'s lock until the contender reports a BUSY attempt, then lets go; the
+   * contender must then hold (a third connection sees SQLITE_BUSY). Throws on any failed expectation.
+   */
+  async function forcedWriter(dbPath: string, o: { blockerCapMs: number; contenderStartDelayMs?: number }): Promise<void> {
+    const busy = await holdWriteLockOn(dbPath, o.blockerCapMs); // released below once BUSY is seen; the cap bounds the cleanup
     let lock: { release: () => Promise<void> } | null = null;
     try {
       let sawBusy!: () => void;
       const busySeen = new Promise<void>((r) => (sawBusy = r));
-      const contender = holdWriteLockOn(dbPath, 5_000, { onBusy: () => sawBusy() });
+      const contender = holdWriteLockOn(dbPath, 5_000, { onBusy: () => sawBusy(), startDelayMs: o.contenderStartDelayMs });
       const first = await Promise.race([
         busySeen.then(() => "busy"),
         contender.then(
@@ -1888,6 +1898,48 @@ describe("the tests' own lock holder (the #513 flake: run 49522478802, job 15246
     } finally {
       await lock?.release();
       await busy.release();
+    }
+  }
+
+  it("takes the lock when another connection is writing at its start: it waits for that writer, then holds", async () => {
+    // A daemon reports READY on its "listening" line, BEFORE its one-time foreign key audit's UPDATE (setImmediate):
+    // a holder started at once can meet that write. Here the meeting is FORCED, whatever the worker start-up time:
+    // the blocker holds the lock until the contender has reported a BUSY attempt, and only then lets go (review R1 P2).
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-holder-")));
+    try {
+      await forcedWriter(path.join(root, "holder.db"), { blockerCapMs: 10_000 });
+    } finally {
+      await stopAndRemove([], root);
+    }
+  }, 30_000);
+
+  it("(review R2 P2) a contender that starts AFTER the blocker's cap: the row fails, and NO holder worker is left running", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-holder-slow-")));
+    try {
+      const before = liveHolderWorkers.size;
+      // The blocker lets go at 300 ms; the contender starts at 800 ms, so it takes the lock with no BUSY attempt.
+      await expect(forcedWriter(path.join(root, "holder.db"), { blockerCapMs: 300, contenderStartDelayMs: 800 })).rejects.toThrow(/did not WAIT/);
+      const end = performance.now() + 3_000;
+      while (liveHolderWorkers.size > before && performance.now() < end) await sleep(25);
+      expect(liveHolderWorkers.size, "a holder worker leaked: its thread is still running").toBe(before);
+    } finally {
+      await stopAndRemove([], root);
+    }
+  }, 30_000);
+
+  it("(review R2) a holder that DIES after taking the lock: release() settles (fails fast), it never hangs", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-holder-dies-")));
+    try {
+      const h = await holdWriteLockOn(path.join(root, "holder.db"), 10_000, { exitAfterHeld: true });
+      const outcome = await Promise.race([
+        h.release().then(
+          () => "released",
+          (e: Error) => `failed: ${e.message}`,
+        ),
+        sleep(3_000).then(() => "hung"),
+      ]);
+      expect(outcome, "release() never settled after its holder died").not.toBe("hung");
+    } finally {
       await stopAndRemove([], root);
     }
   }, 30_000);
