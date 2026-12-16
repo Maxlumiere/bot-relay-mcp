@@ -145,7 +145,8 @@ describe("the scanner itself: each shape is caught, and the safe forms are not",
   // Review R1 (#514), P2: pipefail is turned on only by a `set` the shell EXECUTES, never by text that merely holds it.
   it("text that is not executed never turns pipefail on: a here-document body, a multi-line string", () => {
     expect(rules(scanShell(`cat <<EOF\nset -o pipefail\nEOF\nnpm test | tee l\n`, false)), "a heredoc body").toEqual(["4:no-pipefail"]);
-    expect(rules(scanShell(`msg="first line\nset -o pipefail\nlast line"\nnpm test | tee l\n`, false)), "a multi-line string").toEqual(["4:no-pipefail"]);
+    // Review R2 (#514): a pipefail word inside quotes is now an unmodeled shape (it could reach `eval`), so it FAILS loudly.
+    expect(() => scanShell(`msg="first line\nset -o pipefail\nlast line"\nnpm test | tee l\n`, false), "a multi-line string").toThrow(/unmodeled shape: a pipefail word inside quotes/);
   });
   it("a function's `set -o pipefail` applies inside its body; after the function, a pipe is judged both ways (it may or may not have been called)", () => {
     const src = `strict() {\n  set -o pipefail\n  a | head -1\n}\nnpm test | tee l\n`;
@@ -171,6 +172,54 @@ describe("the scanner itself: each shape is caught, and the safe forms are not",
     expect(pf(`if npm test | tee log; then :; fi`)).toEqual([]);
   });
 
+  // Review R2 (#514) and its stop rule: a limit of this static scan is a TRIPWIRE. The scan recognises the shape and fails
+  // with "unmodeled shape: …" instead of judging it wrong. Each tripwire has a known-bad row and a known-good neighbour.
+  it("(R2-1) a pipefail toggle inside $(…), backticks, <(…) or ( … ) is an unmodeled shape (its effect ends with the subshell)", () => {
+    const sub = /unmodeled shape: a pipefail toggle inside a subshell/;
+    expect(() => scanShell(`x=$(set -o pipefail)\nfalse | cat\n`, false)).toThrow(sub);
+    expect(() => scanShell(`(set -o pipefail)\nfalse | cat\n`, false)).toThrow(sub);
+    expect(() => scanShell("x=`set +o pipefail`\nfalse | cat\n", true)).toThrow(sub);
+    expect(() => scanShell(`cat <(set -o pipefail; a | b)\n`, false)).toThrow(sub);
+    // Known-good neighbour: the toggle at top level, then pipes inside a substitution and a subshell.
+    expect(rules(scanShell(`set -o pipefail\nx=$(false | cat)\n( false | cat )\n`, false))).toEqual([]);
+  });
+  it("(R2-2) a pipefail word that is not a recognised `set` toggle where a command starts is an unmodeled shape", () => {
+    const word = /unmodeled shape: a pipefail word that is not a recognised/;
+    expect(() => scanShell(`echo set -o pipefail\nfalse | cat\n`, false), "an argument of echo").toThrow(word);
+    expect(() => scanShell(`shopt -so pipefail\nfalse | cat\n`, false), "shopt -o").toThrow(word);
+    expect(() => scanShell(`set -o errexit -o pipefail\nfalse | cat\n`, false), "another set form").toThrow(word);
+    const quoted = /unmodeled shape: a pipefail word inside quotes/;
+    expect(() => scanShell(`eval "set +o pipefail"\nfalse | cat\n`, true), "eval of a string").toThrow(quoted);
+    expect(() => scanShell(`bash -c 'set -o pipefail; a | b'\n`, false), "another shell's text").toThrow(quoted);
+    // Known-good neighbours: recognised toggles where a command starts; a comment that names pipefail.
+    expect(rules(scanShell(`set -euo pipefail # pipefail on\nfalse | cat\n`, false))).toEqual([]);
+    expect(rules(scanShell(`x=1; set -o pipefail\nfalse | cat\n`, false))).toEqual([]);
+    expect(rules(scanShell(`echo set -o errexit\nfalse | cat\n`, false)), "echo of a non-pipefail word").toEqual(["2:no-pipefail"]);
+  });
+  it("(R2-2b) a CONDITIONAL pipefail toggle is an unmodeled shape (it may not run): after && / ||, or inside if / while / until / for / case", () => {
+    const cond = /unmodeled shape: a conditional pipefail toggle/;
+    expect(() => scanShell(`[ -n "$CI" ] && set -o pipefail\nfalse | cat\n`, false)).toThrow(cond);
+    expect(() => scanShell(`[ -n "$CI" ] ||\n  set +o pipefail\nfalse | cat\n`, true)).toThrow(cond);
+    expect(() => scanShell(`[ -n "$CI" ] && { set -o pipefail; }\nfalse | cat\n`, false)).toThrow(cond);
+    expect(() => scanShell(`if [ -n "$CI" ]; then\n  set -o pipefail\nfi\nfalse | cat\n`, false)).toThrow(cond);
+    expect(() => scanShell(`while read -r l; do set -o pipefail; done\nfalse | cat\n`, false)).toThrow(cond);
+    expect(() => scanShell(`case "$x" in\n  a) set -o pipefail ;;\nesac\nfalse | cat\n`, false)).toThrow(cond);
+    // Known-good neighbours: the same toggle unconditionally, before and after an if block.
+    expect(rules(scanShell(`if [ -n "$CI" ]; then\n  echo ci\nfi\nset -o pipefail\nfalse | cat\n`, false))).toEqual([]);
+    expect(rules(scanShell(`true && echo ok\nset -o pipefail\nfalse | cat\n`, false))).toEqual([]);
+  });
+  it("(R2-3) an outer `|| true` / `|| :` swallows the pipelines inside its command's $(…), ( … ) and { … }", () => {
+    const pf = (body: string) => rules(scanShell(`set -eo pipefail\n${body}\n`, false));
+    expect(pf(`x=$(npm test | tee log) || true`)).toEqual(["2:swallowed"]);
+    expect(pf(`x=$(false | cat) || :`)).toEqual(["2:swallowed"]);
+    expect(pf(`x=$(npm test |\n  tee log) || true`), "the pipe's line").toEqual(["2:swallowed"]);
+    expect(pf(`(npm test | tee log) || true`)).toEqual(["2:swallowed"]);
+    expect(pf(`{ npm test | tee log; } || true`)).toEqual(["2:swallowed"]);
+    // Known-good neighbours: the status used, a separate command's `|| true`, the guards' own filter form.
+    expect(pf(`x=$(npm test | tee log) || exit 1`)).toEqual([]);
+    expect(pf(`x=$(npm test | tee log); y=1 || true`)).toEqual([]);
+    expect(pf(`hits=$(printf '%s\\n' "$raw" | grep -v x || true)`), "a printf filter (exempt)").toEqual([]);
+  });
   it("an earlyReader() table check", () => {
     expect(earlyReader(" grep -qE 'x'")).toBe("grep -qE");
     expect(earlyReader(" grep -nE 'x'")).toBeNull();
