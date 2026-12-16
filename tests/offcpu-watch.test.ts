@@ -17,6 +17,7 @@ import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
 import { startOffCpuWatch, offCpuLines, parseProcStat, parseProcSyscall, stallVerdict, type StallRecord, type ThreadSample } from "./_helpers/offcpu-watch.js";
 import { withOffCpuWatch } from "./_helpers/offcpu-boundary.js";
+import { reportCoverageGap } from "./_helpers/coverage-gap.js";
 
 const LINUX = process.platform === "linux";
 const requireHere = createRequire(import.meta.url);
@@ -24,6 +25,43 @@ const ON = { RELAY_TIMING_OFFCPU: "1" } as NodeJS.ProcessEnv;
 const syscalls = (rs: StallRecord[]) => rs.flatMap((r) => r.samples.map((s) => s.syscall));
 const stalls = (rs: StallRecord[], minMs = 150) => rs.filter((r) => r.durationMs >= minMs);
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const WAIT_SYSCALLS = ["futex", "clock_nanosleep", "nanosleep", "read", "epoll_wait", "epoll_pwait", "epoll_pwait2"];
+/**
+ * The INTERIOR samples of each stall (≥ 150 ms): every sample but the stall's LAST, minus any marked inconclusive. Only
+ * these are evidence of what the loop was doing. The last one may already be post-recovery (the instrument says so on
+ * every line): the loop has returned to the event loop's idle poll, and the heartbeat stamps only on its next 10 ms tick,
+ * so that sample is not always marked. An inconclusive one is never evidence (the thread recovered during its reads).
+ * Pure.
+ */
+const interior = (rs: StallRecord[]) => stalls(rs).flatMap((r) => r.samples.slice(0, -1)).filter((s) => !s.inconclusive);
+/** The interior samples that read a WAIT syscall. Pure. */
+const waitSamples = (rs: StallRecord[]) => interior(rs).filter((s) => WAIT_SYSCALLS.includes(s.syscall));
+/**
+ * How many interior samples a verdict needs: 2, as the instrument's own stallVerdict names a cause only on two
+ * consecutive conclusive samples. Expected on a normal run: about 5 (samples start once the heartbeat is 150 ms stale and
+ * come every ~25-30 ms until the 300 ms loop ends; the 16 Dec CI record had 6 samples, 5 interior). Fewer means a
+ * starved sampler, never the loop's own state.
+ */
+const N1_MIN_INTERIOR = 2;
+type N1Verdict = { kind: "PASS" } | { kind: "FAIL"; why: string; samples: ThreadSample[] } | { kind: "NOT_EVALUATED"; why: string };
+/**
+ * N1's verdict on a CPU-bound loop's record, from INTERIOR evidence only (review R1, #524): no stall → FAIL (the loop was
+ * not seen); fewer than N1_MIN_INTERIOR interior samples → NOT_EVALUATED, never a pass; an interior wait → FAIL; no
+ * interior sample in state R → FAIL; else PASS. Pure.
+ */
+function n1Verdict(rs: StallRecord[]): N1Verdict {
+  const st = stalls(rs);
+  if (st.length === 0) return { kind: "FAIL", why: "no stall of ≥ 150 ms: the loop was not seen", samples: [] };
+  const inner = interior(rs);
+  if (inner.length < N1_MIN_INTERIOR) {
+    const all = st.reduce((n, r) => n + r.samples.length, 0);
+    return { kind: "NOT_EVALUATED", why: `${inner.length} interior sample(s) of ${all} (each stall's last and any inconclusive one are not evidence); a verdict needs ${N1_MIN_INTERIOR}` };
+  }
+  const waits = inner.filter((s) => WAIT_SYSCALLS.includes(s.syscall));
+  if (waits.length) return { kind: "FAIL", why: "an interior sample reads a wait syscall", samples: waits };
+  if (!inner.some((s) => s.state === "R")) return { kind: "FAIL", why: "no interior sample in state R", samples: inner };
+  return { kind: "PASS" };
+}
 
 describe("the parsers (fixture lines; every OS)", () => {
   it("stat: the state letter is the field after the LAST ')' (a command name may hold spaces and parens)", () => {
@@ -130,8 +168,56 @@ describe.skipIf(!LINUX)("planted main-thread waits are NAMED as predicted (Linux
   });
 });
 
+describe("N1's on-CPU check (fixture records; every OS)", () => {
+  const R = (atMs: number): ThreadSample => ({ atMs, state: "R", wchan: "0", syscall: "running" });
+  const stall = (samples: ThreadSample[]): StallRecord => ({ startedAtMs: 0, durationMs: 310, samples });
+  it("the CI record of 16 Dec: a stall whose LAST sample reads epoll_pwait at the boundary (post-recovery) has no wait", () => {
+    const boundary: ThreadSample = { atMs: 310, state: "R", wchan: "0", syscall: "epoll_pwait", fdTarget: "anon_inode:[eventpoll]", inconclusive: true };
+    expect(waitSamples([stall([R(159), R(189), R(219), R(250), R(280), boundary])])).toEqual([]);
+  });
+  it("a LAST sample that reads a wait WITHOUT the inconclusive mark (recovered, the heartbeat not yet stamped) is no wait either", () => {
+    const boundary: ThreadSample = { atMs: 310, state: "S", wchan: "do_epoll_wait", syscall: "epoll_pwait" };
+    expect(waitSamples([stall([R(159), R(189), R(219), R(250), R(280), boundary])])).toEqual([]);
+  });
+  it("KNOWN-BAD: a wait syscall INSIDE the stall (not its last sample) is still reported", () => {
+    const inside: ThreadSample = { atMs: 219, state: "S", wchan: "futex_wait_queue", syscall: "futex" };
+    expect(waitSamples([stall([R(159), R(189), inside, R(250), R(280)])])).toEqual([inside]);
+  });
+  it("KNOWN-BAD: each stall is judged on its own: a wait inside the first stall is reported, each stall's last sample is not", () => {
+    const inside: ThreadSample = { atMs: 189, state: "S", wchan: "do_epoll_wait", syscall: "epoll_wait" };
+    const firstLast: ThreadSample = { atMs: 219, state: "S", wchan: "do_epoll_wait", syscall: "epoll_wait" };
+    const secondLast: ThreadSample = { atMs: 189, state: "S", wchan: "hrtimer_nanosleep", syscall: "clock_nanosleep" };
+    expect(waitSamples([stall([R(159), inside, firstLast]), stall([R(159), secondLast])])).toEqual([inside]);
+  });
+  // Review R1 (#524): the instrument does NOT guarantee the last sample is post-recovery (a starved worker can leave one
+  // or two samples), so a verdict needs INTERIOR evidence. Too little → NOT_EVALUATED, never a pass.
+  it("the verdict: the CI record and an unmarked boundary wait PASS; a wait inside FAILS; no stall FAILS", () => {
+    const marked: ThreadSample = { atMs: 310, state: "R", wchan: "0", syscall: "epoll_pwait", fdTarget: "anon_inode:[eventpoll]", inconclusive: true };
+    const unmarked: ThreadSample = { atMs: 310, state: "S", wchan: "do_epoll_wait", syscall: "epoll_pwait" };
+    const inside: ThreadSample = { atMs: 219, state: "S", wchan: "futex_wait_queue", syscall: "futex" };
+    expect(n1Verdict([stall([R(159), R(189), R(219), R(250), R(280), marked])]).kind).toBe("PASS");
+    expect(n1Verdict([stall([R(159), R(189), R(219), R(250), R(280), unmarked])]).kind).toBe("PASS");
+    expect(n1Verdict([stall([R(159), R(189), inside, R(250), R(280)])])).toMatchObject({ kind: "FAIL", samples: [inside] });
+    expect(n1Verdict([]).kind, "no stall: the loop was not seen").toBe("FAIL");
+  });
+  it("KNOWN-BAD (sparse): ONE sample that reads a wait is never a pass (it may be inside the loop): NOT_EVALUATED", () => {
+    expect(n1Verdict([stall([{ atMs: 159, state: "R", wchan: "0", syscall: "epoll_pwait" }])]).kind).toBe("NOT_EVALUATED");
+  });
+  it("KNOWN-BAD (sparse): two samples [R running, S futex] are never a pass (one interior sample is too little): NOT_EVALUATED", () => {
+    expect(n1Verdict([stall([R(159), { atMs: 189, state: "S", wchan: "futex_wait_queue", syscall: "futex" }])]).kind).toBe("NOT_EVALUATED");
+  });
+  it("KNOWN-BAD: an interior sample marked inconclusive is not evidence: [R, R inconclusive, wait] is NOT_EVALUATED, not a pass", () => {
+    const inc: ThreadSample = { atMs: 189, state: "R", wchan: "0", syscall: "running", inconclusive: true };
+    expect(n1Verdict([stall([R(159), inc, { atMs: 219, state: "S", wchan: "futex_wait_queue", syscall: "futex" }])]).kind).toBe("NOT_EVALUATED");
+  });
+  it("KNOWN-BAD: interior samples that are never on-CPU FAIL (the R check runs on the interior set)", () => {
+    const none = (atMs: number): ThreadSample => ({ atMs, state: "S", wchan: "0", syscall: "none" });
+    expect(n1Verdict([stall([none(159), none(189), R(219)])]).kind).toBe("FAIL");
+  });
+});
+
 describe.skipIf(!LINUX)("negative controls (Linux)", () => {
-  it("N1: a 300 ms CPU-bound loop → a stall IS seen, and it reads ON-CPU (state R, running), never a wait", async () => {
+  it("N1: a 300 ms CPU-bound loop → a stall IS seen, and it reads ON-CPU (state R, running), never a wait", async (ctx) => {
     const w = startOffCpuWatch({ env: ON })!;
     await wait(50);
     const until = performance.now() + 300;
@@ -141,10 +227,13 @@ describe.skipIf(!LINUX)("negative controls (Linux)", () => {
     await wait(50);
     const rs = await w.stop();
     console.log(offCpuLines("N1", w, rs).join("\n"));
-    const samples = stalls(rs).flatMap((r) => r.samples);
-    expect(samples.length, JSON.stringify(rs)).toBeGreaterThanOrEqual(1);
-    expect(samples.some((s) => s.state === "R"), JSON.stringify(samples)).toBe(true);
-    expect(samples.filter((s) => ["futex", "clock_nanosleep", "nanosleep", "read", "epoll_wait", "epoll_pwait", "epoll_pwait2"].includes(s.syscall)), JSON.stringify(samples)).toEqual([]);
+    const v = n1Verdict(rs);
+    // NOT_EVALUATED is never a pass, and never silent: one "coverage gaps:" line in the log and, on CI, the job summary.
+    if (v.kind === "NOT_EVALUATED") {
+      reportCoverageGap("offcpu-watch N1", v.why, "re-run N1; a normal run has about 5 interior samples, so this means a starved sampler");
+      return ctx.skip(`N1 NOT_EVALUATED: ${v.why}`);
+    }
+    expect(v, JSON.stringify(rs)).toEqual({ kind: "PASS" });
   });
   it("N2: idle (no blocking, timers only) → no stall recorded", async () => {
     const w = startOffCpuWatch({ env: ON })!;
