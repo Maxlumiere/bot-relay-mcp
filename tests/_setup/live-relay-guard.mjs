@@ -169,17 +169,29 @@ function dirWritable(dir) {
 }
 
 /** One live DB, before the run. */
+/**
+ * The clocks the guard reads: the wall clock (Date.now, which a refusal's last_at is stamped on) and the monotonic
+ * clock (performance.now). A test seam replaces them; production never does.
+ */
+const REAL_CLOCKS = { wall: () => Date.now(), mono: () => performance.now() };
+let clocks = REAL_CLOCKS;
+/** TEST ONLY: replace the guard's clocks (null: the real ones). */
+export function _setGuardClocksForTests(c) {
+  clocks = c ?? REAL_CLOCKS;
+}
+
 export function snapshotLiveDb(file) {
   // The run's start on the wall clock, taken BEFORE the read: a refusal at or after it is the run's (item 6). The live
   // daemon stamps last_at on the same host's wall clock.
-  const at = new Date().toISOString();
+  const at = new Date(clocks.wall()).toISOString();
+  const mono = clocks.mono();
   const db = openReadOnly(file);
   try {
     const names = db.prepare("SELECT name FROM agents").all().map((r) => r.name);
     const audit = db.prepare("SELECT COALESCE(MAX(rowid), 0) AS m FROM audit_log").get().m;
     const msgs = db.prepare("SELECT COALESCE(MAX(rowid), 0) AS m FROM messages").get().m;
     // Review R8 (ruling 84addac6): whether the DB's dir could take a pending marker at the run's start.
-    return { file, at, names, auditMax: audit, msgMax: msgs, dirList: fs.readdirSync(path.dirname(file)).sort(), dirWritable: dirWritable(path.dirname(file)) };
+    return { file, at, mono, names, auditMax: audit, msgMax: msgs, dirList: fs.readdirSync(path.dirname(file)).sort(), dirWritable: dirWritable(path.dirname(file)) };
   } finally {
     db.close();
   }
