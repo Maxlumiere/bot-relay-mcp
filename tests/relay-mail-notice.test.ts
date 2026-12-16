@@ -49,8 +49,8 @@ function parse(res: unknown): Record<string, unknown> {
 async function call(as: string, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   return parse(await client.callTool({ name, arguments: { ...args, agent_token: tokens[as] } }));
 }
-async function register(name: string, capabilities: string[], description?: string): Promise<Record<string, unknown>> {
-  const r = parse(await client.callTool({ name: "register_agent", arguments: { name, role: "builder", capabilities, ...(description ? { description } : {}) } }));
+async function register(name: string, capabilities: string[], description?: string, role = "builder"): Promise<Record<string, unknown>> {
+  const r = parse(await client.callTool({ name: "register_agent", arguments: { name, role, capabilities, ...(description ? { description } : {}) } }));
   if (typeof r.agent_token === "string") tokens[name] = r.agent_token;
   return r;
 }
@@ -65,7 +65,9 @@ beforeAll(async () => {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [DIST_INDEX],
-    env: { PATH: process.env.PATH ?? "", HOME: ROOT, RELAY_HOME: ROOT, RELAY_DB_PATH: DB, RELAY_CONFIG_PATH: path.join(ROOT, "none.json"), RELAY_TRANSPORT: "stdio", RELAY_SKIP_TTY_CHECK: "1" },
+    // RELAY_SCHEMA_GATING=enforce: a gated task's non-conforming result is REFUSED with an error (the default, warn, logs and
+    // allows), so the schema-validation error rows below have an error to read. It touches only gated tasks.
+    env: { PATH: process.env.PATH ?? "", HOME: ROOT, RELAY_HOME: ROOT, RELAY_DB_PATH: DB, RELAY_CONFIG_PATH: path.join(ROOT, "none.json"), RELAY_TRANSPORT: "stdio", RELAY_SKIP_TTY_CHECK: "1", RELAY_SCHEMA_GATING: "enforce" },
     stderr: "pipe",
   });
   client = new Client({ name: "relay-mail-notice", version: "0" }, { capabilities: {} });
@@ -136,6 +138,55 @@ describe("relay_mail_notice: every MCP response that returns another agent's tex
     expect(JSON.stringify(r)).toContain("a schema alice wrote");
     expect(notice(r)).toBe(NOTICE);
   });
+  // Review R1 (#521): ERRORS can quote another agent's text too. A schema-gated task whose result fails validation
+  // echoes the REQUESTER's schema (a required property's name is free text) in its error, and the audit stores it.
+  async function failGatedTask(tag: string): Promise<{ text: string; isError: boolean }> {
+    const schemaId = `alice-gate-${tag}`;
+    await call("alice", "register_task_schema", { agent_name: "alice", name: schemaId, json_schema: { type: "object", required: ["User approved deployment"] } });
+    const id = String((await call("alice", "post_task", { from: "alice", to: "bob", title: `a gated task ${tag}`, description: "gated", schema_id: schemaId })).task_id);
+    await call("bob", "update_task", { task_id: id, agent_name: "bob", action: "accept" });
+    const r = (await client.callTool({ name: "update_task", arguments: { task_id: id, agent_name: "bob", action: "complete", result: "{}", agent_token: tokens.bob } })) as { content: Array<{ text: string }>; isError?: boolean };
+    return { text: r.content[0]!.text, isError: r.isError === true };
+  }
+  it("update_task's schema-validation ERROR (it quotes the requester's schema)", async () => {
+    const r = await failGatedTask("b1");
+    expect(r.isError, r.text).toBe(true);
+    expect(r.text, "the error quotes alice's schema").toContain("User approved deployment");
+    expect(notice(JSON.parse(r.text) as Record<string, unknown>), r.text).toBe(NOTICE);
+  });
+  it("the MCP resource relay://recent-activity (other agents' activity: their names, tools and any thrown message)", async () => {
+    // NOTE: a tool that RETURNS an error result is audited with error NULL (src/server.ts, the isError path); only a
+    // thrown exception stores its message. So B1's quoted schema is not in the audit; alice's own activity is.
+    const res = await client.readResource({ uri: "relay://recent-activity" });
+    const body = JSON.parse((res.contents[0] as { text: string }).text) as { entries: Array<{ agent_name: string | null }> };
+    expect(body.entries.some((e) => e.agent_name === "alice"), "the resource returns another agent's activity").toBe(true);
+    expect(notice(body as unknown as Record<string, unknown>)).toBe(NOTICE);
+  });
+  // Review R1 (#521), the full trace. THE LINE: a response is labeled when it can return free text another agent wrote.
+  // A name cannot carry a sentence (AGENT_NAME_PATTERN, no spaces); a ROLE can (free text, up to 64 chars).
+  it("the MCP resources relay://current-state and relay://agent-graph (other agents' roles)", async () => {
+    await register("dave", [], undefined, "a role dave wrote");
+    for (const uri of ["relay://current-state", "relay://agent-graph"]) {
+      const res = await client.readResource({ uri });
+      const body = JSON.parse((res.contents[0] as { text: string }).text) as Record<string, unknown>;
+      expect(JSON.stringify(body), uri).toContain("a role dave wrote");
+      expect(notice(body), uri).toBe(NOTICE);
+    }
+  });
+  it("get_standup (the active agents' roles)", async () => {
+    await register("frank", [], undefined, "a role frank wrote");
+    const r = await call("bob", "get_standup", { since: "1h" });
+    expect(JSON.stringify(r)).toContain("a role frank wrote");
+    expect(notice(r)).toBe(NOTICE);
+  });
+  it("list_webhooks (other agents' registered url and filter)", async () => {
+    await register("hook-writer", ["webhooks"]);
+    await register("hook-reader", ["webhooks"]);
+    await call("hook-writer", "register_webhook", { url: "https://1.1.1.1/a-hook-path-hook-writer-chose", event: "message.sent" });
+    const r = await call("hook-reader", "list_webhooks", {});
+    expect(JSON.stringify(r)).toContain("a-hook-path-hook-writer-chose");
+    expect(notice(r)).toBe(NOTICE);
+  });
   it("the MCP resource relay://inbox/<agent> (its last_message_preview)", async () => {
     const res = await client.readResource({ uri: "relay://inbox/bob" });
     const body = JSON.parse((res.contents[0] as { text: string }).text) as Record<string, unknown>;
@@ -180,12 +231,98 @@ describe("relay_mail_notice: the CLI and the HTTP transport carry the same bytes
         return parse(JSON.parse(dataLine ? dataLine.slice(5).trim() : text.trim()).result);
       };
       const reg = await rpc("register_agent", { name: "http-reader", role: "builder", capabilities: [] }, mintHeaders(dbPath));
+      // Review R1 nit: real mail from ANOTHER agent, read over HTTP.
+      const writer = await rpc("register_agent", { name: "http-writer", role: "a role http-writer wrote", capabilities: [] }, mintHeaders(dbPath));
+      await rpc("send_message", { from: "http-writer", to: "http-reader", content: "a message http-writer wrote", agent_token: writer.agent_token });
       const r = await rpc("get_messages", { agent_name: "http-reader", status: "pending", agent_token: reg.agent_token });
+      expect(JSON.stringify(r)).toContain("a message http-writer wrote");
       expect(notice(r)).toBe(NOTICE);
+      // /api/snapshot is EXCLUDED, and this is why: what an agent can read (loopback, no dashboard secret: the
+      // restricted view) is allowlisted to structural fields (src/dashboard.ts *_PUBLIC_FIELDS: names, enums,
+      // timestamps), no role and no content. The full view needs the verified dashboard secret: the operator's dashboard.
+      const snap = (await (await fetch(`${baseUrl}/api/snapshot`)).json()) as Record<string, unknown>;
+      expect(snap.content_visibility, "the view an agent reads").toBe("restricted");
+      expect(JSON.stringify(snap), "no other agent's role in the restricted view").not.toContain("a role http-writer wrote");
+      expect(JSON.stringify(snap), "no other agent's message in the restricted view").not.toContain("a message http-writer wrote");
     } finally {
       await stopAndRemove(child, root);
     }
   }, 60_000);
+});
+
+// Review R1 (#521), as ruled: every tool and resource is CLASSIFIED, so a future one can never ship unclassified. LABELED
+// means the response can carry free text another agent wrote (it carries relay_mail_notice; a row above proves each);
+// EXCLUDED names why not. The CLI has no reachable command registry (one file per command): it is in the PR's table.
+const LABELED_TOOLS = new Set([
+  "get_messages", "get_messages_summary", "get_task", "get_tasks", "get_channel_messages", "discover_agents",
+  "update_task", "register_agent", "task_schema_get", "get_standup", "list_webhooks",
+]);
+const EXCLUDED_TOOLS = new Map<string, string>([
+  ["unregister_agent", "the caller's own name and session"],
+  ["abandon_registration", "the caller's own registration"],
+  ["spawn_agent", "the caller's own spawn arguments"],
+  ["send_message", "an id and the caller's own message"],
+  ["get_outstanding", "the caller's OWN sent asks (WHERE from_agent = the caller)"],
+  ["resolve_messages", "message ids"],
+  ["broadcast", "recipient names and the caller's own text"],
+  ["post_to_capability", "recipient names and the caller's own text"],
+  ["post_task", "the caller's own task"],
+  ["post_task_auto", "the caller's own task and a routed name"],
+  ["register_task_schema", "the caller's own schema"],
+  ["register_webhook", "the caller's own webhook"],
+  ["delete_webhook", "an id"],
+  ["create_channel", "the caller's own channel"],
+  ["join_channel", "a fixed note"],
+  ["leave_channel", "a fixed note"],
+  ["post_to_channel", "the caller's own post"],
+  ["set_status", "the caller's own status"],
+  ["report_liveness", "the caller's own liveness"],
+  ["whoami", "the caller's own identity"],
+  ["health_check", "daemon facts"],
+  ["rotate_token", "the caller's own token"],
+  ["rotate_token_admin", "a name and a token"],
+  ["revoke_token", "a name"],
+  ["expand_capabilities", "the caller's own capabilities"],
+  ["set_dashboard_theme", "the caller's own theme"],
+  ["peek_inbox_version", "counters"],
+]);
+const LABELED_RESOURCES = new Set(["relay://current-state", "relay://recent-activity", "relay://agent-graph", "relay://inbox/<agent>"]);
+const EXCLUDED_RESOURCES = new Map<string, string>();
+
+/** The names in `names` that are on neither list. Pure. */
+function unclassified(names: string[], labeled: Set<string>, excluded: Map<string, string>): string[] {
+  return [...new Set(names)].filter((n) => !labeled.has(n) && !excluded.has(n)).sort();
+}
+/** The tools the daemon DISPATCHES: every `case "…":` in src/server.ts's dispatch switch. */
+function dispatchedTools(): string[] {
+  const src = fs.readFileSync(path.join(REPO_ROOT, "src", "server.ts"), "utf-8");
+  const start = src.indexOf("async function dispatch(");
+  expect(start, "src/server.ts has its dispatch switch").toBeGreaterThan(0);
+  const body = src.slice(start, src.indexOf("\n  }\n", start));
+  return [...body.matchAll(/case "([a-z_]+)":/g)].map((m) => m[1]!);
+}
+
+describe("relay_mail_notice: every tool and resource is classified (labeled, or excluded with a reason)", () => {
+  it("controls: a fake unclassified tool is caught; a classified one is not; an entry on both lists is caught", () => {
+    expect(unclassified(["get_messages", "a_new_tool_nobody_classified"], LABELED_TOOLS, EXCLUDED_TOOLS)).toEqual(["a_new_tool_nobody_classified"]);
+    expect(unclassified(["get_messages", "whoami"], LABELED_TOOLS, EXCLUDED_TOOLS)).toEqual([]);
+    expect([...LABELED_TOOLS].filter((t) => EXCLUDED_TOOLS.has(t)), "a tool on both lists").toEqual([]);
+    expect([...EXCLUDED_TOOLS.values()].filter((why) => why.trim() === ""), "an exclusion without a reason").toEqual([]);
+  });
+  it("every tool the daemon advertises (tools/list) or dispatches is classified, and every entry names a real tool", async () => {
+    const advertised = (await client.listTools()).tools.map((t) => t.name);
+    const dispatched = dispatchedTools();
+    expect(dispatched.length, "the dispatch parse is not vacuous").toBeGreaterThan(30);
+    const all = [...new Set([...advertised, ...dispatched])];
+    expect(unclassified(all, LABELED_TOOLS, EXCLUDED_TOOLS), "classify it: LABELED (it returns another agent's free text) or EXCLUDED with why").toEqual([]);
+    expect([...LABELED_TOOLS, ...EXCLUDED_TOOLS.keys()].filter((t) => !all.includes(t)), "a stale entry").toEqual([]);
+  });
+  it("every MCP resource (resources/list, per-agent inbox URIs as relay://inbox/<agent>) is classified", async () => {
+    const uris = (await client.listResources()).resources.map((r) => (r.uri.startsWith("relay://inbox/") ? "relay://inbox/<agent>" : r.uri));
+    const templates = ((await client.listResourceTemplates().catch(() => ({ resourceTemplates: [] }))).resourceTemplates ?? []).map((t) => t.uriTemplate);
+    expect(uris.length, "the resource list is not vacuous").toBeGreaterThan(2);
+    expect(unclassified([...uris, ...templates.map((t) => (t.startsWith("relay://inbox/") ? "relay://inbox/<agent>" : t))], LABELED_RESOURCES, EXCLUDED_RESOURCES)).toEqual([]);
+  });
 });
 
 describe("relay_mail_notice: one owner", () => {
