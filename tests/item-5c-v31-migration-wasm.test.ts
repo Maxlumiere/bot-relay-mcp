@@ -52,6 +52,8 @@ const triggers = (): number =>
   (getDb().prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name = 'agents_delete_supersede_bindings'").get() as { n: number }).n;
 const rootpage = (): number =>
   (getDb().prepare("SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'channel_members'").get() as { rootpage: number }).rootpage;
+const joinedAt = (name: string): string[] =>
+  (getDb().prepare("SELECT joined_at FROM channel_members WHERE agent_name = ? ORDER BY joined_at").all(name) as Array<{ joined_at: string }>).map((r) => r.joined_at);
 const version = (): number => (getDb().prepare("SELECT version FROM schema_info WHERE id = 1").get() as { version: number }).version;
 const capture = () => {
   const lines: string[] = [];
@@ -65,7 +67,7 @@ const V30_NO_KEY = "agent_name TEXT NOT NULL";
  * the rebuild rows), holding the live agent's membership and (by default) one ORPHAN membership of a name with no
  * row, the leak this item closes. No supersede trigger. Foreign keys are off while it is seeded.
  */
-async function seedV30(orphan = true, agentNameColumn = V30_NO_KEY, o: { pk?: boolean; extra?: Array<string | null> } = {}) {
+async function seedV30(orphan = true, agentNameColumn = V30_NO_KEY, o: { pk?: boolean; extra?: Array<string | null> } = {}): Promise<Record<string, number>> {
   await open();
   registerAgent("live", "r", ["channels"]);
   createChannel("room", null, "live");
@@ -92,7 +94,12 @@ async function seedV30(orphan = true, agentNameColumn = V30_NO_KEY, o: { pk?: bo
     UPDATE schema_info SET version = 30 WHERE id = 1;
     PRAGMA foreign_keys = ON;
   `);
+  // Review R2 nit: what the v30 table held BEFORE the migration (a NULL name counted under "<NULL>").
+  const pre = Object.fromEntries(
+    (db.prepare("SELECT COALESCE(agent_name, '<NULL>') AS k, COUNT(*) AS n FROM channel_members GROUP BY k").all() as Array<{ k: string; n: number }>).map((r) => [r.k, r.n]),
+  );
   closeDb();
+  return pre;
 }
 
 describe(`the migration (v30 → v31), ${DRIVER} driver`, () => {
@@ -102,10 +109,12 @@ describe(`the migration (v30 → v31), ${DRIVER} driver`, () => {
   });
 
   it("the orphan membership is swept, the live one kept, the key holds (agents CASCADE + channels CASCADE), v31, ONE count line, the trigger installed", async () => {
-    await seedV30();
+    const pre = await seedV30();
+    expect(pre, "precondition: the v30 table held the live membership and the orphan").toEqual({ live: 1, ghost: 1 });
     const lines = capture();
     await open();
     expect(members("live")).toBe(1);
+    expect(joinedAt("live"), "the live membership kept its joined_at").toEqual(["2026-12-01T00:00:00.000Z"]);
     expect(members("ghost"), "the membership of a name that no longer exists survived").toBe(0);
     expect(getDb().prepare("SELECT COUNT(*) AS n FROM pragma_foreign_key_check('channel_members')").get()).toEqual({ n: 0 });
     const fks = getDb().prepare("PRAGMA foreign_key_list(channel_members)").all() as Array<{ table: string; from: string; to: string; on_delete: string }>;
@@ -163,7 +172,8 @@ describe(`the migration (v30 → v31), ${DRIVER} driver`, () => {
 
   // Review R1 (part B) P2: the count and the copy were NOT IN / IN, so a NULL name matched neither and vanished uncounted.
   it("a NULLABLE v30 table: a membership with a NULL name is swept AND counted (with the orphan: count=2); the live one kept", async () => {
-    await seedV30(true, "agent_name TEXT", { extra: [null] });
+    const pre = await seedV30(true, "agent_name TEXT", { extra: [null] });
+    expect(pre, "precondition: live, the orphan and a NULL name").toEqual({ live: 1, ghost: 1, "<NULL>": 1 });
     const lines = capture();
     await open();
     expect(members("live")).toBe(1);
@@ -173,14 +183,17 @@ describe(`the migration (v30 → v31), ${DRIVER} driver`, () => {
   });
 
   it("a v30 table WITHOUT its primary key, holding a DUPLICATE membership: the migration completes and keeps ONE", async () => {
-    await seedV30(false, V30_NO_KEY, { pk: false, extra: ["live"] });
+    const pre = await seedV30(false, V30_NO_KEY, { pk: false, extra: ["live"] });
+    expect(pre, "precondition: the table held live TWICE").toEqual({ live: 2 });
     await open();
     expect(version()).toBe(31);
     expect(members("live"), "a duplicate membership must migrate as one row").toBe(1);
+    expect(joinedAt("live"), "the earliest joined_at is kept").toEqual(["2026-12-01T00:00:00.000Z"]);
   });
 
   it("a CASE-VARIANT name (LIVE, no such agent; names are case-sensitive) is swept and counted; live is kept", async () => {
-    await seedV30(false, V30_NO_KEY, { extra: ["LIVE"] });
+    const pre = await seedV30(false, V30_NO_KEY, { extra: ["LIVE"] });
+    expect(pre, "precondition: live and the case variant LIVE").toEqual({ live: 1, LIVE: 1 });
     const lines = capture();
     await open();
     expect(members("live")).toBe(1);
@@ -198,6 +211,7 @@ describe(`the migration (v30 → v31), ${DRIVER} driver`, () => {
     closeDb();
     await open();
     expect(version()).toBe(31);
+    expect(getDb().prepare("SELECT name FROM agents WHERE name = ?").get("keep"), "a reopen lost the agent row").toEqual({ name: "keep" });
     expect(members("keep"), "a reopen wiped the membership").toBe(1);
     expect(listAgentBindings(getDb()).filter((b) => b.agent_name === "keep"), "a reopen superseded the binding").toHaveLength(1);
     const agentsSql = (getDb().prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agents'").get() as { sql: string }).sql;
