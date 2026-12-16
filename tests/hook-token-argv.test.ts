@@ -834,7 +834,9 @@ describe("stop-check.sh (Stop) and post-tool-use-check.sh (every tool call)", SL
     const name = `argv-ptu-liveness-ctl-${slow}`;
     const token = dbRegister(name, "tester", []).plaintext_token as string;
     getDb().prepare("UPDATE agents SET agent_pid = 999999, agent_pid_start = 'never' WHERE name = ?").run(name);
-    const env: Record<string, string> = { ...localEnv(name, home(`ptu-live-ctl-${slow}`), token), RELAY_TEST_CLOCK: "0", RELAY_TEST_STARVE: "the liveness restamp" };
+    // RELAY_TEST_OWN_CAP: the steps BEFORE the starved one (the anchor read, the resolver, the argument builder) cannot be
+    // cut by their own 2 s caps on a slow runner, so the row always reaches the step it names.
+    const env: Record<string, string> = { ...localEnv(name, home(`ptu-live-ctl-${slow}`), token), RELAY_TEST_CLOCK: "0", RELAY_TEST_STARVE: "the liveness restamp", RELAY_TEST_OWN_CAP: "20" };
     if (slow > 0) env.PATH = slowAnchorRead(`ctl-${slow}`, slow);
     const r = await run([ptuSeamed(`ptu-live-ctl-${slow}`)], env, PTU_STDIN);
     expect(toolCalls("report_liveness").length, "the restamp never ran: the starved step, made deterministic").toBe(0);
