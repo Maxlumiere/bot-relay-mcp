@@ -38,7 +38,7 @@ fs.writeFileSync(
   [
     "#!/bin/bash",
     "# A recursive scan (-r in any short-option cluster) FAILS like an unreadable directory; every other grep is real.",
-    'for a in "$@"; do case "$a" in --) break ;; -[!-]*r*) echo "grep: scan failed (stub)" >&2; exit 2 ;; esac; done',
+    'for a in "$@"; do case "$a" in --) break ;; --*) ;; -*r*) echo "grep: scan failed (stub)" >&2; exit 2 ;; esac; done',
     `exec "${REAL_GREP}" "$@"`,
     "",
   ].join("\n"),
@@ -82,6 +82,13 @@ for (const guard of Object.keys(PLANTS) as Guard[]) {
     it("CONTROL: a planted literal fails (the guard looks)", () => {
       const r = runGuard(guard, projectRoot(`${guard}-plant`, PLANTS[guard]), false);
       expect(r.status, r.out).not.toBe(0);
+    });
+    it("CONTROL: the stub really fails a recursive scan (exit 2) and passes a filter through (not vacuous)", () => {
+      const env = { ...process.env, PATH: `${STUB_DIR}:${process.env.PATH}` };
+      const scan = spawnSync("grep", ["-rnE", "x", ROOT], { encoding: "utf-8", env });
+      expect([scan.status, scan.stderr], "grep -rnE through the stub").toEqual([2, "grep: scan failed (stub)\n"]);
+      const filter = spawnSync("grep", ["-vE", "b"], { encoding: "utf-8", env, input: "a\nb\n" });
+      expect([filter.status, filter.stdout], "grep -vE through the stub").toEqual([0, "a\n"]);
     });
     it("a scan that FAILS (grep exit 2 on the recursive scan) fails the guard, and says the scan failed", () => {
       const r = runGuard(guard, projectRoot(`${guard}-scanfail`), true);
