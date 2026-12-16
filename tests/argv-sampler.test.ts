@@ -9,7 +9,7 @@
  * misses its deadline resolves false and no sample completing after the release counts; every wait, including
  * stop(), is bounded; a stuck observer's whole process GROUP is killed and reaped (no survivor, asserted by pid).
  */
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -380,13 +380,26 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
    * start, and the run WAITS (up to `waitMs`) for the grandchild's pid instead of racing a fixed sleep against a cold
    * start. stop()'s own parent-only kill then leaves the grandchild behind: the survivor the row is about.
    */
-  async function parentOnlyRun(mode: string, waitMs: number): Promise<{ failures: string[]; grand: number[] }> {
-    const f = fake(mode, `parent-only-${mode}-${waitMs}`);
-    const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 20_000, framed: f.framed, killer: parentOnly });
+  /** Test seams for the review rows: a first stop() that never settles, a hook on every killer call, a pre-seeded
+   * observer pid file, a pid registration right after the precondition. */
+  interface RunOpts {
+    tag?: string;
+    stallFirstStop?: boolean;
+    stopBoundMs?: number;
+    onKill?: (p: ChildProcess) => void;
+    seedObserverPidFile?: string;
+    onPrecondition?: (pidFile: string) => void;
+  }
+  async function parentOnlyRun(mode: string, waitMs: number, o: RunOpts = {}): Promise<{ failures: string[]; grand: number[] }> {
+    const f = fake(mode, o.tag ?? `parent-only-${mode}-${waitMs}`);
+    if (o.seedObserverPidFile !== undefined) fs.writeFileSync(f.pidFile, o.seedObserverPidFile);
+    const killer = (p: ChildProcess) => (o.onKill?.(p), parentOnly(p));
+    const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 20_000, framed: f.framed, killer });
     try {
       for (const end = Date.now() + waitMs; Date.now() < end && pids(`${f.pidFile}.grand`).length === 0; ) await new Promise((r) => setTimeout(r, 20));
       expect(pids(`${f.pidFile}.grand`), "precondition: the observer spawned its grandchild before any kill").toHaveLength(1);
-      await s.stop();
+      o.onPrecondition?.(f.pidFile);
+      await (o.stallFirstStop ? new Promise<void>(() => {}) : s.stop());
       const grand = pids(`${f.pidFile}.grand`);
       for (const pid of [...grand, ...pids(f.pidFile)]) record(pid); // killed by pid in afterEach
       return { failures: s.failures, grand };
@@ -428,6 +441,41 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     for (const pid of left) record(pid); // never leave them to the runner, even on this failure
     expect(left, "a process of the timed-out run outlived it").toEqual([]);
   }, 60_000);
+
+  it("(review R2) a first stop() that NEVER settles: the run fails within its bound, naming the stall, and no process of its tree survives", async () => {
+    const tag = "parent-only-stall";
+    // A safety net for THIS row only (the fix must not need it): its pids go to afterEach as soon as they exist.
+    const net = (pidFile: string) => record(...pids(pidFile), ...pids(`${pidFile}.grand`));
+    await expect(parentOnlyRun("stuck-child", 10_000, { tag, stallFirstStop: true, stopBoundMs: 2_000, onPrecondition: net })).rejects.toThrow(/did not settle/);
+    await new Promise((r) => setTimeout(r, 1_500));
+    const left = [...pids(path.join(dir, `${tag}.pids.grand`)), ...pids(path.join(dir, `${tag}.pids`))].filter((pid) => alive(pid));
+    expect(left, "a process of the stalled run outlived it").toEqual([]);
+  }, 20_000);
+
+  it("(review R2) the cleanup never signals a pid it cannot verify: nothing reaches an observer's pid after its handle exited", async () => {
+    const exited = new Set<number>();
+    const watch = (p: ChildProcess) => {
+      if (p.exitCode !== null || p.signalCode !== null) exited.add(p.pid!);
+      else p.once("exit", () => exited.add(p.pid!));
+    };
+    const real = process.kill.bind(process);
+    const late: string[] = [];
+    const spy = vi.spyOn(process, "kill").mockImplementation((pid: number, sig?: string | number) => {
+      if (sig !== 0 && exited.has(Math.abs(pid))) late.push(`kill(${pid}, ${String(sig ?? "SIGTERM")})`);
+      return real(pid, sig);
+    });
+    try {
+      await expect(parentOnlyRun("stuck-child-late", 100, { tag: "parent-only-verify", onKill: watch })).rejects.toThrow(/precondition/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(late, "a signal reached a pid whose process had already exited (it may have been reused)").toEqual([]);
+  }, 30_000);
+
+  it("(review R2) a cleanup failure is reported AFTER the original failure, never instead of it, and never swallowed", async () => {
+    const run = parentOnlyRun("stuck-child-late", 100, { tag: "parent-only-masked", seedObserverPidFile: "not-a-pid\n" });
+    await expect(run).rejects.toThrow(/precondition[\s\S]*cleanup[\s\S]*not-a-pid/);
+  }, 30_000);
 
   it("a killer that REPORTS failure is an unconfirmed attempt even if the tree did die (its result is checked, never assumed)", async () => {
     const f = fake("stuck", "reports-failure");
