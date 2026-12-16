@@ -391,6 +391,7 @@ describe.skipIf(WIN_NO_BASH_HOOKS)("hook PR 2: the hooks read a stdio owner's ma
     expect(r.out, `the cut was silent\n${r.out}`).toMatch(/liveness self-heal skipped: the stored anchor's parse did not finish within \d+s/);
     expect((r.out.match(/liveness self-heal skipped/g) ?? []).length, `exactly one skip line (review R1)\n${r.out}`).toBe(1);
     expect((r.out.match(/\[RELAY\] VERDICT=HEALTHY /g) ?? []).length, `exactly one HEALTHY verdict (review R1)\n${r.out}`).toBe(1);
+    expect((r.out.match(/\[RELAY\] VERDICT=/g) ?? []).length, `exactly one verdict line in all (review R2)\n${r.out}`).toBe(1);
     await stop(o.child);
   }, 150_000);
 
