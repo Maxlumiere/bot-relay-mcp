@@ -383,7 +383,8 @@ export function handleUpdateTask(input: UpdateTaskInput) {
       content: [
         {
           type: "text" as const,
-          text: JSON.stringify({ success: false, error: message, error_code: classifyTaskError(err) }, null, 2),
+          // A schema-gated task's validation error quotes the REQUESTER's schema (another agent's free text).
+          text: JSON.stringify({ success: false, error: message, error_code: classifyTaskError(err), relay_mail_notice: RELAY_MAIL_NOTICE }, null, 2),
         },
       ],
       isError: true,
