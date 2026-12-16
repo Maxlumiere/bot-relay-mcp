@@ -644,7 +644,7 @@ function staysViolations(entry: Stays, src: string): string[] {
       return key([lines[k]!.trim(), (lines.slice(k + 1).find((l) => l.trim() !== "") ?? "").trim()]);
     })
     .sort();
-  const want = entry.sites.map(key).sort();
+  const want = entry.sites.map((x) => key([x.call, x.next])).sort();
   if (JSON.stringify(have) !== JSON.stringify(want)) out.push(`call sites ${JSON.stringify(have)}, pinned ${JSON.stringify(want)}`);
   return out;
 }
@@ -653,16 +653,26 @@ function staysViolations(entry: Stays, src: string): string[] {
  * Files that KEEP getFreePort on purpose, with the EXACT number of calls left and why: a call more fails (a new daemon
  * start on a getFreePort port would hide behind the entry), and so does a call less (the entry is stale).
  */
-type Stays = { calls: number; sites: Array<[string, string]>; why: string };
+/** A permitted call: the it(...) title of the test it sits in, its line, and the code line after it. */
+type StaysSite = { test: string; call: string; next: string };
+type Stays = { calls: number; sites: StaysSite[]; why: string };
 const STAYS = new Map<string, Stays>([
   [
     "tests/cli-door-clients.test.ts",
     {
       calls: 2,
-      // Each permitted call, pinned: its line and the code line after it (what the port is used for).
+      // Each permitted call, pinned: the test it sits in, its line, and the code line after it (what the port is for).
       sites: [
-        ["const closed = await getFreePort();", "fs.writeFileSync(c.record, JSON.stringify({ ...readRecord(c), port: closed }), { mode: 0o600 });"],
-        ["const port = await getFreePort();", "const c = remoteCase(\"pr1-remote-refused\", port);"],
+        {
+          test: "twin: an owner door that refuses the connection (nothing written) is a plain failure, exit 2, never `unknown`",
+          call: "const closed = await getFreePort();",
+          next: "fs.writeFileSync(c.record, JSON.stringify({ ...readRecord(c), port: closed }), { mode: 0o600 });",
+        },
+        {
+          test: "a refused connection BEFORE the write is a plain failure: exit 2, never `unknown`",
+          call: "const port = await getFreePort();",
+          next: "const c = remoteCase(\"pr1-remote-refused\", port);",
+        },
       ],
       why: "two DEAD ports, on purpose: a record rewritten to name a port nothing listens on, and a refused connection before the write. No daemon is started on either. Each row passes only on ECONNREFUSED in relay send's own report (refusedBeforeWrite), so a listener that took the port in between, or one that never answers, makes the row FAIL, never pass.",
     },
@@ -742,11 +752,21 @@ describe("item 9: the scan, no getFreePort outside the helper but the unmigrated
   it("the STAYS check's own controls: it sees every call form, and a swapped call site even when the count holds", () => {
     expect(getFreePortCalls("const p = await getFreePort\n  ();"), "a newline before (").toBe(1);
     expect(getFreePortCalls('import { getFreePort as gp } from "./_helpers/port.js";\nconst p = await gp();'), "an aliased call").toBe(1);
-    const entry: Stays = { calls: 2, sites: [["const a = await getFreePort();", "deadPort(a);"], ["const b = await getFreePort();", "deadPort(b);"]], why: "x" };
-    const good = "const a = await getFreePort();\ndeadPort(a);\nconst b = await getFreePort();\ndeadPort(b);\n";
-    const swapped = "const a = await getFreePort();\ndeadPort(a);\nconst b = await getFreePort();\nstartDaemon({ RELAY_HTTP_PORT: String(b) });\n";
+    const A = { test: "dead port A", call: "const a = await getFreePort();", next: "deadPort(a);" };
+    const B = { test: "dead port B", call: "const b = await getFreePort();", next: "deadPort(b);" };
+    const entry: Stays = { calls: 2, sites: [A, B], why: "x" };
+    const row = (title: string, body: string) => `  it("${title}", async () => {\n    ${body.split("\n").join("\n    ")}\n  }, 60_000);\n`;
+    const rowA = row(A.test, `${A.call}\n${A.next}`);
+    const good = rowA + row(B.test, `${B.call}\n${B.next}\nawait stopDaemon(d.child);`);
     expect(staysViolations(entry, good)).toEqual([]);
+    const swapped = rowA + row(B.test, `${B.call}\nstartDaemon({ RELAY_HTTP_PORT: String(b) });`);
     expect(staysViolations(entry, swapped), "a dead-port site swapped for a daemon start, the count unchanged").not.toEqual([]);
+    // Review R2 (#525): the pair alone has no place. An intact pair moved into another test, and a daemon started in
+    // the pinned test AFTER the pair, both keep the count and the pair.
+    const moved = rowA + row("a daemon row", `const d = await startDaemon(c);\n${B.call}\n${B.next}`);
+    expect(staysViolations(entry, moved), "an intact pinned pair moved into another test").not.toEqual([]);
+    const after = rowA + row(B.test, `${B.call}\n${B.next}\nconst d = await spawnDaemonReady({ args: [DIST_INDEX], env: {} });`);
+    expect(staysViolations(entry, after), "a daemon started after the pinned pair, in the pinned test").not.toEqual([]);
   });
 
   it("each STAYS file calls getFreePort exactly the counted number of times (a new daemon start cannot hide behind its entry)", () => {
