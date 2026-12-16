@@ -20,6 +20,7 @@ Behaviour change: unregister_agent now also removes the agent's channel membersh
   - A session that has since moved (another process took the name) is left alone: `changed: false`,
     `reason: "session_rotated"`, which is not an error, so never retry it.
   - The default (no `mode`) still retires the name.
+  - The token is the credential; a session id is a race guard, not a secret. Mode session protects an honest late process from ending a newer session by accident; it does not protect one holder of a name's token from another.
 - **Changed:** the managed-agent reference agents (Python and Node), the integration guide and the worker-loop role now
   end the SESSION on SIGINT/SIGTERM instead of unregistering.
 - **Changed:** a `RATE_LIMITED` reply says when its window resets (`resets_at`, and in the message).

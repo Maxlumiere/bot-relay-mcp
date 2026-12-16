@@ -1277,6 +1277,11 @@ function migrateSchemaToV2_3(db: CompatDatabase): void {
     .get() as { sql: string } | undefined;
   if (!tableDef || tableDef.sql.includes("'rotation_grace'")) return;
 
+  // Item 5c (ruling 087487fe): this DROP of agents runs with foreign keys ON, so its implicit DELETE cascades every
+  // child keyed to agents (channel_members since v31, agent_capabilities since v30). It cannot reach a v31+ database:
+  // the gate above returns once 'rotation_grace' is in the agents SQL, which only this rebuild installs, and every
+  // open runs it before v29+ adds those keys. Any OTHER rebuild of agents on a v31+ database must run with foreign
+  // keys OFF and keep the current bindings itself (DROP TABLE fires no trigger).
   // Rebuild in a transaction. All existing columns (including the three we
   // just added) are carried over by SELECT *, preserving row contents.
   const currentCols = db.prepare("PRAGMA table_info(agents)").all() as Array<{ name: string }>;
@@ -2306,7 +2311,9 @@ function migrateSchemaToV2_30(db: CompatDatabase): void {
  *   - channel_members.agent_name references agents(name) ON DELETE CASCADE, so a delete of the row takes the name's
  *     memberships, and a NEW holder of the name is not a member until it joins. The CHILD table is rebuilt (the v30
  *     pattern: never agents), in ONE transaction, gated on the table LACKING the right key; the memberships of names
- *     that no longer exist (the leak this closes) are swept, and their count is logged.
+ *     that no longer exist (the leak this closes) are swept, and their count is logged. The count and the copy are
+ *     complements (NOT EXISTS / EXISTS), so a NULL name is counted as swept; a duplicate membership (a table that lost
+ *     its primary key) is copied once, with its earliest joined_at.
  *   - the trigger agents_delete_supersede_bindings SUPERSEDES the name's current window bindings on this edge
  *     (superseded_at = now, superseded_by NULL, supersede_reason 'agent-row-deleted'), in the delete's own transaction.
  *     Bindings are history, so they are never deleted; end_reason stays Claude Code's own SessionEnd reason. So the
@@ -2328,7 +2335,7 @@ function migrateSchemaToV2_31(db: CompatDatabase): void {
   if (!right) {
     const swept = db.transaction(() => {
       const orphans = (
-        db.prepare("SELECT COUNT(*) AS n FROM channel_members WHERE agent_name NOT IN (SELECT name FROM agents)").get() as { n: number }
+        db.prepare("SELECT COUNT(*) AS n FROM channel_members cm WHERE NOT EXISTS (SELECT 1 FROM agents a WHERE a.name = cm.agent_name)").get() as { n: number }
       ).n;
       db.exec(`
         CREATE TABLE channel_members_v31 (
@@ -2339,7 +2346,9 @@ function migrateSchemaToV2_31(db: CompatDatabase): void {
           FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE
         );
         INSERT INTO channel_members_v31 (channel_id, agent_name, joined_at)
-          SELECT channel_id, agent_name, joined_at FROM channel_members WHERE agent_name IN (SELECT name FROM agents);
+          SELECT cm.channel_id, cm.agent_name, MIN(cm.joined_at) FROM channel_members cm
+          WHERE EXISTS (SELECT 1 FROM agents a WHERE a.name = cm.agent_name)
+          GROUP BY cm.channel_id, cm.agent_name;
         DROP TABLE channel_members;
         ALTER TABLE channel_members_v31 RENAME TO channel_members;
       `);
@@ -4873,7 +4882,9 @@ function writeSessionEnd(
   signal: { atMs: number; kind: "SIGHUP" | "SIGINT" | "SIGTERM" | null } | null,
   anchor: { hostId: string; pid: number; startedAt: string } | null,
 ): boolean {
-  const stamp = signal && signal.kind ? signal : { atMs: null, kind: null };
+  // A SUPPLIED signal keeps its timestamp whatever its kind (an unrecognised signal arrives as a null kind, and the
+  // stdio end always stamped it); `signal === null` is the session tool's end, which stamps nothing (review R1).
+  const stamp = signal ? { atMs: signal.atMs, kind: signal.kind } : { atMs: null, kind: null };
   const sql =
     "UPDATE agents SET session_id = NULL, agent_status = 'idle', busy_expires_at = NULL, " +
     "signal_received_at = ?, signal_kind = ?, " +

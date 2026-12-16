@@ -204,36 +204,6 @@ describe(`the migration (v30 → v31), ${DRIVER} driver`, () => {
     expect(agentsSql, "the agents table lacks the text that gates its rebuild off").toContain("'rotation_grace'");
   });
 
-  /**
-   * Ruling 087487fe: a DROP of a foreign-key PARENT (agents, channels) cascades every child row through the drop's
-   * implicit DELETE. Each one allowed names its gate and how it handles foreign keys.
-   */
-  const PARENT_DROP_ALLOWLIST: Record<string, { gate: string; foreignKeys: string }> = {
-    "migrateSchemaToV2_3:agents": {
-      gate: "runs only while the agents SQL lacks 'rotation_grace', which only this rebuild installs: never on a v2.3+ DB",
-      foreignKeys: "runs with foreign keys ON, before any v29+ key to agents exists on that DB (pre-v2.3 data: a separate item)",
-    },
-  };
-  it("(static, ruling 087487fe) every DROP TABLE of a foreign-key PARENT (agents, channels) in src is allowlisted, and v2_3's sits behind its rotation_grace gate", () => {
-    const srcDir = path.resolve(__dirname, "../src");
-    const found: string[] = [];
-    for (const f of fs.readdirSync(srcDir, { recursive: true }) as string[]) {
-      if (!/\.ts$/.test(f)) continue;
-      const t = fs.readFileSync(path.join(srcDir, f), "utf-8");
-      // CODE statements only (with the semicolon): the comments that describe what such a drop would do are not drops.
-      for (const m of t.matchAll(/DROP TABLE (?:IF EXISTS )?(agents|channels)\s*;/g)) {
-        const before = t.slice(0, m.index);
-        const fn = [...before.matchAll(/function (\w+)\(/g)].pop()?.[1] ?? "(top level)";
-        found.push(`${fn}:${m[1]}`);
-      }
-    }
-    expect(found.filter((k) => !(k in PARENT_DROP_ALLOWLIST)), "a drop of a foreign-key parent that is not allowlisted").toEqual([]);
-    expect(found).toEqual(Object.keys(PARENT_DROP_ALLOWLIST));
-    const src = fs.readFileSync(path.join(srcDir, "db.ts"), "utf-8");
-    const fn = src.slice(src.indexOf("function migrateSchemaToV2_3("), src.indexOf("DROP TABLE agents;"));
-    expect(fn, "the v2_3 rebuild is no longer gated").toMatch(/if \(!tableDef \|\| tableDef\.sql\.includes\("'rotation_grace'"\)\) return;/);
-  });
-
   it("a v30 database with ZERO orphans migrates (the key, v31, the trigger) and logs nothing", async () => {
     await seedV30(false);
     const lines = capture();

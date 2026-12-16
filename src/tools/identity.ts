@@ -564,7 +564,8 @@ export function handleRegisterAgent(input: RegisterAgentInput) {
 
 export function handleUnregisterAgent(input: UnregisterAgentInput) {
   // Item 5c (ruling f2002b63): mode "session" ends the CALLER's own session (the dispatcher verified its token for this
-  // name) and keeps the row. The CAS is on the session the caller holds, never on the row's current one.
+  // name) and keeps the row. The CAS is on the session the caller names, never on the row's current one.
+  // Ruling aa141f36, the named boundary: The token is the credential; a session id is a race guard, not a secret. Mode session protects an honest late process from ending a newer session by accident; it does not protect one holder of a name's token from another.
   if (input.mode === "session") {
     if (input.expected_session_id === undefined) {
       return {
