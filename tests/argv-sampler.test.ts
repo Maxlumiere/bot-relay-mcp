@@ -377,8 +377,12 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       }
       return true;
     };
-    const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, framed: f.framed, killer: parentOnly });
-    await new Promise((r) => setTimeout(r, 500));
+    // The observer must have its grandchild BEFORE anything can kill it: the sample's own timeout is set far beyond any
+    // start, and the row WAITS for the grandchild's pid (bounded) instead of racing a fixed sleep against a cold start.
+    // stop()'s own parent-only kill then leaves the grandchild behind: the survivor the row is about.
+    const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 20_000, framed: f.framed, killer: parentOnly });
+    for (const end = Date.now() + 10_000; Date.now() < end && pids(`${f.pidFile}.grand`).length === 0; ) await new Promise((r) => setTimeout(r, 20));
+    expect(pids(`${f.pidFile}.grand`), "precondition: the observer spawned its grandchild before any kill").toHaveLength(1);
     await s.stop();
     for (const pid of [...pids(`${f.pidFile}.grand`), ...pids(f.pidFile)]) recorded.push(pid); // killed by pid in afterEach
     expect(s.failures.some((x) => /^possible surviving observer process: \d+$/.test(x)), JSON.stringify(s.failures)).toBe(true);
