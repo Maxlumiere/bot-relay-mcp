@@ -818,11 +818,25 @@ describe("stop-check.sh (Stop) and post-tool-use-check.sh (every tool call)", SL
     expect(calls[0].via, "through the owner door").toBe("door");
     expectNoArgvHolds([token]);
   });
-  it("CONTROL: the same run with ONLY the liveness restamp step starved: no restamp, the skip names the step", async () => {
-    const name = "argv-ptu-liveness-ctl";
+  /**
+   * A PATH dir whose python3 sleeps `secs` before the shim runs it, ONLY for the self-heal's stored-anchor read (its text
+   * names agent_pid_start and is not the argument builder): a slow runner's cold start, made deterministic.
+   */
+  const slowAnchorRead = (tag: string, secs: number): string => {
+    const dir = path.join(TEST_DIR, `slow-anchor-${tag}`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "python3"), `#!/bin/sh\ncase "$*" in *'json.dumps(args)'*) ;; *agent_pid_start*) sleep ${secs} ;; esac\nexec '${path.join(SHIM_DIR, "python3")}' "$@"\n`, { mode: 0o755 });
+    return `${dir}${path.delimiter}${SHIM_DIR}`;
+  };
+  // The flake (main run 49743258868, the non-required Node 24 latest shard 2): on a slow runner the anchor READ hit its
+  // own 2 s cut before the starved restamp step was reached, so the hook named the read, not the restamp.
+  it.each([["a fast anchor read", 0], ["a SLOW anchor read (3 s, a slow runner)", 3]] as const)("CONTROL: the same run with ONLY the liveness restamp step starved: no restamp, the skip names the step (%s)", async (_what, slow) => {
+    const name = `argv-ptu-liveness-ctl-${slow}`;
     const token = dbRegister(name, "tester", []).plaintext_token as string;
     getDb().prepare("UPDATE agents SET agent_pid = 999999, agent_pid_start = 'never' WHERE name = ?").run(name);
-    const r = await run([ptuSeamed("ptu-live-ctl")], { ...localEnv(name, home("ptu-live-ctl"), token), RELAY_TEST_CLOCK: "0", RELAY_TEST_STARVE: "the liveness restamp" }, PTU_STDIN);
+    const env: Record<string, string> = { ...localEnv(name, home(`ptu-live-ctl-${slow}`), token), RELAY_TEST_CLOCK: "0", RELAY_TEST_STARVE: "the liveness restamp" };
+    if (slow > 0) env.PATH = slowAnchorRead(`ctl-${slow}`, slow);
+    const r = await run([ptuSeamed(`ptu-live-ctl-${slow}`)], env, PTU_STDIN);
     expect(toolCalls("report_liveness").length, "the restamp never ran: the starved step, made deterministic").toBe(0);
     expect(r.stderr).toMatch(/\[bot-relay\] no time budget left for the liveness restamp \(\d+s of \d+s spent\): skipped\./); // the step named; the budget value is not this row's property
   });
