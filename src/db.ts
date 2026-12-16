@@ -1233,6 +1233,47 @@ function migrateSchemaToV2_2(db: CompatDatabase): void {
 }
 
 /**
+ * Run a REBUILD of a foreign-key PARENT table (create a copy, copy the rows, DROP the old table, rename) without
+ * cascading into its children. With foreign_keys ON, `DROP TABLE <parent>` first deletes every row of the parent, and so
+ * every child row that references it ON DELETE CASCADE. MEASURED: a v1-shaped database lost all its agent_capabilities
+ * rows to migrateSchemaToV2_3's DROP TABLE agents, on both drivers (tests/v23-rebuild-fk-cascade.test.ts).
+ *
+ * foreign_keys is a no-op inside a transaction, so it goes OFF before the transaction; it is read again INSIDE it and the
+ * rebuild refuses unless it is still OFF (a wasm write-back reopens the database and re-applies INVARIANT_PRAGMAS, i.e.
+ * ON). The predicate is "the rebuild introduced no violation": `PRAGMA foreign_key_check`, scoped to the rebuilt table,
+ * runs BEFORE the transaction and after the commit, and only a violation absent before refuses (a pre-key database can
+ * already hold orphans; an unrelated orphan elsewhere is never checked, so neither can stop the relay from opening). foreign_keys goes back ON in a finally, whatever
+ * happened. Every DROP TABLE of a foreign-key parent in src/ goes through here (the allowlist in that test).
+ */
+export function rebuildWithForeignKeysOff(db: CompatDatabase, label: string, parent: string, rebuild: () => void): void {
+  type Violation = { table: string; rowid: number | null; parent: string; fkid: number };
+  const violations = (): Violation[] =>
+    (db.prepare("PRAGMA foreign_key_check").all() as Violation[]).filter((r) => r.parent === parent);
+  const key = (r: Violation): string => `${r.table}|${r.rowid}|${r.fkid}`;
+  // What already dangled (a pre-key database can hold orphans): only a violation the REBUILD introduces refuses.
+  const before = new Set(violations().map(key));
+  db.pragma("foreign_keys = OFF");
+  try {
+    db.transaction(() => {
+      const fk = Number(db.pragma("foreign_keys", { simple: true }));
+      if (fk !== 0) {
+        throw new Error(`${label}: foreign_keys reads ${fk} inside the rebuild, not 0; refusing to drop "${parent}" (its children would cascade)`);
+      }
+      rebuild();
+    })();
+    const introduced = violations().filter((r) => !before.has(key(r)));
+    if (introduced.length > 0) {
+      throw new Error(
+        `${label}: after the rebuild, ${introduced.length} NEW row(s) reference a "${parent}" row that does not exist ` +
+          `(${[...new Set(introduced.map((r) => r.table))].join(", ")})`,
+      );
+    }
+  } finally {
+    db.pragma("foreign_keys = ON");
+  }
+}
+
+/**
  * v2.1 Phase 4b.2 schema migration — Managed Agent class + rotation grace.
  *
  * Three additive columns on agents:
@@ -1287,7 +1328,7 @@ function migrateSchemaToV2_3(db: CompatDatabase): void {
   const currentCols = db.prepare("PRAGMA table_info(agents)").all() as Array<{ name: string }>;
   const colList = currentCols.map((c) => c.name).join(", ");
 
-  const rebuild = db.transaction(() => {
+  rebuildWithForeignKeysOff(db, "schema v2_3 (rebuild agents)", "agents", () => {
     db.exec(`
       CREATE TABLE agents_new (
         id TEXT PRIMARY KEY,
@@ -1320,7 +1361,6 @@ function migrateSchemaToV2_3(db: CompatDatabase): void {
       CREATE INDEX IF NOT EXISTS idx_agents_auth_state ON agents(auth_state);
     `);
   });
-  rebuild();
 }
 
 /**
