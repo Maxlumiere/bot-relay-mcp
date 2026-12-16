@@ -203,6 +203,11 @@ function seedStale(d: Daemon, name: string): void {
  * real (a real daemon owns the DB), so only the register ANSWER is chosen: an error_code a daemon will not easily give.
  */
 const REPLY_FILE = path.join(TEST_ROOT, "fake-register-reply.txt");
+/** The WHOLE fake reply, byte for byte (an envelope the shape below cannot build: several answers, a bad result). */
+function fakeRegisterBody(body: string): void {
+  fakeRegister({ rawText: "placeholder" });
+  fs.writeFileSync(REPLY_FILE, body);
+}
 function fakeRegister(inner: Record<string, unknown> | { rawText: string }): void {
   const binDir = path.join(TEST_ROOT, "bot-relay-mcp", "bin");
   if (fs.lstatSync(binDir).isSymbolicLink()) {
@@ -522,6 +527,47 @@ describe("SessionStart: after a CUT liveness read, the register result still dec
       expect(fakeHits(), r.out).toBe(1);
       expect(r.stderr, r.out).toMatch(/\[bot-relay\] the register reply decode did not finish \(exit \d+\)/);
       expect(oneVerdict(r.stdout), r.out).toMatch(/VERDICT=REGISTER_FAILED\b/);
+    });
+  }, 90_000);
+  // Review round 3: the decoder takes ONE answer, the register's own (id 1, exactly one JSON-RPC answer in the reply),
+  // and a strict envelope (a result OBJECT with a content array whose [0].text is a string, isError a boolean or
+  // absent). Anything else fails closed.
+  const answer = (id: number, inner: Record<string, unknown>, isError = true): string =>
+    JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(inner, null, 2) }], isError } });
+  it("R4-1. an SSE stream with TWO answers (another request's collision first, then this register's INTERNAL) → REGISTER_FAILED, never the collision", async () => {
+    await withDaemon((d, env) => {
+      for (const firstId of [1, 2]) {
+        seedStale(d, "stale");
+        writeStub("liveness", { kind: "slow" });
+        const collision = answer(firstId, { success: false, error: "held", error_code: "NAME_COLLISION_ACTIVE" });
+        const internal = answer(1, { success: false, error: "boom", error_code: "INTERNAL" });
+        fakeRegisterBody(`event: message\ndata: ${collision}\n\nevent: message\ndata: ${internal}\n\nHTTP_STATUS:200\n`);
+        const r = runHook(env);
+        expect(fakeHits(), r.out).toBe(1);
+        expect(oneVerdict(r.stdout), `first answer id ${firstId}: ${r.out}`).toMatch(/VERDICT=REGISTER_FAILED\b/);
+      }
+    });
+  }, 120_000);
+  it("R4-2. a malformed result ({\"result\":[]}, {\"result\":{}}, content not an array, isError not a boolean) → REGISTER_FAILED, never read as success", async () => {
+    await withDaemon((d, env) => {
+      for (const result of [[], {}, { content: "text" }, { content: [{ type: "text", text: "{}" }], isError: "true" }]) {
+        seedStale(d, "stale");
+        writeStub("liveness", { kind: "slow" });
+        fakeRegisterBody(JSON.stringify({ jsonrpc: "2.0", id: 1, result }) + "\nHTTP_STATUS:200\n");
+        const r = runHook(env);
+        expect(fakeHits(), r.out).toBe(1);
+        expect(oneVerdict(r.stdout), `${JSON.stringify(result)}: ${r.out}`).toMatch(/VERDICT=REGISTER_FAILED\b.*could not be decoded/);
+      }
+    });
+  }, 180_000);
+  it("R4-3. CONTROL: one well-formed answer with id 1 and the top-level NAME_COLLISION_ACTIVE → DEGRADED stands", async () => {
+    await withDaemon((d, env) => {
+      seedStale(d, "stale");
+      writeStub("liveness", { kind: "slow" });
+      fakeRegisterBody(`event: message\ndata: ${answer(1, { success: false, error: "held", error_code: "NAME_COLLISION_ACTIVE" })}\n\nHTTP_STATUS:200\n`);
+      const r = runHook(env);
+      expect(fakeHits(), r.out).toBe(1);
+      expect(oneVerdict(r.stdout), r.out).toMatch(/VERDICT=DEGRADED\b.*the liveness read did not finish/);
     });
   }, 90_000);
 });
