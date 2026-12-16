@@ -669,13 +669,14 @@ function staysViolations(entry: Stays, src: string): string[] {
     const next = (lines.slice(k + 1).find((l) => l.trim() !== "") ?? "").trim();
     let end = lines.length;
     for (let t = k + 1; t < lines.length; t++) if (TEST_START.test(lines[t]!)) { end = t; break; }
-    const started = lines.slice(k + 1, end).find((l) => DAEMON_START.test(l));
+    // The joined rest of the test, so a call split between its name and its paren is seen too.
+    const started = DAEMON_START.exec(lines.slice(k + 1, end).join("\n"))?.[0];
     return { site: { test, call: lines[k]!.trim(), next }, started };
   });
   const have = found.map((f) => key(f.site)).sort();
   const want = entry.sites.map(key).sort();
   if (JSON.stringify(have) !== JSON.stringify(want)) out.push(`call sites ${JSON.stringify(have)}, pinned ${JSON.stringify(want)}`);
-  for (const f of found) if (f.started) out.push(`a daemon start after the pinned call in "${f.site.test}": ${f.started.trim()}`);
+  for (const f of found) if (f.started) out.push(`a daemon start after the pinned call in "${f.site.test}": ${f.started.replace(/\s+/g, " ")}`);
   return out;
 }
 

@@ -33,9 +33,9 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
-import cp from "child_process";
+import type { ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
@@ -45,7 +45,7 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
 
 interface DaemonHandle {
-  proc: cp.ChildProcessWithoutNullStreams;
+  proc: ChildProcess;
   port: number;
   root: string;
   stderr: () => string;
@@ -56,7 +56,6 @@ interface DaemonHandle {
 const DAEMON_ROOTS = new Map<number, string>();
 
 async function startDaemon(): Promise<DaemonHandle> {
-  const port = await getFreePort();
   const root = path.join(os.tmpdir(), `v2-7-1-no-token-${process.pid}-${Date.now()}`);
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
 
@@ -65,40 +64,34 @@ async function startDaemon(): Promise<DaemonHandle> {
     `missing ${DIST_INDEX} — run \`npm run build\` first`,
   ).toBe(true);
 
-  const proc = cp.spawn("node", [DIST_INDEX], {
+  // Ready on its OWN listening line for its own host and port; a daemon that never comes up FAILS here, with its
+  // stderr (it used to be used anyway after a 5 s /health wait: a silent wrong target).
+  const d = await spawnDaemonReady({
+    args: [DIST_INDEX],
     env: {
       ...process.env,
       RELAY_TRANSPORT: "http",
-      RELAY_HTTP_PORT: String(port),
-      RELAY_HTTP_HOST: "127.0.0.1",
       RELAY_HOME: root,
       RELAY_DB_PATH: path.join(root, "relay.db"),
       RELAY_CONFIG_PATH: path.join(root, "config.json"),
       RELAY_AGENT_TOKEN: "",
       RELAY_AGENT_NAME: "",
     },
-    stdio: ["ignore", "pipe", "pipe"],
   });
-
+  const proc = d.child;
+  const port = d.port;
+  // The token rows read the WHOLE stderr: the helper keeps a bounded tail, so keep what it saw up to readiness (startup
+  // only: nothing is registered yet) and every byte after it here.
+  const startup = d.stderr();
   let stderrBuf = "";
-  proc.stderr.on("data", (c: Buffer) => { stderrBuf += c.toString("utf-8"); });
-
-  // Wait for /health.
-  const start = Date.now();
-  while (Date.now() - start < 5000) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/health`);
-      if (r.ok) break;
-    } catch { /* not up yet */ }
-    await new Promise((r) => setTimeout(r, 50));
-  }
+  proc.stderr!.on("data", (c: Buffer) => { stderrBuf += c.toString("utf-8"); });
 
   DAEMON_ROOTS.set(port, root);
   return {
     proc,
     port,
     root,
-    stderr: () => stderrBuf,
+    stderr: () => startup + stderrBuf,
     kill: async () => {
       await stopAndRemove(proc, root);
     },
