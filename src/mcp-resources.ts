@@ -30,6 +30,7 @@ import { getDb, getAgents, pendingForSessionClause, PENDING_FOR_AGENT_ROW_SQL } 
 import { decryptContent } from "./encryption.js";
 import { truncatedPreview } from "./preview.js";
 import { agentNameFromInboxUri, inboxUriFor } from "./mcp-subscriptions.js";
+import { RELAY_MAIL_NOTICE } from "./relay-mail-notice.js";
 
 export interface McpResourceDescriptor {
   uri: string;
@@ -171,6 +172,8 @@ function buildInboxSnapshot(agentName: string): {
   last_message_priority: string | null;
   last_message_preview: string | null;
   last_message_truncated: boolean;
+  /** Present when last_message_preview carries another agent's text (src/relay-mail-notice.ts). */
+  relay_mail_notice?: string;
 } {
   const db = getDb();
   const known = !!(db
@@ -234,6 +237,7 @@ function buildInboxSnapshot(agentName: string): {
     last_message_priority: last.priority,
     last_message_preview: preview,
     last_message_truncated: truncated,
+    relay_mail_notice: RELAY_MAIL_NOTICE,
   };
 }
 

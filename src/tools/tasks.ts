@@ -22,6 +22,7 @@ import { fireWebhooks } from "../webhooks.js";
 import type { PostTaskInput, PostTaskAutoInput, UpdateTaskInput, GetTasksInput, GetTaskInput, WebhookEvent, RegisterTaskSchemaInput, TaskSchemaGetInput } from "../types.js";
 import { currentContext } from "../request-context.js";
 import { ERROR_CODES, type ErrorCode } from "../error-codes.js";
+import { RELAY_MAIL_NOTICE } from "../relay-mail-notice.js";
 
 /**
  * v2.1 Phase 4g: classify a thrown Error into a stable error_code. Default
@@ -171,6 +172,7 @@ export function handleTaskSchemaGet(input: TaskSchemaGetInput) {
             success: true,
             id: rec.id,
             json_schema: rec.schemaDoc,
+            relay_mail_notice: RELAY_MAIL_NOTICE,
             created_by: rec.created_by,
             created_at: rec.created_at,
           },
@@ -256,6 +258,7 @@ export function handleGetTasks(input: GetTasksInput) {
         text: JSON.stringify(
           {
             tasks,
+            relay_mail_notice: RELAY_MAIL_NOTICE,
             count: tasks.length,
             has_more: total > tasks.length,
             total,
@@ -316,6 +319,7 @@ export function handleGetTask(input: GetTaskInput) {
           {
             success: true,
             task,
+            relay_mail_notice: RELAY_MAIL_NOTICE,
           },
           null,
           2
@@ -365,6 +369,7 @@ export function handleUpdateTask(input: UpdateTaskInput) {
               note: input.action === "heartbeat"
                 ? `Task "${task.title}" lease renewed`
                 : `Task "${task.title}" is now ${task.status}`,
+              relay_mail_notice: RELAY_MAIL_NOTICE,
             },
             null,
             2
