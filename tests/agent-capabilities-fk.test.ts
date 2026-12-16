@@ -60,11 +60,11 @@ function makeReapableOrphan(name: string): string {
 }
 
 describe("the schema: agent_capabilities.agent_name references agents(name), ON DELETE CASCADE", () => {
-  it("row 5a: the foreign key is there, and the schema version is the next after 29", () => {
+  it("row 5a: the foreign key is there, and the schema version is the current one (v30 added the key; v31 is item 5c)", () => {
     registerAgent("seed", "r", ["x"]);
     const fks = getDb().prepare("PRAGMA foreign_key_list(agent_capabilities)").all() as Array<{ table: string; from: string; to: string; on_delete: string }>;
     expect(fks).toEqual([expect.objectContaining({ table: "agents", from: "agent_name", to: "name", on_delete: "CASCADE" })]);
-    expect(CURRENT_SCHEMA_VERSION).toBe(30);
+    expect(CURRENT_SCHEMA_VERSION).toBe(31);
   });
 });
 
@@ -176,7 +176,7 @@ describe("the migration (v29 → v30): rebuild the child table, sweep the orphan
     expect(getDb().prepare("SELECT COUNT(*) AS n FROM pragma_foreign_key_check('agent_capabilities')").get()).toEqual({ n: 0 });
     const fks = getDb().prepare("PRAGMA foreign_key_list(agent_capabilities)").all() as Array<{ table: string; on_delete: string }>;
     expect(fks).toEqual([expect.objectContaining({ table: "agents", on_delete: "CASCADE" })]);
-    expect((getDb().prepare("SELECT version FROM schema_info WHERE id = 1").get() as { version: number }).version).toBe(30);
+    expect((getDb().prepare("SELECT version FROM schema_info WHERE id = 1").get() as { version: number }).version).toBe(31);
     const swept = lines.filter((l) => l.includes("agent_capabilities") && /\bcount=1\b/.test(l));
     expect(swept, `one log line names the table and the count; got: ${JSON.stringify(lines)}`).toHaveLength(1);
   });
@@ -219,7 +219,7 @@ describe("the migration (v29 → v30): rebuild the child table, sweep the orphan
     getDb();
     const fks = getDb().prepare("PRAGMA foreign_key_list(agent_capabilities)").all() as Array<{ table: string; on_delete: string }>;
     expect(fks).toEqual([expect.objectContaining({ table: "agents", on_delete: "CASCADE" })]);
-    expect((getDb().prepare("SELECT version FROM schema_info WHERE id = 1").get() as { version: number }).version).toBe(30);
+    expect((getDb().prepare("SELECT version FROM schema_info WHERE id = 1").get() as { version: number }).version).toBe(31);
     expect(capRows("live")).toEqual(["c1", "c2"]);
     expect(lines.filter((l) => l.includes("agent_capabilities")), "nothing to sweep, nothing logged").toEqual([]);
   });

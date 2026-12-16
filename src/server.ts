@@ -425,11 +425,11 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
       {
         name: "unregister_agent",
         description:
-          "Remove an agent row so the relay reflects true presence after a clean shutdown.\n\n" +
-          "When to use: terminal exit, role rotation, or one half of the recovery flow when reusing a name after `revoke_token` set the row to `revoked`. For graceful working-state announcements without removing the row, use `set_status` with `offline` instead.\n\n" +
-          "Behavior: deletes the agent row + all messages and tasks the agent was the from/to of (cascade). Idempotent, unregistering a name that does not exist returns `removed:false` instead of an error. Auth: requires the agent's own token, OR for admin removals an authenticated agent with `manage_others` capability.\n\n" +
-          "Returns: `{ success: true, name, removed: boolean, note }`. `removed=false` indicates the name was already absent (idempotent no-op) and is NOT an error.\n\n" +
-          "Errors: `AUTH_FAILED` (token missing or wrong owner), `INVALID_INPUT`.",
+          "End your session, or retire your name.\n\n" +
+          "When to use: on SHUTDOWN, `mode: \"session\"` with your `expected_session_id` (the session_id your register_agent reply gave you): the row, your channel memberships and your window bindings are kept, so a restart re-registers into the same state. The default (`mode: \"full\"`) RETIRES the name: role rotation, or one half of the recovery flow when reusing a name after `revoke_token` set the row to `revoked`.\n\n" +
+          "Behavior: `full` deletes the agent row; its channel memberships go with it and its current window bindings are superseded (history kept). Mail and tasks addressed to the name stay. Idempotent: a name that does not exist returns `removed:false`, not an error. `session` releases your session (status idle, the liveness anchor cleared) only if the row still holds the session you name; a session that has since moved is left alone (`changed:false, reason:\"session_rotated\"`), never an error, so never retry it. The token is the credential; a session id is a race guard, not a secret. Mode session protects an honest late process from ending a newer session by accident; it does not protect one holder of a name's token from another. Auth: requires the agent's own token, OR for admin removals an authenticated agent with `manage_others` capability.\n\n" +
+          "Returns: `full`: `{ success: true, name, removed: boolean, note }`. `session`: `{ success: true, name, mode: \"session\", changed: boolean, reason?, note }`.\n\n" +
+          "Errors: `AUTH_FAILED` (token missing or wrong owner), `VALIDATION` (`mode: \"session\"` without `expected_session_id`), `INVALID_INPUT`.",
         inputSchema: zodToJsonSchema(UnregisterAgentSchema),
       },
       {
@@ -1659,7 +1659,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
         if (rateLimitKey) {
           const result = checkAndRecordRateLimit(rateLimitKey, bucket, limit);
           if (!result.allowed) {
-            const errMsg = `Rate limit exceeded on bucket "${bucket}": ${result.count}/${result.limit} per hour (key: ${rateLimitKey}). Wait for the window to reset.`;
+            const errMsg = `Rate limit exceeded on bucket "${bucket}": ${result.count}/${result.limit} per hour (key: ${rateLimitKey}). The window resets at ${result.resets_at}.`;
             logAudit(verifiedAgent, name, summary, false, errMsg);
             return {
               content: [

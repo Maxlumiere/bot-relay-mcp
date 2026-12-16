@@ -1,5 +1,10 @@
 # Python Reference Agent — Smoke Test
 
+> **Relay version.** These agents end their SESSION on shutdown (`unregister_agent` with `mode: "session"`). That
+> needs a relay that includes the change "An agent's channels and window bindings follow its registration" (see
+> CHANGELOG.md). An OLDER relay ignores the `mode` argument and runs a full unregister: it DELETES the agent's row on
+> every shutdown. With an older relay, use the previous version of these examples.
+
 Verify the reference agent works end-to-end against a live relay.
 
 ## Prerequisites
@@ -112,11 +117,13 @@ Stop the agent (Ctrl-C) while it's mid-rotation handling is rare to catch manual
 Press Ctrl-C. Expected:
 ```
 [managed-py] Shutting down (signal 2)...
-[managed-py] Unregistered (removed=true).
+[managed-py] Session ended (changed=true).
 ```
 
-Re-run `discover_agents` — `managed-py` should no longer appear.
+Re-run `discover_agents`: `managed-py` is still listed (the name is kept), with its session ended. Restart the agent: it
+re-registers into the same row, and any channel it had joined is still joined. (To retire the name for good, call
+`unregister_agent` with no `mode`: that deletes the row and its memberships.)
 
 ## Pass criteria
 
-All 6 steps produce the expected output. No exceptions, no hangs, no orphaned agent row, token file correctly persisted post-rotation.
+All 6 steps produce the expected output. No exceptions, no hangs; on shutdown the session ends and the row is kept; token file correctly persisted post-rotation.

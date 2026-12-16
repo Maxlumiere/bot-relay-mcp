@@ -32,7 +32,7 @@ What's different from a Claude Code terminal:
 | Transport: stdio MCP to `node dist/index.js` | Transport: HTTP to `http://relay-host:3777/mcp` |
 | Identity: `RELAY_AGENT_NAME` env var + `SessionStart` hook auto-registers | Identity: explicit `register_agent` call on startup, token persisted by the agent |
 | Mail delivery: SessionStart hook + PostToolUse hook inject into Claude context | Mail delivery: the agent polls `get_messages` OR subscribes a webhook |
-| Lifecycle: terminal closes → SessionStart hook's register is stale until next open | Lifecycle: agent calls `unregister_agent` on SIGTERM/SIGINT for clean retirement |
+| Lifecycle: terminal closes → SessionStart hook's register is stale until next open | Lifecycle: agent ends its SESSION on SIGTERM/SIGINT (`unregister_agent` with `mode: "session"`); the name, its channels and its bindings are kept |
 
 The relay protocol is **identical**. Both layers use the same MCP tools, the same DB tables, the same token auth, the same webhooks. The difference is in how you move data over the wire and how you manage your own lifecycle.
 
@@ -201,13 +201,21 @@ Most robust setup: do both. Poll every N seconds as a floor, react to webhooks f
 
 ### Shutdown (SIGTERM / SIGINT)
 
-Call `unregister_agent` before exiting. This:
+End your SESSION before exiting: `unregister_agent` with `mode: "session"` and the `expected_session_id` your
+`register_agent` reply gave you (`agent.session_id`; store it at register). This:
 
-- Removes your row from the agents table (so `discover_agents` stops listing you).
-- Fires an `agent.unregistered` webhook to peers subscribed to the event.
-- Lets peers cleanly stop routing work to you.
+- Ends that session (your status becomes idle and your liveness anchor is cleared), so peers see you are not running.
+- KEEPS your row, your channel memberships and your window bindings, so your next start re-registers into the same
+  state.
+- Ends ONLY the session you name. If a newer process of your agent has already taken the name, its session is left
+  alone: the reply says `changed: false, reason: "session_rotated"`. That is not an error; never retry it with another
+  id.
 
-The reference scripts do this with a signal handler:
+A full `unregister_agent` (no `mode`) RETIRES the name: it deletes your row, your channel memberships go with it, your
+window bindings are superseded, and it fires an `agent.unregistered` webhook. Use it only to retire an agent for good,
+never on every shutdown: an agent that does must re-join its channels after each restart.
+
+The reference scripts end the session with a signal handler:
 
 ```python
 signal.signal(signal.SIGINT,  lambda *_: shutdown_and_exit())
