@@ -134,6 +134,32 @@ for (const driver of ["native", "wasm"]) {
       expect(o.driver).toBe(driver);
       expect([o.agents, o.agent_capabilities, o.channel_members, o.foreign_keys], JSON.stringify(o)).toEqual([2, 4, 2, 1]);
     }, 120_000);
+    it("a PRE-EXISTING capability orphan (written while the key was off) does not stop the open, and the 4 real capabilities survive (the rebuild introduced nothing)", () => {
+      const f = fixture("orphan-caps", [AGENTS_V22, CHANNELS_V22, CAPS_FK]);
+      const db = new Database(f.file);
+      db.pragma("foreign_keys = OFF");
+      db.prepare("INSERT INTO agent_capabilities VALUES ('ghost', 'x')").run();
+      db.close();
+      prepare(f, driver);
+      const o = open(f, driver);
+      expect([o.agents, o.agent_capabilities, o.foreign_keys], `4 real + the old orphan: ${JSON.stringify(o)}`).toEqual([2, 5, 1]);
+    }, 120_000);
+    it("KNOWN-GOOD: an UNRELATED orphan (a channel_messages row whose channel is gone) does not stop the open", () => {
+      const f = fixture("orphan-chmsg", [
+        AGENTS_V22,
+        CHANNELS_V22,
+        CAPS_NO_FK,
+        `CREATE TABLE channel_messages (id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, from_agent TEXT NOT NULL, content TEXT NOT NULL,
+          priority TEXT NOT NULL DEFAULT 'normal', created_at TEXT NOT NULL, FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE)`,
+      ]);
+      const db = new Database(f.file);
+      db.pragma("foreign_keys = OFF");
+      db.prepare("INSERT INTO channel_messages VALUES ('cm1', 'no-such-channel', 'a1', 'hello', 'normal', '2026-01-01T00:00:00Z')").run();
+      db.close();
+      prepare(f, driver);
+      const o = open(f, driver);
+      expect([o.agents, o.agent_capabilities, o.foreign_keys], JSON.stringify(o)).toEqual([2, 4, 1]);
+    }, 120_000);
     it("the PERMANENT loss: a capability written between the first and second open (a new agent registering) never costs the old agents theirs", () => {
       for (const ddl of [[AGENTS_V22], [AGENTS_V22, CAPS_FK]]) {
         const f = fixture("between", ddl);
