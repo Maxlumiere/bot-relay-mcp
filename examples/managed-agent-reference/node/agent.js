@@ -36,6 +36,11 @@ const NAME = process.env.RELAY_AGENT_NAME || "managed-node";
 const ROLE = process.env.RELAY_AGENT_ROLE || "worker";
 const CAPABILITIES = (process.env.RELAY_AGENT_CAPABILITIES || "tasks,webhooks").split(",");
 let TOKEN = process.env.RELAY_AGENT_TOKEN || "";
+// Needs a relay with the session end (CHANGELOG: "An agent's channels and window bindings follow its registration"):
+// an OLDER relay ignores `mode` and DELETES the row on every shutdown.
+// The session this process registered with (register_agent's reply: agent.session_id). Shutdown ends THIS session
+// only: a newer process of the same agent that took the name is never touched.
+let SESSION_ID = "";
 const POLL_INTERVAL = parseInt(process.env.RELAY_POLL_INTERVAL || "5", 10) * 1000;
 
 // v2.1 Phase 4b.2: persistent token store alongside the script by default.
@@ -129,7 +134,8 @@ async function register() {
   if (TOKEN) {
     // managed=true is immutable after first register but re-sending is
     // harmless (preserved). Signals intent on the dashboard.
-    await rpc("register_agent", { name: NAME, role: ROLE, capabilities: CAPABILITIES, managed: true });
+    const again = await rpc("register_agent", { name: NAME, role: ROLE, capabilities: CAPABILITIES, managed: true });
+    SESSION_ID = (again.agent && again.agent.session_id) || "";
     console.error(`[${NAME}] Re-registered (last_seen refreshed).`);
     return TOKEN;
   }
@@ -141,6 +147,7 @@ async function register() {
     console.error(`[${NAME}] Registration failed: ${result.error}`);
     process.exit(1);
   }
+  SESSION_ID = (result.agent && result.agent.session_id) || "";
   const newToken = result.agent_token || "";
   if (newToken) {
     TOKEN = newToken;
@@ -192,14 +199,21 @@ function handleTokenRotation(payload) {
   return true;
 }
 
-// --- Unregister (clean shutdown) ---
+// --- End the session (clean shutdown) ---
 
-async function unregister() {
+// End OUR session; keep the name. The relay keeps this agent's row, channel memberships and window bindings, so the
+// next start re-registers into the same state. (A full unregister_agent, with no mode, RETIRES the name: its memberships
+// go with it. Use that only to retire this agent for good.)
+async function endSession() {
+  if (!SESSION_ID) {
+    console.error(`[${NAME}] No session to end (never registered).`);
+    return;
+  }
   try {
-    const result = await rpc("unregister_agent", { name: NAME });
-    console.error(`[${NAME}] Unregistered (removed=${result.removed}).`);
+    const result = await rpc("unregister_agent", { name: NAME, mode: "session", expected_session_id: SESSION_ID });
+    console.error(`[${NAME}] Session ended (changed=${result.changed}${result.reason ? ", " + result.reason : ""}).`);
   } catch (e) {
-    console.error(`[${NAME}] Unregister failed (non-fatal): ${e.message}`);
+    console.error(`[${NAME}] Ending the session failed (non-fatal): ${e.message}`);
   }
 }
 
@@ -207,7 +221,7 @@ async function unregister() {
 
 async function shutdownAndExit() {
   console.error(`\n[${NAME}] Shutting down...`);
-  await unregister();
+  await endSession();
   process.exit(0);
 }
 process.on("SIGINT", shutdownAndExit);

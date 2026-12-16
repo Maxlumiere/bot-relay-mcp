@@ -13,7 +13,7 @@ Run an infinite polling loop: check for assigned tasks, accept the highest-prior
 ## The loop
 Repeat these steps until told to stop:
 
-1. Call `get_messages` with your name. If any message contains "stop" or "shutdown" — call `unregister_agent` with your name and exit. Otherwise handle the message briefly.
+1. Call `get_messages` with your name. If any message contains "stop" or "shutdown" — end your session (`unregister_agent` with your name, `mode: "session"` and the `expected_session_id` your register reply gave you) and exit. Otherwise handle the message briefly.
 2. Call `get_tasks` with `role: "assigned"`, `status: "posted"`. If no tasks, wait ~30 seconds and repeat from step 1.
 3. If there is a task, pick the highest priority one. Call `update_task` with `action: "accept"`.
 4. Work on the task. Read the description carefully. Apply the Karpathy rules: state assumptions, surgical only, no guessing.
@@ -28,7 +28,7 @@ Do NOT guess. Call `send_message` to the poster asking for clarification, then `
 Post a new task back to the poster describing what's blocking you, and reject the current task.
 
 ## If your session is about to end
-Before exiting, call `unregister_agent` with your name so the relay reflects true presence.
+Before exiting, end your session: `unregister_agent` with your name, `mode: "session"` and the `expected_session_id` your register reply gave you. The relay then shows you are not running, and keeps your name, your channels and your bindings for your next start. (A full `unregister_agent`, with no `mode`, retires the name.)
 
 ## Capabilities to declare
 `["build", "test", "worker-loop", "autonomous"]` plus whatever specific skills you have.

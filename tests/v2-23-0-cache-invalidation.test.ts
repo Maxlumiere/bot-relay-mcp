@@ -91,8 +91,9 @@ const liveRow = (name: string) => ({ name, host_id: OWN, agent_pid: LIVE_PID, ag
 // when called with S_OLD after the rebind. label → the shipped writer call.
 const CAS_WRITERS: Array<{ label: string; run: (db: typeof import("../src/db.js"), name: string) => { changed: boolean } }> = [
   { label: "markAgentOffline", run: (db, name) => db.markAgentOffline(name, S_OLD) },
-  { label: "closeAgentSession (null branch)", run: (db, name) => db.closeAgentSession(name, S_OLD, null) },
-  { label: "closeAgentSession (signal branch)", run: (db, name) => db.closeAgentSession(name, S_OLD, "SIGTERM") },
+  // Item 5c: closeAgentSession is removed; its two branches are replaced by the ONE session-end writer's
+  // caller-authorized entry (unregister_agent mode "session").
+  { label: "endOwnSession (the session-end writer, caller-authorized)", run: (db, name) => ({ changed: db.endOwnSession(name, S_OLD).changed }) },
   { label: "endAgentSessionOnSignal", run: (db, name) => db.endAgentSessionOnSignal(name, S_OLD, "SIGTERM") },
 ];
 

@@ -8,6 +8,7 @@ import {
   getAgents,
   buildAgentTopology,
   unregisterAgent,
+  endOwnSession,
   abandonVerifiedRegistration,
   rotateAgentToken,
   rotateAgentTokenAdmin,
@@ -562,6 +563,56 @@ export function handleRegisterAgent(input: RegisterAgentInput) {
 }
 
 export function handleUnregisterAgent(input: UnregisterAgentInput) {
+  // Item 5c (ruling f2002b63): mode "session" ends the CALLER's own session (the dispatcher verified its token for this
+  // name) and keeps the row. The CAS is on the session the caller names, never on the row's current one.
+  // Ruling aa141f36, the named boundary: The token is the credential; a session id is a race guard, not a secret. Mode session protects an honest late process from ending a newer session by accident; it does not protect one holder of a name's token from another.
+  if (input.mode === "session") {
+    if (input.expected_session_id === undefined) {
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                success: false,
+                error:
+                  'unregister_agent mode "session" requires expected_session_id: the session_id your register_agent reply gave you (agent.session_id). It ends that session only, never a newer one.',
+                error_code: ERROR_CODES.VALIDATION,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+        isError: true,
+      };
+    }
+    const r = endOwnSession(input.name, input.expected_session_id);
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text: JSON.stringify(
+            r.changed
+              ? { success: true, name: input.name, mode: "session", changed: true, note: `The session of "${input.name}" ended; the agent row, its channel memberships and its window bindings are kept.` }
+              : {
+                  success: true,
+                  name: input.name,
+                  mode: "session",
+                  changed: false,
+                  reason: r.reason,
+                  note:
+                    r.reason === "session_rotated"
+                      ? `The session you named is no longer "${input.name}"'s: another session holds the name now, and it was left alone. Nothing to retry.`
+                      : `"${input.name}" is not registered: nothing to end.`,
+                },
+            null,
+            2,
+          ),
+        },
+      ],
+    };
+  }
   const removed = unregisterAgent(input.name);
   if (removed) {
     fireWebhooks("agent.unregistered", input.name, input.name, {});

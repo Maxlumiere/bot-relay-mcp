@@ -183,8 +183,8 @@ beforeEach(() => {
 });
 
 describe("schema: send_idempotency (v29, additive)", () => {
-  it("the schema version is current (30; this table came in v29) and the table has UNIQUE(from_agent, idempotency_key) and a cascading FK to messages", () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(30);
+  it("the schema version is current (31; this table came in v29) and the table has UNIQUE(from_agent, idempotency_key) and a cascading FK to messages", () => {
+    expect(CURRENT_SCHEMA_VERSION).toBe(31);
     const db = getDb();
     const cols = (db.prepare("PRAGMA table_info(send_idempotency)").all() as Array<{ name: string }>).map((c) => c.name);
     expect(cols).toEqual(expect.arrayContaining(["from_agent", "idempotency_key", "message_id", "created_at"]));

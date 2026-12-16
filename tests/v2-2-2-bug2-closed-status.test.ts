@@ -13,7 +13,7 @@
  * performAutoUnregister). Dashboards can render retired-by-intent
  * terminals differently from offline-but-may-return.
  *
- * BUG2.1  closeAgentSession sets status='closed' + clears session_id.
+ * BUG2.1  a stored 'closed' (written by closeAgentSession before item 5c removed it) still reads closed.
  * BUG2.2  performAutoUnregister routes through closeAgentSession and
  *         writes a `stdio.auto_close` audit entry.
  * BUG2.3  Dashboard HTML ships the `closed` filter option +
@@ -33,7 +33,7 @@ process.env.RELAY_DB_PATH = TEST_DB_PATH;
 delete process.env.RELAY_HTTP_SECRET;
 
 const { startHttpServer } = await import("../src/transport/http.js");
-const { closeDb, getDb, registerAgent, closeAgentSession, getAgents } = await import("../src/db.js");
+const { closeDb, getDb, registerAgent, getAgents } = await import("../src/db.js");
 const { performAutoUnregister } = await import("../src/transport/stdio.js");
 const { _resetDashboardWsForTests } = await import("../src/transport/websocket.js");
 
@@ -76,14 +76,14 @@ afterEach(() => {
 });
 
 describe("v2.2.2 BUG2 — closed agent_status", () => {
-  it("(BUG2.1) closeAgentSession sets status='closed' + clears session_id", () => {
+  it("(BUG2.1) a stored 'closed' (the row as closeAgentSession left it, before item 5c removed that writer) reads closed, session cleared", () => {
     registerAgent("close-me", "r", []);
     const row = getDb()
       .prepare("SELECT session_id FROM agents WHERE name = ?")
       .get("close-me") as { session_id: string };
     expect(row.session_id).toBeTruthy();
-    const r = closeAgentSession("close-me", row.session_id);
-    expect(r.changed).toBe(true);
+    const r = getDb().prepare("UPDATE agents SET session_id = NULL, agent_status = 'closed', busy_expires_at = NULL, last_alive = NULL, agent_pid = NULL, agent_pid_start = NULL WHERE name = ? AND session_id = ?").run("close-me", row.session_id);
+    expect(r.changes).toBe(1);
     const after = getDb()
       .prepare("SELECT session_id, agent_status FROM agents WHERE name = ?")
       .get("close-me") as { session_id: string | null; agent_status: string };
