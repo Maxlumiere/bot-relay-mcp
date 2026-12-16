@@ -417,6 +417,20 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
    * start, and the run WAITS (up to `waitMs`) for the grandchild's pid instead of racing a fixed sleep against a cold
    * start. stop()'s own parent-only kill then leaves the grandchild behind: the survivor the row is about.
    */
+  /**
+   * Review R3: a run that failed AND whose cleanup failed. Its own type, so no row about the ORIGINAL failure can
+   * accept it (a message regex would also match the aggregate); the original is its `cause`, the cleanup problems are
+   * `problems`, and its message names both, the original first.
+   */
+  class CleanupFailure extends Error {
+    constructor(
+      readonly original: unknown,
+      readonly problems: string[],
+    ) {
+      super(`${original instanceof Error ? original.message : String(original)}\n  cleanup after that failure: ${problems.join("; ")}`, { cause: original });
+      this.name = "CleanupFailure";
+    }
+  }
   /** `p`, or a rejection naming `what` after `ms`. */
   const within = <T,>(p: Promise<T>, ms: number, what: string): Promise<T> => {
     let t: ReturnType<typeof setTimeout> | undefined;
@@ -454,14 +468,14 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       await within(cleanupStop, 12_000, "the cleanup stop()").catch((e: unknown) => problems.push(e instanceof Error ? e.message : String(e)));
       for (const x of await endRun(f.pidFile)) if (!problems.includes(x)) problems.push(x);
       if (problems.length === 0) throw err;
-      throw new Error(`${err instanceof Error ? err.message : String(err)}\n  cleanup after that failure: ${problems.join("; ")}`, { cause: err });
+      throw new CleanupFailure(err, problems);
     }
   }
 
   /** How a run ended: its error, or null when it succeeded. */
   const settle = (run: Promise<unknown>): Promise<unknown> => run.then(() => null, (e: unknown) => e);
-  /** Does `err` read as the run's ORIGINAL failure `re`? (What a row about that failure accepts.) */
-  const failedWith = (err: unknown, re: RegExp): boolean => err instanceof Error && re.test(err.message);
+  /** Does `err` read as the run's ORIGINAL failure `re`, with a CLEAN cleanup? A CleanupFailure never does (review R3). */
+  const failedWith = (err: unknown, re: RegExp): boolean => err instanceof Error && !(err instanceof CleanupFailure) && re.test(err.message);
   const shown = (err: unknown): string => (err instanceof Error ? `${err.constructor.name}: ${err.message}` : String(err));
 
   it.each([["stuck-child"], ["stuck-child-late"]])("a kill that reaps only the PARENT leaves a grandchild: the by-PID check sees it, and stop() reports the possible survivor (fake %s)", async (mode) => {
@@ -518,8 +532,12 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
   }, 30_000);
 
   it("(review R2) a cleanup failure is reported AFTER the original failure, never instead of it, and never swallowed", async () => {
-    const run = parentOnlyRun("stuck-child-late", 100, { tag: "parent-only-masked", seedObserverPidFile: "not-a-pid\n" });
-    await expect(run).rejects.toThrow(/precondition[\s\S]*cleanup[\s\S]*not-a-pid/);
+    const err = await settle(parentOnlyRun("stuck-child-late", 100, { tag: "parent-only-masked", seedObserverPidFile: "not-a-pid\n" }));
+    expect(err, shown(err)).toBeInstanceOf(CleanupFailure);
+    const c = err as CleanupFailure;
+    expect(failedWith(c.original, /precondition/), `the original failure is not the precondition: ${shown(c.original)}`).toBe(true);
+    expect(c.problems.some((x) => /non-pid line: "not-a-pid"/.test(x)), JSON.stringify(c.problems)).toBe(true);
+    expect(c.message, "the original failure comes FIRST").toMatch(/^precondition[\s\S]*cleanup after that failure: [\s\S]*not-a-pid/);
   }, 30_000);
 
   it("a killer that REPORTS failure is an unconfirmed attempt even if the tree did die (its result is checked, never assumed)", async () => {
