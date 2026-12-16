@@ -315,11 +315,11 @@ function emitWake(
  * slower mode when unsure is safe; claiming the faster one when unsure is the
  * bug we are fixing.
  */
-type MarkerWriterProbe =
+export type MarkerWriterProbe =
   | { live: true }
   | { live: false; reason: string };
 
-async function probeMarkerWriter(): Promise<MarkerWriterProbe> {
+export async function probeMarkerWriter(): Promise<MarkerWriterProbe> {
   const port = process.env.RELAY_HTTP_PORT ?? "3777";
   const host = process.env.RELAY_HTTP_HOST ?? "127.0.0.1";
   const where = `${host}:${port}`;
