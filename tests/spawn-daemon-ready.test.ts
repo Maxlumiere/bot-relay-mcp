@@ -631,21 +631,51 @@ function getFreePortCalls(src: string): number {
   return getFreePortCallIndexes(codeOf(src)).length;
 }
 /** What a STAYS file breaks: its call count, or its call SITES (each call's line and the code line after it). */
+/** A test's start: an it(...) / test(...) / describe(...) call at the start of a line. */
+const TEST_START = /^\s*(?:it|test|describe)(?:\.[A-Za-z]+(?:\([^)]*\))?)*\(/;
+/** The it(...) / test(...) title on a line, if the line starts one. */
+const testTitle = (line: string): string | null => {
+  const m = /^\s*(?:it|test)(?:\.[A-Za-z]+(?:\([^)]*\))?)*\(\s*(["'`])((?:\\.|(?!\1).)*)\1/.exec(line);
+  return m ? m[2]! : null;
+};
+/**
+ * A daemon start (review R2, #525): a call of a daemon-starting helper (startDaemon, startInstanceDaemon,
+ * startOwnerDaemon, spawnDaemonReady), the daemon's entry (DIST_INDEX) or its transport switch (RELAY_TRANSPORT).
+ * NAMED LIMIT: a daemon started through a helper not in that list, or a deliberately disguised spawn, is not seen.
+ */
+const DAEMON_START = /\b(?:startDaemon|startInstanceDaemon|startOwnerDaemon|spawnDaemonReady)\s*\(|\bDIST_INDEX\b|\bRELAY_TRANSPORT\b/;
+/**
+ * What a STAYS file breaks: its call count; or a call SITE that is not pinned, where a site is the it(...) title of the
+ * test the call sits in (the nearest one above it), the call's line, and the code line after it; or a daemon start
+ * after a pinned call, before the end of its test (the next it/test/describe start, or the end of the file).
+ */
 function staysViolations(entry: Stays, src: string): string[] {
   const code = codeOf(src);
   const lines = code.split("\n");
   const idx = getFreePortCallIndexes(code);
   const out: string[] = [];
   if (idx.length !== entry.calls) out.push(`${idx.length} getFreePort call(s), ${entry.calls} allowed`);
-  const key = (site: [string, string]) => `${site[0]} ⏎ ${site[1]}`;
-  const have = idx
-    .map((i) => {
-      const k = code.slice(0, i).split("\n").length - 1;
-      return key([lines[k]!.trim(), (lines.slice(k + 1).find((l) => l.trim() !== "") ?? "").trim()]);
-    })
-    .sort();
-  const want = entry.sites.map((x) => key([x.call, x.next])).sort();
+  const key = (x: StaysSite) => `${x.test} ⏎ ${x.call} ⏎ ${x.next}`;
+  const found = idx.map((i) => {
+    const k = code.slice(0, i).split("\n").length - 1;
+    let test = "(no enclosing test)";
+    for (let t = k; t >= 0; t--) {
+      const title = testTitle(lines[t]!);
+      if (title !== null) {
+        test = title;
+        break;
+      }
+    }
+    const next = (lines.slice(k + 1).find((l) => l.trim() !== "") ?? "").trim();
+    let end = lines.length;
+    for (let t = k + 1; t < lines.length; t++) if (TEST_START.test(lines[t]!)) { end = t; break; }
+    const started = lines.slice(k + 1, end).find((l) => DAEMON_START.test(l));
+    return { site: { test, call: lines[k]!.trim(), next }, started };
+  });
+  const have = found.map((f) => key(f.site)).sort();
+  const want = entry.sites.map(key).sort();
   if (JSON.stringify(have) !== JSON.stringify(want)) out.push(`call sites ${JSON.stringify(have)}, pinned ${JSON.stringify(want)}`);
+  for (const f of found) if (f.started) out.push(`a daemon start after the pinned call in "${f.site.test}": ${f.started.trim()}`);
   return out;
 }
 
