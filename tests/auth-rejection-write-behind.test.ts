@@ -233,8 +233,6 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** The bound a refusal's reply must stay under while the lock is held: far below busy_timeout (5000 ms). */
-const REPLY_BOUND_MS = 100;
 /**
  * Ruling fbd0a573: a SLOW but CORRECT runner, made deterministic: the operation's first statement on the shared connection
  * first sleeps this long (traceBusyWait's seam); busy_timeout stays exactly as the code sets it. A row about the MECHANISM
@@ -255,7 +253,8 @@ describe("control: no lock held (the baseline the held-lock rows compare with)",
 });
 
 describe("item 6: a refusal never waits on a held write lock", () => {
-  it.each(RUNNERS)(`lock held by another connection: a wrong-token call returns AUTH_FAILED (never -32603) in < ${REPLY_BOUND_MS} ms (%s)`, async (_runner, slowMs) => {
+  it.each(RUNNERS)("lock held by another connection: a wrong-token call returns AUTH_FAILED (never -32603) and runs NO write that could wait on the lock (the mechanism, ruling fbd0a573; %s)", async (_runner, slowMs) => {
+    const full = db.getDb().pragma("busy_timeout", { simple: true }) as number;
     const lock = await holdWriteLock(HOLD_CAP_MS);
     let r: { code: string; ms: number };
     const t = traceBusyWait(db.getDb() as never, { slowMs });
@@ -266,7 +265,8 @@ describe("item 6: a refusal never waits on a held write lock", () => {
       await lock.release();
     }
     expect(r.code).toBe("AUTH_FAILED");
-    expect(r.ms).toBeLessThan(REPLY_BOUND_MS);
+    // The refusal is write-behind: no write on its path may wait (budget 0); the wall backstop is gross.
+    expect(busyWaitViolations(t, { budgetMs: 0, fullBusyMs: full, elapsedMs: r.ms, requireWrite: false }), `writes: ${JSON.stringify(t.writes)}`).toEqual([]);
   }, 20_000);
 
   it(`a 200-refusal storm under the held lock: every reply AUTH_FAILED, and the daemon thread's loop delay stays < ${LOOP_BOUND_MS} ms`, async () => {
@@ -324,7 +324,10 @@ describe("item 6: the flush", () => {
         } finally {
           t.restore();
         }
-        expect(performance.now() - t0, "a flush under a held lock must not wait on it").toBeLessThan(REPLY_BOUND_MS);
+        // A flush under a held lock must not wait on it: its writes run with busy_timeout 0 (the mechanism, ruling
+        // fbd0a573), and the gross backstop holds.
+        const v = busyWaitViolations(t, { budgetMs: 0, fullBusyMs: before as number, elapsedMs: performance.now() - t0, requireWrite: true });
+        expect(v, "a flush under a held lock must not wait on it").toEqual([]);
         warnsAfter.push(warn.mock.calls.filter((c) => /auth.rejection/i.test(String(c.join(" ")))).length);
         expect(busyTimeout()).toBe(before);
       }
@@ -502,8 +505,8 @@ describe("item 6, review R1 (ruling 80a4ceb6): overflow, the bounded final drain
     const warn = vi.spyOn(log, "warn");
     // Ruling 20bc6bff (R1 #3 on macOS, 15 Dec): SQLite's busy wait is not wall time on the macOS runner (this row's old
     // 3000 ms wall bound read 3268 ms there, lock release included). The row pins the MECHANISM, bounds the flush call
-    // alone by the BROKEN value (the session's own busy_timeout, read here), proves the flush GAVE UP (its marker, no
-    // rows), and keeps the old tight wall-clock bound on Linux.
+    // alone by the BROKEN value (the session's own busy_timeout, read here), and proves the flush GAVE UP (its marker, no
+    // rows). Ruling fbd0a573: the Linux-only wall bound is gone too; (b) is this row's gross backstop on every OS.
     const conn = db.getDb() as unknown as { pragma: (q: string, o?: unknown) => unknown };
     const drain = api<number>("AUTH_REJECTION_FINAL_DRAIN_MS");
     const sessionBusy = conn.pragma("busy_timeout", { simple: true }) as number;
@@ -524,13 +527,11 @@ describe("item 6, review R1 (ruling 80a4ceb6): overflow, the bounded final drain
       spy.mockRestore();
       await lock.release();
     }
-    const wallMs = performance.now() - t0;
     // (a) and (b) are SOFT: a known-bad (the default wait) reports both, not only the first (ruling 20bc6bff, condition 3).
     expect.soft(sets[0], `(a) the final flush did not set its wait to the drain (${drain} ms): ${sets.join(", ") || "no busy_timeout set"}`).toMatch(new RegExp(`^busy_timeout\\s*=\\s*${drain}$`));
     expect.soft(flushMs, `(b) the final flush took ${flushMs.toFixed(0)} ms: not under the session's busy_timeout (${sessionBusy} ms)`).toBeLessThan(sessionBusy);
     expect(fs.existsSync(marker()), "the final flush did not give up (no marker)").toBe(true);
     expect(rows(), "the final flush wrote under the held lock").toEqual([]);
-    if (process.platform === "linux") expect(wallMs, `wall ${wallMs.toFixed(0)} ms (Linux keeps the old bound)`).toBeLessThan(drain + 1_000);
     const lines = warn.mock.calls.map((c) => c.join(" ")).filter((l) => /auth.rejection/i.test(l));
     expect(lines, lines.join("\n")).toHaveLength(1);
     expect(lines[0]).toMatch(/unknown_token count=5\b/);
@@ -707,14 +708,21 @@ describe("item 6, review R2: the fold counts only what is unwritten, the marker 
 
   it("P2-d: the FINAL flush under a held lock waits at most its remaining budget (300 ms), not the full drain", async () => {
     audit.recordAuthRejection(rej("10.24.0.2"));
+    const full = db.getDb().pragma("busy_timeout", { simple: true }) as number;
     const lock = await holdWriteLock(HOLD_CAP_MS);
-    const t0 = performance.now();
+    const t = traceBusyWait(db.getDb() as never);
+    let elapsedMs = 0;
     try {
+      const t0 = performance.now();
       api<(o: { final: boolean; budgetMs: number }) => void>("flushAuthRejectionAudit")({ final: true, budgetMs: 300 });
+      elapsedMs = performance.now() - t0;
     } finally {
+      t.restore();
       await lock.release();
     }
-    expect(performance.now() - t0).toBeLessThan(1_000);
+    // Ruling fbd0a573: every write ran with busy_timeout <= the 300 ms budget; the backstop is gross and itself under the
+    // full wait (ruling 9c59c49c).
+    expect(busyWaitViolations(t, { budgetMs: 300, fullBusyMs: full, elapsedMs, requireWrite: true }), `writes: ${JSON.stringify(t.writes)}`).toEqual([]);
   }, 30_000);
 });
 
@@ -1085,6 +1093,7 @@ describe("item 6, review R5: the budget helpers, the quarantine built before it 
     const lock = await holdWriteLock(HOLD_CAP_MS);
     let took = 0;
     let threw = false;
+    const t = traceBusyWait(db.getDb() as never);
     try {
       const t0 = performance.now();
       try {
@@ -1094,10 +1103,13 @@ describe("item 6, review R5: the budget helpers, the quarantine built before it 
       }
       took = performance.now() - t0;
     } finally {
+      t.restore();
       await lock.release();
     }
     expect(threw, "the statement did not meet the held lock").toBe(true);
-    expect(took, `waited ${took.toFixed(0)} ms`).toBeLessThan(1_500);
+    // Ruling fbd0a573: the statement ran with busy_timeout <= the 100 ms budget; the backstop is gross and itself under
+    // the full wait (ruling 9c59c49c).
+    expect(busyWaitViolations(t, { budgetMs: 100, fullBusyMs: before as number, elapsedMs: took, requireWrite: true }), `writes: ${JSON.stringify(t.writes)}`).toEqual([]);
     expect(db.getDb().pragma("busy_timeout", { simple: true })).toBe(before);
   }, 30_000);
 
