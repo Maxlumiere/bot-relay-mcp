@@ -423,9 +423,10 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     return Promise.race([p, new Promise<never>((_, reject) => (t = setTimeout(() => reject(new Error(`${what} did not settle within ${ms} ms`)), ms)))]).finally(() => clearTimeout(t));
   };
   /** Test seams for the review rows: a first stop() that never settles, a hook on every killer call, a pre-seeded
-   * observer pid file. */
+   * observer pid file, a cleanup stop() that fails (after stopping: nothing is left running). */
   interface RunOpts {
     tag?: string;
+    failCleanupStop?: boolean;
     stallFirstStop?: boolean;
     stopBoundMs?: number;
     onKill?: (p: ChildProcess) => void;
@@ -449,12 +450,19 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       // 3. The run's pids are READ until they are gone (endRun); a survivor is reported, never signalled.
       // The original failure is reported FIRST; every cleanup problem follows it.
       const problems = writeSwitch(f.pidFile);
-      await within(s.stop(), 12_000, "the cleanup stop()").catch((e: unknown) => problems.push(e instanceof Error ? e.message : String(e)));
+      const cleanupStop = o.failCleanupStop ? s.stop().then(() => Promise.reject(new Error("injected: the cleanup stop() failed"))) : s.stop();
+      await within(cleanupStop, 12_000, "the cleanup stop()").catch((e: unknown) => problems.push(e instanceof Error ? e.message : String(e)));
       for (const x of await endRun(f.pidFile)) if (!problems.includes(x)) problems.push(x);
       if (problems.length === 0) throw err;
       throw new Error(`${err instanceof Error ? err.message : String(err)}\n  cleanup after that failure: ${problems.join("; ")}`, { cause: err });
     }
   }
+
+  /** How a run ended: its error, or null when it succeeded. */
+  const settle = (run: Promise<unknown>): Promise<unknown> => run.then(() => null, (e: unknown) => e);
+  /** Does `err` read as the run's ORIGINAL failure `re`? (What a row about that failure accepts.) */
+  const failedWith = (err: unknown, re: RegExp): boolean => err instanceof Error && re.test(err.message);
+  const shown = (err: unknown): string => (err instanceof Error ? `${err.constructor.name}: ${err.message}` : String(err));
 
   it.each([["stuck-child"], ["stuck-child-late"]])("a kill that reaps only the PARENT leaves a grandchild: the by-PID check sees it, and stop() reports the possible survivor (fake %s)", async (mode) => {
     const r = await parentOnlyRun(mode, 10_000);
@@ -465,7 +473,8 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
 
   it("(review R1) the precondition TIMES OUT (an observer slower than the wait): the row fails, and NO process of its tree survives it", async () => {
     const tag = "parent-only-stuck-child-late-100";
-    await expect(parentOnlyRun("stuck-child-late", 100)).rejects.toThrow(/precondition/);
+    const err = await settle(parentOnlyRun("stuck-child-late", 100));
+    expect(failedWith(err, /precondition/), shown(err)).toBe(true);
     // The late observer spawns its grandchild at ~600 ms: give it the chance, then nothing of this run may be alive.
     await new Promise((r) => setTimeout(r, 1_500));
     const left = [...pids(path.join(dir, `${tag}.pids.grand`)), ...pids(path.join(dir, `${tag}.pids`))].filter((pid) => alive(pid));
@@ -474,7 +483,8 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
 
   it("(review R2) a first stop() that NEVER settles: the run fails within its bound, naming the stall, and no process of its tree survives", async () => {
     const tag = "parent-only-stall";
-    await expect(parentOnlyRun("stuck-child", 10_000, { tag, stallFirstStop: true, stopBoundMs: 2_000 })).rejects.toThrow(/did not settle/);
+    const err = await settle(parentOnlyRun("stuck-child", 10_000, { tag, stallFirstStop: true, stopBoundMs: 2_000 }));
+    expect(failedWith(err, /did not settle/), shown(err)).toBe(true);
     await new Promise((r) => setTimeout(r, 1_500));
     const left = [...pids(path.join(dir, `${tag}.pids.grand`)), ...pids(path.join(dir, `${tag}.pids`))].filter((pid) => alive(pid));
     expect(left, "a process of the stalled run outlived it").toEqual([]);
@@ -493,11 +503,18 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       return real(pid, sig);
     });
     try {
-      await expect(parentOnlyRun("stuck-child-late", 100, { tag: "parent-only-verify", onKill: watch })).rejects.toThrow(/precondition/);
+      const err = await settle(parentOnlyRun("stuck-child-late", 100, { tag: "parent-only-verify", onKill: watch }));
+      expect(failedWith(err, /precondition/), shown(err)).toBe(true);
     } finally {
       spy.mockRestore();
     }
     expect(late, "a signal reached a pid whose process had already exited (it may have been reused)").toEqual([]);
+  }, 30_000);
+
+  it("(review R3) a run whose CLEANUP also failed never reads as its original failure: the row about that failure cannot pass on it", async () => {
+    const err = await settle(parentOnlyRun("stuck-child-late", 100, { tag: "parent-only-cleanup-fails", failCleanupStop: true }));
+    expect(err, "precondition: the run failed").toBeInstanceOf(Error);
+    expect(failedWith(err, /precondition/), `a failed cleanup was accepted as the original failure: ${shown(err)}`).toBe(false);
   }, 30_000);
 
   it("(review R2) a cleanup failure is reported AFTER the original failure, never instead of it, and never swallowed", async () => {
