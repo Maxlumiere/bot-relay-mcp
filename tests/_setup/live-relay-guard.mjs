@@ -180,6 +180,31 @@ export function _setGuardClocksForTests(c) {
   clocks = c ?? REAL_CLOCKS;
 }
 
+/**
+ * The clock-step tripwire's pre-registered tolerance: how far the wall clock's elapsed time since the snapshot may fall
+ * short of the monotonic elapsed time before the DB reads NOT_EVALUATED: CLOCK_STEP_TOLERANCE_MS, plus
+ * CLOCK_SLEW_PPM of the elapsed time. An NTP SLEW (a rate change, at most 500 ppm on Linux) cannot reorder a refusal
+ * against the run's start (the wall clock still moves forward), but over a long run it shortens the wall elapsed time:
+ * 300 ms over 10 minutes. Only a STEP back is what the tripwire is for.
+ */
+export const CLOCK_STEP_TOLERANCE_MS = 50;
+export const CLOCK_SLEW_PPM = 500;
+
+/**
+ * A refusal's last_at and the run's start are both on the wall clock, compared with a strict "before". A wall clock
+ * that stepped BACK during the run can stamp an in-run refusal before the run's start: then the read cannot be judged.
+ * The snapshot and the verdict run in ONE process (the globalSetup, or a test), so its monotonic stamp is comparable.
+ * A wall clock running AHEAD (a suspended Linux host) gives a negative shortfall: never trips.
+ */
+function clockStepNote(before) {
+  if (typeof before.mono !== "number" || typeof before.at !== "string") return null;
+  const monoElapsed = clocks.mono() - before.mono;
+  const shortfall = monoElapsed - (clocks.wall() - Date.parse(before.at));
+  const tolerance = CLOCK_STEP_TOLERANCE_MS + (CLOCK_SLEW_PPM * monoElapsed) / 1e6;
+  if (!(shortfall > tolerance)) return null;
+  return `the wall clock stepped back ~${Math.round(shortfall)} ms since the run's start (wall vs monotonic elapsed; tolerance ${Math.round(tolerance)} ms = ${CLOCK_STEP_TOLERANCE_MS} ms + ${CLOCK_SLEW_PPM} ppm of ${Math.round(monoElapsed)} ms): a refusal's time cannot be judged against the run's start`;
+}
+
 export function snapshotLiveDb(file) {
   // The run's start on the wall clock, taken BEFORE the read: a refusal at or after it is the run's (item 6). The live
   // daemon stamps last_at on the same host's wall clock.
@@ -374,7 +399,7 @@ export function guardAfter(state, opts, pendingByFile = new Map(), incompleteByF
     if (pending) {
       lines.push(`live-relay guard: NOT_EVALUATED ${before.file}: an auth-rejection audit beside it still has refusals pending since ${pending} (a pending marker did not clear within the bounded wait), so this read cannot be complete`);
     }
-    const incomplete = incompleteByFile.get(before.file);
+    const incomplete = [incompleteByFile.get(before.file), clockStepNote(before)].filter(Boolean).join("; ") || undefined;
     if (incomplete) lines.push(`live-relay guard: NOT_EVALUATED ${before.file}: ${incomplete}`);
     if (offenders.length === 0) {
       if (!pending && !incomplete) lines.push(`live-relay guard: CLEAN ${before.file}`);

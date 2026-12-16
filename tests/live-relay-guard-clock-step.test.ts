@@ -9,7 +9,8 @@
  * the run (an NTP step, a VM resume, a manual set) can stamp a refusal made during the run EARLIER than the run's start:
  * the guard would skip it and read CLEAN. The tripwire: the snapshot also records the monotonic clock; when the wall
  * clock's elapsed time falls short of the monotonic elapsed time by more than a pre-registered tolerance (50 ms), the DB
- * reads NOT_EVALUATED ("the wall clock stepped back"), never CLEAN. It never replaces a FAIL.
+ * reads NOT_EVALUATED ("the wall clock stepped back"), never CLEAN. It never replaces a FAIL. The tolerance also allows
+ * an NTP slew (500 ppm of the elapsed time), which shortens the wall elapsed time but cannot reorder a refusal.
  *
  * The clocks are a seam (_setGuardClocksForTests): a row steps the wall clock back after the snapshot.
  */
@@ -71,6 +72,20 @@ describe("the live-relay guard's clock-step tripwire (a wall clock stepped back 
     shiftWall(+5_000);
     const v = verdict(before);
     expect(v.lines.join("\n"), v.lines.join("\n")).toMatch(/CLEAN .*relay\.db/);
+  });
+
+  it("a long run (10 min) whose wall clock was SLEWED 500 ppm slower (290 ms short): within the tolerance, CLEAN", () => {
+    const before = g.snapshotLiveDb(file);
+    g._setGuardClocksForTests({ wall: () => Date.now() + 600_000 - 290, mono: () => performance.now() + 600_000 });
+    const v = verdict(before);
+    expect(v.lines.join("\n"), v.lines.join("\n")).toMatch(/CLEAN .*relay\.db/);
+  });
+
+  it("the same long run with a 400 ms STEP back (over 50 ms + 500 ppm of 10 min = 350 ms): NOT_EVALUATED", () => {
+    const before = g.snapshotLiveDb(file);
+    g._setGuardClocksForTests({ wall: () => Date.now() + 600_000 - 400, mono: () => performance.now() + 600_000 });
+    const v = verdict(before);
+    expect(v.lines.join("\n"), v.lines.join("\n")).toMatch(STEPPED);
   });
 
   it("a step back AND an offender: still a FAIL (the tripwire never replaces a FAIL), and the step is named", () => {
