@@ -155,6 +155,20 @@ export const DiscoverAgentsSchema = z.object({
 export const UnregisterAgentSchema = z.object({
   name: z.string().min(1).max(64).describe("Agent name to unregister"),
   agent_token: AgentTokenField,
+  mode: z
+    .enum(["full", "session"])
+    .optional()
+    .describe(
+      '"full" (the default) RETIRES the name: the row is deleted, its channel memberships go with it and its current window bindings are superseded. "session" ENDS your session only: the row, your memberships and your bindings are kept, so a restart re-registers into the same state. Use "session" on shutdown.',
+    ),
+  expected_session_id: z
+    .string()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe(
+      'REQUIRED with mode "session": the session_id your register_agent reply gave you (agent.session_id). A session that has since moved (another process took the name) is left alone: the reply says changed=false, reason "session_rotated".',
+    ),
 });
 
 /**
