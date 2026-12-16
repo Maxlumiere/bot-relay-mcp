@@ -1905,6 +1905,7 @@ describe("the tests' own lock holder (the #513 flake: run 49522478802, job 15246
     const busySeen = new Promise<void>((r) => (sawBusy = r));
     const contender = holdWriteLockOn(dbPath, 5_000, { onBusy: () => sawBusy(), startDelayMs: o.contenderStartDelayMs });
     contender.catch(() => {}); // handled: the race and the finally both observe it
+    let bodyOk = false;
     try {
       const first = await Promise.race([
         busySeen.then(() => "busy"),
@@ -1919,10 +1920,20 @@ describe("the tests' own lock holder (the #513 flake: run 49522478802, job 15246
       // It holds: a third connection cannot take the write lock now.
       const probe = spawnSync(process.execPath, ["-e", `const D=require(${JSON.stringify(BSQ)});const c=new D(${JSON.stringify(dbPath)});c.pragma("busy_timeout = 0");try{c.exec("BEGIN IMMEDIATE");c.exec("ROLLBACK");process.stdout.write("free")}catch(e){process.stdout.write(e.code)}c.close();`], { encoding: "utf8" });
       expect(probe.stdout, probe.stderr).toBe("SQLITE_BUSY");
+      bodyOk = true;
     } finally {
-      await busy.release();
-      const held = lock ?? (await contender.then((l) => l, () => null));
-      await held?.release();
+      // Review R3 P2: BOTH cleanups always run, whatever either one does. A blocker that died holding the lock rejects
+      // its release(), and that must never skip the contender's settle and release. A cleanup failure surfaces only when
+      // the body itself passed (else the body's own failure is the one reported).
+      const cleanup = await Promise.allSettled([
+        busy.release(),
+        (async () => {
+          const held = lock ?? (await contender.then((l) => l, () => null));
+          await held?.release();
+        })(),
+      ]);
+      const failed = cleanup.find((r): r is PromiseRejectedResult => r.status === "rejected");
+      if (bodyOk && failed) throw failed.reason;
     }
   }
 
@@ -1969,14 +1980,17 @@ describe("the tests' own lock holder (the #513 flake: run 49522478802, job 15246
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-holder-dies-")));
     try {
       const h = await holdWriteLockOn(path.join(root, "holder.db"), 10_000, { exitAfterHeld: true });
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const outcome = await Promise.race([
         h.release().then(
           () => "released",
           (e: Error) => `failed: ${e.message}`,
         ),
-        sleep(3_000).then(() => "hung"),
-      ]);
+        new Promise<string>((r) => (timer = setTimeout(() => r("hung"), 3_000))),
+      ]).finally(() => clearTimeout(timer));
       expect(outcome, "release() never settled after its holder died").not.toBe("hung");
+      // Review R3 nit: the contract it claims, a FAST FAILURE naming the cause (never a quiet success).
+      expect(outcome).toMatch(/^failed: the holder worker exited \(code \d+\) without releasing the lock$/);
     } finally {
       await stopAndRemove([], root);
     }
