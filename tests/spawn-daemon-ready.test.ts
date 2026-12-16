@@ -606,18 +606,39 @@ function usesGetFreePort(src: string): boolean {
 
 const EXEMPT = new Set(["tests/_helpers/port.ts", "tests/_helpers/spawn-daemon-ready.ts", "tests/spawn-daemon-ready.test.ts"]);
 
-/** Not migrated yet: PR-2 (as ruled, 270a2988: after item 8 has landed). Each entry leaves this list when it migrates. */
+/** The getFreePort CALLS in a source (not its import or a comment line): `getFreePort(` outside `//`, `*` and `/*` lines. */
+function getFreePortCalls(src: string): number {
+  return src
+    .split("\n")
+    .filter((l) => !/^\s*(?:\/\/|\*|\/\*)/.test(l))
+    .reduce((n, l) => n + (l.match(/\bgetFreePort\s*\(/g)?.length ?? 0), 0);
+}
+
+/**
+ * Files that KEEP getFreePort on purpose, with the EXACT number of calls left and why: a call more fails (a new daemon
+ * start on a getFreePort port would hide behind the entry), and so does a call less (the entry is stale).
+ */
+const STAYS = new Map<string, { calls: number; why: string }>([
+  [
+    "tests/cli-door-clients.test.ts",
+    {
+      calls: 2,
+      why: "two DEAD ports, on purpose: a record rewritten to name a port nothing listens on, and a refused connection before the write. No daemon is started on either. Named: another process binding one in between would answer (low odds; that row would fail, not pass).",
+    },
+  ],
+]);
+
+/**
+ * Not migrated yet: PR-2 (as ruled, 270a2988: after item 8 has landed), split by file group (2a: the owner-door files;
+ * 2b: hooks; 2c: tether and autowake; 2d: the rest). Each entry leaves this list when its group migrates.
+ */
 const UNMIGRATED = new Set([
   "tests/adr-0036-s1-hook-bind-announce.test.ts",
   "tests/adr-0036-s1-hook-truthful-verdict.test.ts",
   "tests/chaos.test.ts",
-  "tests/cli-door-clients.test.ts",
   "tests/f1-286-codex-r1.test.ts",
-  "tests/hook-pr1-owner-http.test.ts",
-  "tests/hook-pr3-door-aead.test.ts",
   "tests/hook-register-collision-warn.test.ts",
-  "tests/inv-db-01-single-owner-blackbox.test.ts",
-  "tests/live-relay-guard.test.ts",
+  "tests/inv-db-01-single-owner-blackbox.test.ts", // 2d: its racers are MEANT to exit (losers), which spawnDaemonReady treats as a failure
   "tests/sec-20-revoked-cannot-send.test.ts",
   "tests/transport-http-config-warn.test.ts",
   "tests/v0-4-1-tether-auto-reconnect.test.ts",
@@ -661,14 +682,22 @@ describe("item 9: the scan, no getFreePort outside the helper but the unmigrated
     expect(usesGetFreePort('import * as port from "./_helpers/port.js"; await port.getFreePort();')).toBe(true);
     expect(usesGetFreePort('import * as p from "../_helpers/port";')).toBe(true);
     expect(usesGetFreePort('import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";')).toBe(false);
+    // The call counter (for STAYS): calls only, not the import, a JSDoc line, a // line or a reference without a call.
+    expect(getFreePortCalls('import { getFreePort } from "./_helpers/port.js";\nconst a = await getFreePort();\n// getFreePort()\n * getFreePort()\nconst b = await getFreePort( ), c = pickPort ?? getFreePort;')).toBe(2);
   });
 
-  it("every file under tests/ that takes a port from getFreePort is the helper or an UNMIGRATED entry, and every entry still does", () => {
+  it("every file under tests/ that takes a port from getFreePort is the helper, an UNMIGRATED entry or a STAYS entry, and every entry still does", () => {
     const users = walk(path.join(REPO_ROOT, "tests"))
       .map((f) => path.relative(REPO_ROOT, f).split(path.sep).join("/"))
       .filter((rel) => !EXEMPT.has(rel) && usesGetFreePort(fs.readFileSync(path.join(REPO_ROOT, rel), "utf-8")))
       .sort();
-    expect(users.filter((f) => !UNMIGRATED.has(f)), "a getFreePort user that is not on the list: use spawnDaemonReady").toEqual([]);
-    expect([...UNMIGRATED].filter((f) => !users.includes(f)), "a list entry that no longer uses getFreePort: remove it").toEqual([]);
+    expect(users.filter((f) => !UNMIGRATED.has(f) && !STAYS.has(f)), "a getFreePort user that is not on a list: use spawnDaemonReady").toEqual([]);
+    expect([...UNMIGRATED, ...STAYS.keys()].filter((f) => !users.includes(f)), "a list entry that no longer uses getFreePort: remove it").toEqual([]);
+    expect([...UNMIGRATED].filter((f) => STAYS.has(f)), "a file on both lists").toEqual([]);
+  });
+
+  it("each STAYS file calls getFreePort exactly the counted number of times (a new daemon start cannot hide behind its entry)", () => {
+    const counts = [...STAYS.entries()].map(([f, s]) => ({ f, want: s.calls, got: getFreePortCalls(fs.readFileSync(path.join(REPO_ROOT, f), "utf-8")) }));
+    expect(counts.filter((x) => x.got !== x.want), "a STAYS file whose getFreePort calls changed: migrate the new daemon start, or update the entry with its reason").toEqual([]);
   });
 });
