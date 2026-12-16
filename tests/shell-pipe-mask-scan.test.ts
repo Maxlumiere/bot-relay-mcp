@@ -220,6 +220,16 @@ describe("the scanner itself: each shape is caught, and the safe forms are not",
     expect(pf(`x=$(npm test | tee log); y=1 || true`)).toEqual([]);
     expect(pf(`hits=$(printf '%s\\n' "$raw" | grep -v x || true)`), "a printf filter (exempt)").toEqual([]);
   });
+  it("(R2-4) a pipe that is not the LAST command of an assignment substitution is an unmodeled shape (its status never reaches the assignment)", () => {
+    const notLast = /unmodeled shape: a pipe that is not the last command of an assignment substitution/;
+    expect(() => scanShell(`set -eo pipefail\nx=$(npm test | tee log; echo done)\n`, false)).toThrow(notLast);
+    expect(() => scanShell(`set -eo pipefail\nx=$(\n  npm test | tee log\n  echo done\n)\n`, false)).toThrow(notLast);
+    // Known-good neighbours: the pipe LAST (on one line; across lines, after a pipe that ends its line), and `&&` (a
+    // failing pipeline skips the rest, so its status is the substitution's).
+    expect(rules(scanShell(`set -eo pipefail\nx=$(echo start; npm test | tee log)\n`, false))).toEqual([]);
+    expect(rules(scanShell(`set -eo pipefail\nx=$(\n  npm test |\n    tee log\n)\n`, false))).toEqual([]);
+    expect(rules(scanShell(`set -eo pipefail\nx=$(npm test | tee log && echo done)\n`, false))).toEqual([]);
+  });
   it("an earlyReader() table check", () => {
     expect(earlyReader(" grep -qE 'x'")).toBe("grep -qE");
     expect(earlyReader(" grep -nE 'x'")).toBeNull();
