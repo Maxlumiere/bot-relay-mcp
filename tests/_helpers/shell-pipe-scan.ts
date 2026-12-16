@@ -6,7 +6,7 @@
 /**
  * A static scan for shell constructs that can hide a failing command's exit status (tests/shell-pipe-mask-scan.test.ts).
  *
- * Three rules, each a finding unless the test's allow-list names the line with a reason:
+ * Four rules, each a finding unless the test's allow-list names the line with a reason:
  *  - "no-pipefail":  a pipe while pipefail is OFF. The pipeline's status is its LAST command's, so a failing earlier
  *                    command is lost. A left side that is one plain `echo`/`printf` with no command substitution is not
  *                    flagged (it can fail only on a write error).
@@ -14,11 +14,19 @@
  *                    `true`, `:`) while pipefail is ON. The writer then dies of SIGPIPE (141) and pipefail returns it,
  *                    so the reader's own answer is replaced: `! printf … | grep -q X` PASSES an output holding X.
  *  - "procsub":      a process substitution `<(…)` / `>(…)`. Its command's exit status is never seen by the shell.
+ *  - "swallowed":    under pipefail, a pipeline whose status is thrown away: `|| true` / `|| :` on its command (also
+ *                    around the command's $(…), ( … ) or { … }), or a $(…) used as an argument or by local/export.
  *
  * The lexer knows quotes (across lines), comments, `\` escapes, `$(…)`, `$((…))`, `${…}`, backticks, `[[ … ]]`,
- * here-documents (`<<`, `<<-`; `<<<` is a here-string), and `case` pattern alternation. It does NOT evaluate: pipefail
- * is followed LEXICALLY (a `set -o pipefail` / `set +o pipefail` line, outside comments), and a sourced file is judged
- * as written, on its own. Readers that exit early through their script (`sed …q`, `awk … exit`) are not recognised.
+ * here-documents (`<<`, `<<-`; `<<<` is a here-string), and `case` pattern alternation. It does NOT evaluate. Pipefail
+ * follows the `set -o pipefail` / `set +o pipefail` the shell executes: one where a command starts, at top level or in a
+ * function body (a function's toggle applies inside it; after the function, a pipe is judged both ways). A sourced file
+ * is judged as written, on its own. Readers that exit early through their script (`sed …q`, `awk … exit`) are not
+ * recognised.
+ *
+ * TRIPWIRES (the stop rule): a shape this scan does not model is recognised and the scan THROWS "unmodeled shape: …",
+ * instead of judging it wrong. Today: a pipefail toggle inside a subshell; a conditional toggle; any other pipefail word
+ * in code or inside quotes; a pipe that is not the last command of an assignment substitution.
  */
 
 export type Rule = "no-pipefail" | "early-reader" | "procsub" | "swallowed";
@@ -51,7 +59,7 @@ export function earlyReader(reader: string): string | null {
 /** A pipe: where it is, its pipeline's left text and its reader; `start` is its pipeline's start (shared by every pipe of
  *  one pipeline); `swallowed` when `|| true` / `|| :` discards the pipeline's status; `subst` when it sits in a $(…) or
  *  backticks: "assign" (a plain assignment keeps the substitution's status) or "arg" (any other use discards it). */
-interface PipeEvent { idx: number; left: string; reader: string; start: number; swallowed: boolean; subst: "assign" | "arg" | null; }
+interface PipeEvent { idx: number; left: string; reader: string; start: number; swallowed: boolean; subst: "assign" | "arg" | null; outer: number[]; }
 /** A `set -o pipefail` / `set +o pipefail` the shell EXECUTES (a code position), and its innermost function (-1: none). */
 interface Toggle { idx: number; on: boolean; fn: number; }
 /** A function body: from its `{` to its `}` (end -1 while unclosed). */
@@ -67,10 +75,26 @@ export function lex(src: string): Lexed {
   const procsubs: number[] = [];
   const toggles: Toggle[] = [];
   const fns: FnRange[] = [];
-  const braceStack: Array<{ fn: number }> = []; // each open { … }: its function index, or -1 for a plain group
+  const braceStack: Array<{ fn: number; outer: number }> = []; // each open { … }: its function index (or -1 for a plain group, with the start of the command holding it)
   const substStack: Array<"assign" | "arg"> = []; // the $(…) / `…` we are inside, innermost last
   let fnPending = false; // a function header was read: the next { opens its body
   const currentFn = (): number => { for (let i = braceStack.length - 1; i >= 0; i--) if (braceStack[i]!.fn >= 0) return braceStack[i]!.fn; return -1; };
+  // The start of each command that ENCLOSES the current position through a $(…), a ( … ) or a { … }: an outer
+  // `|| true` on that command discards the status of the pipelines inside it too.
+  const outerStack: number[] = [];
+  let subDepth = 0; // inside a $(…), `…`, <(…) or ( … ): a separate shell
+  let ctlDepth = 0; // inside if / while / until / for / select … fi / done
+  /** A limit of this static scan (the stop rule): the shape is recognised, and the scan FAILS instead of judging it. */
+  const unmodeled = (at: number, what: string): never => {
+    const line = src.slice(0, at).split("\n").length;
+    throw new Error(`unmodeled shape: ${what} (line ${line}: ${(src.split("\n")[line - 1] ?? "").trim()})`);
+  };
+  /** Is `at` where a command starts (only keywords, `!` or `{` between it and the last separator)? */
+  const atCommand = (at: number): boolean => /^(?:\s|\\\n|!|\{|(?:if|then|do|else|elif|while|until|time)(?=\s))*$/.test(src.slice(cmdStart, at));
+  /** Does the command at `cmdStart` run only on a condition (after && / ||, or inside a control block or a case body)? */
+  const conditional = (): boolean =>
+    ctlDepth > 0 || caseStack.length > 0 || /(?:&&|\|\|)$/.test(src.slice(0, cmdStart).replace(/(?:\s|\\\n|\{)+$/, ""));
+  const QUOTED_PIPEFAIL = "a pipefail word inside quotes (eval or another shell's text: not modeled)";
   /** Entering a command substitution at `at`: is its status kept (a plain assignment) or discarded? */
   // A leading `if`/`!`/`while`/… keeps the assignment's status in use (`if ! x=$(…)`), so it is stripped first.
   const substKind = (at: number): "assign" | "arg" =>
@@ -84,8 +108,22 @@ export function lex(src: string): Lexed {
 
   const isWordStart = (k: number) => k === 0 || /[\s;&|()`{}!]/.test(src[k - 1]);
   const skipSingle = (k: number) => { // k at the opening '
-    const e = src.indexOf("'", k + 1);
-    return e === -1 ? n : e + 1;
+    const f = src.indexOf("'", k + 1);
+    const e = f === -1 ? n : f + 1;
+    if (/\bpipefail\b/.test(src.slice(k, e))) unmodeled(k, QUOTED_PIPEFAIL);
+    return e;
+  };
+  /** A command substitution ($( or a backtick) at `at`, its body from `body` to `term`: lexed as a separate shell. */
+  const subst = (at: number, body: number, term: string): number => {
+    const kind = substKind(at);
+    substStack.push(kind);
+    outerStack.push(cmdStart);
+    subDepth++;
+    const e = code(body, term, kind);
+    subDepth--;
+    outerStack.pop();
+    substStack.pop();
+    return e;
   };
   // Skip a double-quoted string; code inside $(…) and `…` is lexed (pipes there are real).
   const skipDouble = (k: number): number => {
@@ -93,11 +131,14 @@ export function lex(src: string): Lexed {
     while (j < n) {
       const c = src[j];
       if (c === "\\") { j += 2; continue; }
-      if (c === '"') return j + 1;
+      if (c === '"') {
+        if (/\bpipefail\b/.test(src.slice(k, j + 1))) unmodeled(k, QUOTED_PIPEFAIL);
+        return j + 1;
+      }
       if (c === "$" && src[j + 1] === "(" && src[j + 2] === "(") { j = skipArith(j); continue; }
-      if (c === "$" && src[j + 1] === "(") { substStack.push(substKind(j)); j = code(j + 2, ")"); substStack.pop(); continue; }
+      if (c === "$" && src[j + 1] === "(") { j = subst(j, j + 2, ")"); continue; }
       if (c === "$" && src[j + 1] === "{") { j = skipBrace(j + 1); continue; }
-      if (c === "`") { substStack.push(substKind(j)); j = code(j + 1, "`"); substStack.pop(); continue; }
+      if (c === "`") { j = subst(j, j + 1, "`"); continue; }
       j++;
     }
     return n;
@@ -154,29 +195,42 @@ export function lex(src: string): Lexed {
     return out;
   };
 
-  /** Lex code from k until `term` (")" for $( and <( , "`" for backticks, "" for the whole text). Returns the index after it. */
-  function code(k: number, term: string): number {
+  /** Lex code from k until `term` (")" for $( and <( , "`" for backticks, "" for the whole text). Returns the index after
+   *  it. `kind`: the substitution this body belongs to ("assign" keeps its status), or null. */
+  function code(k: number, term: string, kind: "assign" | "arg" | null = null): number {
     let j = k;
     let depth = 0; // bare ( … ) subshells inside this context
+    const subs: number[] = []; // each open ( … ): the start of the command it belongs to
     const savedStart = cmdStart;
     cmdStart = j;
+    // In an assignment substitution only the LAST command's status reaches the assignment: a pipe, then a separator,
+    // then another command means the pipe's status is lost (an unmodeled shape).
+    let sawPipe = false;
+    let sepAfterPipe = false;
+    let cmdAfterSep = false;
+    let afterOp = false; // the last token was | / && / ||: a newline continues the command
+    const unwind = () => { while (subs.length) { subs.pop(); outerStack.pop(); subDepth--; } };
     while (j < n) {
       const c = src[j];
       if (term && c === term && depth === 0 && !(term === ")" && caseStack.length && caseStack[caseStack.length - 1] === "pattern")) {
+        if (kind === "assign" && cmdAfterSep) unmodeled(k, "a pipe that is not the last command of an assignment substitution (its status never reaches the assignment)");
+        unwind();
         cmdStart = savedStart;
         return j + 1;
       }
+      if (!/\s/.test(c)) afterOp = false;
+      if (sepAfterPipe && !cmdAfterSep && !/[\s;&#]/.test(c)) cmdAfterSep = true;
       if (c === "\\") { j += 2; continue; }
       if (c === "'") { j = skipSingle(j); continue; }
       if (c === '"') { j = skipDouble(j); continue; }
-      if (c === "`") { substStack.push(substKind(j)); j = code(j + 1, "`"); substStack.pop(); continue; }
+      if (c === "`") { j = subst(j, j + 1, "`"); continue; }
       if (c === "#" && isWordStart(j)) { const e = src.indexOf("\n", j); j = e === -1 ? n : e; continue; }
       if (c === "$" && src[j + 1] === "(" && src[j + 2] === "(") { j = skipArith(j); continue; }
-      if (c === "$" && src[j + 1] === "(") { substStack.push(substKind(j)); j = code(j + 2, ")"); substStack.pop(); continue; }
+      if (c === "$" && src[j + 1] === "(") { j = subst(j, j + 2, ")"); continue; }
       if (c === "$" && src[j + 1] === "{") { j = skipBrace(j + 1); continue; }
       if (c === "(" && src[j + 1] === "(" && isWordStart(j)) { j = skipArith(j - 1); continue; } // (( … )) arithmetic
       if (c === "[" && src[j + 1] === "[" && isWordStart(j)) { j = skipTest(j); continue; }
-      if ((c === "<" || c === ">") && src[j + 1] === "(") { procsubs.push(j); j = code(j + 2, ")"); continue; }
+      if ((c === "<" || c === ">") && src[j + 1] === "(") { procsubs.push(j); subDepth++; j = code(j + 2, ")"); subDepth--; continue; }
       if (c === "<" && src[j + 1] === "<" && src[j + 2] === "<") { j += 3; continue; } // here-string
       if (c === "<" && src[j + 1] === "<") {
         const m = /^<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/.exec(src.slice(j, j + 80));
@@ -184,7 +238,8 @@ export function lex(src: string): Lexed {
       }
       if (c === "\n") {
         j++;
-        cmdStart = j;
+        // A newline right after | / && / || continues the command; otherwise it ends it.
+        if (!afterOp) { cmdStart = j; if (sawPipe) sepAfterPipe = true; }
         while (pendingHeredocs.length) { // skip each here-document body, in order
           const h = pendingHeredocs.shift()!;
           for (;;) {
@@ -206,11 +261,21 @@ export function lex(src: string): Lexed {
         if (isWord && w === "case") { caseStack.push("pre-in"); j += 4; continue; }
         if (isWord && w === "in" && caseStack.length && caseStack[caseStack.length - 1] === "pre-in") { caseStack[caseStack.length - 1] = "pattern"; j += 2; continue; }
         if (isWord && w === "esac" && caseStack.length) { caseStack.pop(); j += 4; cmdStart = j; continue; }
-        if (isWord && w === "set") {
-          const head = src.slice(j, j + 80);
-          if (/^set\s+(?:-[A-Za-z]*o\s+pipefail|-o\s+pipefail)\b/.test(head)) toggles.push({ idx: j, on: true, fn: currentFn() });
-          else if (/^set\s+\+[A-Za-z]*o\s+pipefail\b/.test(head)) toggles.push({ idx: j, on: false, fn: currentFn() });
+        if (isWord && ["if", "while", "until", "for", "select"].includes(w) && atCommand(j)) ctlDepth++;
+        if (isWord && (w === "fi" || w === "done") && atCommand(j)) ctlDepth = Math.max(0, ctlDepth - 1);
+        // Recognise-or-deny: a `set -o pipefail` / `set +o pipefail` where a command starts is a toggle; any OTHER
+        // pipefail word in code (an argument of echo, shopt -o, another set form) is an unmodeled shape.
+        if (isWord && w === "set" && atCommand(j)) {
+          const m = /^set\s+(?:[-+][A-Za-z]*o\s+pipefail)\b/.exec(src.slice(j, j + 80));
+          if (m) {
+            if (subDepth > 0) unmodeled(j, "a pipefail toggle inside a subshell ($(…), `…`, <(…) or ( … )): its effect ends with the subshell");
+            if (conditional()) unmodeled(j, "a conditional pipefail toggle (after && / ||, or inside if / while / until / for / case): it may not run");
+            toggles.push({ idx: j, on: /^set\s+-/.test(m[0]), fn: currentFn() });
+            j += m[0].length;
+            continue;
+          }
         }
+        if (isWord && w === "pipefail") unmodeled(j, "a pipefail word that is not a recognised `set -o` / `set +o pipefail` where a command starts (an argument, shopt -o, another set form)");
         if (isWord && w === "function") fnPending = true;
         j += w.length;
         continue;
@@ -226,37 +291,46 @@ export function lex(src: string): Lexed {
       if (c === "(") {
         const hdr = /^\(\s*\)/.exec(src.slice(j, j + 8));
         if (hdr && /^\s*(?:function\s+)?[A-Za-z_][\w.:-]*\s*$/.test(src.slice(cmdStart, j))) { fnPending = true; j += hdr[0].length; continue; }
+        subs.push(cmdStart); outerStack.push(cmdStart); subDepth++;
         depth++; j++; cmdStart = j; continue;
       }
-      if (c === ")") { depth--; j++; cmdStart = j; continue; }
-      if (c === "|" && src[j + 1] === "|") {
-        // `… | … || true` / `|| :` (on this line or the next): the pipeline's status is discarded.
-        if (/^(?:[ \t]|\\\n|\n)*(?:true|:)(?=[\s;&|)}]|$)/.test(src.slice(j + 2, j + 64))) {
-          for (const p of pipes) if (p.start === cmdStart && p.idx < j) p.swallowed = true;
-        }
-        j += 2; cmdStart = j; continue;
+      if (c === ")") {
+        if (depth > 0) { depth--; subDepth--; outerStack.pop(); j++; cmdStart = subs.pop() ?? j; continue; } // back to the command holding the ( … )
+        j++; cmdStart = j; continue;
       }
-      if (c === "&" && src[j + 1] === "&") { j += 2; cmdStart = j; continue; }
+      if (c === "|" && src[j + 1] === "|") {
+        // `… | … || true` / `|| :` (on this line or the next): the pipeline's status is discarded, and so is that of every
+        // pipeline inside the command's $(…), ( … ) or { … }.
+        if (/^(?:[ \t]|\\\n|\n)*(?:true|:)(?=[\s;&|)}]|$)/.test(src.slice(j + 2, j + 64))) {
+          for (const p of pipes) if ((p.start === cmdStart || p.outer.includes(cmdStart)) && p.idx < j) p.swallowed = true;
+        }
+        j += 2; cmdStart = j; afterOp = true; continue;
+      }
+      if (c === "&" && src[j + 1] === "&") { j += 2; cmdStart = j; afterOp = true; continue; }
       if (c === ">" && src[j + 1] === "|") { j += 2; continue; } // >| clobber
       if (c === "|") {
         const k2 = src[j + 1] === "&" ? j + 2 : j + 1;
-        pipes.push({ idx: j, left: src.slice(cmdStart, j), reader: readerText(k2), start: cmdStart, swallowed: false, subst: substStack.length ? substStack[substStack.length - 1]! : null });
+        pipes.push({ idx: j, left: src.slice(cmdStart, j), reader: readerText(k2), start: cmdStart, swallowed: false, subst: substStack.length ? substStack[substStack.length - 1]! : null, outer: [...outerStack] });
+        sawPipe = true;
         j = k2;
+        afterOp = true;
         continue;
       }
       if (c === "{") {
-        if (fnPending) { fns.push({ start: j, end: -1 }); braceStack.push({ fn: fns.length - 1 }); fnPending = false; }
-        else braceStack.push({ fn: -1 });
+        if (fnPending) { fns.push({ start: j, end: -1 }); braceStack.push({ fn: fns.length - 1, outer: -1 }); fnPending = false; }
+        else { braceStack.push({ fn: -1, outer: cmdStart }); outerStack.push(cmdStart); }
         j++; cmdStart = j; continue;
       }
       if (c === "}") {
         const b = braceStack.pop();
-        if (b && b.fn >= 0) fns[b.fn]!.end = j;
+        if (b && b.fn >= 0) { fns[b.fn]!.end = j; j++; cmdStart = j; continue; }
+        if (b) { outerStack.pop(); j++; cmdStart = b.outer; continue; } // back to the command holding the { … }
         j++; cmdStart = j; continue;
       }
-      if (c === ";" || c === "&") { j++; cmdStart = j; continue; }
+      if (c === ";" || c === "&") { j++; cmdStart = j; if (sawPipe) sepAfterPipe = true; continue; }
       j++;
     }
+    unwind();
     cmdStart = savedStart;
     return n;
   }
