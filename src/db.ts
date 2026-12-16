@@ -521,6 +521,7 @@ function applySchemaSetup(db: CompatDatabase): void {
   migrateSchemaToV2_28(db);
   migrateSchemaToV2_29(db);
   migrateSchemaToV2_30(db);
+  migrateSchemaToV2_31(db);
   seedBuiltinTaskSchemas(db);
   finalizeSchemaVersion(db);
   purgeOldRecords(db);
@@ -837,7 +838,7 @@ function initSchema(db: CompatDatabase): void {
  * Migrations are idempotent and run unconditionally at init; the version
  * bump is the semantic marker visible to backup/restore.
  */
-export const CURRENT_SCHEMA_VERSION = 30;
+export const CURRENT_SCHEMA_VERSION = 31;
 
 /**
  * Read the live DB's recorded schema version. Throws if the table is
@@ -984,7 +985,7 @@ function migrateSchemaToV2_0(db: CompatDatabase): void {
 
     CREATE TABLE IF NOT EXISTS channel_members (
       channel_id TEXT NOT NULL,
-      agent_name TEXT NOT NULL,
+      agent_name TEXT NOT NULL REFERENCES agents(name) ON DELETE CASCADE,
       joined_at TEXT NOT NULL,
       PRIMARY KEY (channel_id, agent_name),
       FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE
@@ -2132,6 +2133,10 @@ function migrateSchemaToV2_25(db: CompatDatabase): void {
     // other), so it takes the local edge.
     const edge = getLocalEdgeId(db);
     db.transaction(() => {
+      // Item 5c: the v31 trigger on agents (agents_delete_supersede_bindings) names agent_bindings, and SQLite re-parses
+      // every trigger on the RENAME below, so it would fail between the DROP and the RENAME. It is dropped here and
+      // re-created by migrateSchemaToV2_31, later in this same open.
+      db.exec("DROP TRIGGER IF EXISTS agents_delete_supersede_bindings");
       db.exec("DROP TABLE IF EXISTS agent_bindings_edge_rebuild");
       db.exec("CREATE TABLE agent_bindings_edge_rebuild " + AGENT_BINDINGS_COLUMNS);
       db.prepare(
@@ -2293,6 +2298,63 @@ function migrateSchemaToV2_30(db: CompatDatabase): void {
   if (swept > 0) {
     log.warn(`[db] schema v30: agent_capabilities: swept the orphaned rows (their agent no longer exists) count=${swept}`);
   }
+}
+
+/**
+ * Schema v31 (item 5c): the state bound to an agent's NAME follows its agents ROW, on every delete path (a delete path
+ * added later included):
+ *   - channel_members.agent_name references agents(name) ON DELETE CASCADE, so a delete of the row takes the name's
+ *     memberships, and a NEW holder of the name is not a member until it joins. The CHILD table is rebuilt (the v30
+ *     pattern: never agents), in ONE transaction, gated on the table LACKING the right key; the memberships of names
+ *     that no longer exist (the leak this closes) are swept, and their count is logged.
+ *   - the trigger agents_delete_supersede_bindings SUPERSEDES the name's current window bindings on this edge
+ *     (superseded_at = now, superseded_by NULL, supersede_reason 'agent-row-deleted'), in the delete's own transaction.
+ *     Bindings are history, so they are never deleted; end_reason stays Claude Code's own SessionEnd reason. So the
+ *     doorbell and the old window's watch stop treating that window as the name's.
+ * A REPLACE of an agents row fires no DELETE trigger (recursive_triggers stays off: nothing in src turns it on).
+ * An agents-table REBUILD (DROP TABLE fires no trigger) must keep the current bindings explicitly and run with
+ * foreign_keys OFF, or every membership cascades away. An agent_bindings REBUILD must drop this trigger first (SQLite
+ * re-parses every trigger on a RENAME, and this one names agent_bindings); this migration re-creates it.
+ */
+function migrateSchemaToV2_31(db: CompatDatabase): void {
+  const fks = db.prepare("PRAGMA foreign_key_list(channel_members)").all() as Array<{
+    table: string;
+    from: string;
+    to: string;
+    on_delete: string;
+  }>;
+  const toAgents = fks.filter((f) => f.table === "agents");
+  const right = toAgents.length === 1 && toAgents[0]!.from === "agent_name" && toAgents[0]!.to === "name" && toAgents[0]!.on_delete === "CASCADE";
+  if (!right) {
+    const swept = db.transaction(() => {
+      const orphans = (
+        db.prepare("SELECT COUNT(*) AS n FROM channel_members WHERE agent_name NOT IN (SELECT name FROM agents)").get() as { n: number }
+      ).n;
+      db.exec(`
+        CREATE TABLE channel_members_v31 (
+          channel_id TEXT NOT NULL,
+          agent_name TEXT NOT NULL REFERENCES agents(name) ON DELETE CASCADE,
+          joined_at TEXT NOT NULL,
+          PRIMARY KEY (channel_id, agent_name),
+          FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE
+        );
+        INSERT INTO channel_members_v31 (channel_id, agent_name, joined_at)
+          SELECT channel_id, agent_name, joined_at FROM channel_members WHERE agent_name IN (SELECT name FROM agents);
+        DROP TABLE channel_members;
+        ALTER TABLE channel_members_v31 RENAME TO channel_members;
+      `);
+      return Number(orphans);
+    })();
+    if (swept > 0) {
+      log.warn(`[db] schema v31: channel_members: swept the memberships of names that no longer exist count=${swept}`);
+    }
+  }
+  db.exec(
+    "CREATE TRIGGER IF NOT EXISTS agents_delete_supersede_bindings AFTER DELETE ON agents " +
+      "BEGIN UPDATE agent_bindings SET superseded_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), superseded_by = NULL, " +
+      "supersede_reason = 'agent-row-deleted' " +
+      "WHERE agent_name = OLD.name AND superseded_at IS NULL AND edge_id = (SELECT edge_id FROM relay_edge WHERE id = 1); END",
+  );
 }
 
 /**
@@ -3720,7 +3782,7 @@ export function checkAndRecordRateLimit(
   agentName: string,
   bucket: string,
   limitPerHour: number
-): { count: number; limit: number; allowed: boolean } {
+): { count: number; limit: number; allowed: boolean; resets_at: string } {
   const db = getDb();
   const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
   const nowIso = now();
@@ -3742,12 +3804,16 @@ export function checkAndRecordRateLimit(
   } else {
     // Same window, increment
     newCount = row.count + 1;
+    windowStart = row.window_start;
     db.prepare(
       "UPDATE rate_limit_state SET count = ? WHERE agent_name = ? AND bucket = ?"
     ).run(newCount, agentName, bucket);
   }
 
-  return { count: newCount, limit: limitPerHour, allowed: newCount <= limitPerHour };
+  // Item 5c (nit, ruling 1769d048): when the window ends, so a refused caller knows when to try again. A purge keeps
+  // the bucket (by design: it must not launder a throttle), so a new holder of a name can inherit it until then.
+  const resetsAt = new Date(new Date(windowStart).getTime() + 60 * 60 * 1000).toISOString();
+  return { count: newCount, limit: limitPerHour, allowed: newCount <= limitPerHour, resets_at: resetsAt };
 }
 
 // --- Agent operations ---
@@ -4715,72 +4781,6 @@ export function releaseAgentBinding(
   return { changed: r.changes === 1 };
 }
 
-/**
- * v2.2.2 BUG2 — sanctioned closed-session transition for a stdio
- * terminal that is shutting down *intentionally* (SIGINT / SIGTERM).
- *
- * Supersedes the `markAgentOffline` call previously used by
- * `performAutoUnregister`. Same CAS predicate (`name = ? AND
- * session_id = ?`) — a concurrent terminal that rotated session_id
- * between our SIGINT capture and this call wins the race. Difference:
- * sets `agent_status = 'closed'` instead of `'offline'` so dashboards
- * can distinguish retired-by-intent terminals from
- * offline-but-might-return. Preserved fields are identical (token_hash,
- * auth_state, capabilities, last_seen, …).
- *
- * Auto-promotion to `abandoned` still fires at RELAY_AGENT_ABANDON_DAYS
- * via deriveAgentStatus (age-based), so closed terminals don't linger
- * visible forever — they follow the same retirement arc as offline.
- */
-export function closeAgentSession(
-  name: string,
-  expectedSessionId: string,
-  /**
-   * v2.8 — optional signal kind that triggered this close. Mirrors
-   * into the new `signal_received_at` + `signal_kind` columns the
-   * v2.8 state machine reads. Stays NULL for non-signal close paths
-   * (e.g. explicit unregister via MCP tool), which keeps the legacy
-   * `agent_status='closed'` semantics intact while the v2.8
-   * `deriveDashboardState` derivation routes through
-   * `signalReceivedAt` for signal-triggered closes specifically.
-   */
-  signalKind: "SIGHUP" | "SIGINT" | "SIGTERM" | null = null,
-): { changed: boolean } {
-  const db = getDb();
-  // Conditional UPDATE so non-signal callers preserve the legacy behavior:
-  // signal_received_at + signal_kind stay NULL unless this call carries one. Two
-  // SQL forms are cheaper to maintain than a dynamic builder + safer than a
-  // single COALESCE form that could smuggle a NULL through and clear an
-  // already-set signal stamp.
-  // v2.13.0 — clear the liveness anchor (last_alive + agent_pid + start) in the
-  // SAME CAS as the close so a same-host probe can't restamp last_alive and mask
-  // the close. Applies to both SQL forms.
-  let r: { changes: number };
-  if (signalKind === null) {
-    r = db.prepare(
-      "UPDATE agents SET session_id = NULL, agent_status = 'closed', busy_expires_at = NULL, " +
-      "last_alive = NULL, agent_pid = NULL, agent_pid_start = NULL " +
-      "WHERE name = ? AND session_id = ?"
-    ).run(name, expectedSessionId);
-  } else {
-    const nowMs = Date.now();
-    r = db.prepare(
-      "UPDATE agents SET session_id = NULL, agent_status = 'closed', busy_expires_at = NULL, " +
-      "signal_received_at = ?, signal_kind = ?, " +
-      "last_alive = NULL, agent_pid = NULL, agent_pid_start = NULL " +
-      "WHERE name = ? AND session_id = ?"
-    ).run(nowMs, signalKind, name, expectedSessionId);
-  }
-  // v2.23.x #140 — SINGLE unconditional dual eviction covering BOTH SQL forms,
-  // hoisted to the common tail (the prior per-branch null-branch eviction was
-  // nested one level down, so it was easy to miss that it ran on only one path).
-  // On a CAS loser (r.changes===0 — a concurrent rebind moved the session/anchor)
-  // a stale NEGATIVE entry must not survive to label the now-fresh live row
-  // `dead`. Bracing preserves the harm; unconditional fixes it (≤ one extra probe).
-  _negativeProbeCache.delete(name);
-  _positiveProbeCache.delete(name);
-  return { changed: r.changes === 1 };
-}
 
 /**
  * Item 6 (review R5 P2-1, R6): run `fn` under ONE deadline for its SQLite waits. busy_timeout is set to what is left of
@@ -4857,6 +4857,56 @@ export function withBusyTimeout<T>(ms: number, fn: () => T): T {
 }
 
 /**
+ * Item 5c (ruling f2002b63): the ONE writer of the session-end column set (a static row pins exactly one such UPDATE):
+ * session_id and busy_expires_at released, agent_status 'idle' (non-terminal, derivable), the liveness anchor
+ * cleared, the signal stamp (or NULLs when no signal ended it). The row is KEPT: nothing cascades, and window
+ * bindings are untouched. It never authorizes: each caller proves its right first.
+ *   - the stdio signal path (endAgentSessionOnSignal): the window's own anchor, positively dead (ADR-0042 R1);
+ *   - unregister_agent mode "session" (endOwnSession): the caller's verified token for that name.
+ * The CAS is ALWAYS on the session the CALLER holds (expectedSessionId), never on the row's current one: a slow old
+ * process ending its session must never end the live session of the process that took the name (the ADR-0042 race).
+ */
+function writeSessionEnd(
+  db: CompatDatabase,
+  name: string,
+  expectedSessionId: string,
+  signal: { atMs: number; kind: "SIGHUP" | "SIGINT" | "SIGTERM" | null } | null,
+  anchor: { hostId: string; pid: number; startedAt: string } | null,
+): boolean {
+  const stamp = signal && signal.kind ? signal : { atMs: null, kind: null };
+  const sql =
+    "UPDATE agents SET session_id = NULL, agent_status = 'idle', busy_expires_at = NULL, " +
+    "signal_received_at = ?, signal_kind = ?, " +
+    "last_alive = NULL, agent_pid = NULL, agent_pid_start = NULL " +
+    "WHERE name = ? AND session_id = ?" +
+    (anchor ? " AND host_id = ? AND agent_pid = ? AND agent_pid_start = ?" : "");
+  const params: unknown[] = [stamp.atMs, stamp.kind, name, expectedSessionId];
+  if (anchor) params.push(anchor.hostId, anchor.pid, anchor.startedAt);
+  return db.prepare(sql).run(...params).changes === 1;
+}
+
+/**
+ * Item 5c: unregister_agent mode "session". Ends the CALLER's own session (the dispatcher has verified its token for
+ * `name`) and keeps the row. `expectedSessionId` is the session the caller registered with. A row whose session has
+ * since moved returns `session_rotated`: a no-op by design (success-shaped), so no client retries with the current
+ * id. Both probe caches are evicted on every path, written or not.
+ */
+export function endOwnSession(
+  name: string,
+  expectedSessionId: string,
+): { changed: true } | { changed: false; reason: "session_rotated" | "not_registered" } {
+  const db = getDb();
+  try {
+    if (writeSessionEnd(db, name, expectedSessionId, null, null)) return { changed: true };
+    const row = db.prepare("SELECT 1 AS x FROM agents WHERE name = ?").get(name);
+    return { changed: false, reason: row ? "session_rotated" : "not_registered" };
+  } finally {
+    _negativeProbeCache.delete(name);
+    _positiveProbeCache.delete(name);
+  }
+}
+
+/**
  * v2.15.2 — signal-only session teardown for the stdio signal handler
  * (`performAutoUnregister`). Supersedes `closeAgentSession`/`markAgentOffline`
  * on THAT path only (spawn's offline pre-register keeps `markAgentOffline`).
@@ -4883,7 +4933,7 @@ export function withBusyTimeout<T>(ms: number, fn: () => T): T {
  *     live input.
  *   - release session_id + busy_expires_at (the session ended).
  *
- * Same CAS predicate as closeAgentSession (`name = ? AND session_id = ?`): a
+ * The CAS of the one session-end writer (writeSessionEnd: `name = ? AND session_id = ?` + the anchor): a
  * concurrent terminal that rotated session_id between our signal capture and
  * this call wins the race (we no-op). Invalidates both probe caches on change.
  *
@@ -4928,15 +4978,9 @@ export function endAgentSessionOnSignal(
     }
     if (anchorLivenessVerdict(row, hostId, undefined, kill) !== "dead") return { changed: false };
     beforeBlockingStatement(); // R7 P2-2: the re-budget IMMEDIATELY before the UPDATE (after the SELECT and liveness work)
-    const r = db.prepare(
-      "UPDATE agents SET session_id = NULL, agent_status = 'idle', busy_expires_at = NULL, " +
-      "signal_received_at = ?, signal_kind = ?, " +
-      "last_alive = NULL, agent_pid = NULL, agent_pid_start = NULL " +
-      // CAS on the ANCHOR we just verified as well as the session, so a rebind
-      // between the check and this write makes it a no-op.
-      "WHERE name = ? AND session_id = ? AND host_id = ? AND agent_pid = ? AND agent_pid_start = ?"
-    ).run(nowMs, signalKind, name, expectedSessionId, hostId, ownAnchor.pid, ownAnchor.startedAt);
-    return { changed: r.changes === 1 };
+    // CAS on the ANCHOR we just verified as well as the session, so a rebind between the check and this write makes
+    // it a no-op.
+    return { changed: writeSessionEnd(db, name, expectedSessionId, { atMs: nowMs, kind: signalKind }, { hostId, pid: ownAnchor.pid, startedAt: ownAnchor.startedAt }) };
   } finally {
     // v2.23.x #140 — the FIFTH site, and the one four reviewers missed because it
     // was BRACED (looked correct). Same defect as the four unbraced ones: on a CAS

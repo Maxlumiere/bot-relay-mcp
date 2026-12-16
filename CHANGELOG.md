@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### An agent's channels and window bindings follow its registration; ending a session keeps the name (schema v31)
+
+Behaviour change: unregister_agent now also removes the agent's channel memberships and ends its current window bindings. An agent that calls unregister_agent on shutdown (the pattern our managed-agent examples used before this release) and has joined channels must re-join them after each restart. To keep them, end the session instead: unregister_agent with mode "session" and your expected_session_id.
+
+- **Fixed:** a deleted agent's channel memberships and current window bindings outlived its row, so the NEXT holder of
+  the name inherited them. It could read and post in the old holder's channels without joining, and a wake for its mail
+  was aimed at the old holder's window, whose watch announced the new holder's mail.
+  - Now every delete of an agent row takes them with it: `unregister_agent`, `relay recover`, `relay purge-agents` and
+    `abandon_registration`.
+  - Memberships go with the row (a foreign key, schema v31). Memberships of names that no longer exist are swept once,
+    with a count in the log.
+  - Current bindings are SUPERSEDED, never deleted, so the history stays: reason `agent-row-deleted`.
+- **New:** `unregister_agent` takes `mode: "session"` with a REQUIRED `expected_session_id` (the `agent.session_id` your
+  `register_agent` reply gave you).
+  - It ends that session and keeps the row, the memberships and the bindings.
+  - A session that has since moved (another process took the name) is left alone: `changed: false`,
+    `reason: "session_rotated"`, which is not an error, so never retry it.
+  - The default (no `mode`) still retires the name.
+- **Changed:** the managed-agent reference agents (Python and Node), the integration guide and the worker-loop role now
+  end the SESSION on SIGINT/SIGTERM instead of unregistering.
+- **Changed:** a `RATE_LIMITED` reply says when its window resets (`resets_at`, and in the message).
+- **Compatibility:** a relay OLDER than this release ignores the unknown `mode` argument and runs a full unregister:
+  `mode: "session"` sent to it DELETES the row. Switch an agent to the session end only once its relay has this release.
+- **Migration:** on shutdown, replace `unregister_agent({ name })` with
+  `unregister_agent({ name, mode: "session", expected_session_id })`, using the session id from your `register_agent`
+  reply.
+
 ### The PostToolUse liveness self-heal says when it could not finish
 
 - **Fixed:** the PostToolUse hook's liveness self-heal no longer skips a step it attempted without saying so.

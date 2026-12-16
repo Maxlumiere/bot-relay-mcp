@@ -45,6 +45,8 @@ const clients: Array<{ client: Client; server: any }> = [];
 beforeAll(() => {
   db = dbm.getDb();
   host = getOwnHostId();
+  // The creator auto-joins, so it must be a registered agent (v31: a membership references its agents row).
+  dbm.registerAgent("sender-5c", "r", ["channels"]);
   dbm.createChannel("ch-5c", null, "sender-5c");
 });
 afterAll(async () => {
@@ -249,8 +251,13 @@ describe("item 5c: T1, no register path fires the cascade or the trigger", () =>
     expect(memberships(name), "MEASURED: the membership count after a REPLACE-shaped write").toBe(REPLACE_KEEPS_MEMBERSHIP ? 1 : 0);
   });
 });
-/** Pinned by measurement on the fix (SQLite: a REPLACE delete runs foreign key actions; see the row). */
-const REPLACE_KEEPS_MEMBERSHIP = true;
+/**
+ * MEASURED on the fix (16 Dec): a REPLACE-shaped write of an agents row DROPS its memberships. SQLite runs foreign key
+ * actions for the implicit delete of a REPLACE, while it fires no DELETE trigger (recursive_triggers off), so the
+ * binding stays current. So a REPLACE of an agents row would silently cost the agent its channels: the static half of
+ * this row (no REPLACE INTO agents anywhere in src) is the guard.
+ */
+const REPLACE_KEEPS_MEMBERSHIP = false;
 
 describe("item 5c: unregister_agent mode \"session\" ends the CALLER's session and keeps the row", () => {
   it("(2) mode session: the row EXISTS, its session ended (idle, the anchor cleared); memberships kept; the binding still current", async () => {

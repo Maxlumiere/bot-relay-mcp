@@ -235,7 +235,7 @@ describe("v2.4.4 — tool description quality", () => {
       set_status: "sha256:62feb957849a1b52dfa7d1b4f6619c49554e59161b8bddbc3db1d1221e73d4d1",
       spawn_agent: "sha256:d95b055dd708080cf5f4468fb26c9fe28257e947c85d34427991f247fe84a68a",
       task_schema_get: "sha256:4ec18861f288b8e7122e43834d86715da037eecd623bd98eec4ce368460b699f",
-      unregister_agent: "sha256:dcd94807ba629527459cb0df2b5d73427d0b09bea7f756a47700e000685736ee",
+      unregister_agent: "sha256:6d762c951c441ef4572e3a7176f70ede40c84c28a5772f5e41e2b6726cb5f1b8", // item 5c: mode "session"; a full unregister supersedes bindings and drops memberships; mail and tasks stay
       update_task: "sha256:05aacb80e85bf615a033a7611bb58d673dbb7bd86e5e33f846243f323cd02931",
       whoami: "sha256:586985150ecf63e7e63ad761dec914e7c63cff46ff1e2d61466577f4b4f89c5c",
     };
