@@ -546,8 +546,15 @@ step "lockfile version sync (package.json↔package-lock.json)" lockfile_version
 # (approximate — lines starting with `//` or `*`). If anything remains,
 # print it and fail.
 drift_guard() {
-  local hits
-  hits=$(grep -rnE "[\"']([0-9]+\.[0-9]+\.[0-9]+)[\"']" "$PROJECT_ROOT/src" \
+  local hits raw rc
+  # The scan runs ALONE and its status is checked: grep exits 1 for "no match" (fine) and 2 when the scan itself
+  # failed (an unreadable directory, a bad pattern), and a failed scan must never read as "nothing found".
+  raw=$(grep -rnE "[\"']([0-9]+\.[0-9]+\.[0-9]+)[\"']" "$PROJECT_ROOT/src") && rc=0 || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    echo "drift guard: the scan of src/ failed (grep exit $rc): nothing was checked" >&2
+    return 1
+  fi
+  hits=$(printf '%s\n' "$raw" \
     | grep -v "^$PROJECT_ROOT/src/version.ts:" \
     | grep -v "^$PROJECT_ROOT/src/protocol.ts:" \
     | grep -vE ':\s*(//|\*)' \
@@ -603,8 +610,15 @@ tests_drift_guard() {
   fi
   # Escape dots for grep -E.
   local escaped="${current_version//./\\.}"
-  local hits
-  hits=$(grep -rnE "[\"']${escaped}[\"']" "$PROJECT_ROOT/tests" \
+  local hits raw rc
+  # The scan runs ALONE and its status is checked: grep exits 1 for "no match" (fine) and 2 when the scan itself
+  # failed (an unreadable directory, a bad pattern), and a failed scan must never read as "nothing found".
+  raw=$(grep -rnE "[\"']${escaped}[\"']" "$PROJECT_ROOT/tests") && rc=0 || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    echo "tests drift guard: the scan of tests/ failed (grep exit $rc): nothing was checked" >&2
+    return 1
+  fi
+  hits=$(printf '%s\n' "$raw" \
     | grep -vE 'ALLOWLIST:' \
     | grep -vE ':\s*(//|\*)' \
     || true)
@@ -689,9 +703,15 @@ step "sanctioned-mutation guard (no raw agents/agent_capabilities/agent_bindings
 # strings in other files are allowed via the `// CIDR-ALLOWLIST: <reason>`
 # comment escape hatch.
 ip_classifier_guard() {
-  local hits
-  hits=$(grep -rnE '"[0-9a-fA-F:.]+/[0-9]+"' "$PROJECT_ROOT/src" \
-    --include='*.ts' \
+  local hits raw rc
+  # The scan runs ALONE and its status is checked: grep exits 1 for "no match" (fine) and 2 when the scan itself
+  # failed (an unreadable directory, a bad pattern), and a failed scan must never read as "nothing found".
+  raw=$(grep -rnE '"[0-9a-fA-F:.]+/[0-9]+"' "$PROJECT_ROOT/src" --include='*.ts') && rc=0 || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    echo "ip-classifier guard: the scan of src/ failed (grep exit $rc): nothing was checked" >&2
+    return 1
+  fi
+  hits=$(printf '%s\n' "$raw" \
     | grep -v "^$PROJECT_ROOT/src/ip-classifier\.ts:" \
     | grep -v "^$PROJECT_ROOT/src/cidr\.ts:" \
     | grep -v "// CIDR-ALLOWLIST:" \

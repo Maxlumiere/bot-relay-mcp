@@ -21,6 +21,10 @@ import path from "path";
  *   RELAY_TEST_ELAPSED_AT=<case pattern> with RELAY_TEST_ELAPSED=<n>: while THOSE steps budget, the clock reads n
  *                                     seconds spent; each keeps its NORMAL own cap, so the hook's own subtraction
  *                                     (relay_margin_secs / relay_premail_secs) decides whether it runs.
+ *   RELAY_TEST_OWN_CAP=<n>            every step that is NOT starved gets n as its OWN cap (the hook's arithmetic still
+ *                                     takes the min with what is left): a row that starves ONE step reaches it however
+ *                                     slowly the steps before it run (a cold python3 or node on a slow runner), instead
+ *                                     of an earlier step's own cut naming the wrong step.
  *   RELAY_TEST_STARVE_AFTER=<n>       with RELAY_TEST_STARVE_COUNT=<file>: the matching steps run normally for their
  *                                     first n calls (counted in that file: the calls run in subshells), then starve. A
  *                                     walk is cut MID-WAY by the budget at an exact call, whatever the runner's speed.
@@ -152,7 +156,7 @@ export function budgetTree(dir: string, hooksDir: string, binDir: string, opts: 
           // RELAY_TEST_BUDGET_LOG=<file>: every budget check appends "<step>|<the hook's own SECONDS>" (report only; a
           // row prints what the budget arithmetic read at a step, e.g. the owner door). Inert when unset. Written as
           // "$SECONDS", not the budget read form: the copy keeps exactly one (seamed) budget read per function.
-          'relay_budget_for() { if [ -n "${RELAY_TEST_BUDGET_LOG:-}" ]; then printf \'%s|%s\\n\' "$1" "$SECONDS" >> "$RELAY_TEST_BUDGET_LOG"; fi; case "$1" in ${RELAY_TEST_ELAPSED_AT:-}) local RELAY_TEST_CLOCK="${RELAY_TEST_ELAPSED:?RELAY_TEST_ELAPSED_AT needs RELAY_TEST_ELAPSED}"; relay_budget_for_real "$@"; return ;; esac; case "$1" in ${RELAY_TEST_STARVE:-}) relay_test_starve_now && { relay_budget_for_real "$1" 0 "${3:-}"; return; }; relay_budget_for_real "$@" ;; *) relay_budget_for_real "$@" ;; esac; }',
+          'relay_budget_for() { if [ -n "${RELAY_TEST_BUDGET_LOG:-}" ]; then printf \'%s|%s\\n\' "$1" "$SECONDS" >> "$RELAY_TEST_BUDGET_LOG"; fi; case "$1" in ${RELAY_TEST_ELAPSED_AT:-}) local RELAY_TEST_CLOCK="${RELAY_TEST_ELAPSED:?RELAY_TEST_ELAPSED_AT needs RELAY_TEST_ELAPSED}"; relay_budget_for_real "$@"; return ;; esac; case "$1" in ${RELAY_TEST_STARVE:-}) relay_test_starve_now && { relay_budget_for_real "$1" 0 "${3:-}"; return; }; relay_budget_for_real "$1" "${RELAY_TEST_OWN_CAP:-$2}" "${3:-}" ;; *) relay_budget_for_real "$1" "${RELAY_TEST_OWN_CAP:-$2}" "${3:-}" ;; esac; }',
           'relay_test_starve_now() { [ -n "${RELAY_TEST_STARVE_AFTER:-}" ] && [ -n "${RELAY_TEST_STARVE_COUNT:-}" ] || return 0; local n; n=$(cat "$RELAY_TEST_STARVE_COUNT" 2>/dev/null); n=$(( ${n:-0} + 1 )); printf \'%s\' "$n" > "$RELAY_TEST_STARVE_COUNT"; [ "$n" -gt "$RELAY_TEST_STARVE_AFTER" ]; }',
           "",
         ].join("\n"),

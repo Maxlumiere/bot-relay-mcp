@@ -558,9 +558,12 @@ echo
 
 echo "$(bold 'CLI subcommands')"
 
-# doctor — assert exit 0 + no ERROR lines on stderr.
+# doctor — assert exit 0 + no FAIL rows in its output.
+# The FAIL check reads a here-string, never a pipe: under pipefail, `! printf … | grep -q` PASSED an output holding a
+# FAIL row once it outgrew the pipe buffer (grep exits on the match, printf dies of SIGPIPE, `!` inverts the 141).
+# tests/smoke-doctor-fail-line.test.ts runs this exact line.
 if OUT=$("$RELAY_BIN" doctor 2>&1); then
-  if ! printf '%s' "$OUT" | grep -qE '^ *FAIL '; then
+  if ! grep -qE '^ *FAIL ' <<<"$OUT"; then
     record pass "cli:doctor" "exit 0, no FAIL lines"
   else
     record fail "cli:doctor" "found FAIL lines: $OUT"
