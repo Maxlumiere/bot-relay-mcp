@@ -570,4 +570,46 @@ describe("SessionStart: after a CUT liveness read, the register result still dec
       expect(oneVerdict(r.stdout), r.out).toMatch(/VERDICT=DEGRADED\b.*the liveness read did not finish/);
     });
   }, 90_000);
+  // Review round 4: SSE is parsed per EVENT (its data lines joined by "\n"; an event ends at a blank line), and any
+  // event or line that does not parse fails closed (never skipped).
+  const multiLine = (id: number, inner: Record<string, unknown>): string =>
+    JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(inner) }], isError: true } }, null, 2)
+      .split("\n")
+      .map((l) => `data: ${l}`)
+      .join("\n");
+  it("R5-1. ONE answer split over several `data:` lines (one SSE event) is decoded: the top-level collision → DEGRADED", async () => {
+    await withDaemon((d, env) => {
+      seedStale(d, "stale");
+      writeStub("liveness", { kind: "slow" });
+      fakeRegisterBody(`event: message\n${multiLine(1, { success: false, error: "held", error_code: "NAME_COLLISION_ACTIVE" })}\n\nHTTP_STATUS:200\n`);
+      const r = runHook(env);
+      expect(fakeHits(), r.out).toBe(1);
+      expect(oneVerdict(r.stdout), r.out).toMatch(/VERDICT=DEGRADED\b.*the liveness read did not finish/);
+    });
+  }, 90_000);
+  it("R5-2. a one-line collision, then a MULTI-line INTERNAL (two events) → REGISTER_FAILED (the second answer is counted, never skipped)", async () => {
+    await withDaemon((d, env) => {
+      seedStale(d, "stale");
+      writeStub("liveness", { kind: "slow" });
+      fakeRegisterBody(
+        `event: message\ndata: ${answer(1, { success: false, error: "held", error_code: "NAME_COLLISION_ACTIVE" })}\n\n` +
+          `event: message\n${multiLine(1, { success: false, error: "boom", error_code: "INTERNAL" })}\n\nHTTP_STATUS:200\n`,
+      );
+      const r = runHook(env);
+      expect(fakeHits(), r.out).toBe(1);
+      expect(oneVerdict(r.stdout), r.out).toMatch(/VERDICT=REGISTER_FAILED\b/);
+    });
+  }, 90_000);
+  it("R5-3. a stray data line that does not parse (beside a valid collision) → REGISTER_FAILED, could not be decoded", async () => {
+    await withDaemon((d, env) => {
+      for (const stray of [`data: not json at all\n\n`, `data: [1, 2\n\n`]) {
+        seedStale(d, "stale");
+        writeStub("liveness", { kind: "slow" });
+        fakeRegisterBody(`event: message\ndata: ${answer(1, { success: false, error: "held", error_code: "NAME_COLLISION_ACTIVE" })}\n\n${stray}HTTP_STATUS:200\n`);
+        const r = runHook(env);
+        expect(fakeHits(), r.out).toBe(1);
+        expect(oneVerdict(r.stdout), `${JSON.stringify(stray)}: ${r.out}`).toMatch(/VERDICT=REGISTER_FAILED\b.*could not be decoded/);
+      }
+    });
+  }, 120_000);
 });
