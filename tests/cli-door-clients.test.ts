@@ -19,6 +19,7 @@ import crypto from "crypto";
 import { spawn, spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath, pathToFileURL } from "url";
 import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
 import { sandboxEnv } from "./_helpers/sandbox-env.js";
 import ts from "typescript-legacy";
 import type { AddressInfo } from "node:net";
@@ -69,21 +70,20 @@ function seedNativeDb(c: Case): string {
   expect(r.status, r.stderr).toBe(0);
   return r.stdout.trim();
 }
-/** The owner daemon (HTTP) on the case's DB. Resolves once /health answers and its record exists. */
+/**
+ * The owner daemon (HTTP) on the case's DB. Started by spawnDaemonReady: ready on its OWN listening line for its own
+ * host and port (never a port another process took in between), retried on a fresh port after its own EADDRINUSE.
+ * Then settled: it writes its owner record just after it starts listening.
+ */
 async function startDaemon(c: Case, extraEnv: Record<string, string> = {}): Promise<{ child: ChildProcess; port: number; stderr: () => string }> {
-  const port = await getFreePort();
-  const child = spawn(process.execPath, [DIST_INDEX], { env: baseEnv(c, { RELAY_TRANSPORT: "http", RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(port), ...extraEnv }), stdio: ["ignore", "pipe", "pipe"] });
-  procs.push(child);
-  let err = "";
-  child.stderr!.on("data", (d: Buffer) => (err += d));
+  const d = await spawnDaemonReady({ args: [DIST_INDEX], env: baseEnv(c, { RELAY_TRANSPORT: "http", ...extraEnv }), timeoutMs: 30_000 });
+  procs.push(d.child);
   const end = Date.now() + 30_000;
-  while (Date.now() < end) {
-    if (child.exitCode !== null) break;
-    const ok = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.ok, () => false);
-    if (ok && fs.existsSync(c.record)) return { child, port, stderr: () => err };
-    await new Promise((r) => setTimeout(r, 100));
+  while (!fs.existsSync(c.record)) {
+    if (d.child.exitCode !== null || Date.now() > end) throw new Error(`the daemon did not write its record (exit ${d.child.exitCode}):\n${d.stderr()}`);
+    await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error(`the daemon did not come up with its record (exit ${child.exitCode}):\n${err}`);
+  return { child: d.child, port: d.port, stderr: () => d.stderr() };
 }
 async function stopDaemon(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null) return;
@@ -268,20 +268,16 @@ process.stdout.write(JSON.stringify(toks));`],
   expect(r.status, r.stderr).toBe(0);
   return JSON.parse(r.stdout.trim()) as string[];
 }
+/** The instance's owner daemon (HTTP), started and settled as startDaemon is. */
 async function startInstanceDaemon(c: InstCase): Promise<{ child: ChildProcess; port: number; stderr: () => string }> {
-  const port = await getFreePort();
-  const child = spawn(process.execPath, [DIST_INDEX], { env: instEnv(c, { RELAY_TRANSPORT: "http", RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(port) }), stdio: ["ignore", "pipe", "pipe"] });
-  procs.push(child);
-  let err = "";
-  child.stderr!.on("data", (d: Buffer) => (err += d));
+  const d = await spawnDaemonReady({ args: [DIST_INDEX], env: instEnv(c, { RELAY_TRANSPORT: "http" }), timeoutMs: 30_000 });
+  procs.push(d.child);
   const end = Date.now() + 30_000;
-  while (Date.now() < end) {
-    if (child.exitCode !== null) break;
-    const ok = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.ok, () => false);
-    if (ok && fs.existsSync(c.record)) return { child, port, stderr: () => err };
-    await new Promise((r) => setTimeout(r, 100));
+  while (!fs.existsSync(c.record)) {
+    if (d.child.exitCode !== null || Date.now() > end) throw new Error(`the instance daemon did not write its record (exit ${d.child.exitCode}):\n${d.stderr()}`);
+    await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error(`the instance daemon did not come up with its record (exit ${child.exitCode}):\n${err}`);
+  return { child: d.child, port: d.port, stderr: () => d.stderr() };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

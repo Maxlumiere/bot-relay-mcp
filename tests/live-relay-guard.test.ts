@@ -25,10 +25,9 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import http from "http";
-import { spawn } from "child_process";
+import type { ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { spawnNestedRun } from "./_setup/operator-tripwire.js";
 import { fixtureNamesIn, guardAfter, guardBefore, heldByDaemon, liveOffenders, snapshotLiveDb } from "./_setup/live-relay-guard.mjs";
@@ -38,26 +37,6 @@ import { AUTH_REJECTION_FLUSH_MS } from "../src/auth-rejection-summary.js";
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DIST_INDEX = path.join(REPO, "dist", "index.js");
 const NONCE = "twtestnonce0123";
-
-function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  return new Promise((resolve, reject) => {
-    const tick = (): void => {
-      const req = http.get({ host: "127.0.0.1", port, path: "/health" }, (r) => {
-        r.resume();
-        if (r.statusCode === 200) return resolve();
-        retry();
-      });
-      req.on("error", retry);
-      req.setTimeout(400, () => req.destroy());
-    };
-    const retry = (): void => {
-      if (Date.now() - start > timeoutMs) return reject(new Error("stand-in daemon not healthy in time"));
-      setTimeout(tick, 100);
-    };
-    tick();
-  });
-}
 
 async function register(port: number, name: string, headers: Record<string, string>): Promise<Record<string, unknown>> {
   const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
@@ -82,19 +61,21 @@ describe("the live-relay guard, on a stand-in live relay (a real sandbox daemon)
   let port: number;
   let root: string;
   let dbPath: string;
-  let daemon: ReturnType<typeof spawn>;
+  let daemon: ChildProcess;
   const fixtureNames = fixtureNamesIn(path.join(REPO, "tests"));
 
   beforeAll(async () => {
     expect(fs.existsSync(DIST_INDEX), "run `npm run build` first").toBe(true);
-    port = await getFreePort();
     root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "live-guard-")));
     dbPath = path.join(root, "relay.db");
-    daemon = spawn(process.execPath, [DIST_INDEX], {
-      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HTTP_PORT: String(port), RELAY_HTTP_HOST: "127.0.0.1", RELAY_HOME: root, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
-      stdio: ["ignore", "pipe", "pipe"],
+    // Ready on its OWN listening line for its own host and port (never a port another process took in between).
+    const d = await spawnDaemonReady({
+      args: [DIST_INDEX],
+      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HOME: root, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
+      timeoutMs: 10_000,
     });
-    await waitForHealth(port, 10_000);
+    daemon = d.child;
+    port = d.port;
     // The stand-in's "fleet": it already has "fx-probe", as the operator's live relay had "probe".
     for (const n of ["fx-probe", "fleet-member"]) expect((await register(port, n, mintHeaders(dbPath))).success, n).toBe(true);
   }, 60_000);
