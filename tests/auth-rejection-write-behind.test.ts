@@ -1896,8 +1896,8 @@ describe("the tests' own lock holder (the #513 flake: run 49522478802, job 15246
    * The forced meeting: a blocker holds `dbPath`'s lock until the contender reports a BUSY attempt, then lets go; the
    * contender must then hold (a third connection sees SQLITE_BUSY). Throws on any failed expectation.
    */
-  async function forcedWriter(dbPath: string, o: { blockerCapMs: number; contenderStartDelayMs?: number }): Promise<void> {
-    const busy = await holdWriteLockOn(dbPath, o.blockerCapMs); // released below once BUSY is seen; the cap bounds the cleanup
+  async function forcedWriter(dbPath: string, o: { blockerCapMs: number; contenderStartDelayMs?: number; blockerExitAfterHeld?: boolean }): Promise<void> {
+    const busy = await holdWriteLockOn(dbPath, o.blockerCapMs, { exitAfterHeld: o.blockerExitAfterHeld }); // released below once BUSY is seen; the cap bounds the cleanup
     let lock: { release: () => Promise<void> } | null = null;
     // Review R2 P2: the contender lives OUTSIDE the try, so the finally can settle it and release a holder that took the
     // lock, even when an expectation fails before `lock = await contender` (a contender slower than the blocker's cap).
@@ -1947,6 +1947,19 @@ describe("the tests' own lock holder (the #513 flake: run 49522478802, job 15246
       const end = performance.now() + 3_000;
       while (liveHolderWorkers.size > before && performance.now() < end) await sleep(25);
       expect(liveHolderWorkers.size, "a holder worker leaked: its thread is still running").toBe(before);
+    } finally {
+      await stopAndRemove([], root);
+    }
+  }, 30_000);
+
+  it("(review R3 P2) the BLOCKER dies after taking the lock: its failed release never skips the contender, whose worker is terminated", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "auth-rej-holder-blocker-dies-")));
+    try {
+      const before = liveHolderWorkers.size;
+      await expect(forcedWriter(path.join(root, "holder.db"), { blockerCapMs: 10_000, blockerExitAfterHeld: true })).rejects.toThrow();
+      const end = performance.now() + 3_000;
+      while (liveHolderWorkers.size > before && performance.now() < end) await sleep(25);
+      expect(liveHolderWorkers.size, "the contender's holder worker leaked behind the blocker's failed release").toBe(before);
     } finally {
       await stopAndRemove([], root);
     }
