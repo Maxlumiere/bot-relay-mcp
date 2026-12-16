@@ -606,18 +606,47 @@ function usesGetFreePort(src: string): boolean {
 
 const EXEMPT = new Set(["tests/_helpers/port.ts", "tests/_helpers/spawn-daemon-ready.ts", "tests/spawn-daemon-ready.test.ts"]);
 
-/** The getFreePort CALLS in a source (not its import or a comment line): `getFreePort(` outside `//`, `*` and `/*` lines. */
-function getFreePortCalls(src: string): number {
-  return src
-    .split("\n")
-    .filter((l) => !/^\s*(?:\/\/|\*|\/\*)/.test(l))
-    .reduce((n, l) => n + (l.match(/\bgetFreePort\s*\(/g)?.length ?? 0), 0);
+/** A source's code lines joined: no `//`, `*` or `/*` line. */
+const codeOf = (src: string): string => src.split("\n").filter((l) => !/^\s*(?:\/\/|\*|\/\*)/.test(l)).join("\n");
+/** The names a getFreePort call goes by: its own, an alias (`{ getFreePort as X }`), `N.getFreePort` (`import * as N`). */
+function getFreePortNames(code: string): string[] {
+  const names = ["getFreePort"];
+  const from = String.raw`\s*from\s*["'][^"']*_helpers\/port(?:\.js)?["']`;
+  for (const m of code.matchAll(new RegExp(String.raw`import\s*\{([^}]*)\}` + from, "g"))) {
+    for (const part of m[1]!.split(",")) {
+      const a = /\bgetFreePort\s+as\s+([A-Za-z_$][\w$]*)/.exec(part);
+      if (a) names.push(a[1]!);
+    }
+  }
+  for (const m of code.matchAll(new RegExp(String.raw`import\s*\*\s*as\s+([A-Za-z_$][\w$]*)` + from, "g"))) names.push(`${m[1]}.getFreePort`);
+  return names;
 }
-
-/** What a STAYS file breaks: today, only its call count. */
-function staysViolations(entry: { calls: number }, src: string): string[] {
-  const got = getFreePortCalls(src);
-  return got === entry.calls ? [] : [`${got} getFreePort call(s), ${entry.calls} allowed`];
+/** Where each getFreePort CALL starts in `code` (a newline before `(` counts; its own definition does not). */
+function getFreePortCallIndexes(code: string): number[] {
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?<![\\w$.])(?:${getFreePortNames(code).map(esc).join("|")})\\s*\\(`, "g");
+  return [...code.matchAll(re)].map((m) => m.index!).filter((i) => !/\bfunction\s+$/.test(code.slice(Math.max(0, i - 20), i)));
+}
+function getFreePortCalls(src: string): number {
+  return getFreePortCallIndexes(codeOf(src)).length;
+}
+/** What a STAYS file breaks: its call count, or its call SITES (each call's line and the code line after it). */
+function staysViolations(entry: Stays, src: string): string[] {
+  const code = codeOf(src);
+  const lines = code.split("\n");
+  const idx = getFreePortCallIndexes(code);
+  const out: string[] = [];
+  if (idx.length !== entry.calls) out.push(`${idx.length} getFreePort call(s), ${entry.calls} allowed`);
+  const key = (site: [string, string]) => `${site[0]} ⏎ ${site[1]}`;
+  const have = idx
+    .map((i) => {
+      const k = code.slice(0, i).split("\n").length - 1;
+      return key([lines[k]!.trim(), (lines.slice(k + 1).find((l) => l.trim() !== "") ?? "").trim()]);
+    })
+    .sort();
+  const want = entry.sites.map(key).sort();
+  if (JSON.stringify(have) !== JSON.stringify(want)) out.push(`call sites ${JSON.stringify(have)}, pinned ${JSON.stringify(want)}`);
+  return out;
 }
 
 /**
@@ -635,7 +664,7 @@ const STAYS = new Map<string, Stays>([
         ["const closed = await getFreePort();", "fs.writeFileSync(c.record, JSON.stringify({ ...readRecord(c), port: closed }), { mode: 0o600 });"],
         ["const port = await getFreePort();", "const c = remoteCase(\"pr1-remote-refused\", port);"],
       ],
-      why: "two DEAD ports, on purpose: a record rewritten to name a port nothing listens on, and a refused connection before the write. No daemon is started on either. Named: another process binding one in between would answer (low odds; that row would fail, not pass).",
+      why: "two DEAD ports, on purpose: a record rewritten to name a port nothing listens on, and a refused connection before the write. No daemon is started on either. Each row passes only on ECONNREFUSED in relay send's own report (refusedBeforeWrite), so a listener that took the port in between, or one that never answers, makes the row FAIL, never pass.",
     },
   ],
 ]);

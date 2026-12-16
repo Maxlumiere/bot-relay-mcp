@@ -237,10 +237,15 @@ function relayWithEnv(env: NodeJS.ProcessEnv, args: string[], input = ""): Promi
 
 /**
  * The dead-port rows' pass condition: relay send could not reach a port NOTHING listens on, and says so as a plain
- * failure: exit 2, never `unknown`. Pure.
+ * failure: exit 2, never `unknown`, AND the failure is the refusal itself (ECONNREFUSED). Exit 2 alone is also a
+ * connect timeout, which nothing refused (a full listen backlog, a filtered port). Pure.
  */
 function refusedBeforeWrite(r: { status: number | null; stderr: string }): boolean {
-  return r.status === 2 && !/\bunknown\b/.test(r.stderr);
+  return (
+    r.status === 2 &&
+    !/\bunknown\b/.test(r.stderr) &&
+    /could not reach the daemon at \S+ — is it running\? \(the (?:relay|owner door) could not be reached \(ECONNREFUSED\)\)/.test(r.stderr)
+  );
 }
 
 // Review R1 (#525): the dead-port rows take a port from getFreePort and release it before the CLI connects. Exit 2 with no
@@ -251,6 +256,9 @@ describe("review R1 (#525): a dead-port row passes only on a REAL refusal (ECONN
   it("ECONNREFUSED is a refusal; a connect timeout (nothing refused it) and an `unknown` are not", () => {
     expect(refusedBeforeWrite({ status: 2, stderr: `${P}(the relay could not be reached (ECONNREFUSED))\n` })).toBe(true);
     expect(refusedBeforeWrite({ status: 2, stderr: `${P}(the relay could not be reached (no connection within 3s))\n` }), "a connect timeout").toBe(false);
+    // The LOCAL route words it for the owner door (src/cli/owner.ts): the same two cases.
+    expect(refusedBeforeWrite({ status: 2, stderr: `${P}(the owner door could not be reached (ECONNREFUSED))\n` }), "the owner door, refused").toBe(true);
+    expect(refusedBeforeWrite({ status: 2, stderr: `${P}(the owner door could not be reached (no connection within 1000ms))\n` }), "the owner door, a connect timeout").toBe(false);
     expect(refusedBeforeWrite({ status: 3, stderr: "relay send: unknown: the request was sent but no answer came (x), so the message may or may not be stored.\n" })).toBe(false);
   });
 });
@@ -1481,7 +1489,7 @@ describe("ADR-0052 PR1: relay send, LOCAL path: an owner door that took the requ
     const closed = await getFreePort();
     fs.writeFileSync(c.record, JSON.stringify({ ...readRecord(c), port: closed }), { mode: 0o600 });
     const env = { RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(closed), RELAY_AGENT_TOKEN: token };
-    const r = await relayAsync(c, ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-lr", "--timeout-ms", "3000"], env);
+    const r = await relayAsync(c, ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-lr", "--timeout-ms", "15000"], env); // each attempt outlasts the OS's own refusal (Windows retries it)
     await stopDaemon(d.child);
     expect(r.status, r.stderr).toBe(2);
     expect(r.stderr).not.toMatch(/\bunknown\b/);
@@ -1784,7 +1792,8 @@ describe.skipIf(!REMOTE_IP)("ADR-0052 PR1: relay send, REMOTE path (/api/send-me
   it("a refused connection BEFORE the write is a plain failure: exit 2, never `unknown`", async () => {
     const port = await getFreePort();
     const c = remoteCase("pr1-remote-refused", port);
-    const r = await relayWithEnv(remoteEnv(c, port), ["send", "pr1-peer", "hi", "--from", AGENT, "--timeout-ms", "3000"]);
+    // Each attempt outlasts the OS's own refusal (Windows retries a refused LAN connect past a short attempt).
+    const r = await relayWithEnv(remoteEnv(c, port), ["send", "pr1-peer", "hi", "--from", AGENT, "--timeout-ms", "15000"]);
     expect(r.status, r.stderr).toBe(2);
     expect(r.stderr).not.toMatch(/\bunknown\b/);
     expect(refusedBeforeWrite(r), `a real refusal of the dead port\n${r.stderr}`).toBe(true);
