@@ -210,11 +210,13 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       "fs.appendFileSync(pidFile, process.pid + \"\\n\");",
       "if (mode === \"exit\") process.exit(3);",
       "if (mode === \"stuck-child\") { const c = spawn(process.execPath, [\"-e\", \"setInterval(() => {}, 1000)\"], { stdio: \"ignore\", detached: process.platform === \"win32\" }); fs.appendFileSync(pidFile + \".grand\", c.pid + \"\\n\"); }",
+      // A SLOW observer start (a loaded runner's cold start, MEASURED on CI past 300 ms): its grandchild appears late.
+      "if (mode === \"stuck-child-late\") setTimeout(() => { const c = spawn(process.execPath, [\"-e\", \"setInterval(() => {}, 1000)\"], { stdio: \"ignore\", detached: process.platform === \"win32\" }); fs.appendFileSync(pidFile + \".grand\", c.pid + \"\\n\"); }, 600);",
       "let answered = 0;",
       "const w = (t) => process.stdout.write(t);",
       "readline.createInterface({ input: process.stdin }).on(\"line\", async (line) => {",
       "  const seq = line.trim();",
-      "  if (mode === \"stuck\" || mode === \"stuck-child\") return;",
+      "  if (mode === \"stuck\" || mode === \"stuck-child\" || mode === \"stuck-child-late\") return;",
       "  if (mode === \"slow\") await new Promise((r) => setTimeout(r, 700));",
       "  if (mode === \"slow1500\") await new Promise((r) => setTimeout(r, 1500));",
       "  if (mode === \"slow200\") await new Promise((r) => setTimeout(r, 200));",
@@ -361,8 +363,11 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     expect(s.failures.some((x) => observers.some((pid) => x === `possible surviving observer process: ${pid}`)), JSON.stringify(s.failures)).toBe(true);
   }, 60_000);
 
-  it("a kill that reaps only the PARENT leaves a grandchild: the by-PID check sees it, and stop() reports the possible survivor", async () => {
-    const f = fake("stuck-child", "parent-only");
+  // The flake (Windows job 153122419149, macOS job 153205920437): the only failure recorded was "observer timed out
+  // after 300 ms (its tree killed)". A slow observer start let the 300 ms timeout kill the observer BEFORE it spawned the
+  // grandchild, so there was no survivor to report. "stuck-child-late" forces that start on any machine.
+  it.each([["stuck-child"], ["stuck-child-late"]])("a kill that reaps only the PARENT leaves a grandchild: the by-PID check sees it, and stop() reports the possible survivor (fake %s)", async (mode) => {
+    const f = fake(mode, `parent-only-${mode}`);
     // A kill that ends the observer itself but not its group: a close event would read as success; the tree is alive.
     const parentOnly = (p: ChildProcess) => {
       try {
