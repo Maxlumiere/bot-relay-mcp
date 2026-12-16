@@ -26,7 +26,8 @@
  *
  * TRIPWIRES (the stop rule): a shape this scan does not model is recognised and the scan THROWS "unmodeled shape: …",
  * instead of judging it wrong. Today: a pipefail toggle inside a subshell; a conditional toggle; any other pipefail word
- * in code or inside quotes; a pipe that is not the last command of an assignment substitution.
+ * in code or inside quotes; a pipe that is not the last command of an assignment substitution; a `set` option that is
+ * not literal (an escape, a quote, an expansion); a toggle inside a conditional brace group.
  */
 
 export type Rule = "no-pipefail" | "early-reader" | "procsub" | "swallowed";
@@ -75,7 +76,9 @@ export function lex(src: string): Lexed {
   const procsubs: number[] = [];
   const toggles: Toggle[] = [];
   const fns: FnRange[] = [];
-  const braceStack: Array<{ fn: number; outer: number }> = []; // each open { … }: its function index (or -1 for a plain group, with the start of the command holding it)
+  // Each open { … }: its function index (or -1 for a plain group, with the start of the command holding it), and whether
+  // the group itself opened on a condition (a toggle anywhere inside it may then not run).
+  const braceStack: Array<{ fn: number; outer: number; cond: boolean }> = [];
   const substStack: Array<"assign" | "arg"> = []; // the $(…) / `…` we are inside, innermost last
   let fnPending = false; // a function header was read: the next { opens its body
   const currentFn = (): number => { for (let i = braceStack.length - 1; i >= 0; i--) if (braceStack[i]!.fn >= 0) return braceStack[i]!.fn; return -1; };
@@ -266,10 +269,16 @@ export function lex(src: string): Lexed {
         // Recognise-or-deny: a `set -o pipefail` / `set +o pipefail` where a command starts is a toggle; any OTHER
         // pipefail word in code (an argument of echo, shopt -o, another set form) is an unmodeled shape.
         if (isWord && w === "set" && atCommand(j)) {
+          // Its OPTIONS (before ` -- ` and a trailing ` #` comment) must be literal: an escape, a quote or an expansion can
+          // spell a pipefail toggle this scan does not read (`set +o p\ipefail`, `set +o 'pi'pefail`, `set +o $opt`).
+          const cmd = /^set\b(?:[^\n;&|)`]|\\\n)*/.exec(src.slice(j))![0]; // to the command's end ($(…) and `…` close it too)
+          const opts = cmd.slice(3).replace(/\s#.*$/s, "").split(/\s--(?=\s|$)/)[0]!;
+          if (/[\\'"$`*?[]/.test(opts)) unmodeled(j, "a set option the scan cannot read literally (an escape, a quote or an expansion can spell a pipefail toggle)");
           const m = /^set\s+(?:[-+][A-Za-z]*o\s+pipefail)\b/.exec(src.slice(j, j + 80));
           if (m) {
             if (subDepth > 0) unmodeled(j, "a pipefail toggle inside a subshell ($(…), `…`, <(…) or ( … )): its effect ends with the subshell");
             if (conditional()) unmodeled(j, "a conditional pipefail toggle (after && / ||, or inside if / while / until / for / case): it may not run");
+            if (braceStack.some((b) => b.cond)) unmodeled(j, "a pipefail toggle inside a conditional brace group (the group may not run)");
             toggles.push({ idx: j, on: /^set\s+-/.test(m[0]), fn: currentFn() });
             j += m[0].length;
             continue;
@@ -317,8 +326,8 @@ export function lex(src: string): Lexed {
         continue;
       }
       if (c === "{") {
-        if (fnPending) { fns.push({ start: j, end: -1 }); braceStack.push({ fn: fns.length - 1, outer: -1 }); fnPending = false; }
-        else { braceStack.push({ fn: -1, outer: cmdStart }); outerStack.push(cmdStart); }
+        if (fnPending) { fns.push({ start: j, end: -1 }); braceStack.push({ fn: fns.length - 1, outer: -1, cond: false }); fnPending = false; }
+        else { braceStack.push({ fn: -1, outer: cmdStart, cond: conditional() }); outerStack.push(cmdStart); }
         j++; cmdStart = j; continue;
       }
       if (c === "}") {
