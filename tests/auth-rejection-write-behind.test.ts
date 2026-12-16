@@ -149,22 +149,43 @@ async function holdWriteLockOn(
   );
   liveHolderWorkers.add(w);
   w.once("exit", () => liveHolderWorkers.delete(w));
+  // Review R2: every end of the worker settles every wait on it. A crash or an exit BEFORE "held" fails the
+  // acquisition; a crash or an exit after "held" but before "released" fails release() at once, never a hang.
+  let isReleased = false;
   let released!: () => void;
-  const releasedP = new Promise<void>((r) => (released = r));
+  let lost!: (e: Error) => void;
+  const releasedP = new Promise<void>((res, rej) => {
+    released = res;
+    lost = rej;
+  });
+  releasedP.catch(() => {}); // handled: release() awaits it and sees the rejection
+  w.on("error", (e) => lost(e));
+  w.once("exit", (code) => {
+    if (!isReleased) lost(new Error(`the holder worker exited (code ${code}) without releasing the lock`));
+  });
   await new Promise<void>((resolve, reject) => {
     w.once("error", reject);
+    w.once("exit", (code) => reject(new Error(`the holder worker exited (code ${code}) before it held the lock`)));
     w.on("message", (m) => {
       if (m === "busy") opts.onBusy?.();
       if (m === "held") resolve();
-      if (m === "released") released();
+      if (m === "released") {
+        isReleased = true;
+        released();
+      }
     });
   });
+  let releasing: Promise<void> | null = null;
   return {
-    release: async () => {
-      w.postMessage("release");
-      await releasedP;
-      await w.terminate();
-    },
+    release: () =>
+      (releasing ??= (async () => {
+        try {
+          w.postMessage("release");
+          await releasedP;
+        } finally {
+          await w.terminate();
+        }
+      })()),
   };
 }
 
@@ -1878,10 +1899,13 @@ describe("the tests' own lock holder (the #513 flake: run 49522478802, job 15246
   async function forcedWriter(dbPath: string, o: { blockerCapMs: number; contenderStartDelayMs?: number }): Promise<void> {
     const busy = await holdWriteLockOn(dbPath, o.blockerCapMs); // released below once BUSY is seen; the cap bounds the cleanup
     let lock: { release: () => Promise<void> } | null = null;
+    // Review R2 P2: the contender lives OUTSIDE the try, so the finally can settle it and release a holder that took the
+    // lock, even when an expectation fails before `lock = await contender` (a contender slower than the blocker's cap).
+    let sawBusy!: () => void;
+    const busySeen = new Promise<void>((r) => (sawBusy = r));
+    const contender = holdWriteLockOn(dbPath, 5_000, { onBusy: () => sawBusy(), startDelayMs: o.contenderStartDelayMs });
+    contender.catch(() => {}); // handled: the race and the finally both observe it
     try {
-      let sawBusy!: () => void;
-      const busySeen = new Promise<void>((r) => (sawBusy = r));
-      const contender = holdWriteLockOn(dbPath, 5_000, { onBusy: () => sawBusy(), startDelayMs: o.contenderStartDelayMs });
       const first = await Promise.race([
         busySeen.then(() => "busy"),
         contender.then(
@@ -1896,8 +1920,9 @@ describe("the tests' own lock holder (the #513 flake: run 49522478802, job 15246
       const probe = spawnSync(process.execPath, ["-e", `const D=require(${JSON.stringify(BSQ)});const c=new D(${JSON.stringify(dbPath)});c.pragma("busy_timeout = 0");try{c.exec("BEGIN IMMEDIATE");c.exec("ROLLBACK");process.stdout.write("free")}catch(e){process.stdout.write(e.code)}c.close();`], { encoding: "utf8" });
       expect(probe.stdout, probe.stderr).toBe("SQLITE_BUSY");
     } finally {
-      await lock?.release();
       await busy.release();
+      const held = lock ?? (await contender.then((l) => l, () => null));
+      await held?.release();
     }
   }
 
