@@ -36,6 +36,7 @@ const { createServer } = await import("../src/server.js");
 const { planCycle } = await import("../src/doorbell-core.js");
 const { stillOwner } = await import("../src/watch-owner.js");
 const { getOwnHostId } = await import("../src/liveness.js");
+const { ownDeadWindow, OWN_DEAD_ANCHOR } = await import("./_helpers/own-dead-window.js");
 
 const REPO = path.resolve(__dirname, "..");
 let db: any;
@@ -268,6 +269,8 @@ describe("item 5c: unregister_agent mode \"session\" ends the CALLER's session a
     const row = rowOf(name);
     expect(row, "mode session deleted the row").toBeTruthy();
     expect(row).toMatchObject({ session_id: null, agent_status: "idle", agent_pid: null });
+    const all = db.prepare("SELECT session_id, agent_status, busy_expires_at, last_alive, agent_pid, agent_pid_start, signal_received_at, signal_kind FROM agents WHERE name = ?").get(name);
+    expect(all, "the whole session-end set (review R1)").toEqual({ session_id: null, agent_status: "idle", busy_expires_at: null, last_alive: null, agent_pid: null, agent_pid_start: null, signal_received_at: null, signal_kind: null });
     expect(memberships(name), "mode session cascaded").toBe(1);
     expect(currentBindings(name).map((b: any) => b.binding_id)).toEqual([s.bindingId]);
   });
@@ -294,6 +297,10 @@ describe("item 5c: unregister_agent mode \"session\" ends the CALLER's session a
     expect(r, `a rotated session must be a no-op, never an error: ${JSON.stringify(r)}`).toMatchObject({ success: true, changed: false, reason: "session_rotated" });
     expect(rowOf(name)?.session_id, "P1's late end ended P2's LIVE session").toBe(s2);
     expect(memberships(name)).toBe(1);
+    // Ruling aa141f36 (row 11): the refusal leaks NOTHING of the newer session or its row.
+    const reply = JSON.stringify(r);
+    const s2row = db.prepare("SELECT session_id, token_hash, agent_pid, agent_pid_start, host_id FROM agents WHERE name = ?").get(name) as Record<string, unknown>;
+    for (const [k, v] of Object.entries(s2row)) if (v !== null && v !== undefined && String(v).length > 3) expect(reply, `the reply leaks S2's ${k}`).not.toContain(String(v));
   });
 
   it("(8) mode session WITHOUT expected_session_id → VALIDATION, naming the field; nothing changes", async () => {
@@ -313,6 +320,29 @@ describe("item 5c: unregister_agent mode \"session\" ends the CALLER's session a
     expect(rowOf("auth5c-b")?.session_id, "B's session was ended with A's token").toBe(b.sid);
   });
 
+  it("(review R1 part A) the stdio path with an UNRECOGNISED signal (a null kind) still stamps signal_received_at; signal_kind stays NULL", async () => {
+    const name = "sig5c-null";
+    const s = await seed(name);
+    ownDeadWindow(name);
+    const before = Date.now();
+    const r = dbm.endAgentSessionOnSignal(name, s.sid, null, OWN_DEAD_ANCHOR);
+    expect(r.changed, "precondition: the dead own window may end its session").toBe(true);
+    const row = db.prepare("SELECT session_id, signal_received_at, signal_kind FROM agents WHERE name = ?").get(name) as { session_id: string | null; signal_received_at: number | null; signal_kind: string | null };
+    expect(row.session_id).toBeNull();
+    expect(row.signal_received_at, "a supplied signal lost its timestamp").not.toBeNull();
+    expect(Number(row.signal_received_at)).toBeGreaterThanOrEqual(before - 1000);
+    expect(row.signal_kind).toBeNull();
+  });
+
+  it("(ruling aa141f36, doc) the boundary is stated: a session id is a race guard, not a credential (the tool description and the CHANGELOG)", async () => {
+    const BOUNDARY = "The token is the credential; a session id is a race guard, not a secret. Mode session protects an honest late process from ending a newer session by accident; it does not protect one holder of a name's token from another.";
+    const c = await stdioClient();
+    const tools = (await c.listTools()).tools;
+    const desc = tools.find((t: any) => t.name === "unregister_agent")?.description ?? "";
+    expect(desc, "the unregister_agent description does not state the boundary").toContain(BOUNDARY);
+    expect(fs.readFileSync(path.join(REPO, "CHANGELOG.md"), "utf-8"), "the CHANGELOG does not state the boundary").toContain(BOUNDARY);
+  });
+
   it("(5, static) the shipped managed-agent examples end the SESSION on SIGINT/SIGTERM, with the session id they stored at register", () => {
     for (const f of ["examples/managed-agent-reference/python/agent.py", "examples/managed-agent-reference/node/agent.js"]) {
       const t = fs.readFileSync(path.join(REPO, f), "utf-8");
@@ -322,10 +352,15 @@ describe("item 5c: unregister_agent mode \"session\" ends the CALLER's session a
   });
 
   it("(10, static L4) exactly ONE UPDATE site writes the session-end column set", () => {
-    const src = fs.readFileSync(path.join(REPO, "src/db.ts"), "utf-8");
-    // The session-END set: session_id NULL with the non-terminal 'idle' (stdio's end) or closeAgentSession's 'closed'.
+    // The session-END set: session_id NULL with the non-terminal 'idle' (stdio's end) or the old 'closed'.
     // markAgentOffline (spawn's 'offline' pre-register) and releaseAgentBinding (an operator release) are other writers.
-    const sites = src.match(/UPDATE agents SET session_id = NULL, agent_status = '(idle|closed)'/g) ?? [];
+    // Normalised across ALL of src (review R1): joined string literals rejoined, whitespace folded, case ignored.
+    let sites: string[] = [];
+    for (const f of fs.readdirSync(path.join(REPO, "src"), { recursive: true }) as string[]) {
+      if (!/\.ts$/.test(f)) continue;
+      const t = fs.readFileSync(path.join(REPO, "src", f), "utf-8").replace(/["'`]\s*\+\s*["'`]/g, "").replace(/\s+/g, " ");
+      sites = sites.concat(t.match(/UPDATE agents SET session_id = NULL, agent_status = '(idle|closed)'/gi) ?? []);
+    }
     expect(sites.length, `session-end writers: ${sites.length}`).toBe(1);
   });
 });

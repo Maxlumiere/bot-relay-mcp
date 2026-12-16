@@ -65,7 +65,7 @@ const V30_NO_KEY = "agent_name TEXT NOT NULL";
  * the rebuild rows), holding the live agent's membership and (by default) one ORPHAN membership of a name with no
  * row, the leak this item closes. No supersede trigger. Foreign keys are off while it is seeded.
  */
-async function seedV30(orphan = true, agentNameColumn = V30_NO_KEY) {
+async function seedV30(orphan = true, agentNameColumn = V30_NO_KEY, o: { pk?: boolean; extra?: Array<string | null> } = {}) {
   await open();
   registerAgent("live", "r", ["channels"]);
   createChannel("room", null, "live");
@@ -83,10 +83,11 @@ async function seedV30(orphan = true, agentNameColumn = V30_NO_KEY) {
       channel_id TEXT NOT NULL,
       ${agentNameColumn},
       joined_at TEXT NOT NULL,
-      PRIMARY KEY (channel_id, agent_name),
+      ${o.pk === false ? "" : "PRIMARY KEY (channel_id, agent_name),"}
       FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE
     );
     INSERT INTO channel_members (channel_id, agent_name, joined_at) VALUES ('${room}', 'live', '2026-12-01T00:00:00.000Z');
+    ${(o.extra ?? []).map((n, i) => `INSERT INTO channel_members (channel_id, agent_name, joined_at) VALUES ('${room}', ${n === null ? "NULL" : `'${n}'`}, '2026-12-0${2 + i}T00:00:00.000Z');`).join("\n    ")}
     ${orphan ? `INSERT INTO channel_members (channel_id, agent_name, joined_at) VALUES ('${room}', 'ghost', '2026-12-01T00:00:00.000Z');` : ""}
     UPDATE schema_info SET version = 30 WHERE id = 1;
     PRAGMA foreign_keys = ON;
@@ -159,6 +160,79 @@ describe(`the migration (v30 → v31), ${DRIVER} driver`, () => {
       expect(members("live"), "the delete cascaded").toBe(0);
     });
   }
+
+  // Review R1 (part B) P2: the count and the copy were NOT IN / IN, so a NULL name matched neither and vanished uncounted.
+  it("a NULLABLE v30 table: a membership with a NULL name is swept AND counted (with the orphan: count=2); the live one kept", async () => {
+    await seedV30(true, "agent_name TEXT", { extra: [null] });
+    const lines = capture();
+    await open();
+    expect(members("live")).toBe(1);
+    expect((getDb().prepare("SELECT COUNT(*) AS n FROM channel_members WHERE agent_name IS NULL").get() as { n: number }).n).toBe(0);
+    const swept = lines.filter((l) => l.includes("channel_members") && /\bcount=2\b/.test(l));
+    expect(swept, `the NULL membership was dropped uncounted; got: ${JSON.stringify(lines)}`).toHaveLength(1);
+  });
+
+  it("a v30 table WITHOUT its primary key, holding a DUPLICATE membership: the migration completes and keeps ONE", async () => {
+    await seedV30(false, V30_NO_KEY, { pk: false, extra: ["live"] });
+    await open();
+    expect(version()).toBe(31);
+    expect(members("live"), "a duplicate membership must migrate as one row").toBe(1);
+  });
+
+  it("a CASE-VARIANT name (LIVE, no such agent; names are case-sensitive) is swept and counted; live is kept", async () => {
+    await seedV30(false, V30_NO_KEY, { extra: ["LIVE"] });
+    const lines = capture();
+    await open();
+    expect(members("live")).toBe(1);
+    expect(members("LIVE")).toBe(0);
+    expect(lines.filter((l) => l.includes("channel_members") && /\bcount=1\b/.test(l))).toHaveLength(1);
+  });
+
+  // Review R1 (part B), the investigation: the agents-table rebuild (migrateSchemaToV2_3, the only DROP TABLE agents)
+  // must never reach a v31 database, or the drop's implicit DELETE would cascade every membership and fire the trigger.
+  it("a v31 database REOPENED (every migration re-runs): its memberships are intact and its binding stays current", async () => {
+    await open();
+    registerAgent("keep", "r", ["channels"]);
+    createChannel("room2", null, "keep");
+    upsertAgentBinding(getDb(), { hostId: "h", windowPid: 4343, windowPidStart: "s-keep", agentName: "keep", agentClass: null, conversationId: "conv-keep", conversationTitle: null, cwd: null, boundVia: "item5c-mig" });
+    closeDb();
+    await open();
+    expect(version()).toBe(31);
+    expect(members("keep"), "a reopen wiped the membership").toBe(1);
+    expect(listAgentBindings(getDb()).filter((b) => b.agent_name === "keep"), "a reopen superseded the binding").toHaveLength(1);
+    const agentsSql = (getDb().prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agents'").get() as { sql: string }).sql;
+    expect(agentsSql, "the agents table lacks the text that gates its rebuild off").toContain("'rotation_grace'");
+  });
+
+  /**
+   * Ruling 087487fe: a DROP of a foreign-key PARENT (agents, channels) cascades every child row through the drop's
+   * implicit DELETE. Each one allowed names its gate and how it handles foreign keys.
+   */
+  const PARENT_DROP_ALLOWLIST: Record<string, { gate: string; foreignKeys: string }> = {
+    "migrateSchemaToV2_3:agents": {
+      gate: "runs only while the agents SQL lacks 'rotation_grace', which only this rebuild installs: never on a v2.3+ DB",
+      foreignKeys: "runs with foreign keys ON, before any v29+ key to agents exists on that DB (pre-v2.3 data: a separate item)",
+    },
+  };
+  it("(static, ruling 087487fe) every DROP TABLE of a foreign-key PARENT (agents, channels) in src is allowlisted, and v2_3's sits behind its rotation_grace gate", () => {
+    const srcDir = path.resolve(__dirname, "../src");
+    const found: string[] = [];
+    for (const f of fs.readdirSync(srcDir, { recursive: true }) as string[]) {
+      if (!/\.ts$/.test(f)) continue;
+      const t = fs.readFileSync(path.join(srcDir, f), "utf-8");
+      // CODE statements only (with the semicolon): the comments that describe what such a drop would do are not drops.
+      for (const m of t.matchAll(/DROP TABLE (?:IF EXISTS )?(agents|channels)\s*;/g)) {
+        const before = t.slice(0, m.index);
+        const fn = [...before.matchAll(/function (\w+)\(/g)].pop()?.[1] ?? "(top level)";
+        found.push(`${fn}:${m[1]}`);
+      }
+    }
+    expect(found.filter((k) => !(k in PARENT_DROP_ALLOWLIST)), "a drop of a foreign-key parent that is not allowlisted").toEqual([]);
+    expect(found).toEqual(Object.keys(PARENT_DROP_ALLOWLIST));
+    const src = fs.readFileSync(path.join(srcDir, "db.ts"), "utf-8");
+    const fn = src.slice(src.indexOf("function migrateSchemaToV2_3("), src.indexOf("DROP TABLE agents;"));
+    expect(fn, "the v2_3 rebuild is no longer gated").toMatch(/if \(!tableDef \|\| tableDef\.sql\.includes\("'rotation_grace'"\)\) return;/);
+  });
 
   it("a v30 database with ZERO orphans migrates (the key, v31, the trigger) and logs nothing", async () => {
     await seedV30(false);
