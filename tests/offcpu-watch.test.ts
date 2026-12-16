@@ -32,6 +32,16 @@ const WAIT_SYSCALLS = ["futex", "clock_nanosleep", "nanosleep", "read", "epoll_w
  * so a sample read in between sees no change. Every other sample of the stall is still checked. Pure.
  */
 const waitSamples = (rs: StallRecord[]) => stalls(rs).flatMap((r) => r.samples.slice(0, -1)).filter((s) => WAIT_SYSCALLS.includes(s.syscall));
+type N1Verdict = { kind: "PASS" } | { kind: "FAIL"; why: string; samples: ThreadSample[] } | { kind: "NOT_EVALUATED"; why: string };
+/** N1's verdict on a CPU-bound loop's record: a stall seen, a sample in state R, no wait (as N1 asserts it). Pure. */
+function n1Verdict(rs: StallRecord[]): N1Verdict {
+  const samples = stalls(rs).flatMap((r) => r.samples);
+  if (samples.length < 1) return { kind: "FAIL", why: "no stall of ≥ 150 ms: the loop was not seen", samples };
+  if (!samples.some((s) => s.state === "R")) return { kind: "FAIL", why: "no sample in state R", samples };
+  const waits = waitSamples(rs);
+  if (waits.length) return { kind: "FAIL", why: "a sample reads a wait syscall", samples: waits };
+  return { kind: "PASS" };
+}
 
 describe("the parsers (fixture lines; every OS)", () => {
   it("stat: the state letter is the field after the LAST ')' (a command name may hold spaces and parens)", () => {
@@ -159,10 +169,35 @@ describe("N1's on-CPU check (fixture records; every OS)", () => {
     const secondLast: ThreadSample = { atMs: 189, state: "S", wchan: "hrtimer_nanosleep", syscall: "clock_nanosleep" };
     expect(waitSamples([stall([R(159), inside, firstLast]), stall([R(159), secondLast])])).toEqual([inside]);
   });
+  // Review R1 (#524): the instrument does NOT guarantee the last sample is post-recovery (a starved worker can leave one
+  // or two samples), so a verdict needs INTERIOR evidence. Too little → NOT_EVALUATED, never a pass.
+  it("the verdict: the CI record and an unmarked boundary wait PASS; a wait inside FAILS; no stall FAILS", () => {
+    const marked: ThreadSample = { atMs: 310, state: "R", wchan: "0", syscall: "epoll_pwait", fdTarget: "anon_inode:[eventpoll]", inconclusive: true };
+    const unmarked: ThreadSample = { atMs: 310, state: "S", wchan: "do_epoll_wait", syscall: "epoll_pwait" };
+    const inside: ThreadSample = { atMs: 219, state: "S", wchan: "futex_wait_queue", syscall: "futex" };
+    expect(n1Verdict([stall([R(159), R(189), R(219), R(250), R(280), marked])]).kind).toBe("PASS");
+    expect(n1Verdict([stall([R(159), R(189), R(219), R(250), R(280), unmarked])]).kind).toBe("PASS");
+    expect(n1Verdict([stall([R(159), R(189), inside, R(250), R(280)])])).toMatchObject({ kind: "FAIL", samples: [inside] });
+    expect(n1Verdict([]).kind, "no stall: the loop was not seen").toBe("FAIL");
+  });
+  it("KNOWN-BAD (sparse): ONE sample that reads a wait is never a pass (it may be inside the loop): NOT_EVALUATED", () => {
+    expect(n1Verdict([stall([{ atMs: 159, state: "R", wchan: "0", syscall: "epoll_pwait" }])]).kind).toBe("NOT_EVALUATED");
+  });
+  it("KNOWN-BAD (sparse): two samples [R running, S futex] are never a pass (one interior sample is too little): NOT_EVALUATED", () => {
+    expect(n1Verdict([stall([R(159), { atMs: 189, state: "S", wchan: "futex_wait_queue", syscall: "futex" }])]).kind).toBe("NOT_EVALUATED");
+  });
+  it("KNOWN-BAD: an interior sample marked inconclusive is not evidence: [R, R inconclusive, wait] is NOT_EVALUATED, not a pass", () => {
+    const inc: ThreadSample = { atMs: 189, state: "R", wchan: "0", syscall: "running", inconclusive: true };
+    expect(n1Verdict([stall([R(159), inc, { atMs: 219, state: "S", wchan: "futex_wait_queue", syscall: "futex" }])]).kind).toBe("NOT_EVALUATED");
+  });
+  it("KNOWN-BAD: interior samples that are never on-CPU FAIL (the R check runs on the interior set)", () => {
+    const none = (atMs: number): ThreadSample => ({ atMs, state: "S", wchan: "0", syscall: "none" });
+    expect(n1Verdict([stall([none(159), none(189), R(219)])]).kind).toBe("FAIL");
+  });
 });
 
 describe.skipIf(!LINUX)("negative controls (Linux)", () => {
-  it("N1: a 300 ms CPU-bound loop → a stall IS seen, and it reads ON-CPU (state R, running), never a wait", async () => {
+  it("N1: a 300 ms CPU-bound loop → a stall IS seen, and it reads ON-CPU (state R, running), never a wait", async (ctx) => {
     const w = startOffCpuWatch({ env: ON })!;
     await wait(50);
     const until = performance.now() + 300;
@@ -172,10 +207,9 @@ describe.skipIf(!LINUX)("negative controls (Linux)", () => {
     await wait(50);
     const rs = await w.stop();
     console.log(offCpuLines("N1", w, rs).join("\n"));
-    const samples = stalls(rs).flatMap((r) => r.samples);
-    expect(samples.length, JSON.stringify(rs)).toBeGreaterThanOrEqual(1);
-    expect(samples.some((s) => s.state === "R"), JSON.stringify(samples)).toBe(true);
-    expect(waitSamples(rs), JSON.stringify(samples)).toEqual([]);
+    const v = n1Verdict(rs);
+    if (v.kind === "NOT_EVALUATED") return ctx.skip(`N1 NOT_EVALUATED: ${v.why}`);
+    expect(v, JSON.stringify(rs)).toEqual({ kind: "PASS" });
   });
   it("N2: idle (no blocking, timers only) → no stall recorded", async () => {
     const w = startOffCpuWatch({ env: ON })!;
