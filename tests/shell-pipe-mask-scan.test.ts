@@ -220,6 +220,11 @@ describe("the scanner itself: each shape is caught, and the safe forms are not",
     expect(pf(`x=$(npm test | tee log); y=1 || true`)).toEqual([]);
     expect(pf(`hits=$(printf '%s\\n' "$raw" | grep -v x || true)`), "a printf filter (exempt)").toEqual([]);
   });
+  it("a newline right after | / && / || continues the command: its `|| true` still swallows the pipeline", () => {
+    const pf = (body: string) => rules(scanShell(`set -eo pipefail\n${body}\n`, false));
+    expect(pf(`npm test |\n  tee log || true`)).toEqual(["2:swallowed"]);
+    expect(pf(`npm test |\n  tee log || exit 1`), "known-good: the status is used").toEqual([]);
+  });
   it("(R2-4) a pipe that is not the LAST command of an assignment substitution is an unmodeled shape (its status never reaches the assignment)", () => {
     const notLast = /unmodeled shape: a pipe that is not the last command of an assignment substitution/;
     expect(() => scanShell(`set -eo pipefail\nx=$(npm test | tee log; echo done)\n`, false)).toThrow(notLast);
