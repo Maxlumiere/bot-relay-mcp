@@ -1369,26 +1369,43 @@ if [ -z "$DAEMON_REACHABLE" ] && command -v curl >/dev/null 2>&1 && relay_budget
   fi
 fi
 # After a CUT liveness read the verdict is already DEGRADED (relay_read_cut), so the HEALTHY-only branches below would
-# drop every register result. Here each one RAISES instead, keyed on the reply's structured error_code, never its text:
-#   NAME_COLLISION_ACTIVE: the cut caused it (a live row fell through to register), so DEGRADED stands;
-#   any other error_code, or an error with none: REGISTER_FAILED (fail closed); MINT_SECRET_REQUIRED keeps its own text;
+# drop every register result. Here each one RAISES instead. ONLY the tool result's TOP-LEVEL error_code decides: the
+# reply is DECODED (the JSON-RPC answer, then its text content as a JSON object), never matched as text, so a nested
+# field or a code quoted in a message can never pass as the collision:
+#   ok (no error): nothing; NAME_COLLISION_ACTIVE: the cut caused it (a live row fell through to register), so the
+#   DEGRADED stands; MINT_SECRET_REQUIRED: its own REGISTER_FAILED text; any other code, none, or a reply that could not
+#   be decoded (malformed, or the decode itself cut or skipped, named): REGISTER_FAILED (fail closed).
 #   curl unavailable or the daemon unreachable: that reason JOINS the cut's DEGRADED.
 # Without a cut, the branches after this one are main's, unchanged.
-RELAY_REG_ERROR_CODE=""
-if [ "${REGISTER_ATTEMPTED:-0}" -eq 1 ]; then
-  RELAY_REG_ERROR_CODE=$(printf '%s' "${REG_BODY:-}" | grep -oE 'error_code\\?"[[:space:]]*:[[:space:]]*\\?"[A-Z_]+\\?"' | head -1 | grep -oE '[A-Z_]{2,}' | tail -1)
-fi
+# The decoder prints ok | CODE:<X> | none | undecodable. Node is already a hook dependency (the relay CLI); it runs
+# under the watchdog at its share of the budget.
+RELAY_REG_DECODE_JS='/*relay-reg-decode*/let s="";process.stdin.on("data",(d)=>{s+=d;}).on("end",()=>{const out=(v)=>process.stdout.write(v);let m=null;for(const raw of s.split("\n")){const l=raw.trim();const j=l.startsWith("data:")?l.slice(5).trim():l;if(!j.startsWith("{"))continue;try{const o=JSON.parse(j);if(o&&typeof o==="object"&&("result" in o||"error" in o)){m=o;break;}}catch(e){}}if(!m)return out("undecodable");const r=m.result;if(!r||typeof r!=="object")return out("none");if(r.isError!==true)return out("ok");const c0=Array.isArray(r.content)?r.content[0]:null;if(!c0||typeof c0.text!=="string")return out("undecodable");let t;try{t=JSON.parse(c0.text);}catch(e){return out("undecodable");}if(!t||typeof t!=="object"||Array.isArray(t))return out("undecodable");const c=t.error_code;out(typeof c==="string"&&/^[A-Z][A-Z0-9_]{0,63}$/.test(c)?"CODE:"+c:"none");});'
 if [ "${RELAY_LIVENESS_CUT:-0}" = 1 ] && command -v relay_verdict_raise >/dev/null 2>&1; then
   if [ "$RELAY_CRED_ROUTE" != door ] && ! command -v curl >/dev/null 2>&1; then
     relay_verdict_raise "DEGRADED" "curl unavailable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\"" other
   elif [ "$DAEMON_REACHABLE" = "0" ]; then
     relay_verdict_raise "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$HTTP_PORT\"" other
-  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_MINT_REFUSED:-0}" -eq 1 ]; then
-    relay_verdict_raise "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$RELAY_MINT_SECRET_FILE\""
-  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && printf '%s' "${REG_BODY:-}" | grep -qE '"isError":[[:space:]]*true'; then
-    if [ "$RELAY_REG_ERROR_CODE" != "NAME_COLLISION_ACTIVE" ]; then
-      relay_verdict_raise "REGISTER_FAILED" "register_agent returned an error (error_code ${RELAY_REG_ERROR_CODE:-none})" " agent=\"$AGENT_NAME\""
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ]; then
+    RELAY_REG_DECODED="undecodable"
+    if relay_budget_for "the register reply decode" 2; then
+      RELAY_REG_DECODED=$(relay_run_capture "$RELAY_STEP_SECS" /dev/stdin node -e "$RELAY_REG_DECODE_JS" <<<"${REG_BODY:-}" 2>/dev/null)
+      RELAY_READ_RC=$?
+      if [ "$RELAY_READ_RC" -ne 0 ]; then
+        relay_read_cut "the register reply decode" "$RELAY_READ_RC"
+        RELAY_REG_DECODED="undecodable"
+      fi
     fi
+    case "$RELAY_REG_DECODED" in
+      ok | CODE:NAME_COLLISION_ACTIVE) : ;;
+      CODE:MINT_SECRET_REQUIRED)
+        relay_verdict_raise "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$RELAY_MINT_SECRET_FILE\"" ;;
+      CODE:*)
+        relay_verdict_raise "REGISTER_FAILED" "register_agent returned an error (error_code ${RELAY_REG_DECODED#CODE:})" " agent=\"$AGENT_NAME\"" ;;
+      none)
+        relay_verdict_raise "REGISTER_FAILED" "register_agent returned an error (error_code none)" " agent=\"$AGENT_NAME\"" ;;
+      *)
+        relay_verdict_raise "REGISTER_FAILED" "register_agent's reply could not be decoded (error_code unknown)" " agent=\"$AGENT_NAME\"" ;;
+    esac
   fi
 elif [ "$RELAY_VERDICT" = "HEALTHY" ] && command -v relay_verdict_set >/dev/null 2>&1; then
   if [ "$RELAY_CRED_ROUTE" != door ] && ! command -v curl >/dev/null 2>&1; then
