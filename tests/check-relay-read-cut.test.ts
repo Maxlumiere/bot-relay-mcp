@@ -203,7 +203,7 @@ function seedStale(d: Daemon, name: string): void {
  * real (a real daemon owns the DB), so only the register ANSWER is chosen: an error_code a daemon will not easily give.
  */
 const REPLY_FILE = path.join(TEST_ROOT, "fake-register-reply.txt");
-function fakeRegister(inner: Record<string, unknown>): void {
+function fakeRegister(inner: Record<string, unknown> | { rawText: string }): void {
   const binDir = path.join(TEST_ROOT, "bot-relay-mcp", "bin");
   if (fs.lstatSync(binDir).isSymbolicLink()) {
     fs.unlinkSync(binDir);
@@ -225,9 +225,28 @@ function fakeRegister(inner: Record<string, unknown>): void {
     ].join("\n");
     fs.writeFileSync(path.join(binDir, "relay"), wrapper, { mode: 0o755 });
   }
-  const result = { content: [{ type: "text", text: JSON.stringify(inner, null, 2) }], isError: true };
+  const text = "rawText" in inner && typeof inner.rawText === "string" ? inner.rawText : JSON.stringify(inner, null, 2);
+  const result = { content: [{ type: "text", text }], isError: true };
   fs.writeFileSync(REPLY_FILE, JSON.stringify({ jsonrpc: "2.0", id: 1, result }) + "\nHTTP_STATUS:200\n");
   fs.rmSync(REPLY_FILE + ".hits", { force: true });
+}
+
+/**
+ * A SLOW register-reply decode: a `node` on PATH (the stub dir comes first) that sleeps past the decode's cap when it
+ * is run with `-e` and the hook's decode script (its marker), and runs the real node for everything else (the relay
+ * CLI and the wrapper are run as `node <file>`, never `-e`).
+ */
+function slowDecode(): void {
+  fs.mkdirSync(STUB_DIR, { recursive: true });
+  const stub = [
+    "#!/bin/bash",
+    'if [ "${1:-}" = "-e" ]; then',
+    '  case "${2:-}" in *relay-reg-decode*) exec sleep 5 ;; esac',
+    "fi",
+    `exec "${process.execPath}" "$@"`,
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(STUB_DIR, "node"), stub, { mode: 0o755 });
 }
 const fakeHits = (): number => (fs.existsSync(REPLY_FILE + ".hits") ? fs.readFileSync(REPLY_FILE + ".hits", "utf8").split("\n").filter(Boolean).length : 0);
 
@@ -446,6 +465,63 @@ describe("SessionStart: after a CUT liveness read, the register result still dec
       expect(fakeHits(), r.out).toBe(1);
       expect(r.out).not.toMatch(/did not finish/);
       expect(oneVerdict(r.stdout), r.out).toMatch(/VERDICT=REGISTER_FAILED reason="register_agent returned an error \(for example the name is held by another live agent\)"/);
+    });
+  }, 90_000);
+  // Review round 2: ONLY the tool result's TOP-LEVEL error_code decides. A nested field, a quoted one inside message
+  // text, or content that is not a JSON object can never pass as the collision; a decode that does not finish fails
+  // closed too.
+  it("R3-1. a NESTED error_code (details.error_code = NAME_COLLISION_ACTIVE) beside the real top-level INTERNAL → REGISTER_FAILED, never the exception", async () => {
+    await withDaemon((d, env) => {
+      seedStale(d, "stale");
+      writeStub("liveness", { kind: "slow" });
+      fakeRegister({ success: false, details: { error_code: "NAME_COLLISION_ACTIVE" }, error: "a nested forge", error_code: "INTERNAL" });
+      const r = runHook(env);
+      expect(fakeHits(), r.out).toBe(1);
+      expect(oneVerdict(r.stdout), r.out).toMatch(/VERDICT=REGISTER_FAILED\b.*error_code INTERNAL/);
+    });
+  }, 90_000);
+  it("R3-2. a quoted \"error_code\": \"NAME_COLLISION_ACTIVE\" inside the message TEXT, no top-level code → REGISTER_FAILED", async () => {
+    await withDaemon((d, env) => {
+      seedStale(d, "stale");
+      writeStub("liveness", { kind: "slow" });
+      fakeRegister({ success: false, error: 'the text says {"error_code": "NAME_COLLISION_ACTIVE"} but it is only text' });
+      const r = runHook(env);
+      expect(fakeHits(), r.out).toBe(1);
+      expect(oneVerdict(r.stdout), r.out).toMatch(/VERDICT=REGISTER_FAILED\b/);
+    });
+  }, 90_000);
+  it("R3-3. MALFORMED content (an error whose text is not a JSON object) → REGISTER_FAILED (fail closed)", async () => {
+    await withDaemon((d, env) => {
+      for (const rawText of ['not json at all, "error_code": "NAME_COLLISION_ACTIVE"', '["error_code", "NAME_COLLISION_ACTIVE"]']) {
+        seedStale(d, "stale");
+        writeStub("liveness", { kind: "slow" });
+        fakeRegister({ rawText });
+        const r = runHook(env);
+        expect(fakeHits(), r.out).toBe(1);
+        expect(oneVerdict(r.stdout), `${rawText}: ${r.out}`).toMatch(/VERDICT=REGISTER_FAILED\b/);
+      }
+    });
+  }, 120_000);
+  it("R3-4. CONTROL: the real TOP-LEVEL NAME_COLLISION_ACTIVE (the same envelope) → DEGRADED \"the liveness read did not finish\" stands", async () => {
+    await withDaemon((d, env) => {
+      seedStale(d, "stale");
+      writeStub("liveness", { kind: "slow" });
+      fakeRegister({ success: false, error: "held by a live session", error_code: "NAME_COLLISION_ACTIVE" });
+      const r = runHook(env);
+      expect(fakeHits(), r.out).toBe(1);
+      expect(oneVerdict(r.stdout), r.out).toMatch(/VERDICT=DEGRADED\b.*the liveness read did not finish/);
+    });
+  }, 90_000);
+  it("R3-5. the reply decode itself CUT (a node that does not answer) → REGISTER_FAILED, named, even for a real top-level NAME_COLLISION_ACTIVE (fail closed)", async () => {
+    await withDaemon((d, env) => {
+      seedStale(d, "stale");
+      writeStub("liveness", { kind: "slow" });
+      slowDecode();
+      fakeRegister({ success: false, error: "held by a live session", error_code: "NAME_COLLISION_ACTIVE" });
+      const r = runHook(env);
+      expect(fakeHits(), r.out).toBe(1);
+      expect(r.stderr, r.out).toMatch(/\[bot-relay\] the register reply decode did not finish \(exit \d+\)/);
+      expect(oneVerdict(r.stdout), r.out).toMatch(/VERDICT=REGISTER_FAILED\b/);
     });
   }, 90_000);
 });
