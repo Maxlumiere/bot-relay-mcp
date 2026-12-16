@@ -287,9 +287,13 @@ describe("the run-level teardown waits ONE flush interval plus a margin, then re
    */
   const lateFlush = (afterMs: number, o: { wallAtFireMs?: number } = {}) => {
     let landed = false;
+    // The refusal happens NOW, on the wall clock, as the product stamps one (src/auth-rejection-audit.ts:157, `now =
+    // Date.now()` when the refusal is recorded): never computed back from the timer's firing, whose wall reading can
+    // fall 1 ms short of the delay. The timer decides only when the row LANDS (its created_at is the flush's time).
+    const refusedAt = Date.now();
     const timer = setTimeout(() => {
       const t = o.wallAtFireMs ?? Date.now();
-      insertRejection(randomUUID(), summary(1, t - afterMs, t - afterMs), t - afterMs);
+      insertRejection(randomUUID(), summary(1, refusedAt, refusedAt), t);
       landed = true;
     }, afterMs);
     return { timer, landed: () => landed };
