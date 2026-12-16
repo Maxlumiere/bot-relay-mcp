@@ -21,7 +21,7 @@
  * as written, on its own. Readers that exit early through their script (`sed …q`, `awk … exit`) are not recognised.
  */
 
-export type Rule = "no-pipefail" | "early-reader" | "procsub";
+export type Rule = "no-pipefail" | "early-reader" | "procsub" | "swallowed";
 export interface Finding {
   line: number; // 1-based line in the scanned text
   rule: Rule;
@@ -48,13 +48,33 @@ export function earlyReader(reader: string): string | null {
   return null;
 }
 
-interface PipeEvent { idx: number; left: string; reader: string; }
-interface Lexed { pipes: PipeEvent[]; procsubs: number[]; }
+/** A pipe: where it is, its pipeline's left text and its reader; `start` is its pipeline's start (shared by every pipe of
+ *  one pipeline); `swallowed` when `|| true` / `|| :` discards the pipeline's status; `subst` when it sits in a $(…) or
+ *  backticks: "assign" (a plain assignment keeps the substitution's status) or "arg" (any other use discards it). */
+interface PipeEvent { idx: number; left: string; reader: string; start: number; swallowed: boolean; subst: "assign" | "arg" | null; }
+/** A `set -o pipefail` / `set +o pipefail` the shell EXECUTES (a code position), and its innermost function (-1: none). */
+interface Toggle { idx: number; on: boolean; fn: number; }
+/** A function body: from its `{` to its `}` (end -1 while unclosed). */
+interface FnRange { start: number; end: number; }
+interface Lexed { pipes: PipeEvent[]; procsubs: number[]; toggles: Toggle[]; fns: FnRange[]; }
+
+/** The text before a $( is ONLY assignments (VAR=…), so the command's status is the substitution's. */
+const ASSIGN_ONLY = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=(?:"[^"]*"|'[^']*'|[^\s"']+)*\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=(?:"[^"]*"|'[^']*'|[^\s"']+)*"?[^"\s]*$/;
 
 /** Lex shell source: every unquoted pipe (with its pipeline's left text and its reader) and every process substitution. */
 export function lex(src: string): Lexed {
   const pipes: PipeEvent[] = [];
   const procsubs: number[] = [];
+  const toggles: Toggle[] = [];
+  const fns: FnRange[] = [];
+  const braceStack: Array<{ fn: number }> = []; // each open { … }: its function index, or -1 for a plain group
+  const substStack: Array<"assign" | "arg"> = []; // the $(…) / `…` we are inside, innermost last
+  let fnPending = false; // a function header was read: the next { opens its body
+  const currentFn = (): number => { for (let i = braceStack.length - 1; i >= 0; i--) if (braceStack[i]!.fn >= 0) return braceStack[i]!.fn; return -1; };
+  /** Entering a command substitution at `at`: is its status kept (a plain assignment) or discarded? */
+  // A leading `if`/`!`/`while`/… keeps the assignment's status in use (`if ! x=$(…)`), so it is stripped first.
+  const substKind = (at: number): "assign" | "arg" =>
+    ASSIGN_ONLY.test(src.slice(cmdStart, at).replace(/^(?:\s+|!|(?:if|then|do|else|elif|while|until)(?=\s))+/, "")) ? "assign" : "arg";
   const n = src.length;
   // Start of the current pipeline (after a separator), for the left-side text.
   let cmdStart = 0;
@@ -75,9 +95,9 @@ export function lex(src: string): Lexed {
       if (c === "\\") { j += 2; continue; }
       if (c === '"') return j + 1;
       if (c === "$" && src[j + 1] === "(" && src[j + 2] === "(") { j = skipArith(j); continue; }
-      if (c === "$" && src[j + 1] === "(") { j = code(j + 2, ")"); continue; }
+      if (c === "$" && src[j + 1] === "(") { substStack.push(substKind(j)); j = code(j + 2, ")"); substStack.pop(); continue; }
       if (c === "$" && src[j + 1] === "{") { j = skipBrace(j + 1); continue; }
-      if (c === "`") { j = code(j + 1, "`"); continue; }
+      if (c === "`") { substStack.push(substKind(j)); j = code(j + 1, "`"); substStack.pop(); continue; }
       j++;
     }
     return n;
@@ -149,10 +169,10 @@ export function lex(src: string): Lexed {
       if (c === "\\") { j += 2; continue; }
       if (c === "'") { j = skipSingle(j); continue; }
       if (c === '"') { j = skipDouble(j); continue; }
-      if (c === "`") { j = code(j + 1, "`"); continue; }
+      if (c === "`") { substStack.push(substKind(j)); j = code(j + 1, "`"); substStack.pop(); continue; }
       if (c === "#" && isWordStart(j)) { const e = src.indexOf("\n", j); j = e === -1 ? n : e; continue; }
       if (c === "$" && src[j + 1] === "(" && src[j + 2] === "(") { j = skipArith(j); continue; }
-      if (c === "$" && src[j + 1] === "(") { j = code(j + 2, ")"); continue; }
+      if (c === "$" && src[j + 1] === "(") { substStack.push(substKind(j)); j = code(j + 2, ")"); substStack.pop(); continue; }
       if (c === "$" && src[j + 1] === "{") { j = skipBrace(j + 1); continue; }
       if (c === "(" && src[j + 1] === "(" && isWordStart(j)) { j = skipArith(j - 1); continue; } // (( … )) arithmetic
       if (c === "[" && src[j + 1] === "[" && isWordStart(j)) { j = skipTest(j); continue; }
@@ -186,6 +206,12 @@ export function lex(src: string): Lexed {
         if (isWord && w === "case") { caseStack.push("pre-in"); j += 4; continue; }
         if (isWord && w === "in" && caseStack.length && caseStack[caseStack.length - 1] === "pre-in") { caseStack[caseStack.length - 1] = "pattern"; j += 2; continue; }
         if (isWord && w === "esac" && caseStack.length) { caseStack.pop(); j += 4; cmdStart = j; continue; }
+        if (isWord && w === "set") {
+          const head = src.slice(j, j + 80);
+          if (/^set\s+(?:-[A-Za-z]*o\s+pipefail|-o\s+pipefail)\b/.test(head)) toggles.push({ idx: j, on: true, fn: currentFn() });
+          else if (/^set\s+\+[A-Za-z]*o\s+pipefail\b/.test(head)) toggles.push({ idx: j, on: false, fn: currentFn() });
+        }
+        if (isWord && w === "function") fnPending = true;
         j += w.length;
         continue;
       }
@@ -197,29 +223,47 @@ export function lex(src: string): Lexed {
       }
       if (mode === "body" && c === ";" && src[j + 1] === ";") { caseStack[caseStack.length - 1] = "pattern"; j += src[j + 2] === "&" ? 3 : 2; continue; }
       if (mode === "body" && c === ";" && src[j + 1] === "&") { caseStack[caseStack.length - 1] = "pattern"; j += 2; continue; }
-      if (c === "(") { depth++; j++; cmdStart = j; continue; }
+      if (c === "(") {
+        const hdr = /^\(\s*\)/.exec(src.slice(j, j + 8));
+        if (hdr && /^\s*(?:function\s+)?[A-Za-z_][\w.:-]*\s*$/.test(src.slice(cmdStart, j))) { fnPending = true; j += hdr[0].length; continue; }
+        depth++; j++; cmdStart = j; continue;
+      }
       if (c === ")") { depth--; j++; cmdStart = j; continue; }
-      if (c === "|" && src[j + 1] === "|") { j += 2; cmdStart = j; continue; }
+      if (c === "|" && src[j + 1] === "|") {
+        // `… | … || true` / `|| :` (on this line or the next): the pipeline's status is discarded.
+        if (/^(?:[ \t]|\\\n|\n)*(?:true|:)(?=[\s;&|)}]|$)/.test(src.slice(j + 2, j + 64))) {
+          for (const p of pipes) if (p.start === cmdStart && p.idx < j) p.swallowed = true;
+        }
+        j += 2; cmdStart = j; continue;
+      }
       if (c === "&" && src[j + 1] === "&") { j += 2; cmdStart = j; continue; }
       if (c === ">" && src[j + 1] === "|") { j += 2; continue; } // >| clobber
       if (c === "|") {
         const k2 = src[j + 1] === "&" ? j + 2 : j + 1;
-        pipes.push({ idx: j, left: src.slice(cmdStart, j), reader: readerText(k2) });
+        pipes.push({ idx: j, left: src.slice(cmdStart, j), reader: readerText(k2), start: cmdStart, swallowed: false, subst: substStack.length ? substStack[substStack.length - 1]! : null });
         j = k2;
         continue;
       }
-      if (c === ";" || c === "&" || c === "{" || c === "}") { j++; cmdStart = j; continue; }
+      if (c === "{") {
+        if (fnPending) { fns.push({ start: j, end: -1 }); braceStack.push({ fn: fns.length - 1 }); fnPending = false; }
+        else braceStack.push({ fn: -1 });
+        j++; cmdStart = j; continue;
+      }
+      if (c === "}") {
+        const b = braceStack.pop();
+        if (b && b.fn >= 0) fns[b.fn]!.end = j;
+        j++; cmdStart = j; continue;
+      }
+      if (c === ";" || c === "&") { j++; cmdStart = j; continue; }
       j++;
     }
     cmdStart = savedStart;
     return n;
   }
   code(0, "");
-  return { pipes, procsubs };
+  return { pipes, procsubs, toggles, fns };
 }
 
-const PIPEFAIL_ON = /^\s*set\s+(?:-[A-Za-z]*o\s+pipefail|-o\s+pipefail)\b/;
-const PIPEFAIL_OFF = /^\s*set\s+\+[A-Za-z]*o\s+pipefail\b/;
 
 /** Is `left` one plain echo/printf (no command substitution, no earlier pipe)? */
 function plainEcho(left: string): boolean {
@@ -234,25 +278,47 @@ export function scanShell(src: string, pipefailAtStart: boolean | "both"): Findi
   let off = 0;
   for (const l of lines) { lineStarts.push(off); off += l.length + 1; }
   const lineOf = (idx: number) => { let lo = 0, hi = lineStarts.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (lineStarts[mid] <= idx) lo = mid; else hi = mid - 1; } return lo; };
-  // Lexical pipefail toggles: [line index, on].
-  const toggles: [number, boolean][] = [];
-  lines.forEach((l, k) => {
-    if (l.trimStart().startsWith("#")) return;
-    if (PIPEFAIL_ON.test(l)) toggles.push([k, true]);
-    else if (PIPEFAIL_OFF.test(l)) toggles.push([k, false]);
-  });
-  const pipefailAt = (k: number, start: boolean) => { let s = start; for (const [tk, on] of toggles) if (tk < k) s = on; return s; };
+  const { pipes, procsubs, toggles, fns } = lex(src);
+  // Pipefail at a position, from the toggles the shell EXECUTES (by index, so a same-line `set` counts). A toggle in a
+  // function body applies inside that body; once a function holding one has ended, a later pipe is judged both ways
+  // (it may or may not have been called), until a top-level toggle settles it again.
+  const innermostFn = (idx: number): number => {
+    let best = -1;
+    fns.forEach((f, i) => { if (f.start < idx && (f.end === -1 || idx < f.end) && (best === -1 || f.start > fns[best]!.start)) best = i; });
+    return best;
+  };
+  const stateAt = (idx: number, start: boolean): boolean | "both" => {
+    const fnIn = innermostFn(idx);
+    if (fnIn >= 0) {
+      const own = toggles.filter((t) => t.fn === fnIn && t.idx < idx);
+      if (own.length) return own[own.length - 1]!.on;
+    }
+    const events: Array<{ idx: number; v: boolean | "both" }> = [
+      ...toggles.filter((t) => t.fn === -1 && t.idx < idx).map((t) => ({ idx: t.idx, v: t.on as boolean | "both" })),
+      ...fns.filter((f, i) => f.end !== -1 && f.end < idx && toggles.some((t) => t.fn === i)).map((f) => ({ idx: f.end, v: "both" as const })),
+    ].sort((a, b) => a.idx - b.idx);
+    let s: boolean | "both" = start;
+    for (const e of events) s = e.v;
+    return s;
+  };
 
-  const { pipes, procsubs } = lex(src);
   const out: Finding[] = [];
   const starts = pipefailAtStart === "both" ? [false, true] : [pipefailAtStart];
+  // Each pipeline's FIRST command (the left side of its first pipe), keyed by the pipeline's start.
+  const firstLeft = new Map<number, string>();
+  for (const p of [...pipes].sort((a, b) => a.idx - b.idx)) if (!firstLeft.has(p.start)) firstLeft.set(p.start, p.left);
   for (const p of pipes) {
     const k = lineOf(p.idx);
     for (const start of starts) {
-      const pf = pipefailAt(k, start);
-      if (!pf && !plainEcho(p.left)) out.push({ line: k + 1, rule: "no-pipefail", text: lines[k].trim(), detail: `a pipe without pipefail; left side: ${p.left.trim().slice(-80)}` });
-      const r = earlyReader(p.reader);
-      if (pf && r) out.push({ line: k + 1, rule: "early-reader", text: lines[k].trim(), detail: `under pipefail, '${r}' can exit early; the writer's SIGPIPE (141) replaces its answer` });
+      const st = stateAt(p.idx, start);
+      for (const pf of st === "both" ? [false, true] : [st]) {
+        if (!pf && !plainEcho(p.left)) out.push({ line: k + 1, rule: "no-pipefail", text: lines[k].trim(), detail: `a pipe without pipefail; left side: ${p.left.trim().slice(-80)}` });
+        const r = earlyReader(p.reader);
+        if (pf && r) out.push({ line: k + 1, rule: "early-reader", text: lines[k].trim(), detail: `under pipefail, '${r}' can exit early; the writer's SIGPIPE (141) replaces its answer` });
+        // A pipeline whose FIRST command is a plain echo/printf has no producer that can fail in a way that matters (as for
+        // no-pipefail): what `|| true` absorbs there is a filter's "no lines left" (grep -v exit 1). Not swallowed.
+        if (pf && (p.swallowed || p.subst === "arg") && !plainEcho(firstLeft.get(p.start) ?? p.left)) out.push({ line: k + 1, rule: "swallowed", text: lines[k].trim(), detail: p.swallowed ? "under pipefail, `|| true` / `|| :` discards the pipeline's status" : "under pipefail, the $(…) holding this pipe is used as an argument (or by local/export), which discards its status" });
+      }
     }
   }
   for (const idx of procsubs) {
