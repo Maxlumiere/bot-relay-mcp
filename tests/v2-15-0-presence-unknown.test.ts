@@ -36,7 +36,6 @@ const {
   getHealthSnapshot,
   setAgentLivenessAnchor,
   setAgentStatus,
-  closeAgentSession,
   getAgentSessionId,
   sendMessage,
   deriveAgentStatus,
@@ -109,13 +108,13 @@ describe("v2.15.0 — named presence regressions (the bugs that bit us)", () => 
     expect(a.agent_status).toBe("closed");
   });
 
-  it("CLEAN CLOSE: closeAgentSession (SIGINT) → agent_status='closed' even though the anchor is cleared", () => {
+  it("CLEAN CLOSE: a stored close (the row as closeAgentSession left it, before item 5c removed that writer) → agent_status='closed' even though the anchor is cleared", () => {
     const { agent } = registerAgent("closer", "builder", [], { host_id: OWN_HOST });
     setAgentLivenessAnchor("closer", LIVE_PID, REAL_START);
     fresh();
     expect(find("closer").agent_status).toBe("idle"); // alive first
     const sid = agent.session_id ?? getAgentSessionId("closer")!;
-    closeAgentSession("closer", sid, "SIGINT"); // clears the anchor + stores 'closed'
+    getDb().prepare("UPDATE agents SET session_id = NULL, agent_status = 'closed', busy_expires_at = NULL, last_alive = NULL, agent_pid = NULL, agent_pid_start = NULL WHERE name = ? AND session_id = ?").run("closer", sid); // clears the anchor + stores 'closed'
     fresh();
     const a = find("closer");
     expect(a.liveness).toBe("unknown"); // anchor cleared → no probe-able pid

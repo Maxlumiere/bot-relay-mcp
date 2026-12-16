@@ -133,6 +133,9 @@ async function realOwnerDeps(ownHostId: string | null): Promise<import("../watch
     liveness: (b) => bindingLiveness({ host_id: b.host_id, window_pid: b.window_pid, window_pid_start: b.window_pid_start }, ownHostId),
   };
 }
+/** The dormant reason for a watch whose agent is no longer registered (both checks that can see it name it alike). */
+const unregisteredReason = (agent: string): string => `unregistered: ${agent} is not registered in this relay`;
+
 async function agentBindings(db: Handle, agent: string): Promise<import("../watch-owner.js").OwnerBinding[]> {
   const { listAgentBindings } = await import("../db.js");
   return listAgentBindings(db).filter((b) => b.agent_name === agent);
@@ -548,6 +551,9 @@ export async function runUntilWake(agent: string, opts: { intervalMs?: number; d
         if (!own.ok) {
           const why = (own as { why: import("../watch-owner.js").OwnerRefusal | "window_gone" }).why;
           if (why === "window_gone") settle({ kind: "exit", code: 0 }); // (b): silent
+          // Item 5c: a delete of the agent row supersedes its bindings in the same transaction, so the owner check is
+          // the FIRST to see an unregister. The truer cause is named: the agent is gone, not its window moved.
+          else if (!agentRegistered(db, agent)) settle({ kind: "dormant", reason: unregisteredReason(agent) });
           else settle({ kind: "dormant", reason: `binding moved (${why}): ${O.REFUSAL_TEXT[why]}` });
           return;
         }
@@ -570,7 +576,7 @@ export async function runUntilWake(agent: string, opts: { intervalMs?: number; d
         if (degraded) say(`[sentinel] recovered: the watch for ${agent} reads its mailbox again`);
         degraded = false;
         if (!m.registered) {
-          settle({ kind: "dormant", reason: `unregistered: ${agent} is not registered in this relay` });
+          settle({ kind: "dormant", reason: unregisteredReason(agent) });
           return;
         }
         const meta = new Map(m.messages.map((x) => [x.id, { from: x.from, lane: "direct" as const }]));

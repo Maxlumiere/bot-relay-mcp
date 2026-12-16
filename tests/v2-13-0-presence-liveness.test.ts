@@ -51,7 +51,6 @@ const {
   getHealthSnapshot,
   setAgentLivenessAnchor,
   setAgentStatus,
-  closeAgentSession,
   getAgentSessionId,
   deriveAgentStatus,
   _resetLivenessProbeCacheForTests,
@@ -130,7 +129,7 @@ describe("v2.13.0 — (1) alive-and-idle reads alive, not closed", () => {
 // --- 2. HIGH #1 — a real close clears the anchor; liveness can't mask it ---
 
 describe("v2.13.0 — (2) a current-session close wins over liveness", () => {
-  it("closeAgentSession clears the anchor → getAgents() immediately reads closed + alive=false", () => {
+  it("a stored close (the row as closeAgentSession left it, before item 5c removed that writer) clears the anchor → getAgents() immediately reads closed + alive=false", () => {
     const { agent } = registerAgent("closer", "builder", [], { host_id: OWN_HOST });
     setAgentLivenessAnchor("closer", LIVE_PID, null);
     ageOut("closer", "idle");
@@ -140,8 +139,9 @@ describe("v2.13.0 — (2) a current-session close wins over liveness", () => {
 
     // The agent's terminal is closed (SIGINT) for THIS session.
     const sid = agent.session_id ?? getAgentSessionId("closer")!;
-    const res = closeAgentSession("closer", sid, "SIGINT");
-    expect(res.changed).toBe(true);
+    const res = getDb().prepare("UPDATE agents SET session_id = NULL, agent_status = 'closed', busy_expires_at = NULL, last_alive = NULL, agent_pid = NULL, agent_pid_start = NULL WHERE name = ? AND session_id = ?").run("closer", sid);
+    expect(res.changes).toBe(1);
+    _resetLivenessProbeCacheForTests(); // the eviction the removed writer did on every close
 
     // Immediately: the close is NOT masked by the (now-cleared) liveness.
     const a = findAgent("closer");
