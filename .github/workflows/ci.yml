@@ -652,18 +652,24 @@ jobs:
           npm run typecheck
           npm run bundle
 
+      # Capture, then read a here-string: a `launchctl list | grep -q` pipe (no pipefail in this shell) PASSED with
+      # launchctl failing, having looked at nothing. tests/ci-launchd-guard-blind.test.ts runs both guards.
       - name: Assert no bot-relay launchd service pre-exists on the runner
         run: |
-          if launchctl list 2>/dev/null | grep -q 'com.lumiereventures.bot-relay'; then
+          out=$(launchctl list 2>/dev/null) || { echo "FAIL: launchctl list exited $?"; exit 1; }
+          if grep -q 'com.lumiereventures.bot-relay' <<<"$out"; then
             echo "Unexpected: a bot-relay launchd service already exists on the runner"; exit 1
           fi
 
+      # The list is captured first: a `< <(…)` process substitution dropped the script's exit 1 (an empty subset,
+      # or a missing MACOS_PR_ALWAYS file), and vitest given no files ran the whole suite.
       - name: Run the macOS PR subset (hooks, darwin/launchctl, runInit/launchd)
         if: github.event_name == 'pull_request'
         # #235: cap workers (timing-sensitive spawn tests).
         run: |
+          list=$(node scripts/ci-macos-pr-subset.mjs) || { echo "FAIL: ci-macos-pr-subset.mjs exited $?"; exit 1; }
           files=()
-          while IFS= read -r f; do files+=("$f"); done < <(node scripts/ci-macos-pr-subset.mjs)
+          while IFS= read -r f; do files+=("$f"); done <<<"$list"
           echo "macOS PR subset: ${#files[@]} test files"
           npx vitest run --maxWorkers=2 "${files[@]}"
 
@@ -712,7 +718,8 @@ jobs:
 
       - name: Assert the suite installed NO real launchd service
         run: |
-          if launchctl list 2>/dev/null | grep -q 'com.lumiereventures.bot-relay'; then
+          out=$(launchctl list 2>/dev/null) || { echo "FAIL: launchctl list exited $?"; exit 1; }
+          if grep -q 'com.lumiereventures.bot-relay' <<<"$out"; then
             echo "FAIL: a test shelled to real launchctl and installed a bot-relay daemon service:"
             launchctl list | grep bot-relay
             echo "Fix: set RELAY_SKIP_DAEMON=1 in the offending runInit test (see tests/v2-4-0-instance-cli.test.ts)."
