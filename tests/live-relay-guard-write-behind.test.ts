@@ -276,43 +276,61 @@ describe("never a silent pass on an older daemon's rows", () => {
 });
 
 describe("the run-level teardown waits ONE flush interval plus a margin, then reads (the tail)", () => {
-  /** A refusal in the last ms before teardown: the daemon's flush writes it about one interval later. */
-  const lateFlush = (afterMs: number) =>
-    setTimeout(() => {
-      const t = Date.now();
+  /**
+   * A refusal in the last ms before teardown: the daemon's flush writes it about one interval later. `landed()` says
+   * whether that write has happened (the rows check it BEFORE the guard's verdict: a flush that had not landed is a slow
+   * runner, never a guard defect).
+   * Seam `wallAtFireMs`: what the wall clock reads when the timer fires. MEASURED on Node v24.13.0 (16 Dec): a
+   * setTimeout(d) fired with Date.now() advanced only d - 1 ms in 3 of 400 runs (d = 50) and 7 of 1500 (d = 7); timers
+   * run on the monotonic clock, Date.now() on the wall clock, truncated to the ms. With the snapshot and the scheduling
+   * in the same ms (a fast snapshot), the wall clock at fire then reads the snapshot's ms + d - 1.
+   */
+  const lateFlush = (afterMs: number, o: { wallAtFireMs?: number } = {}) => {
+    let landed = false;
+    const timer = setTimeout(() => {
+      const t = o.wallAtFireMs ?? Date.now();
       insertRejection(randomUUID(), summary(1, t - afterMs, t - afterMs), t - afterMs);
+      landed = true;
     }, afterMs);
+    return { timer, landed: () => landed };
+  };
+  /** The two clocks the seed can meet: in step, and the measured 1 ms skew (the CI flake, job 153398571110: INFERRED). */
+  const CLOCKS = [["clocks in step", null], ["the wall clock 1 ms behind the timer, the snapshot in the scheduling's ms (measured: 3 of 400 timers)", 1]] as const;
+  /** The seam's value for a row: the snapshot's ms + d - lag (the measured skew), or the real clock. */
+  const wallAtFire = (before: { at: string }, afterMs: number, lagMs: number | null) => (lagMs === null ? undefined : Date.parse(before.at) + afterMs - lagMs);
 
   it("control (known-bad): an immediate read MISSES a refusal whose flush lands half an interval later", async () => {
     const audit: Record<string, any> = await import("../src/auth-rejection-audit.js");
     const interval = (audit.AUTH_REJECTION_FLUSH_MS as number | undefined) ?? 1000;
     const before = guard.snapshotLiveDb(file);
-    const timer = lateFlush(interval / 2);
+    const late = lateFlush(interval / 2);
     const verdict = guard.guardAfter({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" });
     await sleep(interval);
-    clearTimeout(timer);
+    clearTimeout(late.timer);
     expect(verdict.fail).toBe(false);
   });
 
-  it("the settled guard (the one the teardown uses) CATCHES that refusal", async () => {
+  it.each(CLOCKS)("the settled guard (the one the teardown uses) CATCHES that refusal (%s)", async (_clocks, lagMs) => {
     const audit: Record<string, any> = await import("../src/auth-rejection-audit.js");
     const settled = (guard as Record<string, any>).guardAfterSettled;
     expect(typeof settled, "tests/_setup/live-relay-guard.mjs exports no guardAfterSettled (item 6)").toBe("function");
     expect(typeof audit.AUTH_REJECTION_FLUSH_MS, "the ONE flush interval constant is not exported (item 6)").toBe("number");
     const before = guard.snapshotLiveDb(file);
-    lateFlush(audit.AUTH_REJECTION_FLUSH_MS / 2);
+    const late = lateFlush(audit.AUTH_REJECTION_FLUSH_MS / 2, { wallAtFireMs: wallAtFire(before, audit.AUTH_REJECTION_FLUSH_MS / 2, lagMs) });
     const verdict = await settled({ evaluated: [before], notEvaluated: [] }, { fixtureNames: new Set(), nonce: "" });
+    expect(late.landed(), "precondition: the seeded flush did not land before the guard's read (a slow runner, not a guard defect)").toBe(true);
     expect(verdict.fail, verdict.lines.join("\n")).toBe(true);
   });
 
-  it("END TO END: the operator tripwire's globalSetup teardown fails the run on a refusal flushed after teardown began", async () => {
+  it.each(CLOCKS)("END TO END: the operator tripwire's globalSetup teardown fails the run on a refusal flushed after teardown began (%s)", async (_clocks, lagMs) => {
     const audit: Record<string, any> = await import("../src/auth-rejection-audit.js");
     const interval = (audit.AUTH_REJECTION_FLUSH_MS as number | undefined) ?? 1000;
     const { default: setup } = await import("./_setup/operator-tripwire-global.mjs");
     const runDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "guard-wb-run-")));
     const project = { config: { env: { RELAY_TEST_TRIPWIRE_RUN_DIR: runDir, RELAY_TEST_OPERATOR_ROOTS: JSON.stringify([root]), RELAY_TEST_RUN_NONCE: "twnoncewb000" } } };
+    const startedAt = new Date().toISOString(); // at or before the snapshot setup() takes (the same wall clock)
     const teardown = setup(project) as () => unknown;
-    lateFlush(interval / 2);
+    const late = lateFlush(interval / 2, { wallAtFireMs: wallAtFire({ at: startedAt }, interval / 2, lagMs) });
     let thrown: unknown = null;
     try {
       await teardown();
@@ -321,6 +339,7 @@ describe("the run-level teardown waits ONE flush interval plus a margin, then re
     } finally {
       fs.rmSync(runDir, { recursive: true, force: true });
     }
+    expect(late.landed(), "precondition: the seeded flush did not land before the teardown's read (a slow runner, not a guard defect)").toBe(true);
     expect(String(thrown)).toMatch(/OPERATOR_TRIPWIRE: the LIVE relay changed/);
   });
 });
