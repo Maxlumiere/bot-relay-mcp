@@ -141,6 +141,35 @@ describe("the scanner itself: each shape is caught, and the safe forms are not",
     expect(rules(scanShell(`npm test | tee l\nset -o pipefail\ncmd | head -1\n`, false))).toEqual(["1:no-pipefail", "3:early-reader"]);
   });
 
+  // Review R1 (#514), P2: pipefail is turned on only by a `set` the shell EXECUTES, never by text that merely holds it.
+  it("text that is not executed never turns pipefail on: a here-document body, a multi-line string", () => {
+    expect(rules(scanShell(`cat <<EOF\nset -o pipefail\nEOF\nnpm test | tee l\n`, false)), "a heredoc body").toEqual(["4:no-pipefail"]);
+    expect(rules(scanShell(`msg="first line\nset -o pipefail\nlast line"\nnpm test | tee l\n`, false)), "a multi-line string").toEqual(["4:no-pipefail"]);
+  });
+  it("a function's `set -o pipefail` applies inside its body; after the function, a pipe is judged both ways (it may or may not have been called)", () => {
+    const src = `strict() {\n  set -o pipefail\n  a | head -1\n}\nnpm test | tee l\n`;
+    expect(rules(scanShell(src, false))).toEqual(["3:early-reader", "5:no-pipefail"]);
+  });
+  // Review R1 (#514), P3: a `set -o pipefail` applies to what FOLLOWS it, on the same line too.
+  it("`set -o pipefail; check | tee` on ONE line is not a no-pipefail finding", () => {
+    expect(scanShell(`set -o pipefail; npm test | tee l\n`, false)).toEqual([]);
+    expect(rules(scanShell(`npm test | tee l; set -o pipefail\n`, false)), "a pipe BEFORE the set on the line").toEqual(["1:no-pipefail"]);
+  });
+  // Review R1 (#514), P2: under pipefail a failing producer is caught only if something USES the pipeline's status.
+  it("(d) a SWALLOWED pipeline under pipefail: `|| true` / `|| :` (on the same or the next line) or a $(…) whose status an argument discards", () => {
+    const pf = (body: string) => rules(scanShell(`set -eo pipefail\n${body}\n`, false));
+    expect(pf(`npm test | tee log || true`)).toEqual(["2:swallowed"]);
+    expect(pf(`npm test | tee log \\\n  || true`)).toEqual(["2:swallowed"]);
+    expect(pf(`npm test | tee log ||\n  :`)).toEqual(["2:swallowed"]);
+    expect(pf(`echo "$(npm test | tee log)"`)).toEqual(["2:swallowed"]);
+    expect(pf(`local out=$(npm test | tee log)`), "local discards the substitution's status").toEqual(["2:swallowed"]);
+    // Statuses that ARE used: not swallowed.
+    expect(pf(`npm test | tee log`), "errexit sees it").toEqual([]);
+    expect(pf(`out=$(npm test | tee log)`), "a plain assignment carries the status").toEqual([]);
+    expect(pf(`npm test | tee log || exit 1`)).toEqual([]);
+    expect(pf(`if npm test | tee log; then :; fi`)).toEqual([]);
+  });
+
   it("an earlyReader() table check", () => {
     expect(earlyReader(" grep -qE 'x'")).toBe("grep -qE");
     expect(earlyReader(" grep -nE 'x'")).toBeNull();
