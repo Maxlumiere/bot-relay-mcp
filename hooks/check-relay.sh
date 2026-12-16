@@ -1103,6 +1103,7 @@ SQL
     if [ "$RELAY_READ_RC" -ne 0 ]; then
       relay_read_cut "the liveness read" "$RELAY_READ_RC"
       LIVENESS=""
+      RELAY_LIVENESS_CUT=1
     fi
   fi
   if [ "$LIVENESS" = "LIVE" ]; then
@@ -1367,7 +1368,29 @@ if [ -z "$DAEMON_REACHABLE" ] && command -v curl >/dev/null 2>&1 && relay_budget
     DAEMON_REACHABLE=0
   fi
 fi
-if [ "$RELAY_VERDICT" = "HEALTHY" ] && command -v relay_verdict_set >/dev/null 2>&1; then
+# After a CUT liveness read the verdict is already DEGRADED (relay_read_cut), so the HEALTHY-only branches below would
+# drop every register result. Here each one RAISES instead, keyed on the reply's structured error_code, never its text:
+#   NAME_COLLISION_ACTIVE: the cut caused it (a live row fell through to register), so DEGRADED stands;
+#   any other error_code, or an error with none: REGISTER_FAILED (fail closed); MINT_SECRET_REQUIRED keeps its own text;
+#   curl unavailable or the daemon unreachable: that reason JOINS the cut's DEGRADED.
+# Without a cut, the branches after this one are main's, unchanged.
+RELAY_REG_ERROR_CODE=""
+if [ "${REGISTER_ATTEMPTED:-0}" -eq 1 ]; then
+  RELAY_REG_ERROR_CODE=$(printf '%s' "${REG_BODY:-}" | grep -oE 'error_code\\?"[[:space:]]*:[[:space:]]*\\?"[A-Z_]+\\?"' | head -1 | grep -oE '[A-Z_]{2,}' | tail -1)
+fi
+if [ "${RELAY_LIVENESS_CUT:-0}" = 1 ] && command -v relay_verdict_raise >/dev/null 2>&1; then
+  if [ "$RELAY_CRED_ROUTE" != door ] && ! command -v curl >/dev/null 2>&1; then
+    relay_verdict_raise "DEGRADED" "curl unavailable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\"" other
+  elif [ "$DAEMON_REACHABLE" = "0" ]; then
+    relay_verdict_raise "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$HTTP_PORT\"" other
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_MINT_REFUSED:-0}" -eq 1 ]; then
+    relay_verdict_raise "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$RELAY_MINT_SECRET_FILE\""
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && printf '%s' "${REG_BODY:-}" | grep -qE '"isError":[[:space:]]*true'; then
+    if [ "$RELAY_REG_ERROR_CODE" != "NAME_COLLISION_ACTIVE" ]; then
+      relay_verdict_raise "REGISTER_FAILED" "register_agent returned an error (error_code ${RELAY_REG_ERROR_CODE:-none})" " agent=\"$AGENT_NAME\""
+    fi
+  fi
+elif [ "$RELAY_VERDICT" = "HEALTHY" ] && command -v relay_verdict_set >/dev/null 2>&1; then
   if [ "$RELAY_CRED_ROUTE" != door ] && ! command -v curl >/dev/null 2>&1; then
     relay_verdict_set "DEGRADED" "curl unavailable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\""
   elif [ "$DAEMON_REACHABLE" = "0" ]; then
