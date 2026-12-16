@@ -235,6 +235,25 @@ describe("the scanner itself: each shape is caught, and the safe forms are not",
     expect(rules(scanShell(`set -eo pipefail\nx=$(\n  npm test |\n    tee log\n)\n`, false))).toEqual([]);
     expect(rules(scanShell(`set -eo pipefail\nx=$(npm test | tee log && echo done)\n`, false))).toEqual([]);
   });
+  // Review R3 (#514): two limits that passed SILENTLY become tripwires.
+  it("(R3-1) a `set` whose options the scan cannot read literally (an escape, a quote, an expansion) is an unmodeled shape", () => {
+    const lit = /unmodeled shape: a set option the scan cannot read literally/;
+    expect(() => scanShell(`set -o pipefail; set +o p\\ipefail; false | cat\n`, false), "an escape").toThrow(lit);
+    expect(() => scanShell(`set -o pipefail\nset +o 'pi'pefail\nfalse | cat\n`, false), "a quote splice").toThrow(lit);
+    expect(() => scanShell(`set -o pipefail\nset +o $opt\nfalse | cat\n`, false), "an expansion").toThrow(lit);
+    // Known-good neighbours: literal options; positional parameters after `--` are not options; a trailing comment.
+    expect(rules(scanShell(`set -euo pipefail\nset -- "$@" "a\\b"\nfalse | cat\n`, false))).toEqual([]);
+    expect(rules(scanShell(`set +x # don't trace\nfalse | cat\n`, false))).toEqual(["2:no-pipefail"]);
+  });
+  it("(R3-2) a pipefail toggle inside a CONDITIONAL brace group is an unmodeled shape, wherever it sits in the group", () => {
+    const grp = /unmodeled shape: a pipefail toggle inside a conditional brace group/;
+    expect(() => scanShell(`false && { :; set -o pipefail; }; false | cat\n`, false)).toThrow(grp);
+    expect(() => scanShell(`[ -n "$CI" ] || {\n  echo x\n  set +o pipefail\n}\nfalse | cat\n`, true)).toThrow(grp);
+    expect(() => scanShell(`false && { :; { :; set -o pipefail; }; }\nfalse | cat\n`, false), "a nested group").toThrow(grp);
+    // Known-good neighbours: an unconditional group; a toggle after a conditional group has closed.
+    expect(rules(scanShell(`{ :; set -o pipefail; }\nfalse | cat\n`, false))).toEqual([]);
+    expect(rules(scanShell(`false && { :; echo x; }\nset -o pipefail\nfalse | cat\n`, false))).toEqual([]);
+  });
   it("an earlyReader() table check", () => {
     expect(earlyReader(" grep -qE 'x'")).toBe("grep -qE");
     expect(earlyReader(" grep -nE 'x'")).toBeNull();
