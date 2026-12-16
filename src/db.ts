@@ -1318,11 +1318,12 @@ function migrateSchemaToV2_3(db: CompatDatabase): void {
     .get() as { sql: string } | undefined;
   if (!tableDef || tableDef.sql.includes("'rotation_grace'")) return;
 
-  // Item 5c (ruling 087487fe): this DROP of agents runs with foreign keys ON, so its implicit DELETE cascades every
-  // child keyed to agents (channel_members since v31, agent_capabilities since v30). It cannot reach a v31+ database:
-  // the gate above returns once 'rotation_grace' is in the agents SQL, which only this rebuild installs, and every
-  // open runs it before v29+ adds those keys. Any OTHER rebuild of agents on a v31+ database must run with foreign
-  // keys OFF and keep the current bindings itself (DROP TABLE fires no trigger).
+  // Item 5c (ruling 087487fe): this rebuild runs inside rebuildWithForeignKeysOff, so its DROP of agents cascades no
+  // child keyed to agents. A child CAN carry such a key here: a v1-shaped database gets agent_capabilities WITH its
+  // cascade key from v2_0, which runs before this rebuild. The gate above returns once 'rotation_grace' is in the
+  // agents SQL (only this rebuild installs it), so it never reaches a v31+ database. Any OTHER rebuild of agents must
+  // also run with foreign keys OFF, and keep the current bindings itself: DROP TABLE fires no trigger, and a trigger on
+  // agents goes with the dropped table.
   // Rebuild in a transaction. All existing columns (including the three we
   // just added) are carried over by SELECT *, preserving row contents.
   const currentCols = db.prepare("PRAGMA table_info(agents)").all() as Array<{ name: string }>;

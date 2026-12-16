@@ -44,7 +44,7 @@ const CAPS_NO_FK = `CREATE TABLE agent_capabilities (agent_name TEXT NOT NULL, c
 const CAPS_FK = `CREATE TABLE agent_capabilities (agent_name TEXT NOT NULL REFERENCES agents(name) ON DELETE CASCADE,
   capability TEXT NOT NULL, PRIMARY KEY (agent_name, capability))`;
 
-type Counts = { driver: string; agents: number; agent_capabilities: number; channel_members: number | string; foreign_keys: number };
+type Counts = { driver: string; agents: number; agent_capabilities: number; channel_members: number | string; foreign_keys: number; cm_key_to_agents: number };
 
 beforeAll(() => {
   expect(fs.existsSync(DIST_DB), "dist/db.js missing: run npm run build first").toBe(true);
@@ -56,7 +56,7 @@ beforeAll(() => {
       "await db.initializeDb();",
       "const d = db.getDb();",
       "const n = (t) => { try { return d.prepare(`SELECT COUNT(*) AS c FROM ${t}`).get().c; } catch (e) { return 'absent'; } };",
-      "const out = { driver: getActiveDriver(), agents: n('agents'), agent_capabilities: n('agent_capabilities'), channel_members: n('channel_members'), foreign_keys: Number(d.pragma('foreign_keys', { simple: true })) };",
+      "const out = { driver: getActiveDriver(), agents: n('agents'), agent_capabilities: n('agent_capabilities'), channel_members: n('channel_members'), foreign_keys: Number(d.pragma('foreign_keys', { simple: true })), cm_key_to_agents: d.prepare(\"SELECT COUNT(*) AS c FROM pragma_foreign_key_list('channel_members') WHERE \\\"table\\\" = 'agents'\").get().c };",
       "db.closeDb();",
       "process.stdout.write(JSON.stringify(out));",
       "",
@@ -133,6 +133,18 @@ for (const driver of ["native", "wasm"]) {
       const o = open(f, driver);
       expect(o.driver).toBe(driver);
       expect([o.agents, o.agent_capabilities, o.channel_members, o.foreign_keys], JSON.stringify(o)).toEqual([2, 4, 2, 1]);
+      expect(o.cm_key_to_agents, "v31: the memberships are keyed to agents(name) after the open").toBe(1);
+    }, 120_000);
+    // After #520 (v31: channel_members.agent_name references agents(name) ON DELETE CASCADE), as ruled: F2 re-run WITH
+    // a channel membership present. The v1-shaped agents table, plus the v2.0-v2.2 channel tables (2 memberships) and
+    // no capability table: v2_0 creates it WITH the key, then the v2_3 rebuild, then v31 keys the memberships.
+    it("F2 + memberships: no capability table, 2 channel memberships: all 4 capabilities and both memberships survive the first open, and v31 keys them", () => {
+      const f = fixture("f2m", [AGENTS_V22, CHANNELS_V22]);
+      prepare(f, driver);
+      const o = open(f, driver);
+      expect(o.driver).toBe(driver);
+      expect([o.agents, o.agent_capabilities, o.channel_members, o.foreign_keys], JSON.stringify(o)).toEqual([2, 4, 2, 1]);
+      expect(o.cm_key_to_agents, "v31: the memberships are keyed to agents(name) after the open").toBe(1);
     }, 120_000);
     it("a PRE-EXISTING capability orphan (written while the key was off) does not stop the open, and the 4 real capabilities survive (the rebuild introduced nothing)", () => {
       const f = fixture("orphan-caps", [AGENTS_V22, CHANNELS_V22, CAPS_FK]);
