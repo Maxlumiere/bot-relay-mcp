@@ -25,8 +25,13 @@ const syscalls = (rs: StallRecord[]) => rs.flatMap((r) => r.samples.map((s) => s
 const stalls = (rs: StallRecord[], minMs = 150) => rs.filter((r) => r.durationMs >= minMs);
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const WAIT_SYSCALLS = ["futex", "clock_nanosleep", "nanosleep", "read", "epoll_wait", "epoll_pwait", "epoll_pwait2"];
-/** N1's on-CPU check: the samples of each stall (≥ 150 ms) that read a WAIT syscall. Pure. */
-const waitSamples = (rs: StallRecord[]) => stalls(rs).flatMap((r) => r.samples).filter((s) => WAIT_SYSCALLS.includes(s.syscall));
+/**
+ * N1's on-CPU check: the samples of each stall (≥ 150 ms) that read a WAIT syscall, EXCEPT each stall's last sample.
+ * That one may already be post-recovery (the instrument says so on every line): the loop has returned to the event loop's
+ * idle poll. It is not always marked inconclusive: after the loop ends, the heartbeat stamps only on its next 10 ms tick,
+ * so a sample read in between sees no change. Every other sample of the stall is still checked. Pure.
+ */
+const waitSamples = (rs: StallRecord[]) => stalls(rs).flatMap((r) => r.samples.slice(0, -1)).filter((s) => WAIT_SYSCALLS.includes(s.syscall));
 
 describe("the parsers (fixture lines; every OS)", () => {
   it("stat: the state letter is the field after the LAST ')' (a command name may hold spaces and parens)", () => {
