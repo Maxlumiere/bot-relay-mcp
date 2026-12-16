@@ -24,6 +24,9 @@ const ON = { RELAY_TIMING_OFFCPU: "1" } as NodeJS.ProcessEnv;
 const syscalls = (rs: StallRecord[]) => rs.flatMap((r) => r.samples.map((s) => s.syscall));
 const stalls = (rs: StallRecord[], minMs = 150) => rs.filter((r) => r.durationMs >= minMs);
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const WAIT_SYSCALLS = ["futex", "clock_nanosleep", "nanosleep", "read", "epoll_wait", "epoll_pwait", "epoll_pwait2"];
+/** N1's on-CPU check: the samples of each stall (≥ 150 ms) that read a WAIT syscall. Pure. */
+const waitSamples = (rs: StallRecord[]) => stalls(rs).flatMap((r) => r.samples).filter((s) => WAIT_SYSCALLS.includes(s.syscall));
 
 describe("the parsers (fixture lines; every OS)", () => {
   it("stat: the state letter is the field after the LAST ')' (a command name may hold spaces and parens)", () => {
@@ -130,6 +133,29 @@ describe.skipIf(!LINUX)("planted main-thread waits are NAMED as predicted (Linux
   });
 });
 
+describe("N1's on-CPU check (fixture records; every OS)", () => {
+  const R = (atMs: number): ThreadSample => ({ atMs, state: "R", wchan: "0", syscall: "running" });
+  const stall = (samples: ThreadSample[]): StallRecord => ({ startedAtMs: 0, durationMs: 310, samples });
+  it("the CI record of 16 Dec: a stall whose LAST sample reads epoll_pwait at the boundary (post-recovery) has no wait", () => {
+    const boundary: ThreadSample = { atMs: 310, state: "R", wchan: "0", syscall: "epoll_pwait", fdTarget: "anon_inode:[eventpoll]", inconclusive: true };
+    expect(waitSamples([stall([R(159), R(189), R(219), R(250), R(280), boundary])])).toEqual([]);
+  });
+  it("a LAST sample that reads a wait WITHOUT the inconclusive mark (recovered, the heartbeat not yet stamped) is no wait either", () => {
+    const boundary: ThreadSample = { atMs: 310, state: "S", wchan: "do_epoll_wait", syscall: "epoll_pwait" };
+    expect(waitSamples([stall([R(159), R(189), R(219), R(250), R(280), boundary])])).toEqual([]);
+  });
+  it("KNOWN-BAD: a wait syscall INSIDE the stall (not its last sample) is still reported", () => {
+    const inside: ThreadSample = { atMs: 219, state: "S", wchan: "futex_wait_queue", syscall: "futex" };
+    expect(waitSamples([stall([R(159), R(189), inside, R(250), R(280)])])).toEqual([inside]);
+  });
+  it("KNOWN-BAD: each stall is judged on its own: a wait inside the first stall is reported, each stall's last sample is not", () => {
+    const inside: ThreadSample = { atMs: 189, state: "S", wchan: "do_epoll_wait", syscall: "epoll_wait" };
+    const firstLast: ThreadSample = { atMs: 219, state: "S", wchan: "do_epoll_wait", syscall: "epoll_wait" };
+    const secondLast: ThreadSample = { atMs: 189, state: "S", wchan: "hrtimer_nanosleep", syscall: "clock_nanosleep" };
+    expect(waitSamples([stall([R(159), inside, firstLast]), stall([R(159), secondLast])])).toEqual([inside]);
+  });
+});
+
 describe.skipIf(!LINUX)("negative controls (Linux)", () => {
   it("N1: a 300 ms CPU-bound loop → a stall IS seen, and it reads ON-CPU (state R, running), never a wait", async () => {
     const w = startOffCpuWatch({ env: ON })!;
@@ -144,7 +170,7 @@ describe.skipIf(!LINUX)("negative controls (Linux)", () => {
     const samples = stalls(rs).flatMap((r) => r.samples);
     expect(samples.length, JSON.stringify(rs)).toBeGreaterThanOrEqual(1);
     expect(samples.some((s) => s.state === "R"), JSON.stringify(samples)).toBe(true);
-    expect(samples.filter((s) => ["futex", "clock_nanosleep", "nanosleep", "read", "epoll_wait", "epoll_pwait", "epoll_pwait2"].includes(s.syscall)), JSON.stringify(samples)).toEqual([]);
+    expect(waitSamples(rs), JSON.stringify(samples)).toEqual([]);
   });
   it("N2: idle (no blocking, timers only) → no stall recorded", async () => {
     const w = startOffCpuWatch({ env: ON })!;
