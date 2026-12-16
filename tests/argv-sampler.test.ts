@@ -366,26 +366,46 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
   // The flake (Windows job 153122419149, macOS job 153205920437): the only failure recorded was "observer timed out
   // after 300 ms (its tree killed)". A slow observer start let the 300 ms timeout kill the observer BEFORE it spawned the
   // grandchild, so there was no survivor to report. "stuck-child-late" forces that start on any machine.
-  it.each([["stuck-child"], ["stuck-child-late"]])("a kill that reaps only the PARENT leaves a grandchild: the by-PID check sees it, and stop() reports the possible survivor (fake %s)", async (mode) => {
-    const f = fake(mode, `parent-only-${mode}`);
-    // A kill that ends the observer itself but not its group: a close event would read as success; the tree is alive.
-    const parentOnly = (p: ChildProcess) => {
-      try {
-        process.kill(p.pid!, "SIGKILL");
-      } catch {
-        /* gone */
-      }
-      return true;
-    };
-    // The observer must have its grandchild BEFORE anything can kill it: the sample's own timeout is set far beyond any
-    // start, and the row WAITS for the grandchild's pid (bounded) instead of racing a fixed sleep against a cold start.
-    // stop()'s own parent-only kill then leaves the grandchild behind: the survivor the row is about.
+  /** A kill that ends the observer itself but not its group: a close event would read as success; the tree is alive. */
+  const parentOnly = (p: ChildProcess) => {
+    try {
+      process.kill(p.pid!, "SIGKILL");
+    } catch {
+      /* gone */
+    }
+    return true;
+  };
+  /**
+   * The observer must have its grandchild BEFORE anything can kill it: the sample's own timeout is set far beyond any
+   * start, and the run WAITS (up to `waitMs`) for the grandchild's pid instead of racing a fixed sleep against a cold
+   * start. stop()'s own parent-only kill then leaves the grandchild behind: the survivor the row is about.
+   */
+  async function parentOnlyRun(mode: string, waitMs: number): Promise<{ failures: string[]; grand: number[] }> {
+    const f = fake(mode, `parent-only-${mode}-${waitMs}`);
     const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 20_000, framed: f.framed, killer: parentOnly });
-    for (const end = Date.now() + 10_000; Date.now() < end && pids(`${f.pidFile}.grand`).length === 0; ) await new Promise((r) => setTimeout(r, 20));
+    for (const end = Date.now() + waitMs; Date.now() < end && pids(`${f.pidFile}.grand`).length === 0; ) await new Promise((r) => setTimeout(r, 20));
     expect(pids(`${f.pidFile}.grand`), "precondition: the observer spawned its grandchild before any kill").toHaveLength(1);
     await s.stop();
-    for (const pid of [...pids(`${f.pidFile}.grand`), ...pids(f.pidFile)]) recorded.push(pid); // killed by pid in afterEach
-    expect(s.failures.some((x) => /^possible surviving observer process: \d+$/.test(x)), JSON.stringify(s.failures)).toBe(true);
+    const grand = pids(`${f.pidFile}.grand`);
+    for (const pid of [...grand, ...pids(f.pidFile)]) recorded.push(pid); // killed by pid in afterEach
+    return { failures: s.failures, grand };
+  }
+
+  it.each([["stuck-child"], ["stuck-child-late"]])("a kill that reaps only the PARENT leaves a grandchild: the by-PID check sees it, and stop() reports the possible survivor (fake %s)", async (mode) => {
+    const r = await parentOnlyRun(mode, 10_000);
+    // Review R1 nit: the grandchild IS alive, checked independently, so a by-PID check that always says "alive" cannot pass.
+    expect(r.grand.map((pid) => alive(pid)), "the grandchild is not actually alive").toEqual([true]);
+    expect(r.failures.some((x) => /^possible surviving observer process: \d+$/.test(x)), JSON.stringify(r.failures)).toBe(true);
+  }, 60_000);
+
+  it("(review R1) the precondition TIMES OUT (an observer slower than the wait): the row fails, and NO process of its tree survives it", async () => {
+    const tag = "parent-only-stuck-child-late-100";
+    await expect(parentOnlyRun("stuck-child-late", 100)).rejects.toThrow(/precondition/);
+    // The late observer spawns its grandchild at ~600 ms: give it the chance, then nothing of this run may be alive.
+    await new Promise((r) => setTimeout(r, 1_500));
+    const left = [...pids(path.join(dir, `${tag}.pids.grand`)), ...pids(path.join(dir, `${tag}.pids`))].filter((pid) => alive(pid));
+    for (const pid of left) record(pid); // never leave them to the runner, even on this failure
+    expect(left, "a process of the timed-out run outlived it").toEqual([]);
   }, 60_000);
 
   it("a killer that REPORTS failure is an unconfirmed attempt even if the tree did die (its result is checked, never assumed)", async () => {
