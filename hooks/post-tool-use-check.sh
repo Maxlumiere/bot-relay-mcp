@@ -603,6 +603,12 @@ sys.stdout.write("%s\x1f%s" % (r[0], r[1]))
       liveness_heal_skipped "the resolver" "$rc"
       return 0
     fi
+    # Review R2: the CLI's complete kind=error answer loads with status 0 (the fault is in RELAY_RES_REASON), but it
+    # never established that the owner endpoint is absent: it is a failed resolver too, named the same way.
+    if [ "${RELAY_RES_KIND:-}" = error ]; then
+      liveness_heal_skipped "the resolver" 1
+      return 0
+    fi
   fi
   [ -n "${RELAY_RES_OWNER_ENDPOINT:-}" ] || return 0
   # Review R1 P2-2: the restamp's argument builder takes its time from the budget and runs under the watchdog, as every
