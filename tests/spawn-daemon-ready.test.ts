@@ -614,15 +614,27 @@ function getFreePortCalls(src: string): number {
     .reduce((n, l) => n + (l.match(/\bgetFreePort\s*\(/g)?.length ?? 0), 0);
 }
 
+/** What a STAYS file breaks: today, only its call count. */
+function staysViolations(entry: { calls: number }, src: string): string[] {
+  const got = getFreePortCalls(src);
+  return got === entry.calls ? [] : [`${got} getFreePort call(s), ${entry.calls} allowed`];
+}
+
 /**
  * Files that KEEP getFreePort on purpose, with the EXACT number of calls left and why: a call more fails (a new daemon
  * start on a getFreePort port would hide behind the entry), and so does a call less (the entry is stale).
  */
-const STAYS = new Map<string, { calls: number; why: string }>([
+type Stays = { calls: number; sites: Array<[string, string]>; why: string };
+const STAYS = new Map<string, Stays>([
   [
     "tests/cli-door-clients.test.ts",
     {
       calls: 2,
+      // Each permitted call, pinned: its line and the code line after it (what the port is used for).
+      sites: [
+        ["const closed = await getFreePort();", "fs.writeFileSync(c.record, JSON.stringify({ ...readRecord(c), port: closed }), { mode: 0o600 });"],
+        ["const port = await getFreePort();", "const c = remoteCase(\"pr1-remote-refused\", port);"],
+      ],
       why: "two DEAD ports, on purpose: a record rewritten to name a port nothing listens on, and a refused connection before the write. No daemon is started on either. Named: another process binding one in between would answer (low odds; that row would fail, not pass).",
     },
   ],
@@ -696,8 +708,20 @@ describe("item 9: the scan, no getFreePort outside the helper but the unmigrated
     expect([...UNMIGRATED].filter((f) => STAYS.has(f)), "a file on both lists").toEqual([]);
   });
 
+  // Review R1 (#525), nit: the count alone missed a newline before `(`, an aliased call, and a dead-port call swapped for
+  // a daemon start (the count unchanged).
+  it("the STAYS check's own controls: it sees every call form, and a swapped call site even when the count holds", () => {
+    expect(getFreePortCalls("const p = await getFreePort\n  ();"), "a newline before (").toBe(1);
+    expect(getFreePortCalls('import { getFreePort as gp } from "./_helpers/port.js";\nconst p = await gp();'), "an aliased call").toBe(1);
+    const entry: Stays = { calls: 2, sites: [["const a = await getFreePort();", "deadPort(a);"], ["const b = await getFreePort();", "deadPort(b);"]], why: "x" };
+    const good = "const a = await getFreePort();\ndeadPort(a);\nconst b = await getFreePort();\ndeadPort(b);\n";
+    const swapped = "const a = await getFreePort();\ndeadPort(a);\nconst b = await getFreePort();\nstartDaemon({ RELAY_HTTP_PORT: String(b) });\n";
+    expect(staysViolations(entry, good)).toEqual([]);
+    expect(staysViolations(entry, swapped), "a dead-port site swapped for a daemon start, the count unchanged").not.toEqual([]);
+  });
+
   it("each STAYS file calls getFreePort exactly the counted number of times (a new daemon start cannot hide behind its entry)", () => {
-    const counts = [...STAYS.entries()].map(([f, s]) => ({ f, want: s.calls, got: getFreePortCalls(fs.readFileSync(path.join(REPO_ROOT, f), "utf-8")) }));
-    expect(counts.filter((x) => x.got !== x.want), "a STAYS file whose getFreePort calls changed: migrate the new daemon start, or update the entry with its reason").toEqual([]);
+    const counts = [...STAYS.entries()].map(([f, s]) => ({ f, got: staysViolations(s, fs.readFileSync(path.join(REPO_ROOT, f), "utf-8")) }));
+    expect(counts.filter((x) => x.got.length > 0), "a STAYS file whose getFreePort calls changed: migrate the new daemon start, or update the entry with its reason").toEqual([]);
   });
 });

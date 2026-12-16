@@ -236,6 +236,27 @@ function relayWithEnv(env: NodeJS.ProcessEnv, args: string[], input = ""): Promi
 }
 
 /**
+ * The dead-port rows' pass condition: relay send could not reach a port NOTHING listens on, and says so as a plain
+ * failure: exit 2, never `unknown`. Pure.
+ */
+function refusedBeforeWrite(r: { status: number | null; stderr: string }): boolean {
+  return r.status === 2 && !/\bunknown\b/.test(r.stderr);
+}
+
+// Review R1 (#525): the dead-port rows take a port from getFreePort and release it before the CLI connects. Exit 2 with no
+// `unknown` is also what a connect TIMEOUT gives (nothing refused it: a full listen backlog, a filtered port), so the
+// condition must name the refusal itself.
+describe("review R1 (#525): a dead-port row passes only on a REAL refusal (ECONNREFUSED)", () => {
+  const P = "relay send: could not reach the daemon at 127.0.0.1:40001 — is it running? ";
+  it("ECONNREFUSED is a refusal; a connect timeout (nothing refused it) and an `unknown` are not", () => {
+    expect(refusedBeforeWrite({ status: 2, stderr: `${P}(the relay could not be reached (ECONNREFUSED))\n` })).toBe(true);
+    expect(refusedBeforeWrite({ status: 2, stderr: `${P}(the relay could not be reached (no connection within 3s))\n` }), "a connect timeout").toBe(false);
+    expect(refusedBeforeWrite({ status: 3, stderr: "relay send: unknown: the request was sent but no answer came (x), so the message may or may not be stored.\n" })).toBe(false);
+  });
+});
+
+
+/**
  * An INSTANCE relay, as every real install runs it: HOME/.bot-relay/instances/<id>/ (instance.json, config.json),
  * selected by RELAY_INSTANCE_ID, with NO RELAY_DB_PATH. Its daemon's owner record carries instance_id = <id> (an
  * explicit-RELAY_DB_PATH daemon's carries ""), and a verb that pins RELAY_DB_PATH mid-run must still present <id>.
@@ -1464,6 +1485,7 @@ describe("ADR-0052 PR1: relay send, LOCAL path: an owner door that took the requ
     await stopDaemon(d.child);
     expect(r.status, r.stderr).toBe(2);
     expect(r.stderr).not.toMatch(/\bunknown\b/);
+    expect(refusedBeforeWrite(r), `a real refusal of the dead port\n${r.stderr}`).toBe(true);
   }, 120_000);
 });
 
@@ -1765,6 +1787,7 @@ describe.skipIf(!REMOTE_IP)("ADR-0052 PR1: relay send, REMOTE path (/api/send-me
     const r = await relayWithEnv(remoteEnv(c, port), ["send", "pr1-peer", "hi", "--from", AGENT, "--timeout-ms", "3000"]);
     expect(r.status, r.stderr).toBe(2);
     expect(r.stderr).not.toMatch(/\bunknown\b/);
+    expect(refusedBeforeWrite(r), `a real refusal of the dead port\n${r.stderr}`).toBe(true);
   }, 60_000);
 
   it("review R3: a reset after the write, then a 200 success naming ANOTHER key: `unknown` (exit 3) with the key, never exit 0", async () => {
