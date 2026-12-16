@@ -42,7 +42,6 @@ const {
   registerAgent,
   sendMessage,
   getMessages,
-  closeAgentSession,
   getAgents,
 } = await import("../src/db.js");
 const { handleRegisterAgent } = await import("../src/tools/identity.js");
@@ -172,7 +171,8 @@ describe("v2.2.2 regression-from-released-bugs", () => {
     const sid = (getDb()
       .prepare("SELECT session_id FROM agents WHERE name = ?")
       .get("r6") as { session_id: string }).session_id;
-    closeAgentSession("r6", sid);
+    // closeAgentSession is removed (item 5c); the row as it left it still derives 'closed'.
+    getDb().prepare("UPDATE agents SET session_id = NULL, agent_status = 'closed', busy_expires_at = NULL, last_alive = NULL, agent_pid = NULL, agent_pid_start = NULL WHERE name = ? AND session_id = ?").run("r6", sid);
     const derived = getAgents().find((a) => a.name === "r6");
     expect(derived?.agent_status).toBe("closed");
     expect(derived?.agent_status).not.toBe("offline");

@@ -43,6 +43,11 @@ NAME = os.environ.get("RELAY_AGENT_NAME", "managed-py")
 ROLE = os.environ.get("RELAY_AGENT_ROLE", "worker")
 CAPABILITIES = os.environ.get("RELAY_AGENT_CAPABILITIES", "tasks,webhooks").split(",")
 TOKEN = os.environ.get("RELAY_AGENT_TOKEN", "")
+# Needs a relay with the session end (CHANGELOG: "An agent's channels and window bindings follow its registration"):
+# an OLDER relay ignores `mode` and DELETES the row on every shutdown.
+# The session this process registered with (register_agent's reply: agent.session_id). Shutdown ends THIS session
+# only: a newer process of the same agent that took the name is never touched.
+SESSION_ID = ""
 POLL_INTERVAL = int(os.environ.get("RELAY_POLL_INTERVAL", "5"))
 
 # v2.1 Phase 4b.2: this reference agent registers with managed=true so it
@@ -99,7 +104,7 @@ def rpc(tool_name: str, arguments: dict) -> dict:
 
 def register() -> str:
     """Register this agent. Returns the token (new or existing)."""
-    global TOKEN
+    global TOKEN, SESSION_ID
     if TOKEN:
         # Already have a token from a previous run — re-register to refresh
         # last_seen. Caps are immutable (v1.7.1) so they won't change.
@@ -109,6 +114,7 @@ def register() -> str:
             # is harmless (preserved) but signals intent on the dashboard.
             "managed": True,
         })
+        SESSION_ID = (result.get("agent") or {}).get("session_id") or ""
         print(f"[{NAME}] Re-registered (last_seen refreshed).", file=sys.stderr)
         return TOKEN
 
@@ -123,6 +129,7 @@ def register() -> str:
         print(f"[{NAME}] Registration failed: {result.get('error')}", file=sys.stderr)
         sys.exit(1)
 
+    SESSION_ID = (result.get("agent") or {}).get("session_id") or ""
     new_token = result.get("agent_token", "")
     if new_token:
         TOKEN = new_token
@@ -219,22 +226,35 @@ def handle_token_rotation(payload: dict) -> bool:
     )
     return True
 
-# --- Unregister (clean shutdown) ---
+# --- End the session (clean shutdown) ---
 
-def unregister():
-    """Remove ourselves from the relay so peers stop routing to us."""
+def end_session():
+    """End OUR session; keep the name. The relay keeps this agent's row, channel
+    memberships and window bindings, so the next start re-registers into the
+    same state. (A full unregister_agent, with no mode, RETIRES the name: its
+    memberships go with it. Use that only to retire this agent for good.)"""
+    if not SESSION_ID:
+        print(f"[{NAME}] No session to end (never registered).", file=sys.stderr)
+        return
     try:
-        result = rpc("unregister_agent", {"name": NAME})
-        removed = result.get("removed", False)
-        print(f"[{NAME}] Unregistered (removed={removed}).", file=sys.stderr)
+        result = rpc("unregister_agent", {
+            "name": NAME,
+            "mode": "session",
+            "expected_session_id": SESSION_ID,
+        })
+        print(
+            f"[{NAME}] Session ended (changed={result.get('changed', False)}"
+            f"{', ' + result['reason'] if result.get('reason') else ''}).",
+            file=sys.stderr,
+        )
     except Exception as e:
-        print(f"[{NAME}] Unregister failed (non-fatal): {e}", file=sys.stderr)
+        print(f"[{NAME}] Ending the session failed (non-fatal): {e}", file=sys.stderr)
 
 # --- Signal handlers for clean shutdown ---
 
 def shutdown_and_exit(signum=None, frame=None):
     print(f"\n[{NAME}] Shutting down (signal {signum})...", file=sys.stderr)
-    unregister()
+    end_session()
     sys.exit(0)
 
 signal.signal(signal.SIGINT, shutdown_and_exit)

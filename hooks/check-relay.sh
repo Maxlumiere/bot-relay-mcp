@@ -163,6 +163,13 @@ relay_budget_skipped() {
   command -v relay_verdict_raise >/dev/null 2>&1 || return 0
   relay_verdict_raise "DEGRADED" "no time budget left for $1 (${SECONDS}s spent)" " agent=\"${AGENT_NAME:-}\"" other
 }
+# relay_read_cut STEP RC [WHY] — a read the watchdog CUT (124) or that FAILED is a concluded fault, exactly like a step
+# skipped for budget: one named stderr line and DEGRADED. Its caller concludes NOTHING from what it printed.
+relay_read_cut() {
+  echo "[bot-relay] $1 did not finish (exit $2${3:+: $3}): nothing is concluded from it." >&2
+  command -v relay_verdict_raise >/dev/null 2>&1 || return 0
+  relay_verdict_raise "DEGRADED" "$1 did not finish" " agent=\"${AGENT_NAME:-}\"" other
+}
 
 RELAY_HOOK_PAYLOAD=""
 if [ ! -t 0 ] && relay_budget_for "the hook payload read" 2; then
@@ -1080,7 +1087,9 @@ elif [ -n "${RELAY_AGENT_TOKEN:-}" ]; then
   LIVENESS=""
   # INV-DB-01 slice 3: every sqlite3 read is gated on the relay's DB verdict (relay_hook_db_native_ok: a wasm
   # instance's DB has one opener, its owner; the skip is named once). A skipped read here falls through to register.
-  relay_hook_db_native_ok && relay_budget_for "the liveness read" 1 && LIVENESS=$(relay_run_capture "$RELAY_STEP_SECS" /dev/stdin sqlite3 "$DB_PATH" <<SQL 2>/dev/null
+  # A read that was cut or failed is named + DEGRADED and read as nothing: it falls through to register.
+  if relay_hook_db_native_ok && relay_budget_for "the liveness read" 1; then
+    LIVENESS=$(relay_run_capture "$RELAY_STEP_SECS" /dev/stdin sqlite3 "$DB_PATH" <<SQL 2>/dev/null
 .parameter set :name '$AGENT_NAME'
 SELECT CASE
   WHEN session_id IS NOT NULL AND session_id != ''
@@ -1090,6 +1099,13 @@ SELECT CASE
 FROM agents WHERE name = :name LIMIT 1;
 SQL
 )
+    RELAY_READ_RC=$?
+    if [ "$RELAY_READ_RC" -ne 0 ]; then
+      relay_read_cut "the liveness read" "$RELAY_READ_RC"
+      LIVENESS=""
+      RELAY_LIVENESS_CUT=1
+    fi
+  fi
   if [ "$LIVENESS" = "LIVE" ]; then
     SKIP_REGISTER=1
 
@@ -1128,11 +1144,23 @@ SELECT COALESCE(agent_pid,''), COALESCE(agent_pid_start,''), COALESCE(host_id,''
 FROM agents WHERE name = :name LIMIT 1;
 SQL
 )
-      RELAY_A_PID="${RELAY_ANCHOR_ROW%%|*}"
-      RELAY_A_REST="${RELAY_ANCHOR_ROW#*|}"
-      RELAY_A_START="${RELAY_A_REST%%|*}"
-      RELAY_A_HOST="${RELAY_A_REST##*|}"
-      RELAY_ANCHOR_VERDICT=$(relay_anchor_liveness "$RELAY_A_PID" "$RELAY_A_START" "$RELAY_A_HOST" "$RELAY_OWN_GUID")
+      RELAY_READ_RC=$?
+      # A row the read did not finish (cut, failed, or not exactly three fields) is NOT an anchor: an empty host there
+      # would read "unverifiable" and name --override against a binding that may be live. Named + DEGRADED, and the
+      # verdict stays empty, so no branch below fires. A READ row with empty fields ("||") keeps the unverifiable path.
+      RELAY_ANCHOR_PIPES="${RELAY_ANCHOR_ROW//[!|]/}"
+      RELAY_ANCHOR_VERDICT=""
+      if [ "$RELAY_READ_RC" -ne 0 ]; then
+        relay_read_cut "the anchor read" "$RELAY_READ_RC"
+      elif [ "${#RELAY_ANCHOR_PIPES}" -ne 2 ]; then
+        relay_read_cut "the anchor read" "$RELAY_READ_RC" "not a full row"
+      else
+        RELAY_A_PID="${RELAY_ANCHOR_ROW%%|*}"
+        RELAY_A_REST="${RELAY_ANCHOR_ROW#*|}"
+        RELAY_A_START="${RELAY_A_REST%%|*}"
+        RELAY_A_HOST="${RELAY_A_REST##*|}"
+        RELAY_ANCHOR_VERDICT=$(relay_anchor_liveness "$RELAY_A_PID" "$RELAY_A_START" "$RELAY_A_HOST" "$RELAY_OWN_GUID")
+      fi
 
       # The exact remedy command, path-quoted (the repo path can contain spaces).
       RELAY_BIN_ABS="$(cd "$HOOKS_DIR/.." 2>/dev/null && pwd)/bin/relay"
@@ -1340,7 +1368,52 @@ if [ -z "$DAEMON_REACHABLE" ] && command -v curl >/dev/null 2>&1 && relay_budget
     DAEMON_REACHABLE=0
   fi
 fi
-if [ "$RELAY_VERDICT" = "HEALTHY" ] && command -v relay_verdict_set >/dev/null 2>&1; then
+# After a CUT liveness read the verdict is already DEGRADED (relay_read_cut), so the HEALTHY-only branches below would
+# drop every register result. Here each one RAISES instead. ONLY the tool result's TOP-LEVEL error_code decides: the
+# reply is DECODED (the JSON-RPC answer, then its text content as a JSON object), never matched as text, so a nested
+# field or a code quoted in a message can never pass as the collision:
+#   ok (no error): nothing; NAME_COLLISION_ACTIVE: the cut caused it (a live row fell through to register), so the
+#   DEGRADED stands; MINT_SECRET_REQUIRED: its own REGISTER_FAILED text; any other code, none, or a reply that could not
+#   be decoded (malformed, or the decode itself cut or skipped, named): REGISTER_FAILED (fail closed).
+#   curl unavailable or the daemon unreachable: that reason JOINS the cut's DEGRADED.
+# Without a cut, the branches after this one are main's, unchanged.
+# The decoder prints ok | CODE:<X> | none | undecodable. It reads the reply the way it was sent: SSE per EVENT (its
+# data lines joined by "\n"; an event ends at a blank line; event/id/retry fields and comments ignored; any other line
+# fails closed), or the door's one JSON value; the trailing HTTP_STATUS line is set aside first. Every message must
+# parse (none is ever skipped); a notification (a method, no result) is not an answer. It takes EXACTLY ONE JSON-RPC answer, the register's own
+# (jsonrpc 2.0, id 1: the request's id), and a strict envelope: a result OBJECT whose content is an array with a [0].text
+# string and whose isError is a boolean or absent. Several answers, another id, or any other shape: undecodable. (A
+# duplicate top-level key follows JSON.parse: the last one wins.) Node is already a hook dependency (the relay CLI); it
+# runs under the watchdog at its share of the budget.
+RELAY_REG_DECODE_JS='/*relay-reg-decode*/let s="";process.stdin.on("data",(d)=>{s+=d;}).on("end",()=>{const out=(v)=>process.stdout.write(v);const isObj=(v)=>!!v&&typeof v==="object"&&!Array.isArray(v);const lines=s.replace(/\r\n?/g,"\n").split("\n");while(lines.length&&lines[lines.length-1].trim()==="")lines.pop();if(lines.length&&/^HTTP_STATUS:\d+$/.test(lines[lines.length-1].trim()))lines.pop();const sse=lines.some((l)=>/^(data|event|id|retry):/.test(l));const msgs=[];if(sse){let data=null;const end=()=>{if(data!==null){msgs.push(data.join("\n"));data=null;}};for(const l of lines){if(l===""){end();continue;}if(l.startsWith(":"))continue;const m=/^(data|event|id|retry)(?::(.*))?$/.exec(l);if(!m)return out("undecodable");if(m[1]==="data"){const v=(m[2]||"").replace(/^ /,"");(data=data||[]).push(v);}}end();}else{const t=lines.join("\n").trim();if(t!=="")msgs.push(t);}const answers=[];for(const raw of msgs){let o;try{o=JSON.parse(raw);}catch(e){return out("undecodable");}if(!isObj(o))return out("undecodable");if("result" in o||"error" in o)answers.push(o);else if(typeof o.method!=="string")return out("undecodable");}if(answers.length!==1)return out("undecodable");const m=answers[0];if(m.jsonrpc!=="2.0"||m.id!==1)return out("undecodable");if(!("result" in m))return out(isObj(m.error)?"none":"undecodable");const r=m.result;if(!isObj(r))return out("undecodable");if("isError" in r&&typeof r.isError!=="boolean")return out("undecodable");const c0=Array.isArray(r.content)?r.content[0]:null;if(!isObj(c0)||typeof c0.text!=="string")return out("undecodable");if(r.isError!==true)return out("ok");let t;try{t=JSON.parse(c0.text);}catch(e){return out("undecodable");}if(!isObj(t))return out("undecodable");const c=t.error_code;out(typeof c==="string"&&/^[A-Z][A-Z0-9_]{0,63}$/.test(c)?"CODE:"+c:"none");});'
+if [ "${RELAY_LIVENESS_CUT:-0}" = 1 ] && command -v relay_verdict_raise >/dev/null 2>&1; then
+  if [ "$RELAY_CRED_ROUTE" != door ] && ! command -v curl >/dev/null 2>&1; then
+    relay_verdict_raise "DEGRADED" "curl unavailable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\"" other
+  elif [ "$DAEMON_REACHABLE" = "0" ]; then
+    relay_verdict_raise "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$HTTP_PORT\"" other
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ]; then
+    RELAY_REG_DECODED="undecodable"
+    if relay_budget_for "the register reply decode" 2; then
+      RELAY_REG_DECODED=$(relay_run_capture "$RELAY_STEP_SECS" /dev/stdin node -e "$RELAY_REG_DECODE_JS" <<<"${REG_BODY:-}" 2>/dev/null)
+      RELAY_READ_RC=$?
+      if [ "$RELAY_READ_RC" -ne 0 ]; then
+        relay_read_cut "the register reply decode" "$RELAY_READ_RC"
+        RELAY_REG_DECODED="undecodable"
+      fi
+    fi
+    case "$RELAY_REG_DECODED" in
+      ok | CODE:NAME_COLLISION_ACTIVE) : ;;
+      CODE:MINT_SECRET_REQUIRED)
+        relay_verdict_raise "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$RELAY_MINT_SECRET_FILE\"" ;;
+      CODE:*)
+        relay_verdict_raise "REGISTER_FAILED" "register_agent returned an error (error_code ${RELAY_REG_DECODED#CODE:})" " agent=\"$AGENT_NAME\"" ;;
+      none)
+        relay_verdict_raise "REGISTER_FAILED" "register_agent returned an error (error_code none)" " agent=\"$AGENT_NAME\"" ;;
+      *)
+        relay_verdict_raise "REGISTER_FAILED" "register_agent's reply could not be decoded (error_code unknown)" " agent=\"$AGENT_NAME\"" ;;
+    esac
+  fi
+elif [ "$RELAY_VERDICT" = "HEALTHY" ] && command -v relay_verdict_set >/dev/null 2>&1; then
   if [ "$RELAY_CRED_ROUTE" != door ] && ! command -v curl >/dev/null 2>&1; then
     relay_verdict_set "DEGRADED" "curl unavailable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\""
   elif [ "$DAEMON_REACHABLE" = "0" ]; then
@@ -1620,6 +1693,11 @@ GROUP BY class
 ORDER BY CASE class WHEN 'orchestrator' THEN 0 WHEN 'builder' THEN 1 WHEN 'advisory' THEN 2 WHEN 'auditor' THEN 3 ELSE 4 END;
 SQL
 )
+  RELAY_READ_RC=$?
+  if [ "$RELAY_READ_RC" -ne 0 ]; then
+    relay_read_cut "the team map read" "$RELAY_READ_RC"
+    TOPOLOGY=""
+  fi
   if [ -n "$TOPOLOGY" ]; then
     echo "[RELAY] Team (by class):"
     echo "$TOPOLOGY"
