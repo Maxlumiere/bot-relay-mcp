@@ -196,7 +196,47 @@ function seedStale(d: Daemon, name: string): void {
   realSql(d.dbPath, `UPDATE agents SET session_id='${SEED_SESSION}', last_seen='${new Date(Date.now() - 600_000).toISOString()}', agent_status='idle', host_shell_pids='[999999]' WHERE name='${name}';`);
 }
 
-const verdictLine = (stdout: string): string => stdout.split("\n").filter((l) => l.includes("VERDICT=")).pop() ?? "";
+/**
+ * A FAKE register reply. The hook copy's bin/ (a link to the real one) becomes a directory holding a `relay` wrapper:
+ * `relay owner tool register_agent …` prints the reply in RELAY_TEST_FAKE_REGISTER (the shape `relay owner tool`
+ * prints: the JSON-RPC answer, then HTTP_STATUS:200); every other call runs the REAL relay CLI. The door itself is
+ * real (a real daemon owns the DB), so only the register ANSWER is chosen: an error_code a daemon will not easily give.
+ */
+const REPLY_FILE = path.join(TEST_ROOT, "fake-register-reply.txt");
+function fakeRegister(inner: Record<string, unknown>): void {
+  const binDir = path.join(TEST_ROOT, "bot-relay-mcp", "bin");
+  if (fs.lstatSync(binDir).isSymbolicLink()) {
+    fs.unlinkSync(binDir);
+    fs.mkdirSync(binDir);
+    const wrapper = [
+      "#!/usr/bin/env node",
+      'const fs = require("fs");',
+      'const { spawnSync } = require("child_process");',
+      "const a = process.argv.slice(2);",
+      'const f = process.env.RELAY_TEST_FAKE_REGISTER;',
+      'if (f && a[0] === "owner" && a[1] === "tool" && a[2] === "register_agent") {',
+      '  fs.appendFileSync(f + ".hits", "hit\\n");',
+      '  process.stdout.write(fs.readFileSync(f, "utf8"));',
+      "  process.exit(0);",
+      "}",
+      `const r = spawnSync(process.execPath, [${JSON.stringify(path.join(REPO_ROOT, "bin", "relay"))}, ...a], { stdio: "inherit" });`,
+      "process.exit(r.status === null ? 1 : r.status);",
+      "",
+    ].join("\n");
+    fs.writeFileSync(path.join(binDir, "relay"), wrapper, { mode: 0o755 });
+  }
+  const result = { content: [{ type: "text", text: JSON.stringify(inner, null, 2) }], isError: true };
+  fs.writeFileSync(REPLY_FILE, JSON.stringify({ jsonrpc: "2.0", id: 1, result }) + "\nHTTP_STATUS:200\n");
+  fs.rmSync(REPLY_FILE + ".hits", { force: true });
+}
+const fakeHits = (): number => (fs.existsSync(REPLY_FILE + ".hits") ? fs.readFileSync(REPLY_FILE + ".hits", "utf8").split("\n").filter(Boolean).length : 0);
+
+/** The hook's ONE verdict line: a run that prints none, or more than one, fails the row (never "the last one"). */
+const oneVerdict = (stdout: string): string => {
+  const lines = stdout.split("\n").filter((l) => l.includes("VERDICT="));
+  expect(lines, `exactly ONE VERDICT line on stdout:\n${stdout}`).toHaveLength(1);
+  return lines[0];
+};
 
 beforeEach(async () => {
   if (fs.existsSync(TEST_ROOT)) fs.rmSync(TEST_ROOT, { recursive: true, force: true });
@@ -221,8 +261,8 @@ const NO_ANCHOR_VERDICT = (out: string, stdout: string): void => {
   expect(out, "no UNVERIFIABLE banner").not.toMatch(/LIVENESS UNVERIFIABLE/);
   expect(out, "no --override remedy").not.toMatch(/--override/);
   expect(out, "no UNWAKEABLE banner").not.toMatch(/UNWAKEABLE: STALE BINDING/);
-  expect(verdictLine(stdout), out).toMatch(/VERDICT=DEGRADED\b/);
-  expect(verdictLine(stdout), out).toMatch(/the anchor read did not finish/);
+  expect(oneVerdict(stdout), out).toMatch(/VERDICT=DEGRADED\b/);
+  expect(oneVerdict(stdout), out).toMatch(/the anchor read did not finish/);
 };
 
 describe.skipIf(!GUID)("SessionStart: the anchor read (the dead-anchor diagnostic)", () => {
@@ -254,7 +294,7 @@ describe.skipIf(!GUID)("SessionStart: the anchor read (the dead-anchor diagnosti
     const r = runHook();
     expect(r.out).toMatch(/LIVENESS UNVERIFIABLE/);
     expect(r.out).toMatch(/release-binding stale --override/);
-    expect(verdictLine(r.stdout), r.out).toMatch(/VERDICT=TAKEOVER_LIVENESS_UNVERIFIABLE\b/);
+    expect(oneVerdict(r.stdout), r.out).toMatch(/VERDICT=TAKEOVER_LIVENESS_UNVERIFIABLE\b/);
     expect(r.stderr, r.out).not.toMatch(NAMED_ANCHOR);
   }, 60_000);
   it("4. KNOWN-GOOD: a DEAD anchor read quickly → UNWAKEABLE, unchanged", async () => {
@@ -262,7 +302,7 @@ describe.skipIf(!GUID)("SessionStart: the anchor read (the dead-anchor diagnosti
     writeStub(null, null);
     const r = runHook();
     expect(r.out).toMatch(/UNWAKEABLE: STALE BINDING/);
-    expect(verdictLine(r.stdout), r.out).toMatch(/VERDICT=UNWAKEABLE\b/);
+    expect(oneVerdict(r.stdout), r.out).toMatch(/VERDICT=UNWAKEABLE\b/);
     expect(r.stderr, r.out).not.toMatch(NAMED_ANCHOR);
   }, 60_000);
 });
@@ -288,7 +328,7 @@ describe("SessionStart: the liveness read and the team map", () => {
       const cut = runHook(env);
       expect(stubHits(), "the stub saw the liveness read").toBe(1);
       expect(cut.stderr, cut.out).toMatch(LIVENESS_CUT);
-      expect(verdictLine(cut.stdout), cut.out).toMatch(/VERDICT=DEGRADED\b.*the liveness read did not finish/);
+      expect(oneVerdict(cut.stdout), cut.out).toMatch(/VERDICT=DEGRADED\b.*the liveness read did not finish/);
       expect(session(), `registration ran (the fall-through stays): the session rotated: ${cut.out}`).not.toBe(SEED_SESSION);
       // (b) A FRESH LIVE row. CONTROL: read in time, registration is SKIPPED (the session is unchanged).
       seedFreshLive(d, "stale");
@@ -306,7 +346,7 @@ describe("SessionStart: the liveness read and the team map", () => {
       const liveCut = runHook(env);
       expect(liveCut.stderr, liveCut.out).toMatch(LIVENESS_CUT);
       expect(liveCut.out, "no anchor diagnostic from a read that did not finish").not.toMatch(/LIVENESS UNVERIFIABLE|UNWAKEABLE: STALE BINDING/);
-      expect(verdictLine(liveCut.stdout), liveCut.out).toMatch(/VERDICT=DEGRADED\b.*the liveness read did not finish/);
+      expect(oneVerdict(liveCut.stdout), liveCut.out).toMatch(/VERDICT=DEGRADED\b.*the liveness read did not finish/);
       expect(registerCalls(), `registration was attempted (the fall-through stays): ${liveCut.out}`).toBe(before + 1);
     } finally {
       await stopAndRemove(d.proc, d.root);
@@ -319,7 +359,7 @@ describe("SessionStart: the liveness read and the team map", () => {
     const r = runHook({ RELAY_ONBOARD_TOPOLOGY: "1" });
     expect(stubHits(), "the stub saw the team map read").toBe(1);
     expect(r.stderr, r.out).toMatch(/\[bot-relay\] the team map read did not finish \(exit \d+\)/);
-    expect(verdictLine(r.stdout), r.out).toMatch(/the team map read did not finish/);
+    expect(oneVerdict(r.stdout), r.out).toMatch(/the team map read did not finish/);
   }, 60_000);
   it("7. CONTROL: a fast, healthy run (no stub match) → none of the new lines, and the verdict is the same as with no stub at all", async () => {
     await seedLiveRow({ pid: LIVE_PID, start: pidStart(LIVE_PID), host: GUID || null });
@@ -328,6 +368,84 @@ describe("SessionStart: the liveness read and the team map", () => {
     expect(withStub.out).not.toMatch(/did not finish/);
     fs.rmSync(STUB_DIR, { recursive: true, force: true });
     const plain = runHook({ RELAY_ONBOARD_TOPOLOGY: "1" });
-    expect(verdictLine(withStub.stdout), `${withStub.out}\n=== plain\n${plain.out}`).toBe(verdictLine(plain.stdout));
+    expect(oneVerdict(withStub.stdout), `${withStub.out}\n=== plain\n${plain.out}`).toBe(oneVerdict(plain.stdout));
   }, 60_000);
+});
+
+/**
+ * After a CUT liveness read, the register RESULT still decides the verdict (ruling on the #519 review): the result
+ * branches RAISE (never the HEALTHY-only set), keyed on the reply's structured error_code, never its message text.
+ *   NAME_COLLISION_ACTIVE → the cut caused it: DEGRADED "the liveness read did not finish" stands (row 5(b), a real daemon);
+ *   any OTHER error_code → REGISTER_FAILED; MINT_SECRET_REQUIRED → its own REGISTER_FAILED with the secret_file hint;
+ *   an error with NO error_code → REGISTER_FAILED (fail closed); an unreachable daemon → its reason JOINS the DEGRADED.
+ * With NO cut the block is main's, byte for byte (the control row).
+ */
+describe("SessionStart: after a CUT liveness read, the register result still decides", () => {
+  const LIVENESS_CUT = /\[bot-relay\] the liveness read did not finish \(exit \d+\)/;
+  async function withDaemon(row: (d: Daemon, env: Record<string, string>) => Promise<void> | void): Promise<void> {
+    const d = await startDaemon();
+    try {
+      const token = await registerToken(d, "stale");
+      expect(token, "the daemon minted a token").toMatch(/^[A-Za-z0-9_=.-]{8,128}$/);
+      const env = { HOME: d.root, RELAY_HOME: d.root, RELAY_DB_PATH: d.dbPath, RELAY_HTTP_PORT: String(d.port), RELAY_AGENT_TOKEN: token, RELAY_TEST_FAKE_REGISTER: REPLY_FILE };
+      await row(d, env);
+    } finally {
+      await stopAndRemove(d.proc, d.root);
+    }
+  }
+
+  it("R2-1. a STALE row, a cut liveness read, and a register error with ANOTHER error_code (INTERNAL, VALIDATION) → REGISTER_FAILED naming the code", async () => {
+    await withDaemon((d, env) => {
+      for (const code of ["INTERNAL", "VALIDATION"]) {
+        seedStale(d, "stale");
+        writeStub("liveness", { kind: "slow" });
+        fakeRegister({ success: false, error: `a ${code} failure`, error_code: code });
+        const r = runHook(env);
+        expect(fakeHits(), `${code}: the register call reached the fake answer: ${r.out}`).toBe(1);
+        expect(r.stderr, r.out).toMatch(LIVENESS_CUT);
+        expect(oneVerdict(r.stdout), `${code}: ${r.out}`).toMatch(new RegExp(`VERDICT=REGISTER_FAILED\\b.*error_code ${code}`));
+      }
+    });
+  }, 90_000);
+  it("R2-2. a cut liveness read and MINT_SECRET_REQUIRED → REGISTER_FAILED with its own text and the secret_file hint", async () => {
+    await withDaemon((d, env) => {
+      seedStale(d, "stale");
+      writeStub("liveness", { kind: "slow" });
+      fakeRegister({ success: false, error: "a new name needs the registration secret", error_code: "MINT_SECRET_REQUIRED" });
+      const r = runHook(env);
+      expect(fakeHits(), r.out).toBe(1);
+      expect(oneVerdict(r.stdout), r.out).toMatch(/VERDICT=REGISTER_FAILED\b.*\(MINT_SECRET_REQUIRED\).*secret_file=/);
+    });
+  }, 90_000);
+  it("R2-4. a cut liveness read and an error with NO error_code → REGISTER_FAILED (fail closed)", async () => {
+    await withDaemon((d, env) => {
+      seedStale(d, "stale");
+      writeStub("liveness", { kind: "slow" });
+      fakeRegister({ success: false, error: "no code at all; the text even says error_code NAME_COLLISION_ACTIVE" });
+      const r = runHook(env);
+      expect(fakeHits(), r.out).toBe(1);
+      expect(oneVerdict(r.stdout), r.out).toMatch(/VERDICT=REGISTER_FAILED\b.*register_agent returned an error/);
+    });
+  }, 90_000);
+  it("R2-5. a cut liveness read with the daemon UNREACHABLE → DEGRADED naming BOTH reasons", async () => {
+    await seedLiveRow({ pid: LIVE_PID, start: pidStart(LIVE_PID), host: GUID || null });
+    writeStub("liveness", { kind: "slow" });
+    const r = runHook();
+    expect(r.stderr, r.out).toMatch(LIVENESS_CUT);
+    const v = oneVerdict(r.stdout);
+    expect(v, r.out).toMatch(/VERDICT=DEGRADED\b/);
+    expect(v, r.out).toMatch(/the liveness read did not finish/);
+    expect(v, r.out).toMatch(/daemon unreachable: register skipped/);
+  }, 60_000);
+  it("R2-6. CONTROL, NO cut: a STALE row whose register answers NAME_COLLISION_ACTIVE → REGISTER_FAILED, exactly as on main", async () => {
+    await withDaemon((d, env) => {
+      seedStale(d, "stale");
+      writeStub(null, null);
+      fakeRegister({ success: false, error: "held", error_code: "NAME_COLLISION_ACTIVE" });
+      const r = runHook(env);
+      expect(fakeHits(), r.out).toBe(1);
+      expect(r.out).not.toMatch(/did not finish/);
+      expect(oneVerdict(r.stdout), r.out).toMatch(/VERDICT=REGISTER_FAILED reason="register_agent returned an error \(for example the name is held by another live agent\)"/);
+    });
+  }, 90_000);
 });
