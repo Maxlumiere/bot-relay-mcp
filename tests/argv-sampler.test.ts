@@ -383,12 +383,33 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
   async function parentOnlyRun(mode: string, waitMs: number): Promise<{ failures: string[]; grand: number[] }> {
     const f = fake(mode, `parent-only-${mode}-${waitMs}`);
     const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 20_000, framed: f.framed, killer: parentOnly });
-    for (const end = Date.now() + waitMs; Date.now() < end && pids(`${f.pidFile}.grand`).length === 0; ) await new Promise((r) => setTimeout(r, 20));
-    expect(pids(`${f.pidFile}.grand`), "precondition: the observer spawned its grandchild before any kill").toHaveLength(1);
-    await s.stop();
-    const grand = pids(`${f.pidFile}.grand`);
-    for (const pid of [...grand, ...pids(f.pidFile)]) recorded.push(pid); // killed by pid in afterEach
-    return { failures: s.failures, grand };
+    try {
+      for (const end = Date.now() + waitMs; Date.now() < end && pids(`${f.pidFile}.grand`).length === 0; ) await new Promise((r) => setTimeout(r, 20));
+      expect(pids(`${f.pidFile}.grand`), "precondition: the observer spawned its grandchild before any kill").toHaveLength(1);
+      await s.stop();
+      const grand = pids(`${f.pidFile}.grand`);
+      for (const pid of [...grand, ...pids(f.pidFile)]) record(pid); // killed by pid in afterEach
+      return { failures: s.failures, grand };
+    } catch (err) {
+      // Review R1: a run that FAILS (the precondition timed out, or stop() threw) leaves no tree behind. Stop the sampler
+      // (its own killer ends the observer it holds, even one that has not written its pid file yet), then kill every
+      // recorded process and its group, and re-scan briefly for a grandchild that appeared meanwhile.
+      await Promise.race([s.stop().catch(() => {}), new Promise((r) => setTimeout(r, 12_000))]);
+      for (const end = Date.now() + 1_000; Date.now() < end; ) {
+        for (const pid of [...pids(f.pidFile), ...pids(`${f.pidFile}.grand`)]) {
+          record(pid);
+          for (const target of process.platform === "win32" ? [pid] : [-pid, pid]) {
+            try {
+              process.kill(target, "SIGKILL");
+            } catch {
+              /* gone, or not a group leader */
+            }
+          }
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw err;
+    }
   }
 
   it.each([["stuck-child"], ["stuck-child-late"]])("a kill that reaps only the PARENT leaves a grandchild: the by-PID check sees it, and stop() reports the possible survivor (fake %s)", async (mode) => {
