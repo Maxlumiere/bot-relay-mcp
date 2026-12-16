@@ -7,14 +7,15 @@
  * Item 5c, the migration (v30 → v31): channel_members gets its foreign key to agents(name) ON DELETE CASCADE (the CHILD
  * table rebuilt, the v30 pattern), the memberships of names that no longer exist are swept (counted, logged), and the
  * AFTER DELETE trigger that supersedes a deleted name's current bindings is installed. Run on the driver this process
- * selects (RELAY_SQLITE_DRIVER): the native default here; tests/item-5c-v31-migration-wasm.test.ts runs it on wasm.
+ * selects: the native driver here. The wasm twin is tests/item-5c-v31-migration-wasm.test.ts; the rows are written out
+ * in each file (`vitest list` reads the titles statically), as in agent-capabilities-fk-wasm.test.ts.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
 
-const DRIVER = process.env.ITEM5C_DRIVER === "wasm" ? "wasm" : "native";
+const DRIVER = "native" as const;
 const TEST_DB_DIR = path.join(os.tmpdir(), `bot-relay-5c-mig-${DRIVER}-` + process.pid);
 const TEST_DB_PATH = path.join(TEST_DB_DIR, "relay.db");
 process.env.RELAY_DB_PATH = TEST_DB_PATH;
@@ -22,8 +23,7 @@ delete process.env.RELAY_AGENT_TOKEN;
 delete process.env.RELAY_AGENT_NAME;
 delete process.env.RELAY_AGENT_ROLE;
 delete process.env.RELAY_AGENT_CAPABILITIES;
-if (DRIVER === "wasm") process.env.RELAY_SQLITE_DRIVER = "wasm";
-else delete process.env.RELAY_SQLITE_DRIVER;
+delete process.env.RELAY_SQLITE_DRIVER;
 
 const dbm = await import("../src/db.js");
 const { registerAgent, getDb, closeDb, initializeDb, createChannel, upsertAgentBinding, listAgentBindings, getLocalEdgeId } = dbm;
