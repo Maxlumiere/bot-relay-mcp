@@ -94,6 +94,8 @@ describe("the live-relay guard's clock-step tripwire (a wall clock stepped back 
     shiftWall(-200);
     const v = verdict(before);
     expect(v.fail, v.lines.join("\n")).toBe(true);
+    // Review R1 nit: the output NAMES the offender, not only fail=true.
+    expect(v.lines.some((l) => /new agent not-the-fleet/.test(l)), v.lines.join("\n")).toBe(true);
     expect(v.lines.join("\n"), v.lines.join("\n")).toMatch(STEPPED);
   });
 });
