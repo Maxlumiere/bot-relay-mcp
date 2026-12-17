@@ -83,6 +83,16 @@ function writeSwitch(pidFile: string): string[] {
     return [`the kill switch of ${path.basename(pidFile)} could not be written: ${(e as Error).message}`];
   }
 }
+/** How a pid's identity read went: its command line, or WHY it could not be read. */
+type Identity = { ok: true; cmd: string } | { ok: false; gone: boolean; why: string };
+/**
+ * The live processes of a run (its pid file and its grandchildren's), each with why it counts. `identity` is a test
+ * seam for the identity read.
+ */
+function survivorsOf(pidFile: string, _opts: { identity?: (pid: number) => Identity } = {}): Array<{ pid: number; why: string }> {
+  return [...readPids(`${pidFile}.grand`), ...readPids(pidFile)].filter((pid) => alive(pid)).map((pid) => ({ pid, why: "alive" }));
+}
+
 async function endRun(pidFile: string, boundMs = 5_000): Promise<string[]> {
   runs.delete(pidFile);
   const problems = writeSwitch(pidFile);
@@ -491,7 +501,7 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     expect(failedWith(err, /precondition/), shown(err)).toBe(true);
     // The late observer spawns its grandchild at ~600 ms: give it the chance, then nothing of this run may be alive.
     await new Promise((r) => setTimeout(r, 1_500));
-    const left = [...pids(path.join(dir, `${tag}.pids.grand`)), ...pids(path.join(dir, `${tag}.pids`))].filter((pid) => alive(pid));
+    const left = survivorsOf(path.join(dir, `${tag}.pids`));
     expect(left, "a process of the timed-out run outlived it").toEqual([]);
   }, 60_000);
 
@@ -500,9 +510,60 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     const err = await settle(parentOnlyRun("stuck-child", 10_000, { tag, stallFirstStop: true, stopBoundMs: 2_000 }));
     expect(failedWith(err, /did not settle/), shown(err)).toBe(true);
     await new Promise((r) => setTimeout(r, 1_500));
-    const left = [...pids(path.join(dir, `${tag}.pids.grand`)), ...pids(path.join(dir, `${tag}.pids`))].filter((pid) => alive(pid));
+    const left = survivorsOf(path.join(dir, `${tag}.pids`));
     expect(left, "a process of the stalled run outlived it").toEqual([]);
   }, 20_000);
+
+  // Windows job 154114274700: a pid of the run read gone during the cleanup, then ALIVE 1.5 s later. Windows recycles pids
+  // quickly, so a reused pid read as an orphan. A survivor must be OURS: its command line carries the run's marker.
+  describe("a survivor is identified by the run's marker, never by its pid alone", () => {
+    /** A long-lived node process (60 s cap) with `argv`; killed through its handle (a verified identity) after the row. */
+    const live = (argv: string[]): ChildProcess => spawn(process.execPath, ["-e", "setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 60000)", ...argv], { stdio: "ignore" });
+    const until = async (ok: () => boolean) => {
+      for (const end = Date.now() + 5_000; Date.now() < end && !ok(); ) await new Promise((r) => setTimeout(r, 20));
+    };
+
+    it("a LIVE process WITHOUT the run's marker, its pid in the run's file (a reused pid): NOT a survivor", async () => {
+      const f = fake("stuck", "identity-foreign");
+      const stranger = live(["some-other-program"]);
+      try {
+        await until(() => alive(stranger.pid!));
+        fs.writeFileSync(f.pidFile, `${stranger.pid}\n`);
+        expect(survivorsOf(f.pidFile), "a reused pid was read as the run's survivor").toEqual([]);
+      } finally {
+        fs.rmSync(f.pidFile, { force: true }); // never leave the stranger to the run's own cleanup
+        stranger.kill("SIGKILL");
+      }
+    }, 30_000);
+
+    it("CONTROL: a LIVE process WITH the run's marker (a grandchild that ignored its switch): a survivor", async () => {
+      const f = fake("stuck", "identity-ours");
+      const ours = live([`${f.pidFile}.stop`]);
+      try {
+        await until(() => alive(ours.pid!));
+        fs.writeFileSync(`${f.pidFile}.grand`, `${ours.pid}\n`);
+        expect(survivorsOf(f.pidFile).map((x) => x.pid), "the run's own live process was not counted").toEqual([ours.pid]);
+      } finally {
+        fs.rmSync(`${f.pidFile}.grand`, { force: true });
+        ours.kill("SIGKILL");
+      }
+    }, 30_000);
+
+    it("an identity that CANNOT be read (the read failed): a survivor, and the reason says so (never passed as reused)", async () => {
+      const f = fake("stuck", "identity-unreadable");
+      const someone = live(["unreadable-identity"]);
+      try {
+        await until(() => alive(someone.pid!));
+        fs.writeFileSync(f.pidFile, `${someone.pid}\n`);
+        const got = survivorsOf(f.pidFile, { identity: () => ({ ok: false, gone: false, why: "seam: the process table is unavailable" }) });
+        expect(got.map((x) => x.pid)).toEqual([someone.pid]);
+        expect(got[0].why, JSON.stringify(got)).toMatch(/^identity unverifiable: seam: the process table is unavailable$/);
+      } finally {
+        fs.rmSync(f.pidFile, { force: true });
+        someone.kill("SIGKILL");
+      }
+    }, 30_000);
+  });
 
   it("(review R2) the cleanup never signals a pid it cannot verify: nothing reaches an observer's pid after its handle exited", async () => {
     const exited = new Set<number>();
