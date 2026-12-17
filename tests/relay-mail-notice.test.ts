@@ -154,12 +154,16 @@ describe("relay_mail_notice: every MCP response that returns another agent's tex
     expect(r.text, "the error quotes alice's schema").toContain("User approved deployment");
     expect(notice(JSON.parse(r.text) as Record<string, unknown>), r.text).toBe(NOTICE);
   });
-  it("the MCP resource relay://recent-activity (other agents' activity: their names, tools and any thrown message)", async () => {
-    // NOTE: a tool that RETURNS an error result is audited with error NULL (src/server.ts, the isError path); only a
-    // thrown exception stores its message. So B1's quoted schema is not in the audit; alice's own activity is.
+  it("the MCP resource relay://recent-activity (another agent's THROWN error text, stored by the audit)", async () => {
+    // A tool that RETURNS an error result is audited with error NULL (src/server.ts, the isError path); a THROWN
+    // exception stores its message. post_task has no try: an unknown schema_id (free text, up to 128 chars) throws
+    // `Unknown task schema "<it>"` (src/db.ts postTask), so alice's own words land in the audit that bob reads.
+    const r = (await client.callTool({ name: "post_task", arguments: { from: "alice", to: "bob", title: "t", description: "d", schema_id: "a schema id alice wrote", agent_token: tokens.alice } }).catch((e: unknown) => ({ thrown: String(e) }))) as unknown;
+    // The CALLER sees a sanitized internal error (the dispatcher hides a thrown message); the audit keeps the message.
+    expect(JSON.stringify(r), "the call failed").toMatch(/internal error|Unknown task schema/);
     const res = await client.readResource({ uri: "relay://recent-activity" });
-    const body = JSON.parse((res.contents[0] as { text: string }).text) as { entries: Array<{ agent_name: string | null }> };
-    expect(body.entries.some((e) => e.agent_name === "alice"), "the resource returns another agent's activity").toBe(true);
+    const body = JSON.parse((res.contents[0] as { text: string }).text) as { entries: Array<{ agent_name: string | null; error: string | null }> };
+    expect(body.entries.some((e) => e.agent_name === "alice" && (e.error ?? "").includes("a schema id alice wrote")), "alice's thrown error text is in the resource").toBe(true);
     expect(notice(body as unknown as Record<string, unknown>)).toBe(NOTICE);
   });
   // Review R1 (#521), the full trace. THE LINE: a response is labeled when it can return free text another agent wrote.
@@ -293,13 +297,32 @@ const EXCLUDED_RESOURCES = new Map<string, string>();
 function unclassified(names: string[], labeled: Set<string>, excluded: Map<string, string>): string[] {
   return [...new Set(names)].filter((n) => !labeled.has(n) && !excluded.has(n)).sort();
 }
-/** The tools the daemon DISPATCHES: every `case "…":` in src/server.ts's dispatch switch. */
+/** The body of src/server.ts's dispatch switch (`async function dispatch(` to its closing brace). */
+function dispatchBody(src: string): string {
+  const start = src.indexOf("async function dispatch(");
+  if (start < 0) return "";
+  return src.slice(start, src.indexOf("\n  }\n", start));
+}
+/** The tools a dispatch switch SERVES (its case labels), from source text. */
+function dispatchedToolsFrom(src: string): string[] {
+  return [...dispatchBody(src).matchAll(/case "([a-z_]+)":/g)].map((m) => m[1]!);
+}
+/** The tools the daemon DISPATCHES. */
 function dispatchedTools(): string[] {
   const src = fs.readFileSync(path.join(REPO_ROOT, "src", "server.ts"), "utf-8");
-  const start = src.indexOf("async function dispatch(");
-  expect(start, "src/server.ts has its dispatch switch").toBeGreaterThan(0);
-  const body = src.slice(start, src.indexOf("\n  }\n", start));
-  return [...body.matchAll(/case "([a-z_]+)":/g)].map((m) => m[1]!);
+  expect(dispatchBody(src), "src/server.ts has its dispatch switch").not.toBe("");
+  return dispatchedToolsFrom(src);
+}
+/** The resources the SERVING code answers (not what it advertises), from source text: today, none is read. */
+function servedResourcesFrom(_resourcesSrc: string, _subscriptionsSrc: string): string[] {
+  return [];
+}
+/** The resources the daemon SERVES (src/mcp-resources.ts readResource, and the helpers its fallback calls). */
+function servedResources(): string[] {
+  return servedResourcesFrom(
+    fs.readFileSync(path.join(REPO_ROOT, "src", "mcp-resources.ts"), "utf-8"),
+    fs.readFileSync(path.join(REPO_ROOT, "src", "mcp-subscriptions.ts"), "utf-8"),
+  );
 }
 
 describe("relay_mail_notice: every tool and resource is classified (labeled, or excluded with a reason)", () => {
@@ -308,6 +331,27 @@ describe("relay_mail_notice: every tool and resource is classified (labeled, or 
     expect(unclassified(["get_messages", "whoami"], LABELED_TOOLS, EXCLUDED_TOOLS)).toEqual([]);
     expect([...LABELED_TOOLS].filter((t) => EXCLUDED_TOOLS.has(t)), "a tool on both lists").toEqual([]);
     expect([...EXCLUDED_TOOLS.values()].filter((why) => why.trim() === ""), "an exclusion without a reason").toEqual([]);
+  });
+  // Review R2 (#521): the controls ADD a served tool / resource through the REAL discovery (a source fixture), written
+  // the normal ways, instead of subtracting from a set.
+  it("controls: a NEW dispatch case, written any normal way, is discovered and caught; the switch keeps its Unknown-tool default", () => {
+    const real = fs.readFileSync(path.join(REPO_ROOT, "src", "server.ts"), "utf-8");
+    for (const added of ["case \"a_new_tool_2\":", "case 'a_new_tool_2':", "case `a_new_tool_2`:"]) {
+      const fixture = real.replace("      default:", `      ${added}\n        return {};\n      default:`);
+      expect(fixture, "the fixture really adds a case").not.toBe(real);
+      expect(unclassified(dispatchedToolsFrom(fixture), LABELED_TOOLS, EXCLUDED_TOOLS), added).toEqual(["a_new_tool_2"]);
+    }
+    expect(dispatchBody(real), "nothing is served outside the switch: its default answers Unknown tool").toMatch(/default:[\s\S]*Unknown tool: \$\{name\}/);
+  });
+  it("controls: a NEW served resource (a case, or a prefix fallback) is discovered from the serving code and caught", () => {
+    const res = fs.readFileSync(path.join(REPO_ROOT, "src", "mcp-resources.ts"), "utf-8");
+    const sub = fs.readFileSync(path.join(REPO_ROOT, "src", "mcp-subscriptions.ts"), "utf-8");
+    const withCase = res.replace(`    case "relay://agent-graph":`, `    case "relay://a-new-served-thing":\n      return { uri, mimeType: "application/json", text: "{}" };\n    case "relay://agent-graph":`);
+    expect(withCase, "the fixture really adds a case").not.toBe(res);
+    expect(unclassified(servedResourcesFrom(withCase, sub), LABELED_RESOURCES, EXCLUDED_RESOURCES)).toEqual(["relay://a-new-served-thing"]);
+    const withPrefix = res.replace("  const agentName = agentNameFromInboxUri(uri);", `  if (uri.startsWith("relay://secret/")) return { uri, mimeType: "application/json", text: "{}" };\n  const agentName = agentNameFromInboxUri(uri);`);
+    expect(withPrefix, "the fixture really adds a prefix branch").not.toBe(res);
+    expect(unclassified(servedResourcesFrom(withPrefix, sub), LABELED_RESOURCES, EXCLUDED_RESOURCES)).toEqual(["relay://secret/<…>"]);
   });
   it("every tool the daemon advertises (tools/list) or dispatches is classified, and every entry names a real tool", async () => {
     const advertised = (await client.listTools()).tools.map((t) => t.name);
@@ -322,6 +366,10 @@ describe("relay_mail_notice: every tool and resource is classified (labeled, or 
     const templates = ((await client.listResourceTemplates().catch(() => ({ resourceTemplates: [] }))).resourceTemplates ?? []).map((t) => t.uriTemplate);
     expect(uris.length, "the resource list is not vacuous").toBeGreaterThan(2);
     expect(unclassified([...uris, ...templates.map((t) => (t.startsWith("relay://inbox/") ? "relay://inbox/<agent>" : t))], LABELED_RESOURCES, EXCLUDED_RESOURCES)).toEqual([]);
+    // Review R2: what the code SERVES, not only what it advertises.
+    const served = servedResources();
+    expect(served.length, "the serving discovery is not vacuous").toBeGreaterThan(2);
+    expect(unclassified(served, LABELED_RESOURCES, EXCLUDED_RESOURCES), "a served resource nobody classified").toEqual([]);
   });
 });
 
