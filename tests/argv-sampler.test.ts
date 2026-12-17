@@ -91,21 +91,29 @@ type Identity = { ok: true; cmd: string } | { ok: false; gone: boolean; why: str
  */
 function commandLineOf(pid: number): Identity {
   if (process.platform === "win32") {
-    const q = `$p = Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId=${pid}'; if ($null -eq $p) { exit 3 }; if ($null -eq $p.CommandLine) { exit 4 }; [Console]::Out.Write([string]$p.CommandLine)`;
+    const q = `try { $p = Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction Stop } catch { [Console]::Error.Write($_.Exception.Message); exit 5 }; if ($null -eq $p) { exit 3 }; if ($null -eq $p.CommandLine) { exit 4 }; [Console]::Out.Write([string]$p.CommandLine)`;
     return identityFromResult("win32", spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", q], { encoding: "utf-8", timeout: 30_000, windowsHide: true }));
   }
   return identityFromResult(process.platform, spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf-8", timeout: 10_000 }));
 }
-/** The identity a command-line read's RESULT gives (the parse half of commandLineOf; the review rows reach it). */
-function identityFromResult(platform: string, r: { status: number | null; stdout: string; error?: Error }): Identity {
+/**
+ * The identity a command-line read's RESULT gives (the parse half of commandLineOf; the review rows reach it). Only a
+ * NON-EMPTY command line is a verified identity: a read that succeeds with an empty or blank one is "identity
+ * unverifiable" (review R1: on Windows it was ok, so a live pid read as reused and passed).
+ */
+function identityFromResult(platform: string, r: { status: number | null; stdout: string; stderr?: string; error?: Error }): Identity {
+  const cmd = (r.stdout ?? "").trim();
   if (platform === "win32") {
     if (r.status === 3) return { ok: false, gone: true, why: "no such process" };
     if (r.status === 4) return { ok: false, gone: false, why: "its command line is unreadable" };
+    if (r.status === 5) return { ok: false, gone: false, why: `the process table query failed (${sanitizeDiagnostic(r.stderr ?? "")})` };
     if (r.status !== 0) return { ok: false, gone: false, why: `the process table read failed (${r.error ? r.error.message : `exit ${r.status}`})` };
-    return { ok: true, cmd: r.stdout };
+    if (cmd === "") return { ok: false, gone: false, why: "an empty command line" };
+    return { ok: true, cmd };
   }
-  if (r.status === 0 && r.stdout.trim() !== "") return { ok: true, cmd: r.stdout.trim() };
-  if (r.status === 1 && r.stdout.trim() === "") return { ok: false, gone: true, why: "no such process" };
+  if (r.status === 0 && cmd !== "") return { ok: true, cmd };
+  if (r.status === 0) return { ok: false, gone: false, why: "an empty command line" };
+  if (r.status === 1 && cmd === "") return { ok: false, gone: true, why: "no such process" };
   return { ok: false, gone: false, why: `ps failed (${r.error ? r.error.message : `exit ${r.status}`})` };
 }
 /**
