@@ -748,27 +748,19 @@ const STAYS = new Map<string, Stays>([
  * 2b: hooks; 2c: tether and autowake; 2d: the rest). Each entry leaves this list when its group migrates.
  */
 const UNMIGRATED = new Set([
-  "tests/adr-0036-s1-hook-bind-announce.test.ts",
-  "tests/adr-0036-s1-hook-truthful-verdict.test.ts",
   "tests/chaos.test.ts",
   "tests/f1-286-codex-r1.test.ts",
-  "tests/hook-register-collision-warn.test.ts",
   "tests/inv-db-01-single-owner-blackbox.test.ts", // 2d: its racers are MEANT to exit (losers), which spawnDaemonReady treats as a failure
   "tests/sec-20-revoked-cannot-send.test.ts",
   "tests/transport-http-config-warn.test.ts",
   "tests/v0-4-1-tether-auto-reconnect.test.ts",
-  "tests/v2-11-0-hook-liveness-register.test.ts",
-  "tests/v2-14-1-spawned-agent-pid.test.ts",
-  "tests/v2-15-0-posttooluse-selfheal.test.ts",
   "tests/v2-16-0-fresh-install-smoke.test.ts",
   "tests/v2-16-1-autowake-token-reconnect.test.ts",
   "tests/v2-16-3-codex-tether-handshake.test.ts",
   "tests/v2-16-4-codex-coldstart-launch-register.test.ts",
-  "tests/v2-18-0-check-relay-json-hardening.test.ts",
   "tests/v2-24-2-relay-send-operator-auth.test.ts",
   "tests/v2-4-2-tty-guard.test.ts",
   "tests/v2-6-2-recovery-flow.test.ts",
-  "tests/v2-6-4-hook-token-extraction.test.ts",
   "tests/v2-6-tether-broadcast-trace.test.ts",
   "tests/v2-7-tether-cross-process-notification.test.ts",
   "tests/v2-7-tether-reaper-idle-sse.test.ts",
