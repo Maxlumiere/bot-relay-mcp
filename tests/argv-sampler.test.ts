@@ -92,13 +92,18 @@ type Identity = { ok: true; cmd: string } | { ok: false; gone: boolean; why: str
 function commandLineOf(pid: number): Identity {
   if (process.platform === "win32") {
     const q = `$p = Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId=${pid}'; if ($null -eq $p) { exit 3 }; if ($null -eq $p.CommandLine) { exit 4 }; [Console]::Out.Write([string]$p.CommandLine)`;
-    const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", q], { encoding: "utf-8", timeout: 30_000, windowsHide: true });
+    return identityFromResult("win32", spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", q], { encoding: "utf-8", timeout: 30_000, windowsHide: true }));
+  }
+  return identityFromResult(process.platform, spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf-8", timeout: 10_000 }));
+}
+/** The identity a command-line read's RESULT gives (the parse half of commandLineOf; the review rows reach it). */
+function identityFromResult(platform: string, r: { status: number | null; stdout: string; error?: Error }): Identity {
+  if (platform === "win32") {
     if (r.status === 3) return { ok: false, gone: true, why: "no such process" };
     if (r.status === 4) return { ok: false, gone: false, why: "its command line is unreadable" };
     if (r.status !== 0) return { ok: false, gone: false, why: `the process table read failed (${r.error ? r.error.message : `exit ${r.status}`})` };
     return { ok: true, cmd: r.stdout };
   }
-  const r = spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf-8", timeout: 10_000 });
   if (r.status === 0 && r.stdout.trim() !== "") return { ok: true, cmd: r.stdout.trim() };
   if (r.status === 1 && r.stdout.trim() === "") return { ok: false, gone: true, why: "no such process" };
   return { ok: false, gone: false, why: `ps failed (${r.error ? r.error.message : `exit ${r.status}`})` };
@@ -586,6 +591,30 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       } finally {
         fs.rmSync(`${f.pidFile}.grand`, { force: true });
         ours.kill("SIGKILL");
+      }
+    }, 30_000);
+
+    it.each([["win32"], ["linux"], ["darwin"]])("(review R1) a read that SUCCEEDS with an EMPTY or blank command line is unverifiable, never \"reused\" (%s)", (platform) => {
+      for (const stdout of ["", "   ", "\r\n"]) {
+        const id = identityFromResult(platform, { status: 0, stdout });
+        expect(id, `${platform} ${JSON.stringify(stdout)}`).toMatchObject({ ok: false, gone: false });
+        expect((id as { why: string }).why, `${platform} ${JSON.stringify(stdout)}`).toMatch(/empty command line/);
+      }
+    });
+
+    it("(review R1) THROUGH the read: a live pid whose command line reads back EMPTY is a survivor (identity unverifiable), never not-counted", async () => {
+      const f = fake("stuck", "identity-empty");
+      const someone = live(["empty-identity"]);
+      try {
+        await until(() => alive(someone.pid!));
+        fs.writeFileSync(f.pidFile, `${someone.pid}\n`);
+        // The Windows read as it came back on the runner: status 0, an empty CommandLine.
+        const got = survivorsOf(f.pidFile, { identity: () => identityFromResult("win32", { status: 0, stdout: "" }) });
+        expect(got.map((x) => x.pid), JSON.stringify(got)).toEqual([someone.pid]);
+        expect(got[0].why, JSON.stringify(got)).toMatch(/^identity unverifiable: .*empty command line/);
+      } finally {
+        fs.rmSync(f.pidFile, { force: true });
+        someone.kill("SIGKILL");
       }
     }, 30_000);
 
