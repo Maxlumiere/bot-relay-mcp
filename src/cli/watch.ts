@@ -319,7 +319,9 @@ export type MarkerWriterProbe =
   | { live: true }
   | { live: false; reason: string };
 
-/** How many /health attempts, each this long, with this pause between them: under 5 s in all (3 × 1 s + 2 × 400 ms). */
+/** The client load, then the /health attempts (each this long, with this pause between them): under 5 s in all
+ *  (1 s + 3 × 1 s + 2 × 400 ms). */
+const PROBE_LOAD_MS = 1000;
 const PROBE_ATTEMPTS = 3;
 const PROBE_ATTEMPT_MS = 1000;
 const PROBE_BACKOFF_MS = 400;
@@ -347,24 +349,36 @@ export async function probeMarkerWriter(): Promise<MarkerWriterProbe> {
   const port = process.env.RELAY_HTTP_PORT ?? "3777";
   const host = process.env.RELAY_HTTP_HOST ?? "127.0.0.1";
   const where = `${host}:${port}`;
-  // Loaded BEFORE any deadline starts, so a cold module load never counts against an attempt.
+  // Loaded BEFORE the attempts, under its OWN bound and catch (review R1): a load that hangs or fails is a named
+  // not-live, never a hung probe or an escaped exception, and it never counts against an attempt.
   // #434 R1 P2-5: relay-client's healthGet (pinned to the checked address; no credential can ride it).
-  const { healthGetHost } = await relayClientLoader();
+  let healthGetHost: RelayClientModule["healthGetHost"];
+  try {
+    ({ healthGetHost } = await withDeadline(PROBE_LOAD_MS, "loading the relay client", () => relayClientLoader()));
+  } catch (err) {
+    return { live: false, reason: `could not load the relay client: ${err instanceof Error ? err.message : String(err)}` };
+  }
   // A few attempts, bounded: one slow answer (a loaded machine, a process just out of sleep) is not "no daemon". An
   // answer of any kind ends the probe at once; only a failure to get one is retried. Each attempt's deadline is owned
   // (withDeadline), so the bound does not depend on undici honouring abort mid-body.
   const failures: string[] = [];
   for (let attempt = 1; attempt <= PROBE_ATTEMPTS; attempt++) {
-    let probe: { ok: true; body: { filesystem_markers?: boolean } } | { ok: false; status: number } | { ok: false; parse: string };
+    let probe: { ok: true; body: { filesystem_markers?: boolean } } | { ok: false; status: number } | { ok: false; parse: string } | { ok: false; unexpected: string };
     try {
       probe = await withDeadline(PROBE_ATTEMPT_MS, `daemon /health at ${where}`, async (signal) => {
         const res = await healthGetHost(host, Number(port), PROBE_ATTEMPT_MS, signal);
         if (res.status < 200 || res.status >= 300) return { ok: false as const, status: res.status };
+        let parsed: unknown;
         try {
-          return { ok: true as const, body: JSON.parse(res.text) as { filesystem_markers?: boolean } };
+          parsed = JSON.parse(res.text);
         } catch (err) {
           return { ok: false as const, parse: err instanceof Error ? err.message : String(err) };
         }
+        // Only a JSON OBJECT can say anything about markers: null, a number, an array is an unexpected body.
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return { ok: false as const, unexpected: parsed === null ? "null" : Array.isArray(parsed) ? "an array" : typeof parsed };
+        }
+        return { ok: true as const, body: parsed as { filesystem_markers?: boolean } };
       });
     } catch (err) {
       failures.push(probeFailure(err, where).why);
@@ -376,7 +390,9 @@ export async function probeMarkerWriter(): Promise<MarkerWriterProbe> {
         live: false,
         reason: "status" in probe
           ? `daemon at ${where} answered /health with HTTP ${probe.status}`
-          : `daemon at ${where} answered /health with a body that is not JSON (${probe.parse})`,
+          : "unexpected" in probe
+            ? `daemon at ${where} answered with an unexpected /health body (${probe.unexpected}, not a JSON object)`
+            : `daemon at ${where} answered /health with a body that is not JSON (${probe.parse})`,
       };
     }
     const body = probe.body;
