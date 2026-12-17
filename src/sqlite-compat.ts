@@ -790,6 +790,13 @@ function exactPragmaForm(name: string): RegExp {
 }
 const JOURNAL_MODE_EXACT = exactPragmaForm("journal_mode");
 const BUSY_TIMEOUT_EXACT = exactPragmaForm("busy_timeout");
+/**
+ * `foreign_keys = ON|OFF` (exact form) is a CONNECTION setting: it writes nothing in the file, so the adapter sets it
+ * WITHOUT a write-back. A write-back would reopen sql.js and re-apply INVARIANT_PRAGMAS (foreign_keys ON), undoing an
+ * OFF at once; a parent-table rebuild needs the OFF to last until its transaction (db.ts rebuildWithForeignKeysOff, which
+ * also checks it is still OFF inside the transaction). The NEXT write-back re-applies ON by itself, as for any reopen.
+ */
+const FOREIGN_KEYS_SET_EXACT = /^\s*(?:main\.)?foreign_keys\s*=\s*(?:ON|OFF|0|1|TRUE|FALSE|YES|NO)\s*;?$/i;
 
 /**
  * The schema setup's connection pragmas: INVARIANT_PRAGMAS (already applied by the open) plus SESSION_PRAGMAS. On wasm
@@ -923,6 +930,11 @@ class WasmDatabase implements CompatDatabase {
     // busy_timeout has no effect on in-memory wasm (single-process, no locking).
     if (BUSY_TIMEOUT_EXACT.test(source)) {
       return;
+    }
+    // foreign_keys = ON|OFF: a connection setting, set with NO write-back (see FOREIGN_KEYS_SET_EXACT).
+    if (FOREIGN_KEYS_SET_EXACT.test(source)) {
+      this.db.exec(`PRAGMA ${source}`);
+      return undefined;
     }
     // Errors propagate, as on native better-sqlite3: a malformed pragma throws (it used to be caught and turned into
     // undefined). An unknown pragma still returns undefined: SQLite ignores it on both engines (MEASURED).
