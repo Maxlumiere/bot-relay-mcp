@@ -303,9 +303,9 @@ function dispatchBody(src: string): string {
   if (start < 0) return "";
   return src.slice(start, src.indexOf("\n  }\n", start));
 }
-/** The tools a dispatch switch SERVES (its case labels), from source text. */
+/** The tools a dispatch switch SERVES (its case labels, in any quote style, digits included), from source text. */
 function dispatchedToolsFrom(src: string): string[] {
-  return [...dispatchBody(src).matchAll(/case "([a-z_]+)":/g)].map((m) => m[1]!);
+  return [...dispatchBody(src).matchAll(/case\s+(["'`])([A-Za-z0-9_]+)\1\s*:/g)].map((m) => m[2]!);
 }
 /** The tools the daemon DISPATCHES. */
 function dispatchedTools(): string[] {
@@ -313,9 +313,26 @@ function dispatchedTools(): string[] {
   expect(dispatchBody(src), "src/server.ts has its dispatch switch").not.toBe("");
   return dispatchedToolsFrom(src);
 }
-/** The resources the SERVING code answers (not what it advertises), from source text: today, none is read. */
-function servedResourcesFrom(_resourcesSrc: string, _subscriptionsSrc: string): string[] {
-  return [];
+/**
+ * The resources the SERVING code answers (not what it advertises), from source text: every case label of readResource
+ * (src/mcp-resources.ts), and every `startsWith("relay://…/")` prefix branch in readResource or in a helper its
+ * fallback calls (src/mcp-subscriptions.ts), named `<prefix><…>` (relay://inbox/ is `relay://inbox/<agent>`).
+ * NAMED LIMIT: a branch hidden on purpose another way (a lookup table, a regex test on the uri) is not seen.
+ */
+function servedResourcesFrom(resourcesSrc: string, subscriptionsSrc: string): string[] {
+  const start = resourcesSrc.indexOf("export function readResource(");
+  if (start < 0) return [];
+  const body = resourcesSrc.slice(start, resourcesSrc.indexOf("\n}\n", start));
+  const cases = [...body.matchAll(/case\s+(["'`])(relay:\/\/[^"'`]+)\1\s*:/g)].map((m) => m[2]!);
+  // The helpers the fallback calls (`<name>(uri)`), found in the subscriptions source, and the prefixes they test.
+  const helpers = [...body.matchAll(/\b([A-Za-z_$][\w$]*)\(uri\)/g)].map((m) => m[1]!);
+  const helperBodies = helpers.map((h) => {
+    const i = subscriptionsSrc.indexOf(`function ${h}(`);
+    return i < 0 ? "" : subscriptionsSrc.slice(i, subscriptionsSrc.indexOf("\n}\n", i));
+  });
+  const prefixes = [body, ...helperBodies].flatMap((b) => [...b.matchAll(/startsWith\(\s*(["'`])(relay:\/\/[^"'`]+\/)\1\s*\)/g)].map((m) => m[2]!));
+  const named = prefixes.map((pre) => (pre === "relay://inbox/" ? "relay://inbox/<agent>" : `${pre}<…>`));
+  return [...new Set([...cases, ...named])];
 }
 /** The resources the daemon SERVES (src/mcp-resources.ts readResource, and the helpers its fallback calls). */
 function servedResources(): string[] {
