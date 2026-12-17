@@ -14,10 +14,11 @@
 import { describe, it, expect, afterEach } from "vitest";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { probeMarkerWriter } from "../src/cli/watch.js";
+import { probeMarkerWriter, _setRelayClientLoaderForTests } from "../src/cli/watch.js";
 
 const servers: http.Server[] = [];
 afterEach(async () => {
+  _setRelayClientLoaderForTests(null);
   for (const s of servers.splice(0)) {
     s.closeAllConnections();
     await new Promise<void>((r) => s.close(() => r()));
@@ -101,6 +102,35 @@ describe("relay watch's /health probe: retried, bounded, and it names its failur
     expect(ms, "bounded").toBeLessThan(5000);
   }, 20_000);
 
+  // Review R1 (#533): nothing on the probe's path is unbounded, and nothing escapes it.
+  it("a relay-client load that HANGS: the probe still ends, bounded, not-live, naming the load", async () => {
+    const f = await fakeHealth([0]);
+    _setRelayClientLoaderForTests(() => new Promise(() => {}));
+    const t = Date.now();
+    const out = await Promise.race([probeAt(f.port), new Promise<"HUNG">((r) => setTimeout(() => r("HUNG"), 8000))]);
+    expect(out, "the probe returned (it did not hang with the load)").not.toBe("HUNG");
+    const { r } = out as Awaited<ReturnType<typeof probeAt>>;
+    expect(r.live).toBe(false);
+    expect(r.live === false && r.reason).toMatch(/could not load the relay client/);
+    expect(Date.now() - t, "bounded").toBeLessThan(5000);
+  }, 20_000);
+  it("a relay-client load that FAILS: not-live with a named reason, never an escaped exception", async () => {
+    const f = await fakeHealth([0]);
+    _setRelayClientLoaderForTests(() => Promise.reject(new Error("a broken install")));
+    const { r } = await probeAt(f.port);
+    expect(r.live).toBe(false);
+    expect(r.live === false && r.reason).toMatch(/could not load the relay client: .*a broken install/);
+  }, 20_000);
+  it("a /health that answers JSON null (or any non-object): not-live, an unexpected body, never an escaped exception", async () => {
+    for (const body of [null, 7, ["filesystem_markers"]]) {
+      const s = http.createServer((_req, res) => { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); });
+      servers.push(s);
+      const port = await new Promise<number>((r) => s.listen(0, "127.0.0.1", () => r((s.address() as AddressInfo).port)));
+      const { r } = await probeAt(port);
+      expect(r.live, JSON.stringify(body)).toBe(false);
+      expect(r.live === false && r.reason, JSON.stringify(body)).toMatch(/unexpected \/health body/);
+    }
+  }, 20_000);
   it("nothing listening (ECONNREFUSED): the reason says so, not a timeout", async () => {
     const { r } = await probeAt(await closedPort());
     expect(r.live).toBe(false);

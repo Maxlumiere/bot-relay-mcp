@@ -336,13 +336,20 @@ function probeFailure(err: unknown, where: string): { why: string; timedOut: boo
   return { why: `the /health probe of ${where} failed (${e?.message ?? String(err)})`, timedOut: false };
 }
 
+type RelayClientModule = typeof import("./relay-client.js");
+let relayClientLoader: () => Promise<RelayClientModule> = () => import("./relay-client.js");
+/** Test seam: replace how the probe loads relay-client (a hanging or failing load); null restores the real one. */
+export function _setRelayClientLoaderForTests(fn: (() => Promise<RelayClientModule>) | null): void {
+  relayClientLoader = fn ?? (() => import("./relay-client.js"));
+}
+
 export async function probeMarkerWriter(): Promise<MarkerWriterProbe> {
   const port = process.env.RELAY_HTTP_PORT ?? "3777";
   const host = process.env.RELAY_HTTP_HOST ?? "127.0.0.1";
   const where = `${host}:${port}`;
   // Loaded BEFORE any deadline starts, so a cold module load never counts against an attempt.
   // #434 R1 P2-5: relay-client's healthGet (pinned to the checked address; no credential can ride it).
-  const { healthGetHost } = await import("./relay-client.js");
+  const { healthGetHost } = await relayClientLoader();
   // A few attempts, bounded: one slow answer (a loaded machine, a process just out of sleep) is not "no daemon". An
   // answer of any kind ends the probe at once; only a failure to get one is retried. Each attempt's deadline is owned
   // (withDeadline), so the bound does not depend on undici honouring abort mid-body.
