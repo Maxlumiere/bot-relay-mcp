@@ -30,6 +30,7 @@ import { getDb, getAgents, pendingForSessionClause, PENDING_FOR_AGENT_ROW_SQL } 
 import { decryptContent } from "./encryption.js";
 import { truncatedPreview } from "./preview.js";
 import { agentNameFromInboxUri, inboxUriFor } from "./mcp-subscriptions.js";
+import { RELAY_MAIL_NOTICE } from "./relay-mail-notice.js";
 
 export interface McpResourceDescriptor {
   uri: string;
@@ -171,6 +172,8 @@ function buildInboxSnapshot(agentName: string): {
   last_message_priority: string | null;
   last_message_preview: string | null;
   last_message_truncated: boolean;
+  /** Present when last_message_preview carries another agent's text (src/relay-mail-notice.ts). */
+  relay_mail_notice?: string;
 } {
   const db = getDb();
   const known = !!(db
@@ -234,6 +237,7 @@ function buildInboxSnapshot(agentName: string): {
     last_message_priority: last.priority,
     last_message_preview: preview,
     last_message_truncated: truncated,
+    relay_mail_notice: RELAY_MAIL_NOTICE,
   };
 }
 
@@ -242,6 +246,7 @@ function buildCurrentState(): {
   active_tasks_count: number;
   total_pending_messages: number;
   schema_version: number;
+  relay_mail_notice: string;
 } {
   const db = getDb();
   const agents = getAgents();
@@ -264,6 +269,8 @@ function buildCurrentState(): {
     .prepare("SELECT version FROM schema_info WHERE id = 1")
     .get() as { version: number } | undefined)?.version ?? -1;
   return {
+    // Other agents' roles / activity are text they wrote (src/relay-mail-notice.ts).
+    relay_mail_notice: RELAY_MAIL_NOTICE,
     agents: agents.map((a) => ({
       name: a.name,
       role: a.role,
@@ -287,6 +294,7 @@ function buildRecentActivity(): {
     agent_name: string | null;
     error: string | null;
   }>;
+  relay_mail_notice: string;
 } {
   const db = getDb();
   const rows = db
@@ -304,6 +312,8 @@ function buildRecentActivity(): {
       error: string | null;
     }>;
   return {
+    // Other agents' roles / activity are text they wrote (src/relay-mail-notice.ts).
+    relay_mail_notice: RELAY_MAIL_NOTICE,
     entries: rows.map((r) => ({
       id: r.id,
       ts: r.ts,
@@ -320,6 +330,7 @@ function buildAgentGraph(): {
   nodes: Array<{ id: string; role: string; agent_status: string }>;
   message_edges: Array<{ from: string; to: string; count: number }>;
   task_edges: Array<{ from: string; to: string; status: string; count: number }>;
+  relay_mail_notice: string;
 } {
   const db = getDb();
   const agents = getAgents();
@@ -339,6 +350,8 @@ function buildAgentGraph(): {
     )
     .all() as Array<{ from: string; to: string; status: string; count: number }>;
   return {
+    // Other agents' roles / activity are text they wrote (src/relay-mail-notice.ts).
+    relay_mail_notice: RELAY_MAIL_NOTICE,
     nodes: agents.map((a) => ({
       id: a.name,
       role: a.role,

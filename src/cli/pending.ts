@@ -32,6 +32,7 @@
  */
 import fs from "fs";
 import path from "path";
+import { RELAY_MAIL_NOTICE } from "../relay-mail-notice.js";
 
 /** Exit code for "no local relay instance is configured or present here" (never "could not read"). */
 export const EXIT_NO_LOCAL = 3;
@@ -253,6 +254,8 @@ export async function run(argv: string[]): Promise<number> {
           count: meta.count,
           top_priority: meta.top_priority,
           messages: meta.messages,
+          // The relay-mail notice (src/relay-mail-notice.ts): the hooks print it from HERE, never from a second copy.
+          relay_mail_notice: RELAY_MAIL_NOTICE,
           // PR 7: the agent's watch on its ONE live window (never | no_window | live | stale | absent).
           ...(args.watchStatus ? { watch: await (await import("./watch-until-wake.js")).agentWatchStatus(db, dbPath, name) } : {}),
         }) + "\n",

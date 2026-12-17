@@ -26,6 +26,7 @@
  *   (default 5000) bounds the exchange and, best-effort, the run; spawned system tools take a timeout within it.
  * Every failure is one stderr line "relay owner: <why>", exit 1.
  */
+import { RELAY_MAIL_NOTICE } from "../relay-mail-notice.js";
 import fs from "fs";
 import http from "http";
 import crypto from "crypto";
@@ -348,6 +349,8 @@ export async function run(argv: string[]): Promise<number> {
         count: registered ? p.count : 0,
         top_priority: registered ? p.top_priority : null,
         messages: registered ? p.messages : [],
+        // The relay-mail notice, as `relay pending --json` carries it (the hooks read either; src/relay-mail-notice.ts).
+        relay_mail_notice: RELAY_MAIL_NOTICE,
         registered,
         // #423 R1 P2-3: the agent's stored anchor, as the owner read it (absent from an older owner: no self-heal).
         ...(registered && isAnchor(p.anchor) ? { anchor: p.anchor } : {}),
