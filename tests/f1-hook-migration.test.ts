@@ -40,6 +40,7 @@ import cp from "child_process";
 import { fileURLToPath } from "url";
 import type { Server as HttpServer } from "http";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
+import { hookAnchor } from "./_helpers/hook-anchor.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -175,24 +176,10 @@ function freshHome(tag: string): string {
   return h;
 }
 
-/**
- * The (pid, start) the hook's liveness self-heal will compute for itself: the
- * helper walks up from ITS parent, which is this test process for both this probe
- * and the hook run. Pinning the stored anchor to it makes the self-heal a no-op.
- */
-function hookAnchor(): { pid: number; start: string } {
-  const out = cp.execFileSync(
-    "bash",
-    ["-c", `. "${path.join(HOOKS_DIR, "_vault-helpers.sh")}"; p=$(relay_agent_pid); printf '%s\\x1f%s' "$p" "$(relay_pid_start "$p")"`],
-    { encoding: "utf-8" },
-  );
-  const [pid, start] = out.split("\x1f");
-  return { pid: Number(pid), start };
-}
-
 function seedAgent(name: string, anchor: "match" | "mismatch" = "match"): string {
   const token = dbRegister(name, "r", []).plaintext_token as string;
-  const a = hookAnchor();
+  // The (pid, start) the hook's liveness self-heal will compute for itself (tests/_helpers/hook-anchor.ts).
+  const a = hookAnchor(HOOKS_DIR);
   expect(a.pid, "precondition: the helper found an agent process to anchor").toBeGreaterThan(1);
   getDb()
     .prepare("UPDATE agents SET agent_pid = ?, agent_pid_start = ? WHERE name = ?")
