@@ -48,8 +48,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # GitHub's Ubuntu images ship jq, so the normal path never touches apt (a third-party apt source answering
+      # 403 failed this step on 16 Dec, before the job ran anything). A missing jq with a broken apt still fails.
       - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
+        run: command -v jq >/dev/null || { sudo apt-get update && sudo apt-get install -y jq; }
 
       # The CI-smoke marker skips only the publish-only steps (branch identity, CI green, the known-bad
       # registry control); every other step, the --full ones included, runs as in a publish.
