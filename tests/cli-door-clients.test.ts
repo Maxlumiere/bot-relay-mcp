@@ -19,6 +19,7 @@ import crypto from "crypto";
 import { spawn, spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath, pathToFileURL } from "url";
 import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
 import { sandboxEnv } from "./_helpers/sandbox-env.js";
 import ts from "typescript-legacy";
 import type { AddressInfo } from "node:net";
@@ -69,21 +70,20 @@ function seedNativeDb(c: Case): string {
   expect(r.status, r.stderr).toBe(0);
   return r.stdout.trim();
 }
-/** The owner daemon (HTTP) on the case's DB. Resolves once /health answers and its record exists. */
+/**
+ * The owner daemon (HTTP) on the case's DB. Started by spawnDaemonReady: ready on its OWN listening line for its own
+ * host and port (never a port another process took in between), retried on a fresh port after its own EADDRINUSE.
+ * Then settled: it writes its owner record just after it starts listening.
+ */
 async function startDaemon(c: Case, extraEnv: Record<string, string> = {}): Promise<{ child: ChildProcess; port: number; stderr: () => string }> {
-  const port = await getFreePort();
-  const child = spawn(process.execPath, [DIST_INDEX], { env: baseEnv(c, { RELAY_TRANSPORT: "http", RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(port), ...extraEnv }), stdio: ["ignore", "pipe", "pipe"] });
-  procs.push(child);
-  let err = "";
-  child.stderr!.on("data", (d: Buffer) => (err += d));
+  const d = await spawnDaemonReady({ args: [DIST_INDEX], env: baseEnv(c, { RELAY_TRANSPORT: "http", ...extraEnv }), timeoutMs: 30_000 });
+  procs.push(d.child);
   const end = Date.now() + 30_000;
-  while (Date.now() < end) {
-    if (child.exitCode !== null) break;
-    const ok = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.ok, () => false);
-    if (ok && fs.existsSync(c.record)) return { child, port, stderr: () => err };
-    await new Promise((r) => setTimeout(r, 100));
+  while (!fs.existsSync(c.record)) {
+    if (d.child.exitCode !== null || Date.now() > end) throw new Error(`the daemon did not write its record (exit ${d.child.exitCode}):\n${d.stderr()}`);
+    await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error(`the daemon did not come up with its record (exit ${child.exitCode}):\n${err}`);
+  return { child: d.child, port: d.port, stderr: () => d.stderr() };
 }
 async function stopDaemon(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null) return;
@@ -236,6 +236,35 @@ function relayWithEnv(env: NodeJS.ProcessEnv, args: string[], input = ""): Promi
 }
 
 /**
+ * The dead-port rows' pass condition: relay send could not reach a port NOTHING listens on, and says so as a plain
+ * failure: exit 2, never `unknown`, AND the failure is the refusal itself (ECONNREFUSED). Exit 2 alone is also a
+ * connect timeout, which nothing refused (a full listen backlog, a filtered port). Pure.
+ */
+function refusedBeforeWrite(r: { status: number | null; stderr: string }): boolean {
+  return (
+    r.status === 2 &&
+    !/\bunknown\b/.test(r.stderr) &&
+    /could not reach the daemon at \S+ — is it running\? \(the (?:relay|owner door) could not be reached \(ECONNREFUSED\)\)/.test(r.stderr)
+  );
+}
+
+// Review R1 (#525): the dead-port rows take a port from getFreePort and release it before the CLI connects. Exit 2 with no
+// `unknown` is also what a connect TIMEOUT gives (nothing refused it: a full listen backlog, a filtered port), so the
+// condition must name the refusal itself.
+describe("review R1 (#525): a dead-port row passes only on a REAL refusal (ECONNREFUSED)", () => {
+  const P = "relay send: could not reach the daemon at 127.0.0.1:40001 — is it running? ";
+  it("ECONNREFUSED is a refusal; a connect timeout (nothing refused it) and an `unknown` are not", () => {
+    expect(refusedBeforeWrite({ status: 2, stderr: `${P}(the relay could not be reached (ECONNREFUSED))\n` })).toBe(true);
+    expect(refusedBeforeWrite({ status: 2, stderr: `${P}(the relay could not be reached (no connection within 3s))\n` }), "a connect timeout").toBe(false);
+    // The LOCAL route words it for the owner door (src/cli/owner.ts): the same two cases.
+    expect(refusedBeforeWrite({ status: 2, stderr: `${P}(the owner door could not be reached (ECONNREFUSED))\n` }), "the owner door, refused").toBe(true);
+    expect(refusedBeforeWrite({ status: 2, stderr: `${P}(the owner door could not be reached (no connection within 1000ms))\n` }), "the owner door, a connect timeout").toBe(false);
+    expect(refusedBeforeWrite({ status: 3, stderr: "relay send: unknown: the request was sent but no answer came (x), so the message may or may not be stored.\n" })).toBe(false);
+  });
+});
+
+
+/**
  * An INSTANCE relay, as every real install runs it: HOME/.bot-relay/instances/<id>/ (instance.json, config.json),
  * selected by RELAY_INSTANCE_ID, with NO RELAY_DB_PATH. Its daemon's owner record carries instance_id = <id> (an
  * explicit-RELAY_DB_PATH daemon's carries ""), and a verb that pins RELAY_DB_PATH mid-run must still present <id>.
@@ -268,20 +297,16 @@ process.stdout.write(JSON.stringify(toks));`],
   expect(r.status, r.stderr).toBe(0);
   return JSON.parse(r.stdout.trim()) as string[];
 }
+/** The instance's owner daemon (HTTP), started and settled as startDaemon is. */
 async function startInstanceDaemon(c: InstCase): Promise<{ child: ChildProcess; port: number; stderr: () => string }> {
-  const port = await getFreePort();
-  const child = spawn(process.execPath, [DIST_INDEX], { env: instEnv(c, { RELAY_TRANSPORT: "http", RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(port) }), stdio: ["ignore", "pipe", "pipe"] });
-  procs.push(child);
-  let err = "";
-  child.stderr!.on("data", (d: Buffer) => (err += d));
+  const d = await spawnDaemonReady({ args: [DIST_INDEX], env: instEnv(c, { RELAY_TRANSPORT: "http" }), timeoutMs: 30_000 });
+  procs.push(d.child);
   const end = Date.now() + 30_000;
-  while (Date.now() < end) {
-    if (child.exitCode !== null) break;
-    const ok = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.ok, () => false);
-    if (ok && fs.existsSync(c.record)) return { child, port, stderr: () => err };
-    await new Promise((r) => setTimeout(r, 100));
+  while (!fs.existsSync(c.record)) {
+    if (d.child.exitCode !== null || Date.now() > end) throw new Error(`the instance daemon did not write its record (exit ${d.child.exitCode}):\n${d.stderr()}`);
+    await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error(`the instance daemon did not come up with its record (exit ${child.exitCode}):\n${err}`);
+  return { child: d.child, port: d.port, stderr: () => d.stderr() };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1464,10 +1489,11 @@ describe("ADR-0052 PR1: relay send, LOCAL path: an owner door that took the requ
     const closed = await getFreePort();
     fs.writeFileSync(c.record, JSON.stringify({ ...readRecord(c), port: closed }), { mode: 0o600 });
     const env = { RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(closed), RELAY_AGENT_TOKEN: token };
-    const r = await relayAsync(c, ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-lr", "--timeout-ms", "3000"], env);
+    const r = await relayAsync(c, ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-lr", "--timeout-ms", "15000"], env); // each attempt outlasts the OS's own refusal (Windows retries it)
     await stopDaemon(d.child);
     expect(r.status, r.stderr).toBe(2);
     expect(r.stderr).not.toMatch(/\bunknown\b/);
+    expect(refusedBeforeWrite(r), `a real refusal of the dead port\n${r.stderr}`).toBe(true);
   }, 120_000);
 });
 
@@ -1766,9 +1792,11 @@ describe.skipIf(!REMOTE_IP)("ADR-0052 PR1: relay send, REMOTE path (/api/send-me
   it("a refused connection BEFORE the write is a plain failure: exit 2, never `unknown`", async () => {
     const port = await getFreePort();
     const c = remoteCase("pr1-remote-refused", port);
-    const r = await relayWithEnv(remoteEnv(c, port), ["send", "pr1-peer", "hi", "--from", AGENT, "--timeout-ms", "3000"]);
+    // Each attempt outlasts the OS's own refusal (Windows retries a refused LAN connect past a short attempt).
+    const r = await relayWithEnv(remoteEnv(c, port), ["send", "pr1-peer", "hi", "--from", AGENT, "--timeout-ms", "15000"]);
     expect(r.status, r.stderr).toBe(2);
     expect(r.stderr).not.toMatch(/\bunknown\b/);
+    expect(refusedBeforeWrite(r), `a real refusal of the dead port\n${r.stderr}`).toBe(true);
   }, 60_000);
 
   it("review R3: a reset after the write, then a 200 success naming ANOTHER key: `unknown` (exit 3) with the key, never exit 0", async () => {
