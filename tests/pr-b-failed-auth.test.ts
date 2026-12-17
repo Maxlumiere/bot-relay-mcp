@@ -2597,8 +2597,12 @@ describe("Q4: rejections are audited BOUNDED, one row per (source, reason, windo
     // Item 6 (ruled behaviour change, not a fix-to-pass): the row is written BEHIND the refusals, by the scheduled flush;
     // run that flush now, then read. Every assertion below is unchanged.
     (await import("../src/auth-rejection-audit.js")).flushAuthRejectionAudit();
-    const rows = db.getDb().prepare("SELECT agent_name, error, params_json FROM audit_log WHERE tool = 'auth_rejection'").all() as Array<{ agent_name: string | null; error: string; params_json: string }>;
-    expect(rows).toHaveLength(1);
+    const rows = db.getDb().prepare("SELECT agent_name, error, params_summary, params_json FROM audit_log WHERE tool = 'auth_rejection'").all() as Array<{ agent_name: string | null; error: string; params_summary: string; params_json: string }>;
+    // ONE (source, reason) key in one 60 s window is ONE row whatever the flush timing (a window keeps its row id; a later
+    // flush UPDATEs it). Two rows mean two KEYS: the failure prints each row's source, reason and count so the cause is
+    // named (the same shape as pr-d-mint-gate's Q11 row, which got 2 rows on
+    // Windows job 153399191697).
+    expect(rows, `auth_rejection rows (source, reason, count): ${rows.map((r) => r.params_summary).join(" | ")}`).toHaveLength(1);
     expect(rows[0].agent_name).toBeNull();
     expect(rows[0].error).toBe("unknown_token");
     expect(JSON.parse(decryptContent(rows[0].params_json)!).count).toBe(50);
