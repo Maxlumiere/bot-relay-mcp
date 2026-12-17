@@ -14,6 +14,7 @@
 
 import type { GetStandupInput } from "../types.js";
 import { ERROR_CODES } from "../error-codes.js";
+import { RELAY_MAIL_NOTICE } from "../relay-mail-notice.js";
 import {
   getAgents,
   getMessagesInWindow,
@@ -318,7 +319,8 @@ export function handleGetStandup(input: GetStandupInput) {
     content: [
       {
         type: "text" as const,
-        text: JSON.stringify({ success: true, ...result }, null, 2),
+        // The active agents' roles are free text they wrote (src/relay-mail-notice.ts).
+        text: JSON.stringify({ success: true, ...result, relay_mail_notice: RELAY_MAIL_NOTICE }, null, 2),
       },
     ],
   };

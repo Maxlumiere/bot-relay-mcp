@@ -29,6 +29,7 @@ import {
 } from "../db.js";
 import { getOwnHostId, isStdioObserver, probeAgentProfile, probeOwnAncestryProfile, trackProfileProbe } from "../liveness.js";
 import { fireWebhooks } from "../webhooks.js";
+import { RELAY_MAIL_NOTICE } from "../relay-mail-notice.js";
 import { broadcastDashboardEvent } from "../transport/websocket.js";
 import { log } from "../logger.js";
 import { currentContext } from "../request-context.js";
@@ -550,7 +551,9 @@ export function handleRegisterAgent(input: RegisterAgentInput) {
               : {}),
             protocol_version: PROTOCOL_VERSION,
             ...(capsNote ? { capabilities_note: capsNote } : {}),
-            ...(auto_assigned.length > 0 ? { auto_assigned_tasks: auto_assigned.map((a) => ({ task_id: a.task_id, title: a.title, priority: a.priority })) } : {}),
+            ...(auto_assigned.length > 0
+              ? { auto_assigned_tasks: auto_assigned.map((a) => ({ task_id: a.task_id, title: a.title, priority: a.priority })), relay_mail_notice: RELAY_MAIL_NOTICE }
+              : {}),
             ...(recoveryCompleted ? { recovery_completed: true } : {}),
             message: `Agent "${agent.name}" registered as ${agent.role}`,
           },
@@ -1235,6 +1238,7 @@ export function handleDiscoverAgents(input: DiscoverAgentsInput) {
         text: JSON.stringify(
           {
             agents,
+            relay_mail_notice: RELAY_MAIL_NOTICE,
             count: agents.length,
             filter: input.role ? { role: input.role } : "none",
           },
