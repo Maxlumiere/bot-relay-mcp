@@ -255,7 +255,11 @@ describe("ADD 1 (CRITICAL): the STREAMING `relay watch --json` takes NO policy: 
     return await new Promise<{ woke: boolean; why: string }>((resolve) => {
       const w = spawn(process.execPath, [RELAY_BIN, "watch", "p-bob", "--json", "--interval", "1"], { env: { ...env(), RELAY_HTTP_PORT: "1", ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
       let out = "";
+      let err = "";
       let sent = false;
+      // The watch's own words, kept for the failure message: its stderr (bounded to the tail) and its exit.
+      const said = (): string => `stderr: ${err.slice(-1500) || "(none)"}`;
+      w.stderr.on("data", (d) => (err += d));
       w.stdout.on("data", (d) => {
         out += d;
         if (out.includes('"event":"wake"')) {
@@ -269,12 +273,14 @@ describe("ADD 1 (CRITICAL): the STREAMING `relay watch --json` takes NO policy: 
       }, 1500);
       const guard = setTimeout(() => {
         w.kill("SIGKILL");
-        resolve({ woke: false, why: "" });
+        resolve({ woke: false, why: `no wake line within 15 s of the start (the mail was ${sent ? "" : "NOT "}sent); ${said()}` });
       }, 15_000);
-      w.on("exit", () => {
+      w.on("exit", (code, signal) => {
         clearTimeout(send);
         clearTimeout(guard);
-        if (!sent) resolve({ woke: false, why: "" });
+        // A first resolve wins: after a wake (SIGTERM) or the guard (SIGKILL), this one is ignored.
+        const how = `code ${code}${signal ? `, signal ${signal}` : ""}`;
+        resolve({ woke: false, why: sent ? `the watch exited (${how}) after the mail was sent, with no wake line; ${said()}` : `the watch exited (${how}) before the mail was sent; ${said()}` });
       });
     });
   }
