@@ -741,11 +741,80 @@ const STAYS = new Map<string, Stays>([
       why: "two DEAD ports, on purpose: a record rewritten to name a port nothing listens on, and a refused connection before the write. No daemon is started on either. Each row passes only on ECONNREFUSED in relay send's own report (refusedBeforeWrite), so a listener that took the port in between, or one that never answers, makes the row FAIL, never pass.",
     },
   ],
+  [
+    "tests/adr-0036-s1-hook-bind-announce.test.ts",
+    {
+      calls: 7,
+      sites: [
+        {
+          test: "records a row and announces it WITHOUT a daemon (§2.2: DB-direct, never via the daemon)",
+          call: "const port = await getFreePort(); // free = nothing listening, on purpose",
+          next: "const r = runHook({ port, input: sessionStart(\"startup\") });",
+        },
+        {
+          test: "carries the SessionStart source into bound_via (clear carries the identity)",
+          call: "const port = await getFreePort();",
+          next: "const r = runHook({ port, input: sessionStart(\"clear\") });",
+        },
+        {
+          test: "an OPEN stdin that never closes still completes promptly (CANARY 6's shape)",
+          call: "const port = await getFreePort();",
+          next: "const { spawn } = await import(\"child_process\");",
+        },
+        {
+          test: "NO PAYLOAD completes promptly and stays silent — absent is not a failure",
+          call: "const port = await getFreePort();",
+          next: "const r = runHook({ port, input: \"\" });",
+        },
+        {
+          test: "a MALFORMED payload is loud on stderr but never touches the verdict",
+          call: "const port = await getFreePort();",
+          next: "const r = runHook({ port, input: \"{not json at all\" });",
+        },
+        {
+          test: "a payload with NO session_id writes nothing — refuse rather than guess (§8a d)",
+          call: "const port = await getFreePort();",
+          next: "const r = runHook({ port, input: JSON.stringify({ hook_event_name: \"SessionStart\", source: \"startup\" }) });",
+        },
+        {
+          test: "agent_bindings ABSENT (mid-rollout v24 DB) is SYSTEMIC → written into the verdict (RULING 1)",
+          call: "const port = await getFreePort();",
+          next: "const { resolveWindowAnchor } = await import(\"../src/binding.js\");",
+        },
+      ],
+      why: "a port with NO daemon, on purpose, in every row: the file never starts one. The rows test the SessionStart hook's binding, which is written to this test's own database directly, never through a daemon, and its prompt exit. A listener that took the port cannot write this test's private database, so the binding assertions hold either way; a listener that slows the hook can only make a timed row fail.",
+    },
+  ],
+  [
+    "tests/adr-0036-s1-hook-truthful-verdict.test.ts",
+    {
+      calls: 3,
+      sites: [
+        {
+          test: "first spawn (register attempted), daemon unreachable → DEGRADED, naming it",
+          call: "const port = await getFreePort(); // free = nothing listening",
+          next: "const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port, name: \"s1-first\" });",
+        },
+        {
+          test: "a LIVE row (register skipped) with a live anchor, daemon unreachable → DEGRADED",
+          call: "const port = await getFreePort();",
+          next: "const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port, name: \"s1-live\", token: \"dummy-token-no-daemon\" });",
+        },
+        {
+          test: "a louder verdict is never masked: dead canonical config path + daemon down stays MUTE",
+          call: "const port = await getFreePort();",
+          next: "const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port, name: \"s1-mute\" });",
+        },
+      ],
+      why: "three DEAD ports, on purpose: the rows where no daemon may answer (DEGRADED naming \"daemon unreachable\", twice, and MUTE when a louder dead config path is present). Its daemon rows start through spawnDaemonReady. A listener that took a dead port can only move the verdict away from the one asserted, so the row fails; it cannot produce the asserted verdict.",
+    },
+  ],
 ]);
 
 /**
  * Not migrated yet: PR-2 (as ruled, 270a2988: after item 8 has landed), split by file group (2a: the owner-door files;
- * 2b: hooks; 2c: tether and autowake; 2d: the rest). Each entry leaves this list when its group migrates.
+ * 2b: the three that proceeded past their readiness deadline; 2c: the hooks files). The tether and autowake files and
+ * the rest follow. Each entry leaves this list when its group migrates.
  */
 const UNMIGRATED = new Set([
   "tests/chaos.test.ts",
