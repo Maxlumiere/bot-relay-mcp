@@ -319,26 +319,58 @@ export type MarkerWriterProbe =
   | { live: true }
   | { live: false; reason: string };
 
+/** How many /health attempts, each this long, with this pause between them: under 5 s in all (3 × 1 s + 2 × 400 ms). */
+const PROBE_ATTEMPTS = 3;
+const PROBE_ATTEMPT_MS = 1000;
+const PROBE_BACKOFF_MS = 400;
+
+/** One attempt's failure, named: a timeout, nothing listening, or the error's own text. Never a blanket "unreachable". */
+function probeFailure(err: unknown, where: string): { why: string; timedOut: boolean } {
+  const e = err as { name?: string; code?: string; message?: string } | null;
+  if (e?.name === "DeadlineExceededError" || e?.code === "ECONNTIMEOUT" || e?.code === "ETIMEDOUT") {
+    return { why: `the relay daemon at ${where} did not answer /health within ${PROBE_ATTEMPT_MS / 1000}s`, timedOut: true };
+  }
+  if (e?.code === "ECONNREFUSED" || /\bECONNREFUSED\b/.test(e?.message ?? "")) {
+    return { why: `nothing is listening at ${where} (ECONNREFUSED): no relay daemon is running there`, timedOut: false };
+  }
+  return { why: `the /health probe of ${where} failed (${e?.message ?? String(err)})`, timedOut: false };
+}
+
 export async function probeMarkerWriter(): Promise<MarkerWriterProbe> {
   const port = process.env.RELAY_HTTP_PORT ?? "3777";
   const host = process.env.RELAY_HTTP_HOST ?? "127.0.0.1";
   const where = `${host}:${port}`;
-  // NOT A BUG FIX — the timer was already live across the body read here, which
-  // measures as bounded on Node v24.13.0. Converted to the owned deadline so the
-  // bound does not depend on undici honouring abort mid-body, unverified on
-  // Node 20 (which `engines` allows and CI exercises). A deadline rejection is
-  // caught by the same `catch` below and reads as "no daemon reachable", which
-  // is the pre-existing behaviour for a timeout.
-  try {
-    const probe = await withDeadline(1000, `daemon /health at ${where}`, async (signal) => {
-      // #434 R1 P2-5: relay-client's healthGet (pinned to the checked address; no credential can ride it).
-      const { healthGetHost } = await import("./relay-client.js");
-      const res = await healthGetHost(host, Number(port), 1000, signal);
-      if (res.status < 200 || res.status >= 300) return { ok: false as const, status: res.status };
-      return { ok: true as const, body: JSON.parse(res.text) as { filesystem_markers?: boolean } };
-    });
+  // Loaded BEFORE any deadline starts, so a cold module load never counts against an attempt.
+  // #434 R1 P2-5: relay-client's healthGet (pinned to the checked address; no credential can ride it).
+  const { healthGetHost } = await import("./relay-client.js");
+  // A few attempts, bounded: one slow answer (a loaded machine, a process just out of sleep) is not "no daemon". An
+  // answer of any kind ends the probe at once; only a failure to get one is retried. Each attempt's deadline is owned
+  // (withDeadline), so the bound does not depend on undici honouring abort mid-body.
+  const failures: string[] = [];
+  for (let attempt = 1; attempt <= PROBE_ATTEMPTS; attempt++) {
+    let probe: { ok: true; body: { filesystem_markers?: boolean } } | { ok: false; status: number } | { ok: false; parse: string };
+    try {
+      probe = await withDeadline(PROBE_ATTEMPT_MS, `daemon /health at ${where}`, async (signal) => {
+        const res = await healthGetHost(host, Number(port), PROBE_ATTEMPT_MS, signal);
+        if (res.status < 200 || res.status >= 300) return { ok: false as const, status: res.status };
+        try {
+          return { ok: true as const, body: JSON.parse(res.text) as { filesystem_markers?: boolean } };
+        } catch (err) {
+          return { ok: false as const, parse: err instanceof Error ? err.message : String(err) };
+        }
+      });
+    } catch (err) {
+      failures.push(probeFailure(err, where).why);
+      if (attempt < PROBE_ATTEMPTS) await new Promise((r) => setTimeout(r, PROBE_BACKOFF_MS));
+      continue;
+    }
     if (!probe.ok) {
-      return { live: false, reason: `daemon at ${where} answered /health with HTTP ${probe.status}` };
+      return {
+        live: false,
+        reason: "status" in probe
+          ? `daemon at ${where} answered /health with HTTP ${probe.status}`
+          : `daemon at ${where} answered /health with a body that is not JSON (${probe.parse})`,
+      };
     }
     const body = probe.body;
     if (body.filesystem_markers === true) return { live: true };
@@ -355,9 +387,13 @@ export async function probeMarkerWriter(): Promise<MarkerWriterProbe> {
       live: false,
       reason: `daemon at ${where} is reachable but does not report filesystem_markers (pre-2.22 build) — cannot confirm the marker path`,
     };
-  } catch {
-    return { live: false, reason: `no relay daemon reachable at ${where}, so nothing will ever write the marker` };
   }
+  // Every attempt failed: loud (the caller announces DEGRADED), and it says what happened, attempt by attempt.
+  const distinct = [...new Set(failures)];
+  return {
+    live: false,
+    reason: `${distinct.join("; ")} (${PROBE_ATTEMPTS} attempts), so nothing will ever write the marker`,
+  };
 }
 
 export async function run(argv: string[]): Promise<number> {
