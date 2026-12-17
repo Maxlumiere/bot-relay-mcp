@@ -31,5 +31,10 @@ export default withOperatorTripwire({
     // the ~230 pure-logic tests still finish in milliseconds.
     testTimeout: 90_000,
     hookTimeout: 90_000,
+    // The test FILES run one at a time. `vsce package` / `vsce ls` run "vscode:prepublish", whose bundle step deletes
+    // out/ before writing it again (esbuild.config.mjs cleanOutDir): run beside another vsce run, or beside a test
+    // reading out/extension.js, it deleted the file mid-use (CI: ENOENT on out/extension.js). src/vsce-serial.test.ts
+    // names the files that run vsce or read out/, and fails if they could run in parallel.
+    fileParallelism: false,
   },
 });

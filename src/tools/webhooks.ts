@@ -7,6 +7,7 @@ import { registerWebhook, listWebhooks, deleteWebhook } from "../db.js";
 import { validateWebhookUrl } from "../url-safety.js";
 import type { RegisterWebhookInput, DeleteWebhookInput } from "../types.js";
 import { ERROR_CODES } from "../error-codes.js";
+import { RELAY_MAIL_NOTICE } from "../relay-mail-notice.js";
 import { recheckAuthorization } from "../authorization-scope.js";
 
 export async function handleRegisterWebhook(input: RegisterWebhookInput) {
@@ -89,6 +90,8 @@ export function handleListWebhooks() {
           {
             webhooks,
             count: webhooks.length,
+            // Other agents' registered url and filter are free text they chose (src/relay-mail-notice.ts).
+            relay_mail_notice: RELAY_MAIL_NOTICE,
           },
           null,
           2
