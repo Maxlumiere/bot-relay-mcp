@@ -669,13 +669,14 @@ function staysViolations(entry: Stays, src: string): string[] {
     const next = (lines.slice(k + 1).find((l) => l.trim() !== "") ?? "").trim();
     let end = lines.length;
     for (let t = k + 1; t < lines.length; t++) if (TEST_START.test(lines[t]!)) { end = t; break; }
-    const started = lines.slice(k + 1, end).find((l) => DAEMON_START.test(l));
+    // The joined rest of the test, so a call split between its name and its paren is seen too.
+    const started = DAEMON_START.exec(lines.slice(k + 1, end).join("\n"))?.[0];
     return { site: { test, call: lines[k]!.trim(), next }, started };
   });
   const have = found.map((f) => key(f.site)).sort();
   const want = entry.sites.map(key).sort();
   if (JSON.stringify(have) !== JSON.stringify(want)) out.push(`call sites ${JSON.stringify(have)}, pinned ${JSON.stringify(want)}`);
-  for (const f of found) if (f.started) out.push(`a daemon start after the pinned call in "${f.site.test}": ${f.started.trim()}`);
+  for (const f of found) if (f.started) out.push(`a daemon start after the pinned call in "${f.site.test}": ${f.started.replace(/\s+/g, " ")}`);
   return out;
 }
 
@@ -734,11 +735,8 @@ const UNMIGRATED = new Set([
   "tests/v2-24-2-relay-send-operator-auth.test.ts",
   "tests/v2-4-2-tty-guard.test.ts",
   "tests/v2-6-2-recovery-flow.test.ts",
-  "tests/v2-6-2-spawn-to-ready.test.ts",
   "tests/v2-6-4-hook-token-extraction.test.ts",
   "tests/v2-6-tether-broadcast-trace.test.ts",
-  "tests/v2-7-1-dashboard-impersonation-block.test.ts",
-  "tests/v2-7-1-no-token-in-stderr.test.ts",
   "tests/v2-7-tether-cross-process-notification.test.ts",
   "tests/v2-7-tether-reaper-idle-sse.test.ts",
   "tests/v2-7-tether-sse-keepalive-integration.test.ts",
@@ -797,6 +795,9 @@ describe("item 9: the scan, no getFreePort outside the helper but the unmigrated
     expect(staysViolations(entry, moved), "an intact pinned pair moved into another test").not.toEqual([]);
     const after = rowA + row(B.test, `${B.call}\n${B.next}\nconst d = await spawnDaemonReady({ args: [DIST_INDEX], env: {} });`);
     expect(staysViolations(entry, after), "a daemon started after the pinned pair, in the pinned test").not.toEqual([]);
+    // Review R3 (#525), the named limit it left: a daemon-start call split between its name and its paren.
+    const split = rowA + row(B.test, `${B.call}\n${B.next}\nconst d = await startDaemon\n  (c);`);
+    expect(staysViolations(entry, split), "a daemon start split between its name and its paren").not.toEqual([]);
   });
 
   it("each STAYS file calls getFreePort exactly the counted number of times (a new daemon start cannot hide behind its entry)", () => {
