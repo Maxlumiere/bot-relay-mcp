@@ -606,18 +606,120 @@ function usesGetFreePort(src: string): boolean {
 
 const EXEMPT = new Set(["tests/_helpers/port.ts", "tests/_helpers/spawn-daemon-ready.ts", "tests/spawn-daemon-ready.test.ts"]);
 
-/** Not migrated yet: PR-2 (as ruled, 270a2988: after item 8 has landed). Each entry leaves this list when it migrates. */
+/** A source's code lines joined: no `//`, `*` or `/*` line. */
+const codeOf = (src: string): string => src.split("\n").filter((l) => !/^\s*(?:\/\/|\*|\/\*)/.test(l)).join("\n");
+/** The names a getFreePort call goes by: its own, an alias (`{ getFreePort as X }`), `N.getFreePort` (`import * as N`). */
+function getFreePortNames(code: string): string[] {
+  const names = ["getFreePort"];
+  const from = String.raw`\s*from\s*["'][^"']*_helpers\/port(?:\.js)?["']`;
+  for (const m of code.matchAll(new RegExp(String.raw`import\s*\{([^}]*)\}` + from, "g"))) {
+    for (const part of m[1]!.split(",")) {
+      const a = /\bgetFreePort\s+as\s+([A-Za-z_$][\w$]*)/.exec(part);
+      if (a) names.push(a[1]!);
+    }
+  }
+  for (const m of code.matchAll(new RegExp(String.raw`import\s*\*\s*as\s+([A-Za-z_$][\w$]*)` + from, "g"))) names.push(`${m[1]}.getFreePort`);
+  return names;
+}
+/** Where each getFreePort CALL starts in `code` (a newline before `(` counts; its own definition does not). */
+function getFreePortCallIndexes(code: string): number[] {
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?<![\\w$.])(?:${getFreePortNames(code).map(esc).join("|")})\\s*\\(`, "g");
+  return [...code.matchAll(re)].map((m) => m.index!).filter((i) => !/\bfunction\s+$/.test(code.slice(Math.max(0, i - 20), i)));
+}
+function getFreePortCalls(src: string): number {
+  return getFreePortCallIndexes(codeOf(src)).length;
+}
+/** What a STAYS file breaks: its call count, or its call SITES (each call's line and the code line after it). */
+/** A test's start: an it(...) / test(...) / describe(...) call at the start of a line. */
+const TEST_START = /^\s*(?:it|test|describe)(?:\.[A-Za-z]+(?:\([^)]*\))?)*\(/;
+/** The it(...) / test(...) title on a line, if the line starts one. */
+const testTitle = (line: string): string | null => {
+  const m = /^\s*(?:it|test)(?:\.[A-Za-z]+(?:\([^)]*\))?)*\(\s*(["'`])((?:\\.|(?!\1).)*)\1/.exec(line);
+  return m ? m[2]! : null;
+};
+/**
+ * A daemon start (review R2, #525): a call of a daemon-starting helper (startDaemon, startInstanceDaemon,
+ * startOwnerDaemon, spawnDaemonReady), the daemon's entry (DIST_INDEX) or its transport switch (RELAY_TRANSPORT).
+ * NAMED LIMIT: a daemon started through a helper not in that list, or a deliberately disguised spawn, is not seen.
+ */
+const DAEMON_START = /\b(?:startDaemon|startInstanceDaemon|startOwnerDaemon|spawnDaemonReady)\s*\(|\bDIST_INDEX\b|\bRELAY_TRANSPORT\b/;
+/**
+ * What a STAYS file breaks: its call count; or a call SITE that is not pinned, where a site is the it(...) title of the
+ * test the call sits in (the nearest one above it), the call's line, and the code line after it; or a daemon start
+ * after a pinned call, before the end of its test (the next it/test/describe start, or the end of the file).
+ */
+function staysViolations(entry: Stays, src: string): string[] {
+  const code = codeOf(src);
+  const lines = code.split("\n");
+  const idx = getFreePortCallIndexes(code);
+  const out: string[] = [];
+  if (idx.length !== entry.calls) out.push(`${idx.length} getFreePort call(s), ${entry.calls} allowed`);
+  const key = (x: StaysSite) => `${x.test} ⏎ ${x.call} ⏎ ${x.next}`;
+  const found = idx.map((i) => {
+    const k = code.slice(0, i).split("\n").length - 1;
+    let test = "(no enclosing test)";
+    for (let t = k; t >= 0; t--) {
+      const title = testTitle(lines[t]!);
+      if (title !== null) {
+        test = title;
+        break;
+      }
+    }
+    const next = (lines.slice(k + 1).find((l) => l.trim() !== "") ?? "").trim();
+    let end = lines.length;
+    for (let t = k + 1; t < lines.length; t++) if (TEST_START.test(lines[t]!)) { end = t; break; }
+    const started = lines.slice(k + 1, end).find((l) => DAEMON_START.test(l));
+    return { site: { test, call: lines[k]!.trim(), next }, started };
+  });
+  const have = found.map((f) => key(f.site)).sort();
+  const want = entry.sites.map(key).sort();
+  if (JSON.stringify(have) !== JSON.stringify(want)) out.push(`call sites ${JSON.stringify(have)}, pinned ${JSON.stringify(want)}`);
+  for (const f of found) if (f.started) out.push(`a daemon start after the pinned call in "${f.site.test}": ${f.started.trim()}`);
+  return out;
+}
+
+/**
+ * Files that KEEP getFreePort on purpose, with the EXACT number of calls left and why: a call more fails (a new daemon
+ * start on a getFreePort port would hide behind the entry), and so does a call less (the entry is stale).
+ */
+/** A permitted call: the it(...) title of the test it sits in, its line, and the code line after it. */
+type StaysSite = { test: string; call: string; next: string };
+type Stays = { calls: number; sites: StaysSite[]; why: string };
+const STAYS = new Map<string, Stays>([
+  [
+    "tests/cli-door-clients.test.ts",
+    {
+      calls: 2,
+      // Each permitted call, pinned: the test it sits in, its line, and the code line after it (what the port is for).
+      sites: [
+        {
+          test: "twin: an owner door that refuses the connection (nothing written) is a plain failure, exit 2, never `unknown`",
+          call: "const closed = await getFreePort();",
+          next: "fs.writeFileSync(c.record, JSON.stringify({ ...readRecord(c), port: closed }), { mode: 0o600 });",
+        },
+        {
+          test: "a refused connection BEFORE the write is a plain failure: exit 2, never `unknown`",
+          call: "const port = await getFreePort();",
+          next: "const c = remoteCase(\"pr1-remote-refused\", port);",
+        },
+      ],
+      why: "two DEAD ports, on purpose: a record rewritten to name a port nothing listens on, and a refused connection before the write. No daemon is started on either. Each row passes only on ECONNREFUSED in relay send's own report (refusedBeforeWrite), so a listener that took the port in between, or one that never answers, makes the row FAIL, never pass.",
+    },
+  ],
+]);
+
+/**
+ * Not migrated yet: PR-2 (as ruled, 270a2988: after item 8 has landed), split by file group (2a: the owner-door files;
+ * 2b: hooks; 2c: tether and autowake; 2d: the rest). Each entry leaves this list when its group migrates.
+ */
 const UNMIGRATED = new Set([
   "tests/adr-0036-s1-hook-bind-announce.test.ts",
   "tests/adr-0036-s1-hook-truthful-verdict.test.ts",
   "tests/chaos.test.ts",
-  "tests/cli-door-clients.test.ts",
   "tests/f1-286-codex-r1.test.ts",
-  "tests/hook-pr1-owner-http.test.ts",
-  "tests/hook-pr3-door-aead.test.ts",
   "tests/hook-register-collision-warn.test.ts",
-  "tests/inv-db-01-single-owner-blackbox.test.ts",
-  "tests/live-relay-guard.test.ts",
+  "tests/inv-db-01-single-owner-blackbox.test.ts", // 2d: its racers are MEANT to exit (losers), which spawnDaemonReady treats as a failure
   "tests/sec-20-revoked-cannot-send.test.ts",
   "tests/transport-http-config-warn.test.ts",
   "tests/v0-4-1-tether-auto-reconnect.test.ts",
@@ -661,14 +763,44 @@ describe("item 9: the scan, no getFreePort outside the helper but the unmigrated
     expect(usesGetFreePort('import * as port from "./_helpers/port.js"; await port.getFreePort();')).toBe(true);
     expect(usesGetFreePort('import * as p from "../_helpers/port";')).toBe(true);
     expect(usesGetFreePort('import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";')).toBe(false);
+    // The call counter (for STAYS): calls only, not the import, a JSDoc line, a // line or a reference without a call.
+    expect(getFreePortCalls('import { getFreePort } from "./_helpers/port.js";\nconst a = await getFreePort();\n// getFreePort()\n * getFreePort()\nconst b = await getFreePort( ), c = pickPort ?? getFreePort;')).toBe(2);
   });
 
-  it("every file under tests/ that takes a port from getFreePort is the helper or an UNMIGRATED entry, and every entry still does", () => {
+  it("every file under tests/ that takes a port from getFreePort is the helper, an UNMIGRATED entry or a STAYS entry, and every entry still does", () => {
     const users = walk(path.join(REPO_ROOT, "tests"))
       .map((f) => path.relative(REPO_ROOT, f).split(path.sep).join("/"))
       .filter((rel) => !EXEMPT.has(rel) && usesGetFreePort(fs.readFileSync(path.join(REPO_ROOT, rel), "utf-8")))
       .sort();
-    expect(users.filter((f) => !UNMIGRATED.has(f)), "a getFreePort user that is not on the list: use spawnDaemonReady").toEqual([]);
-    expect([...UNMIGRATED].filter((f) => !users.includes(f)), "a list entry that no longer uses getFreePort: remove it").toEqual([]);
+    expect(users.filter((f) => !UNMIGRATED.has(f) && !STAYS.has(f)), "a getFreePort user that is not on a list: use spawnDaemonReady").toEqual([]);
+    expect([...UNMIGRATED, ...STAYS.keys()].filter((f) => !users.includes(f)), "a list entry that no longer uses getFreePort: remove it").toEqual([]);
+    expect([...UNMIGRATED].filter((f) => STAYS.has(f)), "a file on both lists").toEqual([]);
+  });
+
+  // Review R1 (#525), nit: the count alone missed a newline before `(`, an aliased call, and a dead-port call swapped for
+  // a daemon start (the count unchanged).
+  it("the STAYS check's own controls: it sees every call form, and a swapped call site even when the count holds", () => {
+    expect(getFreePortCalls("const p = await getFreePort\n  ();"), "a newline before (").toBe(1);
+    expect(getFreePortCalls('import { getFreePort as gp } from "./_helpers/port.js";\nconst p = await gp();'), "an aliased call").toBe(1);
+    const A = { test: "dead port A", call: "const a = await getFreePort();", next: "deadPort(a);" };
+    const B = { test: "dead port B", call: "const b = await getFreePort();", next: "deadPort(b);" };
+    const entry: Stays = { calls: 2, sites: [A, B], why: "x" };
+    const row = (title: string, body: string) => `  it("${title}", async () => {\n    ${body.split("\n").join("\n    ")}\n  }, 60_000);\n`;
+    const rowA = row(A.test, `${A.call}\n${A.next}`);
+    const good = rowA + row(B.test, `${B.call}\n${B.next}\nawait stopDaemon(d.child);`);
+    expect(staysViolations(entry, good)).toEqual([]);
+    const swapped = rowA + row(B.test, `${B.call}\nstartDaemon({ RELAY_HTTP_PORT: String(b) });`);
+    expect(staysViolations(entry, swapped), "a dead-port site swapped for a daemon start, the count unchanged").not.toEqual([]);
+    // Review R2 (#525): the pair alone has no place. An intact pair moved into another test, and a daemon started in
+    // the pinned test AFTER the pair, both keep the count and the pair.
+    const moved = rowA + row("a daemon row", `const d = await startDaemon(c);\n${B.call}\n${B.next}`);
+    expect(staysViolations(entry, moved), "an intact pinned pair moved into another test").not.toEqual([]);
+    const after = rowA + row(B.test, `${B.call}\n${B.next}\nconst d = await spawnDaemonReady({ args: [DIST_INDEX], env: {} });`);
+    expect(staysViolations(entry, after), "a daemon started after the pinned pair, in the pinned test").not.toEqual([]);
+  });
+
+  it("each STAYS file calls getFreePort exactly the counted number of times (a new daemon start cannot hide behind its entry)", () => {
+    const counts = [...STAYS.entries()].map(([f, s]) => ({ f, got: staysViolations(s, fs.readFileSync(path.join(REPO_ROOT, f), "utf-8")) }));
+    expect(counts.filter((x) => x.got.length > 0), "a STAYS file whose getFreePort calls changed: migrate the new daemon start, or update the entry with its reason").toEqual([]);
   });
 });
