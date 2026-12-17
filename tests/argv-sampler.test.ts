@@ -13,7 +13,7 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { startArgvSampler, argvVerdict, sanitizeDiagnostic, witnesses, argvSamplerProbe, killObserverTree } from "./_helpers/argv-sampler.js";
 
 const WIN = process.platform === "win32";
@@ -83,14 +83,45 @@ function writeSwitch(pidFile: string): string[] {
     return [`the kill switch of ${path.basename(pidFile)} could not be written: ${(e as Error).message}`];
   }
 }
-/** How a pid's identity read went: its command line, or WHY it could not be read. */
+/** How a pid's identity read went: its command line, or WHY it could not be read (`gone`: no such process now). */
 type Identity = { ok: true; cmd: string } | { ok: false; gone: boolean; why: string };
 /**
- * The live processes of a run (its pid file and its grandchildren's), each with why it counts. `identity` is a test
- * seam for the identity read.
+ * A pid's command line, read from the OS: POSIX `ps -ww -o args= -p`, Windows Win32_Process.CommandLine. A pid with no
+ * process is `gone`; any other failure (the read failed or timed out, an unreadable command line) is NOT gone.
  */
-function survivorsOf(pidFile: string, _opts: { identity?: (pid: number) => Identity } = {}): Array<{ pid: number; why: string }> {
-  return [...readPids(`${pidFile}.grand`), ...readPids(pidFile)].filter((pid) => alive(pid)).map((pid) => ({ pid, why: "alive" }));
+function commandLineOf(pid: number): Identity {
+  if (process.platform === "win32") {
+    const q = `$p = Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId=${pid}'; if ($null -eq $p) { exit 3 }; if ($null -eq $p.CommandLine) { exit 4 }; [Console]::Out.Write([string]$p.CommandLine)`;
+    const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", q], { encoding: "utf-8", timeout: 30_000, windowsHide: true });
+    if (r.status === 3) return { ok: false, gone: true, why: "no such process" };
+    if (r.status === 4) return { ok: false, gone: false, why: "its command line is unreadable" };
+    if (r.status !== 0) return { ok: false, gone: false, why: `the process table read failed (${r.error ? r.error.message : `exit ${r.status}`})` };
+    return { ok: true, cmd: r.stdout };
+  }
+  const r = spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf-8", timeout: 10_000 });
+  if (r.status === 0 && r.stdout.trim() !== "") return { ok: true, cmd: r.stdout.trim() };
+  if (r.status === 1 && r.stdout.trim() === "") return { ok: false, gone: true, why: "no such process" };
+  return { ok: false, gone: false, why: `ps failed (${r.error ? r.error.message : `exit ${r.status}`})` };
+}
+/**
+ * The live processes of a run (its pid file and its grandchildren's), each with why it counts. A pid read from a file
+ * may by now name ANOTHER process (Windows recycles pids quickly: job 154114274700 read a run's pid gone, then alive
+ * 1.5 s later). So a live pid counts only when its IDENTITY is verified: its command line carries the run's marker (the
+ * pid file's name, in every fake observer's and grandchild's argv). A live pid WITHOUT the marker is a reused pid:
+ * printed, never counted. An identity that CANNOT be read COUNTS, as "identity unverifiable": an unverifiable pid never
+ * passes. A pid that is gone by the identity read is gone. `identity` is a test seam.
+ */
+function survivorsOf(pidFile: string, opts: { identity?: (pid: number) => Identity } = {}): Array<{ pid: number; why: string }> {
+  const marker = path.basename(pidFile);
+  const out: Array<{ pid: number; why: string }> = [];
+  for (const pid of [...readPids(`${pidFile}.grand`), ...readPids(pidFile)]) {
+    if (!alive(pid)) continue;
+    const id = (opts.identity ?? commandLineOf)(pid);
+    if (id.ok && id.cmd.includes(marker)) out.push({ pid, why: "the run's own process, still alive" });
+    else if (id.ok) console.log(`[argv-sampler] pid ${pid} is alive but not this run's (no ${marker} in its command line): a reused pid, not counted: ${sanitizeDiagnostic(id.cmd)}`);
+    else if (!id.gone || alive(pid)) out.push({ pid, why: `identity unverifiable: ${id.why}` });
+  }
+  return out;
 }
 
 async function endRun(pidFile: string, boundMs = 5_000): Promise<string[]> {
@@ -109,7 +140,16 @@ async function endRun(pidFile: string, boundMs = 5_000): Promise<string[]> {
     left = [...read(pidFile), ...read(`${pidFile}.grand`)].filter((pid) => alive(pid));
     if (left.length === 0 || Date.now() >= end) break;
   }
-  if (left.length > 0) problems.push(`${path.basename(pidFile)}: pid(s) ${left.join(", ")} still alive ${boundMs} ms after the kill switch (reported, never signalled: a pid may have been reused)`);
+  // The bound has passed with pids alive: count only those whose identity is the run's (or cannot be verified).
+  if (left.length > 0) {
+    let survivors: Array<{ pid: number; why: string }> = [];
+    try {
+      survivors = survivorsOf(pidFile);
+    } catch (e) {
+      if (!problems.includes((e as Error).message)) problems.push((e as Error).message);
+    }
+    if (survivors.length > 0) problems.push(`${path.basename(pidFile)}: ${survivors.map((x) => `pid ${x.pid} (${x.why})`).join(", ")} still alive ${boundMs} ms after the kill switch (reported, never signalled)`);
+  }
   return problems;
 }
 afterEach(async () => {
