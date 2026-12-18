@@ -20,6 +20,7 @@ import type { Server as HttpServer } from "http";
 import { Worker } from "worker_threads";
 import { createRequire } from "module";
 import { performance } from "perf_hooks";
+import { traceBusyWait, busyWaitViolations } from "./_helpers/busy-wait-mechanism.js";
 
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "piggyback-auth-")));
 const DB_PATH = path.join(ROOT, "relay.db");
@@ -124,22 +125,27 @@ describe("item 6, review R1 #6: the piggyback tick runs after authentication and
   // R4 P3-6: an HTTP round trip measures the scheduler and the loopback too, not only a lock wait. The broken behaviour
   // waits busy_timeout (5000 ms) on the held lock; the bound is 1000 ms (5x below that, far above a loaded runner's
   // round trip), and the row prints an unlocked CONTROL call's time beside the measured one.
-  const NO_WAIT_BOUND_MS = 1_000;
-  it(`an expired grace row, the counter at the sweep, and a held write lock: an unknown-token refusal returns AUTH_FAILED without waiting (< ${NO_WAIT_BOUND_MS} ms; busy_timeout is 5000)`, async () => {
+  // Ruling fbd0a573: the row asserts the MECHANISM (no write on the refusal path may wait: budget 0), with the gross
+  // backstop min(1000, busy_timeout / 2) read from the connection.
+  it("an expired grace row, the counter at the sweep, and a held write lock: an unknown-token refusal returns AUTH_FAILED without waiting (no write that could wait; busy_timeout is 5000)", async () => {
     await expiredGraceAgent("graced-a");
     _resetPiggybackCounterForTests();
     for (let i = 0; i < 3; i++) expect((await call("discover_agents", {}, unknownToken())).code).toBe("AUTH_FAILED");
     const control = await call("discover_agents", {}, unknownToken()); // the 4th: no lock held
     expect(control.code).toBe("AUTH_FAILED");
+    const full = db.getDb().pragma("busy_timeout", { simple: true }) as number;
     const lock = await holdWriteLock(6_000);
     let r: { code: string; ms: number };
+    const t = traceBusyWait(db.getDb() as never);
     try {
       r = await call("discover_agents", {}, unknownToken()); // the 5th call: the sweep, if refusals still drove it
     } finally {
+      t.restore();
       await lock.release();
     }
     expect(r.code).toBe("AUTH_FAILED");
-    expect(r.ms, `under the lock ${r.ms.toFixed(0)} ms; the unlocked control ${control.ms.toFixed(0)} ms`).toBeLessThan(NO_WAIT_BOUND_MS);
+    const v = busyWaitViolations(t, { budgetMs: 0, fullBusyMs: full, elapsedMs: r.ms, requireWrite: false });
+    expect(v, `under the lock ${r.ms.toFixed(0)} ms; the unlocked control ${control.ms.toFixed(0)} ms; writes: ${JSON.stringify(t.writes)}`).toEqual([]);
   }, 30_000);
 
   it("unauthenticated traffic drives NO writes: refusals past the tick period leave an expired grace row unswept", async () => {

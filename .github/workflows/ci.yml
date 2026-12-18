@@ -768,8 +768,10 @@ jobs:
       # If someone reorders the gate so a test runs before the build, this job
       # goes red (no dist → the dist-importing tests fail). Keep it build-less.
 
+      # GitHub's Ubuntu images ship jq, so the normal path never touches apt (a third-party apt source answering
+      # 403 failed this step on 16 Dec, before the job ran anything). A missing jq with a broken apt still fails.
       - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
+        run: command -v jq >/dev/null || { sudo apt-get update && sudo apt-get install -y jq; }
 
       - name: Run 25-tool smoke against isolated relay (fresh-clone gate — no pre-build)
         # RELAY_SMOKE_ONLY marks this as the CI SMOKE invocation (exercise the
