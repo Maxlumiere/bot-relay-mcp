@@ -848,7 +848,6 @@ const UNMIGRATED_LOCAL = new Set([
   "tests/adr-0047-deploy-check.test.ts",
   "tests/adr-0048-deploy-gate.test.ts",
   "tests/helpers/relay-http-harness.ts",
-  "tests/v2-18-0-check-relay-json-hardening.test.ts", // its getFreePort is a local copy; PR-2c migrates the file
   "tests/v2-5-mcp-subscriptions-http.test.ts",
 ]);
 
