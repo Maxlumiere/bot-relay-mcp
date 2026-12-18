@@ -299,8 +299,10 @@ function buildRecentActivity(): {
   const db = getDb();
   const rows = db
     .prepare(
+      // The newest 50 by TIME: audit_log.id is a random UUID (logAudit: uuidv4()), so an order by id is arbitrary.
+      // Entries in the same ms: the later insert first (rowid; a VACUUM may renumber it, the time order holds).
       "SELECT id, created_at AS ts, tool, source, success, agent_name, error " +
-        "FROM audit_log ORDER BY id DESC LIMIT 50",
+        "FROM audit_log ORDER BY created_at DESC, rowid DESC LIMIT 50",
     )
     .all() as Array<{
       id: string;

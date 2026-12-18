@@ -33,7 +33,7 @@ import path from "path";
 import os from "os";
 import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
@@ -243,39 +243,29 @@ describe("v2.6.2 — spawn-to-ready integration (vault state matrix)", () => {
       const ROOT = path.join(os.tmpdir(), "v2-6-2-sr-D-" + process.pid);
       if (fs.existsSync(ROOT)) fs.rmSync(ROOT, { recursive: true, force: true });
       fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
-      const PORT = await getFreePort();
       expect(fs.existsSync(DIST_INDEX)).toBe(true);
 
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const { spawn } = require("child_process") as typeof import("child_process");
       let agentToken: string;
 
-      // Phase 1 — spawn an HTTP daemon transient, register sr-d-agent, capture token, kill.
-      const httpChild = spawn("node", [DIST_INDEX], {
+      // Phase 1 — spawn an HTTP daemon transient, register sr-d-agent, capture token, kill. Ready on its OWN listening
+      // line; a daemon that never comes up FAILS here (it used to be used anyway after a 5 s /health wait).
+      const ready = await spawnDaemonReady({
+        args: [DIST_INDEX],
         env: {
           ...process.env,
           RELAY_TRANSPORT: "http",
-          RELAY_HTTP_PORT: String(PORT),
-          RELAY_HTTP_HOST: "127.0.0.1",
           RELAY_HOME: ROOT,
           RELAY_DB_PATH: path.join(ROOT, "relay.db"),
           RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
           RELAY_AGENT_TOKEN: "",
           RELAY_AGENT_NAME: "",
         },
-        stdio: ["ignore", "pipe", "pipe"],
       });
+      const httpChild = ready.child;
+      const PORT = ready.port;
       try {
-        const start = Date.now();
-        while (Date.now() - start < 5000) {
-          try {
-            const r = await fetch(`http://127.0.0.1:${PORT}/health`);
-            if (r.ok) break;
-          } catch {
-            /* not up */
-          }
-          await new Promise((res) => setTimeout(res, 100));
-        }
         const body = {
           jsonrpc: "2.0",
           id: 1,
