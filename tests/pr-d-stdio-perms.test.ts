@@ -29,6 +29,15 @@ afterAll(() => {
   fs.rmSync(ROOT, { recursive: true, force: true });
 });
 
+/**
+ * Two rows here spend their time in spawned `icacls` on Windows (each ACL read is an `icacls /save`, each plant a
+ * `/grant`), and their cost varies about 3x on the same runner image. MEASURED over 63 runs of the CI job "Test
+ * (Windows — registration secret + ACLs)", 16-18 Dec 2026: "the instance dir, the DB, ..." passed in 6.1-12.6 s (p50
+ * 8.8 s), and the foreign-SID row in 4.3-13.5 s (p50 7.9 s, one run 16.4 s, timed out at the 15 s default). Each gets
+ * 45 s on Windows: over 3x its own slowest pass. Elsewhere it keeps the default.
+ */
+const WINDOWS_ACL_BUDGET_MS = process.platform === "win32" ? 45_000 : undefined;
+
 describe("the relay's private files are private to their owner (Q6, on every OS)", () => {
   it("the instance dir, the DB, its -wal and -shm, the secrets dir and the registration secret", () => {
     db.getDb();
@@ -46,7 +55,7 @@ describe("the relay's private files are private to their owner (Q6, on every OS)
       ...privacyFaults(mintSecretPath(inst), 0o600),
     ];
     expect(faults).toEqual([]);
-  });
+  }, WINDOWS_ACL_BUDGET_MS);
 
   it("the check itself SEES a world-readable file (a known-bad control)", () => {
     const open = path.join(ROOT, "open.txt");
@@ -178,7 +187,7 @@ describe("the registration secret's chain fails CLOSED when any element is not p
         grant(el.p, "S-1-5-18", el.dir); // SYSTEM: tolerated
         expect(readMintSecret(inst), `${el.label}: SYSTEM is tolerated`).not.toBeNull();
       }
-    });
+    }, WINDOWS_ACL_BUDGET_MS);
 
     it("Windows: the owner probe learns how icacls spells THIS user (a SID, or an alias such as LA)", async () => {
       const fsPerms = await import("../src/fs-perms.js");
