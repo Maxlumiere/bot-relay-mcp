@@ -250,16 +250,21 @@ describe("the CLI: --arm-check reads the policy first (loud); doorbell status an
 
 describe("ADD 1 (CRITICAL): the STREAMING `relay watch --json` takes NO policy: it wakes without a file and with an invalid one", () => {
   beforeEach(() => resetDb());
-  async function streamingWakes(): Promise<boolean> {
-    return await new Promise<boolean>((resolve) => {
-      const w = spawn(process.execPath, [RELAY_BIN, "watch", "p-bob", "--json", "--interval", "1"], { env: { ...env(), RELAY_HTTP_PORT: "1" }, stdio: ["ignore", "pipe", "pipe"] });
+  /** Did the streaming watch wake on new mail? `why` says what happened when it did not. */
+  async function streamingWakes(extraEnv: Record<string, string> = {}): Promise<{ woke: boolean; why: string }> {
+    return await new Promise<{ woke: boolean; why: string }>((resolve) => {
+      const w = spawn(process.execPath, [RELAY_BIN, "watch", "p-bob", "--json", "--interval", "1"], { env: { ...env(), RELAY_HTTP_PORT: "1", ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
       let out = "";
+      let err = "";
       let sent = false;
+      // The watch's own words, kept for the failure message: its stderr (bounded to the tail) and its exit.
+      const said = (): string => `stderr: ${err.slice(-1500) || "(none)"}`;
+      w.stderr.on("data", (d) => (err += d));
       w.stdout.on("data", (d) => {
         out += d;
         if (out.includes('"event":"wake"')) {
           w.kill("SIGTERM");
-          resolve(true);
+          resolve({ woke: true, why: "" });
         }
       });
       const send = setTimeout(() => {
@@ -268,22 +273,36 @@ describe("ADD 1 (CRITICAL): the STREAMING `relay watch --json` takes NO policy: 
       }, 1500);
       const guard = setTimeout(() => {
         w.kill("SIGKILL");
-        resolve(false);
+        resolve({ woke: false, why: `no wake line within 15 s of the start (the mail was ${sent ? "" : "NOT "}sent); ${said()}` });
       }, 15_000);
-      w.on("exit", () => {
+      w.on("exit", (code, signal) => {
         clearTimeout(send);
         clearTimeout(guard);
-        if (!sent) resolve(false);
+        // A first resolve wins: after a wake (SIGTERM) or the guard (SIGKILL), this one is ignored.
+        const how = `code ${code}${signal ? `, signal ${signal}` : ""}`;
+        resolve({ woke: false, why: sent ? `the watch exited (${how}) after the mail was sent, with no wake line; ${said()}` : `the watch exited (${how}) before the mail was sent; ${said()}` });
       });
     });
   }
   it("no policy file → the streaming watch still emits its wake line on new mail", async () => {
     fs.rmSync(POLICY, { force: true });
-    expect(await streamingWakes()).toBe(true);
+    const r = await streamingWakes();
+    expect(r.woke, r.why).toBe(true);
   }, 30_000);
   it("an INVALID policy file → the streaming watch still emits its wake line on new mail", async () => {
     writePolicy("{");
-    expect(await streamingWakes()).toBe(true);
+    const r = await streamingWakes();
+    expect(r.woke, r.why).toBe(true);
+  }, 30_000);
+  // Main 8ddd02d1's macOS run: this describe's watch EXITED at 778 ms, before the mail was sent, and the row said only
+  // "expected false to be true" (its stderr and exit code were discarded). A watch that cannot start must name why.
+  it("a watch that EXITS before the mail is sent is reported with its exit code and its stderr, never a bare false", async () => {
+    // A DB path under a regular FILE: instance resolution fails at once (ENOTDIR), DEGRADED on stderr, exit 1.
+    const notADir = path.join(ROOT, "not-a-dir");
+    fs.writeFileSync(notADir, "x");
+    const r = await streamingWakes({ RELAY_DB_PATH: path.join(notADir, "relay.db") });
+    expect(r.woke).toBe(false);
+    expect(r.why, "the failure names the early exit, its code, and the watch's own DEGRADED line").toMatch(/exited \(code 1[^)]*\) before the mail was sent[\s\S]*\[sentinel\] DEGRADED/);
   }, 30_000);
 });
 
