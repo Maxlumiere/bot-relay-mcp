@@ -32,9 +32,9 @@ import { describe, it, expect, afterAll } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
-import { spawnSync } from "child_process";
+import { spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
@@ -49,51 +49,45 @@ const HOOK = path.join(budgetTree(SEAMED_ROOT, path.join(REPO_ROOT, "hooks"), pa
 afterAll(() => fs.rmSync(SEAMED_ROOT, { recursive: true, force: true }));
 const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
 
-async function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/health`);
-      if (r.ok) return;
-    } catch {
-      /* not up yet */
-    }
-    await new Promise((res) => setTimeout(res, 100));
+/**
+ * The HTTP daemon for one test, on `root`. Ready on its OWN listening line for its own host (127.0.0.1, which the hook
+ * is pointed at) and port; retried on a fresh port after its own EADDRINUSE; a daemon that never comes up fails here
+ * with its stderr (the root is removed first, as the test's finally would have).
+ */
+async function startDaemon(root: string): Promise<{ daemon: ChildProcess; PORT: number }> {
+  try {
+    const d = await spawnDaemonReady({
+      args: [DIST_INDEX],
+      env: {
+        ...process.env,
+        RELAY_TRANSPORT: "http",
+        RELAY_HOME: root,
+        RELAY_DB_PATH: path.join(root, "relay.db"),
+        RELAY_CONFIG_PATH: path.join(root, "config.json"),
+        RELAY_AGENT_TOKEN: "",
+        RELAY_AGENT_NAME: "",
+      },
+    });
+    return { daemon: d.child, PORT: d.port };
+  } catch (err) {
+    fs.rmSync(root, { recursive: true, force: true });
+    throw err;
   }
-  throw new Error(`HTTP daemon at :${port} did not become healthy within ${timeoutMs}ms`);
 }
 
 describe("v2.6.4 — check-relay.sh agent_token extraction (real HTTP daemon SSE response)", () => {
   it("(T1) first spawn: hook calls register_agent via HTTP, captures agent_token from SSE-wrapped response, writes vault", async () => {
     // Pin the EXACT bug class the first-spawn hit. Pre-v2.6.4 this would
     // fail because the bash grep pattern expected unescaped JSON.
-    const PORT = await getFreePort();
     const ROOT = path.join(os.tmpdir(), "v2-6-4-hook-extract-T1-" + process.pid);
     if (fs.existsSync(ROOT)) fs.rmSync(ROOT, { recursive: true, force: true });
     fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
     fs.mkdirSync(path.join(ROOT, "agents"), { recursive: true, mode: 0o700 });
     expect(fs.existsSync(DIST_INDEX)).toBe(true);
 
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { spawn } = require("child_process") as typeof import("child_process");
-    const daemon = spawn("node", [DIST_INDEX], {
-      env: {
-        ...process.env,
-        RELAY_TRANSPORT: "http",
-        RELAY_HTTP_PORT: String(PORT),
-        RELAY_HTTP_HOST: "127.0.0.1",
-        RELAY_HOME: ROOT,
-        RELAY_DB_PATH: path.join(ROOT, "relay.db"),
-        RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
-        RELAY_AGENT_TOKEN: "",
-        RELAY_AGENT_NAME: "",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const { daemon, PORT } = await startDaemon(ROOT);
 
     try {
-      await waitForHealth(PORT, 5000);
-
       // Phase 1 — DB needs to exist for the hook's `if [ ! -f "$DB_PATH" ]; then exit 0; fi`
       // gate to pass. The daemon's first health_check has already created the DB.
       const dbPath = path.join(ROOT, "relay.db");
@@ -136,39 +130,21 @@ describe("v2.6.4 — check-relay.sh agent_token extraction (real HTTP daemon SSE
     } finally {
       await stopAndRemove(daemon, ROOT);
     }
-  }, 20_000);
+  }, 20_000 + SPAWN_READY_WORST_MS);
 
   it("(T2) re-spawn with valid token in env: hook does NOT re-register (skip path), vault is preserved", async () => {
     // Confirms the SKIP_REGISTER branch works correctly with the new
     // regex. When agent already exists in DB AND env token is valid, the
     // hook does not touch the daemon's register_agent. Vault is preserved
     // (in this test, vault was written by phase 0 below).
-    const PORT = await getFreePort();
     const ROOT = path.join(os.tmpdir(), "v2-6-4-hook-extract-T2-" + process.pid);
     if (fs.existsSync(ROOT)) fs.rmSync(ROOT, { recursive: true, force: true });
     fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
     fs.mkdirSync(path.join(ROOT, "agents"), { recursive: true, mode: 0o700 });
 
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { spawn } = require("child_process") as typeof import("child_process");
-    const daemon = spawn("node", [DIST_INDEX], {
-      env: {
-        ...process.env,
-        RELAY_TRANSPORT: "http",
-        RELAY_HTTP_PORT: String(PORT),
-        RELAY_HTTP_HOST: "127.0.0.1",
-        RELAY_HOME: ROOT,
-        RELAY_DB_PATH: path.join(ROOT, "relay.db"),
-        RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
-        RELAY_AGENT_TOKEN: "",
-        RELAY_AGENT_NAME: "",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const { daemon, PORT } = await startDaemon(ROOT);
 
     try {
-      await waitForHealth(PORT, 5000);
-
       // Phase 0 — register the agent + capture token via direct fetch
       // (mirroring what a prior session would have done).
       const dbPath = path.join(ROOT, "relay.db");
@@ -228,35 +204,19 @@ describe("v2.6.4 — check-relay.sh agent_token extraction (real HTTP daemon SSE
     } finally {
       await stopAndRemove(daemon, ROOT);
     }
-  }, 20_000);
+  }, 20_000 + SPAWN_READY_WORST_MS);
 
   it("(T3) recovery flow: revoked token in env + recovery_token, hook detects auth_error + recovery_pending, re-registers, vault gets fresh token", async () => {
     // Pre-v2.6.4 the auth_error grep at line 134 ALSO had the SSE-escape
     // bug — it never matched, so the recovery branch was silently dead
     // even when the operator set RELAY_RECOVERY_TOKEN. This test pins
     // the FULL recovery cycle through the bash hook.
-    const PORT = await getFreePort();
     const ROOT = path.join(os.tmpdir(), "v2-6-4-hook-extract-T3-" + process.pid);
     if (fs.existsSync(ROOT)) fs.rmSync(ROOT, { recursive: true, force: true });
     fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
     fs.mkdirSync(path.join(ROOT, "agents"), { recursive: true, mode: 0o700 });
 
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { spawn } = require("child_process") as typeof import("child_process");
-    const daemon = spawn("node", [DIST_INDEX], {
-      env: {
-        ...process.env,
-        RELAY_TRANSPORT: "http",
-        RELAY_HTTP_PORT: String(PORT),
-        RELAY_HTTP_HOST: "127.0.0.1",
-        RELAY_HOME: ROOT,
-        RELAY_DB_PATH: path.join(ROOT, "relay.db"),
-        RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
-        RELAY_AGENT_TOKEN: "",
-        RELAY_AGENT_NAME: "",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const { daemon, PORT } = await startDaemon(ROOT);
 
     async function rpc(args: any, headers: Record<string, string> = {}): Promise<any> {
       const allHeaders: Record<string, string> = {
@@ -284,7 +244,6 @@ describe("v2.6.4 — check-relay.sh agent_token extraction (real HTTP daemon SSE
     }
 
     try {
-      await waitForHealth(PORT, 5000);
       const dbPath = path.join(ROOT, "relay.db");
 
       // Phase 0 — register admin + target.
@@ -355,7 +314,7 @@ describe("v2.6.4 — check-relay.sh agent_token extraction (real HTTP daemon SSE
     } finally {
       await stopAndRemove(daemon, ROOT);
     }
-  }, 20_000);
+  }, 20_000 + SPAWN_READY_WORST_MS);
 
   // v2.6.4 R1 — codex residual note: extraction regex was `[A-Za-z0-9_=.-]+`
   // (any length), while write_relay_token_to_vault validates the same charset

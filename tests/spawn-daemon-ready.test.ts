@@ -741,34 +741,95 @@ const STAYS = new Map<string, Stays>([
       why: "two DEAD ports, on purpose: a record rewritten to name a port nothing listens on, and a refused connection before the write. No daemon is started on either. Each row passes only on ECONNREFUSED in relay send's own report (refusedBeforeWrite), so a listener that took the port in between, or one that never answers, makes the row FAIL, never pass.",
     },
   ],
+  [
+    "tests/adr-0036-s1-hook-bind-announce.test.ts",
+    {
+      calls: 7,
+      sites: [
+        {
+          test: "records a row and announces it WITHOUT a daemon (§2.2: DB-direct, never via the daemon)",
+          call: "const port = await getFreePort(); // free = nothing listening, on purpose",
+          next: "const r = runHook({ port, input: sessionStart(\"startup\") });",
+        },
+        {
+          test: "carries the SessionStart source into bound_via (clear carries the identity)",
+          call: "const port = await getFreePort();",
+          next: "const r = runHook({ port, input: sessionStart(\"clear\") });",
+        },
+        {
+          test: "an OPEN stdin that never closes still completes promptly (CANARY 6's shape)",
+          call: "const port = await getFreePort();",
+          next: "const { spawn } = await import(\"child_process\");",
+        },
+        {
+          test: "NO PAYLOAD completes promptly and stays silent — absent is not a failure",
+          call: "const port = await getFreePort();",
+          next: "const r = runHook({ port, input: \"\" });",
+        },
+        {
+          test: "a MALFORMED payload is loud on stderr but never touches the verdict",
+          call: "const port = await getFreePort();",
+          next: "const r = runHook({ port, input: \"{not json at all\" });",
+        },
+        {
+          test: "a payload with NO session_id writes nothing — refuse rather than guess (§8a d)",
+          call: "const port = await getFreePort();",
+          next: "const r = runHook({ port, input: JSON.stringify({ hook_event_name: \"SessionStart\", source: \"startup\" }) });",
+        },
+        {
+          test: "agent_bindings ABSENT (mid-rollout v24 DB) is SYSTEMIC → written into the verdict (RULING 1)",
+          call: "const port = await getFreePort();",
+          next: "const { resolveWindowAnchor } = await import(\"../src/binding.js\");",
+        },
+      ],
+      why: "a port with NO daemon, on purpose, in every row: the file never starts one. The rows test the SessionStart hook's binding, which is written to this test's own database directly, never through a daemon, and its prompt exit. A listener that took the port cannot write this test's private database, so the binding assertions hold either way; a listener that slows the hook can only make a timed row fail.",
+    },
+  ],
+  [
+    "tests/adr-0036-s1-hook-truthful-verdict.test.ts",
+    {
+      calls: 3,
+      sites: [
+        {
+          test: "first spawn (register attempted), daemon unreachable → DEGRADED, naming it",
+          call: "const port = await getFreePort(); // free = nothing listening",
+          next: "const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port, name: \"s1-first\" });",
+        },
+        {
+          test: "a LIVE row (register skipped) with a live anchor, daemon unreachable → DEGRADED",
+          call: "const port = await getFreePort();",
+          next: "const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port, name: \"s1-live\", token: \"dummy-token-no-daemon\" });",
+        },
+        {
+          test: "a louder verdict is never masked: dead canonical config path + daemon down stays MUTE",
+          call: "const port = await getFreePort();",
+          next: "const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port, name: \"s1-mute\" });",
+        },
+      ],
+      why: "three DEAD ports, on purpose: the rows where no relay daemon may answer (DEGRADED naming \"daemon unreachable\", twice, and MUTE when a louder dead config path is present). Its daemon rows start through spawnDaemonReady. A foreign listener that took a dead port does NOT always make these rows fail. One that accepts and never answers is, to the hook, an unreachable daemon, so the two DEGRADED rows then test the same path. The MUTE row asserts only MUTE, which the dead config path decides whatever answers on the port, so with any listener there it passes without its \"daemon down\" half being exercised: a NAMED LIMIT, not a guarantee. Review R1 (#542) corrected an earlier claim that a listener could only make these rows fail.",
+    },
+  ],
 ]);
 
 /**
  * Not migrated yet: PR-2 (as ruled, 270a2988: after item 8 has landed), split by file group (2a: the owner-door files;
- * 2b: hooks; 2c: tether and autowake; 2d: the rest). Each entry leaves this list when its group migrates.
+ * 2b: the three that proceeded past their readiness deadline; 2c: the hooks files). The tether and autowake files and
+ * the rest follow. Each entry leaves this list when its group migrates.
  */
 const UNMIGRATED = new Set([
-  "tests/adr-0036-s1-hook-bind-announce.test.ts",
-  "tests/adr-0036-s1-hook-truthful-verdict.test.ts",
   "tests/chaos.test.ts",
   "tests/f1-286-codex-r1.test.ts",
-  "tests/hook-register-collision-warn.test.ts",
   "tests/inv-db-01-single-owner-blackbox.test.ts", // 2d: its racers are MEANT to exit (losers), which spawnDaemonReady treats as a failure
   "tests/sec-20-revoked-cannot-send.test.ts",
   "tests/transport-http-config-warn.test.ts",
   "tests/v0-4-1-tether-auto-reconnect.test.ts",
-  "tests/v2-11-0-hook-liveness-register.test.ts",
-  "tests/v2-14-1-spawned-agent-pid.test.ts",
-  "tests/v2-15-0-posttooluse-selfheal.test.ts",
   "tests/v2-16-0-fresh-install-smoke.test.ts",
   "tests/v2-16-1-autowake-token-reconnect.test.ts",
   "tests/v2-16-3-codex-tether-handshake.test.ts",
   "tests/v2-16-4-codex-coldstart-launch-register.test.ts",
-  "tests/v2-18-0-check-relay-json-hardening.test.ts",
   "tests/v2-24-2-relay-send-operator-auth.test.ts",
   "tests/v2-4-2-tty-guard.test.ts",
   "tests/v2-6-2-recovery-flow.test.ts",
-  "tests/v2-6-4-hook-token-extraction.test.ts",
   "tests/v2-6-tether-broadcast-trace.test.ts",
   "tests/v2-7-tether-cross-process-notification.test.ts",
   "tests/v2-7-tether-reaper-idle-sse.test.ts",
@@ -787,7 +848,6 @@ const UNMIGRATED_LOCAL = new Set([
   "tests/adr-0047-deploy-check.test.ts",
   "tests/adr-0048-deploy-gate.test.ts",
   "tests/helpers/relay-http-harness.ts",
-  "tests/v2-18-0-check-relay-json-hardening.test.ts", // its getFreePort is a local copy; PR-2c migrates the file
   "tests/v2-5-mcp-subscriptions-http.test.ts",
 ]);
 

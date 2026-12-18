@@ -30,9 +30,9 @@ import { describe, it, expect, afterAll } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
-import { spawn, spawnSync } from "child_process";
+import { spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
@@ -50,20 +50,6 @@ const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
 const SEED_SESSION = "SEED-SESSION-DO-NOT-ROTATE";
 const SEED_PIDS = "[999999]";
 const SEED_HOSTID = "SEED-HOSTID";
-
-async function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/health`);
-      if (r.ok) return;
-    } catch {
-      /* not up yet */
-    }
-    await new Promise((res) => setTimeout(res, 100));
-  }
-  throw new Error(`HTTP daemon at :${port} did not become healthy within ${timeoutMs}ms`);
-}
 
 /** Run a single-value SQL read against the DB via the sqlite3 CLI (same tool the hook uses). */
 function sql(dbPath: string, query: string): string {
@@ -99,33 +85,35 @@ interface Harness {
   port: number;
   root: string;
   dbPath: string;
-  daemon: ReturnType<typeof spawn>;
+  daemon: ChildProcess;
 }
 
 async function startHarness(label: string): Promise<Harness> {
-  const port = await getFreePort();
   const root = path.join(os.tmpdir(), `v2-11-0-hook-${label}-${process.pid}`);
   if (fs.existsSync(root)) fs.rmSync(root, { recursive: true, force: true });
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(root, "agents"), { recursive: true, mode: 0o700 });
   expect(fs.existsSync(DIST_INDEX), "dist/index.js missing — run npm run build first").toBe(true);
   const dbPath = path.join(root, "relay.db");
-  const daemon = spawn("node", [DIST_INDEX], {
+  // Ready on its OWN listening line for its own host (127.0.0.1, which the hook is pointed at) and port; retried on a
+  // fresh port after its own EADDRINUSE; a daemon that never comes up fails here with its stderr.
+  const d = await spawnDaemonReady({
+    args: [DIST_INDEX],
     env: {
       ...process.env,
       RELAY_TRANSPORT: "http",
-      RELAY_HTTP_PORT: String(port),
-      RELAY_HTTP_HOST: "127.0.0.1",
       RELAY_HOME: root,
       RELAY_DB_PATH: dbPath,
       RELAY_CONFIG_PATH: path.join(root, "config.json"),
       RELAY_AGENT_TOKEN: "",
       RELAY_AGENT_NAME: "",
     },
-    stdio: ["ignore", "pipe", "pipe"],
+  }).catch((err: unknown) => {
+    // The start failed: nothing was handed back to stop, so remove the root here (the helper already killed the child).
+    fs.rmSync(root, { recursive: true, force: true });
+    throw err;
   });
-  await waitForHealth(port, 6000);
-  return { port, root, dbPath, daemon };
+  return { port: d.port, root, dbPath, daemon: d.child };
 }
 
 async function stopHarness(h: Harness): Promise<void> {
@@ -208,7 +196,7 @@ describe("v2.11.0 GAP 1 — check-relay.sh liveness-scoped SKIP_REGISTER (shippe
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(L2) stale row (last_seen > 120s) → hook RE-REGISTERS: session_id rotates, host_shell_pids + host_id refresh", async () => {
     const h = await startHarness("stale");
@@ -243,7 +231,7 @@ describe("v2.11.0 GAP 1 — check-relay.sh liveness-scoped SKIP_REGISTER (shippe
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(L3) offline row (session_id NULL) → hook RE-REGISTERS: session_id repopulates, host_shell_pids + host_id refresh (the build-agent case)", async () => {
     const h = await startHarness("offline");
@@ -277,5 +265,5 @@ describe("v2.11.0 GAP 1 — check-relay.sh liveness-scoped SKIP_REGISTER (shippe
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 });

@@ -25,9 +25,9 @@ import { describe, it, expect, afterAll } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
-import { spawn, spawnSync } from "child_process";
+import { spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
@@ -40,35 +40,30 @@ const HOOK = path.join(budgetTree(SEAMED_ROOT, path.join(REPO_ROOT, "hooks"), pa
 afterAll(() => fs.rmSync(SEAMED_ROOT, { recursive: true, force: true }));
 const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
 
-async function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try { if ((await fetch(`http://127.0.0.1:${port}/health`)).ok) return; } catch { /* not up */ }
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  throw new Error(`daemon at :${port} not healthy within ${timeoutMs}ms`);
-}
-
-interface Harness { port: number; root: string; dbPath: string; daemon: ReturnType<typeof spawn>; }
+interface Harness { port: number; root: string; dbPath: string; daemon: ChildProcess; }
 
 async function startHarness(label: string): Promise<Harness> {
-  const port = await getFreePort();
   const root = path.join(os.tmpdir(), `hook-collide-${label}-${process.pid}`);
   if (fs.existsSync(root)) fs.rmSync(root, { recursive: true, force: true });
   fs.mkdirSync(path.join(root, "agents"), { recursive: true, mode: 0o700 });
   expect(fs.existsSync(DIST_INDEX), "dist/index.js missing — run npm run build first").toBe(true);
   const dbPath = path.join(root, "relay.db");
-  const daemon = spawn("node", [DIST_INDEX], {
+  // Ready on its OWN listening line for its own host (127.0.0.1, which the hook is pointed at) and port; retried on a
+  // fresh port after its own EADDRINUSE; a daemon that never comes up fails here with its stderr.
+  const d = await spawnDaemonReady({
+    args: [DIST_INDEX],
     env: {
       ...process.env,
-      RELAY_TRANSPORT: "http", RELAY_HTTP_PORT: String(port), RELAY_HTTP_HOST: "127.0.0.1",
+      RELAY_TRANSPORT: "http",
       RELAY_HOME: root, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: path.join(root, "config.json"),
       RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "",
     },
-    stdio: ["ignore", "pipe", "pipe"],
+  }).catch((err: unknown) => {
+    // The start failed: nothing was handed back to stop, so remove the root here (the helper already killed the child).
+    fs.rmSync(root, { recursive: true, force: true });
+    throw err;
   });
-  await waitForHealth(port, 6000);
-  return { port, root, dbPath, daemon };
+  return { port: d.port, root, dbPath, daemon: d.child };
 }
 
 async function stopHarness(h: Harness): Promise<void> {
@@ -126,7 +121,7 @@ describe("first-spawn registration failure must announce itself (NAME_COLLISION)
     } finally {
       await stopHarness(h);
     }
-  }, 30_000);
+  }, 30_000 + SPAWN_READY_WORST_MS);
 
   it("a clean first spawn (unique name) mints a token and does NOT warn", async () => {
     const h = await startHarness("clean");
@@ -137,5 +132,5 @@ describe("first-spawn registration failure must announce itself (NAME_COLLISION)
     } finally {
       await stopHarness(h);
     }
-  }, 30_000);
+  }, 30_000 + SPAWN_READY_WORST_MS);
 });

@@ -23,13 +23,13 @@
  * (count 0); with the fix the agent registers with the sanitized value.
  */
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { spawn, spawnSync } from "child_process";
-import net from "net";
+import { spawnSync, type ChildProcess } from "child_process";
 import fs from "fs";
 import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -39,31 +39,6 @@ const SEAMED_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "v2180-seamed-"));
 const CLAUDE_HOOK = path.join(budgetTree(SEAMED_ROOT, path.join(REPO_ROOT, "hooks"), path.join(REPO_ROOT, "bin")), "check-relay.sh");
 afterAll(() => fs.rmSync(SEAMED_ROOT, { recursive: true, force: true }));
 const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, () => {
-      const p = (srv.address() as net.AddressInfo).port;
-      srv.close(() => resolve(p));
-    });
-    srv.on("error", reject);
-  });
-}
-
-async function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/health`);
-      if (r.ok) return;
-    } catch {
-      /* not up yet */
-    }
-    await new Promise((res) => setTimeout(res, 100));
-  }
-  throw new Error(`daemon at :${port} not healthy in ${timeoutMs}ms`);
-}
 
 function sql(dbPath: string, query: string): string {
   const r = spawnSync("sqlite3", [dbPath, query], { encoding: "utf-8", timeout: 5000 });
@@ -75,35 +50,37 @@ interface Harness {
   port: number;
   root: string;
   dbPath: string;
-  daemon: ReturnType<typeof spawn>;
+  daemon: ChildProcess;
 }
 
 let h: Harness;
 
 beforeAll(async () => {
   expect(fs.existsSync(DIST_INDEX), "dist/index.js missing — run npm run build first").toBe(true);
-  const port = await getFreePort();
   const root = path.join(os.tmpdir(), `v2-18-0-checkrelay-${process.pid}`);
   fs.rmSync(root, { recursive: true, force: true });
   fs.mkdirSync(path.join(root, "agents"), { recursive: true, mode: 0o700 });
   const dbPath = path.join(root, "relay.db");
-  const daemon = spawn("node", [DIST_INDEX], {
+  // Ready on its OWN listening line for its own host (127.0.0.1, which the hook is pointed at) and port; retried on a
+  // fresh port after its own EADDRINUSE; a daemon that never comes up fails here with its stderr.
+  const d = await spawnDaemonReady({
+    args: [DIST_INDEX],
     env: {
       ...process.env,
       RELAY_TRANSPORT: "http",
-      RELAY_HTTP_PORT: String(port),
-      RELAY_HTTP_HOST: "127.0.0.1",
       RELAY_HOME: root,
       RELAY_DB_PATH: dbPath,
       RELAY_CONFIG_PATH: path.join(root, "config.json"),
       RELAY_AGENT_TOKEN: "",
       RELAY_AGENT_NAME: "",
     },
-    stdio: ["ignore", "pipe", "pipe"],
+  }).catch((err: unknown) => {
+    // The start failed: nothing was handed back to stop, so remove the root here (the helper already killed the child).
+    fs.rmSync(root, { recursive: true, force: true });
+    throw err;
   });
-  await waitForHealth(port, 6000);
-  h = { port, root, dbPath, daemon };
-}, 20_000);
+  h = { port: d.port, root, dbPath, daemon: d.child };
+}, 20_000 + SPAWN_READY_WORST_MS);
 
 afterAll(async () => {
   if (h) await stopAndRemove(h.daemon, h.root);
