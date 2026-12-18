@@ -24,9 +24,9 @@ import { describe, it, expect, afterAll } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
-import { spawn, spawnSync } from "child_process";
+import { spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { startToken } from "./helpers/start-token.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
@@ -42,36 +42,29 @@ afterAll(() => fs.rmSync(SEAMED_ROOT, { recursive: true, force: true }));
 const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
 const { probePid, processStartedAt } = await import("../src/liveness.js");
 
-async function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/health`);
-      if (r.ok) return;
-    } catch { /* not up */ }
-    await new Promise((res) => setTimeout(res, 100));
-  }
-  throw new Error(`daemon :${port} not healthy in ${timeoutMs}ms`);
-}
 function sql(dbPath: string, query: string): string {
   const r = spawnSync("sqlite3", [dbPath, query], { encoding: "utf-8", timeout: 5000 });
   if (r.status !== 0) throw new Error(`sqlite3 failed: ${r.stderr}`);
   return (r.stdout ?? "").trim();
 }
-interface Harness { port: number; root: string; dbPath: string; daemon: ReturnType<typeof spawn>; }
+interface Harness { port: number; root: string; dbPath: string; daemon: ChildProcess; }
 async function startHarness(label: string): Promise<Harness> {
-  const port = await getFreePort();
   const root = path.join(os.tmpdir(), `v2-14-1-${label}-${process.pid}`);
   if (fs.existsSync(root)) fs.rmSync(root, { recursive: true, force: true });
   fs.mkdirSync(path.join(root, "agents"), { recursive: true, mode: 0o700 });
   expect(fs.existsSync(DIST_INDEX), "dist/index.js missing — run npm run build").toBe(true);
   const dbPath = path.join(root, "relay.db");
-  const daemon = spawn("node", [DIST_INDEX], {
-    env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HTTP_PORT: String(port), RELAY_HTTP_HOST: "127.0.0.1", RELAY_HOME: root, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
-    stdio: ["ignore", "pipe", "pipe"],
+  // Ready on its OWN listening line for its own host (127.0.0.1, which the hook is pointed at) and port; retried on a
+  // fresh port after its own EADDRINUSE; a daemon that never comes up fails here with its stderr.
+  const d = await spawnDaemonReady({
+    args: [DIST_INDEX],
+    env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HOME: root, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
+  }).catch((err: unknown) => {
+    // The start failed: nothing was handed back to stop, so remove the root here (the helper already killed the child).
+    fs.rmSync(root, { recursive: true, force: true });
+    throw err;
   });
-  await waitForHealth(port, 8000);
-  return { port, root, dbPath, daemon };
+  return { port: d.port, root, dbPath, daemon: d.child };
 }
 async function stopHarness(h: Harness): Promise<void> {
   await stopAndRemove(h.daemon, h.root);
@@ -133,7 +126,7 @@ describe("v2.14.1 — hook agent_pid capture + spawn-window", () => {
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(B) a populated LIVE row (session + host_shell_pids) → hook SKIPS (agent_pid untouched)", async () => {
     const h = await startHarness("live");
@@ -152,7 +145,7 @@ describe("v2.14.1 — hook agent_pid capture + spawn-window", () => {
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(D) the hook-captured start-time equals the relay's probe (TZ=UTC LC_ALL=C parity)", () => {
     // Both the hook (relay_pid_start) and the relay (processStartedAt) run
