@@ -30,11 +30,11 @@ afterAll(() => {
 });
 
 /**
- * Two rows here spend their time in spawned `icacls` on Windows (each ACL read is an `icacls /save`, each plant a
- * `/grant`), and their cost varies about 3x on the same runner image. MEASURED over 63 runs of the CI job "Test
- * (Windows — registration secret + ACLs)", 16-18 Dec 2026: "the instance dir, the DB, ..." passed in 6.1-12.6 s (p50
- * 8.8 s), and the foreign-SID row in 4.3-13.5 s (p50 7.9 s, one run 16.4 s, timed out at the 15 s default). Each gets
- * 45 s on Windows: over 3x its own slowest pass. Elsewhere it keeps the default.
+ * Two rows here spend their time in spawned Windows ACL and owner tools: each ACL read is an `icacls /save`, each
+ * owner read a PowerShell, each plant an `icacls /grant`. MEASURED over 63 runs of the CI job "Test (Windows —
+ * registration secret + ACLs)", 16-18 Dec 2026: "the instance dir, the DB, ..." passed in 6.1-12.6 s (p50 8.8 s), and
+ * the foreign-SID row in 4.3-13.5 s (p50 7.9 s; one run took 16.4 s and timed out at the 15 s default). Each gets 45 s
+ * on Windows: over 3x its own slowest pass. Elsewhere it keeps the default.
  */
 const WINDOWS_ACL_BUDGET_MS = process.platform === "win32" ? 45_000 : undefined;
 
