@@ -11,16 +11,16 @@
  * OS without a sqlite3 binary.
  */
 import fs from "node:fs";
-import net from "node:net";
 import path from "node:path";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawnSync, type ChildProcess } from "node:child_process";
 import { inject } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { ReleaseInstall } from "./global-setup.js";
 import { sandboxEnv } from "../_helpers/sandbox-env.js";
+import { spawnDaemonReady } from "../_helpers/spawn-daemon-ready.js";
 
 declare module "vitest" {
   interface TaskMeta {
@@ -37,17 +37,6 @@ export function installed(): ReleaseInstall {
   const r = inject("release");
   if (!r) throw new Error("release suite: no installed package (collected in list-only mode, or the global setup did not run)");
   return r;
-}
-
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const s = net.createServer();
-    s.on("error", reject);
-    s.listen(0, "127.0.0.1", () => {
-      const port = (s.address() as net.AddressInfo).port;
-      s.close(() => resolve(port));
-    });
-  });
 }
 
 export interface Sandbox {
@@ -94,37 +83,30 @@ export interface HttpDaemon {
 }
 
 /**
- * Start the INSTALLED daemon over HTTP on a free loopback port, in `sb`. Resolves once /health answers (exempt from the
- * HTTP transport secret). `httpSecret` sets that secret (RELAY_HTTP_SECRET), so authMiddleware is live; `rpc` sends no
- * credential, so a test with a secret makes its own requests.
+ * Start the INSTALLED daemon over HTTP on a free loopback port, in `sb`, through spawnDaemonReady: ready on the child's
+ * OWN listening line for its own host and port (never on whatever answers /health there), retried on a fresh port after
+ * its own EADDRINUSE, and a daemon that does not come up in 20 s fails with its stderr. `httpSecret` sets the HTTP
+ * transport secret (RELAY_HTTP_SECRET), so authMiddleware is live; `rpc` sends no credential, so a test with a secret
+ * makes its own requests.
  */
 export async function startHttpDaemon(sb: Sandbox, opts: { httpSecret?: string } = {}): Promise<HttpDaemon> {
   const { pkg } = installed();
-  const port = await freePort();
   const dashboardSecret = crypto.randomBytes(24).toString("hex");
   // A default-paths sandbox gets its settings from the env only: writing a config file would create the relay home
-  // ourselves (and its mode would be ours, not the relay's).
-  if (!sb.defaultPaths) {
-    fs.writeFileSync(sb.configPath, JSON.stringify({ transport: "http", http_port: port, http_host: "127.0.0.1", dashboard_secret: dashboardSecret }), { mode: 0o600 });
-  }
-  const child = spawn(process.execPath, [path.join(pkg, "dist", "index.js")], {
-    env: { ...sb.env, RELAY_TRANSPORT: "http", RELAY_HTTP_PORT: String(port), RELAY_HTTP_HOST: "127.0.0.1", RELAY_DASHBOARD_SECRET: dashboardSecret, ...(opts.httpSecret ? { RELAY_HTTP_SECRET: opts.httpSecret } : {}) },
-    stdio: ["ignore", "ignore", "pipe"],
+  // ourselves (and its mode would be ours, not the relay's). The port is not known before the start (the helper picks
+  // it, and picks again after an EADDRINUSE), so the file is written without it, and again with it once ready; the
+  // env's RELAY_HTTP_PORT, set by the helper, is what the daemon binds.
+  const writeConfig = (port?: number) =>
+    fs.writeFileSync(sb.configPath, JSON.stringify({ transport: "http", ...(port ? { http_port: port } : {}), http_host: "127.0.0.1", dashboard_secret: dashboardSecret }), { mode: 0o600 });
+  if (!sb.defaultPaths) writeConfig();
+  const d = await spawnDaemonReady({
+    args: [path.join(pkg, "dist", "index.js")],
+    env: { ...sb.env, RELAY_TRANSPORT: "http", RELAY_DASHBOARD_SECRET: dashboardSecret, ...(opts.httpSecret ? { RELAY_HTTP_SECRET: opts.httpSecret } : {}) },
+    timeoutMs: 20_000,
   });
-  let err = "";
-  child.stderr?.on("data", (d) => (err += d));
-  const baseUrl = `http://127.0.0.1:${port}`;
+  const { child, port, baseUrl } = d;
+  if (!sb.defaultPaths) writeConfig(port);
   sb.env.RELAY_HTTP_PORT = String(port); // the CLI of this sandbox talks to THIS daemon (never a default port)
-  const deadline = Date.now() + 20_000;
-  for (;;) {
-    try {
-      if ((await fetch(`${baseUrl}/health`)).ok) break;
-    } catch {
-      /* not up yet */
-    }
-    if (child.exitCode !== null || Date.now() > deadline) throw new Error(`installed daemon did not come up (exit ${child.exitCode}): ${err.slice(-1500)}`);
-    await new Promise((r) => setTimeout(r, 100));
-  }
   const rpc: HttpDaemon["rpc"] = async (tool, args, headers = {}) => {
     const r = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
@@ -150,7 +132,7 @@ export async function startHttpDaemon(sb: Sandbox, opts: { httpSecret?: string }
       }, 3000).unref?.();
     });
   };
-  return { port, baseUrl, child, stderr: () => err, rpc, mintHeaders, stop };
+  return { port, baseUrl, child, stderr: () => d.stderr(), rpc, mintHeaders, stop };
 }
 
 /** One tools/call to the INSTALLED daemon over STDIO (a fresh process for the call, as an MCP client starts it). */
