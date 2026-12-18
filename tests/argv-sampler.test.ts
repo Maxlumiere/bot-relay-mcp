@@ -107,14 +107,18 @@ function commandLineOf(pid: number, seam: { platform?: string; run?: CommandRunn
  * unverifiable" (review R1: on Windows it was ok, so a live pid read as reused and passed).
  */
 function identityFromResult(platform: string, r: { status: number | null; stdout: string; stderr?: string; error?: Error }): Identity {
+  const cmd = (r.stdout ?? "").trim();
   if (platform === "win32") {
     if (r.status === 3) return { ok: false, gone: true, why: "no such process" };
     if (r.status === 4) return { ok: false, gone: false, why: "its command line is unreadable" };
+    if (r.status === 5) return { ok: false, gone: false, why: `the process table query failed (${sanitizeDiagnostic(r.stderr ?? "")})` };
     if (r.status !== 0) return { ok: false, gone: false, why: `the process table read failed (${r.error ? r.error.message : `exit ${r.status}`})` };
-    return { ok: true, cmd: r.stdout };
+    if (cmd === "") return { ok: false, gone: false, why: "an empty command line" };
+    return { ok: true, cmd };
   }
-  if (r.status === 0 && r.stdout.trim() !== "") return { ok: true, cmd: r.stdout.trim() };
-  if (r.status === 1 && r.stdout.trim() === "") return { ok: false, gone: true, why: "no such process" };
+  if (r.status === 0 && cmd !== "") return { ok: true, cmd };
+  if (r.status === 0) return { ok: false, gone: false, why: "an empty command line" };
+  if (r.status === 1 && cmd === "") return { ok: false, gone: true, why: "no such process" };
   return { ok: false, gone: false, why: `ps failed (${r.error ? r.error.message : `exit ${r.status}`})` };
 }
 /**
