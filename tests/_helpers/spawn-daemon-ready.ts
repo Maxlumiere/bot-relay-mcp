@@ -42,13 +42,16 @@ export const STDERR_TAIL = 64 * 1024;
 /** The defaults: how long one attempt waits for readiness, and attempts in all. */
 export const SPAWN_READY_TIMEOUT_MS = 10_000;
 export const SPAWN_READY_MAX_ATTEMPTS = 3;
+/** After a readiness deadline, how long the helper waits for the killed child to be gone before it rejects. */
+export const SPAWN_READY_KILL_WAIT_MS = 5_000;
 /**
- * How long a start with the defaults can wait for readiness, in all: each attempt's deadline, times the attempts (an
- * EADDRINUSE exit ends an attempt before its deadline; a deadline ends the start). The port picks and spawns add a few
- * milliseconds more. A test that starts a daemon with the defaults budgets this ON TOP of its own work, or its own
- * timeout can cut the start short and lose the child.
+ * How long a start with the defaults can take, in all, before it resolves or rejects: each attempt's deadline, times
+ * the attempts, plus the wait for a killed child after the last deadline (review R2, #542: an EADDRINUSE exit ends an
+ * attempt before its deadline and is retried; a deadline ends the start, after that wait). The port picks and spawns
+ * add a few milliseconds more. A test that starts a daemon with the defaults budgets this ON TOP of its own work, or
+ * its own timeout can cut the start short and lose the child.
  */
-export const SPAWN_READY_WORST_MS = SPAWN_READY_TIMEOUT_MS * SPAWN_READY_MAX_ATTEMPTS;
+export const SPAWN_READY_WORST_MS = SPAWN_READY_TIMEOUT_MS * SPAWN_READY_MAX_ATTEMPTS + SPAWN_READY_KILL_WAIT_MS;
 
 export interface SpawnDaemonReadyOptions {
   /** The arguments after node (e.g. [dist/index.js]). The program is always process.execPath. */
@@ -276,7 +279,7 @@ function attemptOnce(opts: SpawnDaemonReadyOptions, host: string, port: number, 
       done();
       // Kill it and wait for it to be gone (bounded, cleaned up either way), so a give-up never leaves a daemon behind.
       child.kill("SIGKILL");
-      void closedWithin(child, 5_000).then(() => {
+      void closedWithin(child, SPAWN_READY_KILL_WAIT_MS).then(() => {
         const text = tail.text();
         reject(new SpawnDaemonError(
           withStderr(`spawnDaemonReady: the child did not report listening on ${where} within ${timeoutMs} ms (killed)`, text),
