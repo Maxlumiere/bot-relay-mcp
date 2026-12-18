@@ -373,8 +373,9 @@ describe("v2.12.0 — (6) back-compat when ack=false", () => {
     // #inbox-subset — a PENDING drain now ALWAYS carries has_more + total_pending so a capped
     // drain cannot look complete (absence made impossible within the pending contract). The
     // ack fields stay absent when ack=false — that no-ack invariant is what this test guards.
+    // relay_mail_notice: every response that returns another agent's text says it is relay mail, not the user's.
     expect(Object.keys(data).sort()).toEqual(
-      ["agent", "count", "filter", "has_more", "messages", "since", "since_bound", "total_pending"].sort(),
+      ["agent", "count", "filter", "has_more", "messages", "relay_mail_notice", "since", "since_bound", "total_pending"].sort(),
     );
     expect(data.has_more).toBe(false); // 1 message, nothing truncated
     expect(data.total_pending).toBe(1);

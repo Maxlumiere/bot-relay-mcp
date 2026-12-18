@@ -27,6 +27,7 @@ import type {
   GetChannelMessagesInput,
 } from "../types.js";
 import { ERROR_CODES, type ErrorCode } from "../error-codes.js";
+import { RELAY_MAIL_NOTICE } from "../relay-mail-notice.js";
 
 function jsonResponse(data: any, isError = false) {
   return {
@@ -124,6 +125,7 @@ export function handleGetChannelMessages(input: GetChannelMessagesInput) {
     const total = countChannelMessages(input.channel_name, input.agent_name, input.since);
     return jsonResponse({
       messages,
+      relay_mail_notice: RELAY_MAIL_NOTICE,
       count: messages.length,
       has_more: total > messages.length,
       total,

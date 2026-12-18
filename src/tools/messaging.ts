@@ -26,6 +26,7 @@ import { ERROR_CODES } from "../error-codes.js";
 import { parseSince } from "./standup.js";
 import { sampleGetMessagesConsistency } from "../transport/consistency-probe.js";
 import { truncatedPreview } from "../preview.js";
+import { RELAY_MAIL_NOTICE } from "../relay-mail-notice.js";
 import { defaultSinceFor } from "../types.js";
 import type {
   SendMessageInput,
@@ -346,6 +347,7 @@ export function handleGetMessages(input: GetMessagesInput) {
         text: JSON.stringify(
           {
             messages,
+            relay_mail_notice: RELAY_MAIL_NOTICE,
             count: messages.length,
             // #inbox-subset — for a PENDING drain (the action queue the wake counts), ALWAYS
             // emit both fields so the response is structurally unable to claim a completeness
@@ -501,6 +503,7 @@ export function handleGetMessagesSummary(input: GetMessagesSummaryInput) {
         text: JSON.stringify(
           {
             summaries,
+            relay_mail_notice: RELAY_MAIL_NOTICE,
             count: summaries.length,
             has_more: totalMatching > summaries.length,
             // `total` is the WINDOWED match count (the has_more signal); for a pending
