@@ -310,9 +310,12 @@ export function openWindow(dir: string, env: Record<string, string>, opts: Windo
   // pipe), acknowledges it only AFTER that fork ($! is set), then WAITS for it: a window a test kills is
   // REAPED at once (an unreaped zombie still shows its start in `ps`, so the watches under test would read
   // their window as alive forever). After that it idles, alive, so the group lives until close() kills it.
+  // It idles by EXEC'ing `sleep` (the same pid and start token, so close() still proves the group ours), never by
+  // forking one: a `sleep` forked as the window died could still be in flight when close() sent its one SIGKILL to the
+  // group, miss it and hold the group (#539's macOS run, job 154898532631: "… ppid 1 … comm sleep").
   // The pipe goes to the window through fd 3: a POSIX sh (dash: Linux's /bin/sh) gives a background command
   // /dev/null as stdin BEFORE its own redirections, so `bash -s <&0 &` would read /dev/null and exit at once.
-  const child = spawn(opts.supervisorShell ?? "sh", ["-c", `exec 3<&0; bash -s <&3 3<&- & exec 3<&-; echo "ready $!" > ${sq(readyFile)}; wait; while :; do sleep 3600; done`], {
+  const child = spawn(opts.supervisorShell ?? "sh", ["-c", `exec 3<&0; bash -s <&3 3<&- & exec 3<&-; echo "ready $!" > ${sq(readyFile)}; wait; exec sleep 2147483647`], {
     env: { ...env, WATCH_WINDOW_ID: windowId },
     stdio: ["pipe", "ignore", "ignore"],
     detached: true,
