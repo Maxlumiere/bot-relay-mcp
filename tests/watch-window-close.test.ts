@@ -283,6 +283,36 @@ describe.skipIf(process.platform === "win32")("the test window's close()", () =>
     }
   }, 15_000);
 
+  // #539's macOS run (job 154898532631): the next row failed "process group … is not empty after 5000 ms … members: …
+  // ppid 1 … comm sleep" (85 of 86 runs passed, in under 0.8 s). The supervisor FORKED `sleep 3600` when the window
+  // died, and a fork still in flight when close() signalled the group could miss that one SIGKILL. Measured on the
+  // real group, by ps: once the window is gone, the group holds the supervisor ALONE, and the supervisor has become
+  // `sleep` itself (exec, the same pid and start token), so close()'s single owned SIGKILL has no late child to miss.
+  it("after the window dies, the supervisor FORKS NOTHING: its group is the supervisor alone, exec'd into sleep", async () => {
+    const dir = path.join(ROOT, "no-late-fork");
+    const w = openWindow(dir, env);
+    const leaderStart = processStartedAt(w.leaderPid);
+    const win = ownPid(w.pid);
+    try {
+      killOwned(win);
+      expect(await until(() => !isPidAlive(w.pid)), "the window is gone").toBe(true);
+      // Read until the group settles on the expected shape, or 3 s: the old supervisor never does (it stays `sh`, and
+      // its forked `sleep 3600` is a second member), so this cannot pass by timing.
+      let members = "";
+      let alone = false;
+      for (const end = Date.now() + 3_000; Date.now() < end && !alone; ) {
+        members = await readGroupMembers(w.leaderPid);
+        const rows = [...members.matchAll(/(?:^|; )pid (\d+) ppid \d+ stat \S+ etime \S+ comm (\S+)/g)].map((m) => [Number(m[1]), m[2]] as const);
+        alone = rows.length === 1 && rows[0]![0] === w.leaderPid && rows[0]![1] === "sleep";
+        if (!alone) await sleep(100);
+      }
+      expect(alone, `the group's members after the window died: ${members}`).toBe(true);
+      expect(processStartedAt(w.leaderPid), "exec keeps the supervisor's start token, so close() still proves the group ours").toBe(leaderStart);
+    } finally {
+      cleanup(w, leaderStart);
+    }
+  }, 15_000);
+
   it("OWNERSHIP: the window (bash) killed by the test, close() later → the supervisor is verified and the whole group goes", async () => {
     const dir = path.join(ROOT, "owner-ok");
     const w = openWindow(dir, env);
