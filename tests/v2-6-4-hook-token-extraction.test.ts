@@ -34,7 +34,7 @@ import path from "path";
 import os from "os";
 import { spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
-import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
@@ -130,7 +130,7 @@ describe("v2.6.4 — check-relay.sh agent_token extraction (real HTTP daemon SSE
     } finally {
       await stopAndRemove(daemon, ROOT);
     }
-  }, 20_000);
+  }, 20_000 + SPAWN_READY_WORST_MS);
 
   it("(T2) re-spawn with valid token in env: hook does NOT re-register (skip path), vault is preserved", async () => {
     // Confirms the SKIP_REGISTER branch works correctly with the new
@@ -204,7 +204,7 @@ describe("v2.6.4 — check-relay.sh agent_token extraction (real HTTP daemon SSE
     } finally {
       await stopAndRemove(daemon, ROOT);
     }
-  }, 20_000);
+  }, 20_000 + SPAWN_READY_WORST_MS);
 
   it("(T3) recovery flow: revoked token in env + recovery_token, hook detects auth_error + recovery_pending, re-registers, vault gets fresh token", async () => {
     // Pre-v2.6.4 the auth_error grep at line 134 ALSO had the SSE-escape
@@ -314,7 +314,7 @@ describe("v2.6.4 — check-relay.sh agent_token extraction (real HTTP daemon SSE
     } finally {
       await stopAndRemove(daemon, ROOT);
     }
-  }, 20_000);
+  }, 20_000 + SPAWN_READY_WORST_MS);
 
   // v2.6.4 R1 — codex residual note: extraction regex was `[A-Za-z0-9_=.-]+`
   // (any length), while write_relay_token_to_vault validates the same charset

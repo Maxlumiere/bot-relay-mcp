@@ -44,7 +44,7 @@ import os from "os";
 import { spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
 import { getFreePort } from "./_helpers/port.js";
-import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
@@ -148,6 +148,10 @@ async function startHarness(label: string): Promise<Harness> {
       RELAY_AGENT_TOKEN: "",
       RELAY_AGENT_NAME: "",
     },
+  }).catch((err: unknown) => {
+    // The start failed: nothing was handed back to stop, so remove the root here (the helper already killed the child).
+    fs.rmSync(root, { recursive: true, force: true });
+    throw err;
   });
   return { port: d.port, root, dbPath, daemon: d.child };
 }
@@ -236,7 +240,7 @@ describe("ADR-0036 S1 (D7) — a register or token check that failed never reads
     } finally {
       await stopHarness(h);
     }
-  }, 30_000);
+  }, 30_000 + SPAWN_READY_WORST_MS);
 
   it("daemon up, a token that matches no agent (stale / never issued) → exit 1 with AUTH_FAILED", async () => {
     const h = await startHarness("authfail");
@@ -256,7 +260,7 @@ describe("ADR-0036 S1 (D7) — a register or token check that failed never reads
     } finally {
       await stopHarness(h);
     }
-  }, 30_000);
+  }, 30_000 + SPAWN_READY_WORST_MS);
 });
 
 describe("ADR-0036 S1 (D7) — innocent twins", () => {
@@ -269,7 +273,7 @@ describe("ADR-0036 S1 (D7) — innocent twins", () => {
     } finally {
       await stopHarness(h);
     }
-  }, 30_000);
+  }, 30_000 + SPAWN_READY_WORST_MS);
 
   it("a louder verdict is never masked: dead canonical config path + daemon down stays MUTE", async () => {
     writeClaudeJson(TEST_ROOT, DEAD_ENTRY);

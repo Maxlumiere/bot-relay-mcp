@@ -39,6 +39,17 @@ import { getFreePort } from "./port.js";
 /** How much of a child's stderr is kept (the tail): enough for any failure, bounded for a chatty daemon. */
 export const STDERR_TAIL = 64 * 1024;
 
+/** The defaults: how long one attempt waits for readiness, and attempts in all. */
+export const SPAWN_READY_TIMEOUT_MS = 10_000;
+export const SPAWN_READY_MAX_ATTEMPTS = 3;
+/**
+ * How long a start with the defaults can wait for readiness, in all: each attempt's deadline, times the attempts (an
+ * EADDRINUSE exit ends an attempt before its deadline; a deadline ends the start). The port picks and spawns add a few
+ * milliseconds more. A test that starts a daemon with the defaults budgets this ON TOP of its own work, or its own
+ * timeout can cut the start short and lose the child.
+ */
+export const SPAWN_READY_WORST_MS = SPAWN_READY_TIMEOUT_MS * SPAWN_READY_MAX_ATTEMPTS;
+
 export interface SpawnDaemonReadyOptions {
   /** The arguments after node (e.g. [dist/index.js]). The program is always process.execPath. */
   args: string[];
@@ -285,8 +296,8 @@ export async function spawnDaemonReady(opts: SpawnDaemonReadyOptions): Promise<R
   const host = opts.host ?? "127.0.0.1";
   const refusal = hostRefusal(host);
   if (refusal !== null) throw new SpawnDaemonError(`spawnDaemonReady: ${refusal}`, "", 0, []);
-  const timeoutMs = opts.timeoutMs ?? 10_000;
-  const maxAttempts = opts.maxAttempts ?? 3;
+  const timeoutMs = opts.timeoutMs ?? SPAWN_READY_TIMEOUT_MS;
+  const maxAttempts = opts.maxAttempts ?? SPAWN_READY_MAX_ATTEMPTS;
   const pick = opts.pickPort ?? getFreePort;
   const ctx = { n: 0, ports: [] as number[] };
   let lastTail = "";

@@ -29,7 +29,7 @@ import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
-import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -74,9 +74,13 @@ beforeAll(async () => {
       RELAY_AGENT_TOKEN: "",
       RELAY_AGENT_NAME: "",
     },
+  }).catch((err: unknown) => {
+    // The start failed: nothing was handed back to stop, so remove the root here (the helper already killed the child).
+    fs.rmSync(root, { recursive: true, force: true });
+    throw err;
   });
   h = { port: d.port, root, dbPath, daemon: d.child };
-}, 20_000);
+}, 20_000 + SPAWN_READY_WORST_MS);
 
 afterAll(async () => {
   if (h) await stopAndRemove(h.daemon, h.root);

@@ -20,7 +20,7 @@ import path from "path";
 import os from "os";
 import { spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
-import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
@@ -55,6 +55,10 @@ async function startHarness(): Promise<Harness> {
   const d = await spawnDaemonReady({
     args: [DIST_INDEX],
     env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HOME: root, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
+  }).catch((err: unknown) => {
+    // The start failed: nothing was handed back to stop, so remove the root here (the helper already killed the child).
+    fs.rmSync(root, { recursive: true, force: true });
+    throw err;
   });
   return { port: d.port, root, dbPath, daemon: d.child };
 }
@@ -121,7 +125,7 @@ describe("v2.15.0 — PostToolUse self-heal gates on the FULL (agent_pid, agent_
     } finally {
       await stopHarness(h);
     }
-  }, 30_000);
+  }, 30_000 + SPAWN_READY_WORST_MS);
 
   it("the self-heal restamp touches NO message/read plane — already-read stays read, pending stays pending, no reflood", async () => {
     const h = await startHarness();
@@ -163,7 +167,7 @@ describe("v2.15.0 — PostToolUse self-heal gates on the FULL (agent_pid, agent_
     } finally {
       await stopHarness(h);
     }
-  }, 30_000);
+  }, 30_000 + SPAWN_READY_WORST_MS);
 
   it("steady state (anchor already correct) → the hook does NOT churn the row", async () => {
     const h = await startHarness();
@@ -178,5 +182,5 @@ describe("v2.15.0 — PostToolUse self-heal gates on the FULL (agent_pid, agent_
     } finally {
       await stopHarness(h);
     }
-  }, 30_000);
+  }, 30_000 + SPAWN_READY_WORST_MS);
 });

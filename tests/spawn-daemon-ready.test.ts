@@ -806,7 +806,7 @@ const STAYS = new Map<string, Stays>([
           next: "const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port, name: \"s1-mute\" });",
         },
       ],
-      why: "three DEAD ports, on purpose: the rows where no daemon may answer (DEGRADED naming \"daemon unreachable\", twice, and MUTE when a louder dead config path is present). Its daemon rows start through spawnDaemonReady. A listener that took a dead port can only move the verdict away from the one asserted, so the row fails; it cannot produce the asserted verdict.",
+      why: "three DEAD ports, on purpose: the rows where no relay daemon may answer (DEGRADED naming \"daemon unreachable\", twice, and MUTE when a louder dead config path is present). Its daemon rows start through spawnDaemonReady. A foreign listener that took a dead port does NOT always make these rows fail. One that accepts and never answers is, to the hook, an unreachable daemon, so the two DEGRADED rows then test the same path. The MUTE row asserts only MUTE, which the dead config path decides whatever answers on the port, so with any listener there it passes without its \"daemon down\" half being exercised: a NAMED LIMIT, not a guarantee. Review R1 (#542) corrected an earlier claim that a listener could only make these rows fail.",
     },
   ],
 ]);

@@ -32,7 +32,7 @@ import path from "path";
 import os from "os";
 import { spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
-import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
@@ -108,6 +108,10 @@ async function startHarness(label: string): Promise<Harness> {
       RELAY_AGENT_TOKEN: "",
       RELAY_AGENT_NAME: "",
     },
+  }).catch((err: unknown) => {
+    // The start failed: nothing was handed back to stop, so remove the root here (the helper already killed the child).
+    fs.rmSync(root, { recursive: true, force: true });
+    throw err;
   });
   return { port: d.port, root, dbPath, daemon: d.child };
 }
@@ -192,7 +196,7 @@ describe("v2.11.0 GAP 1 — check-relay.sh liveness-scoped SKIP_REGISTER (shippe
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(L2) stale row (last_seen > 120s) → hook RE-REGISTERS: session_id rotates, host_shell_pids + host_id refresh", async () => {
     const h = await startHarness("stale");
@@ -227,7 +231,7 @@ describe("v2.11.0 GAP 1 — check-relay.sh liveness-scoped SKIP_REGISTER (shippe
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(L3) offline row (session_id NULL) → hook RE-REGISTERS: session_id repopulates, host_shell_pids + host_id refresh (the build-agent case)", async () => {
     const h = await startHarness("offline");
@@ -261,5 +265,5 @@ describe("v2.11.0 GAP 1 — check-relay.sh liveness-scoped SKIP_REGISTER (shippe
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 });

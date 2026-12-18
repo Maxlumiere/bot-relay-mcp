@@ -26,7 +26,7 @@ import path from "path";
 import os from "os";
 import { spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
-import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { startToken } from "./helpers/start-token.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
@@ -59,6 +59,10 @@ async function startHarness(label: string): Promise<Harness> {
   const d = await spawnDaemonReady({
     args: [DIST_INDEX],
     env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HOME: root, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
+  }).catch((err: unknown) => {
+    // The start failed: nothing was handed back to stop, so remove the root here (the helper already killed the child).
+    fs.rmSync(root, { recursive: true, force: true });
+    throw err;
   });
   return { port: d.port, root, dbPath, daemon: d.child };
 }
@@ -122,7 +126,7 @@ describe("v2.14.1 — hook agent_pid capture + spawn-window", () => {
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(B) a populated LIVE row (session + host_shell_pids) → hook SKIPS (agent_pid untouched)", async () => {
     const h = await startHarness("live");
@@ -141,7 +145,7 @@ describe("v2.14.1 — hook agent_pid capture + spawn-window", () => {
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(D) the hook-captured start-time equals the relay's probe (TZ=UTC LC_ALL=C parity)", () => {
     // Both the hook (relay_pid_start) and the relay (processStartedAt) run
