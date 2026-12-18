@@ -630,6 +630,39 @@ function getFreePortCallIndexes(code: string): number[] {
 function getFreePortCalls(src: string): number {
   return getFreePortCallIndexes(codeOf(src)).length;
 }
+/**
+ * The LOCAL pickers in a source: getFreePort's pick-then-close shape under another name, i.e. a NAMED function
+ * (`function N(`, `async function N(`, `const|let|var N = (async) (...) =>`, `= (async) function`) whose body listens
+ * on port 0 and then closes the listener with a callback that hands something on (`close(() => resolve(port))`): the
+ * port is released before its caller binds it. A server kept open, with a close() for cleanup (`close(() => r())`),
+ * is not a picker. The body is read by brace depth from the first `{` after the definition.
+ * NAMED LIMITS: an INLINE pick-then-close (no named function: e.g. a server closed in place and its port used after)
+ * is not seen; neither is a definition whose parameters hold a `{` (the body is then misread), nor a close whose
+ * callback hands nothing on by name.
+ */
+function localPickers(src: string): string[] {
+  const code = codeOf(src);
+  const def = /(?:\basync\s+)?\bfunction\s+([A-Za-z_$][\w$]*)\s*\(|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*(?::[^=]*?)?=>|[A-Za-z_$][\w$]*\s*=>)/g;
+  const listensOnZero = /\.listen\(\s*(?:0\b|\{\s*port\s*:\s*0\b)/;
+  const closesThenHandsOn = /\.close\(\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*(?:\{[^}]*?)?[A-Za-z_$][\w$.]*\(\s*[A-Za-z_$]/;
+  const out: string[] = [];
+  for (const m of code.matchAll(def)) {
+    const open = code.indexOf("{", m.index! + m[0].length);
+    if (open < 0) continue;
+    let depth = 0;
+    let end = code.length - 1;
+    for (let i = open; i < code.length; i++) {
+      if (code[i] === "{") depth++;
+      else if (code[i] === "}" && --depth === 0) {
+        end = i;
+        break;
+      }
+    }
+    const body = code.slice(open, end + 1);
+    if (listensOnZero.test(body) && closesThenHandsOn.test(body)) out.push((m[1] ?? m[2])!);
+  }
+  return out;
+}
 /** What a STAYS file breaks: its call count, or its call SITES (each call's line and the code line after it). */
 /** A test's start: an it(...) / test(...) / describe(...) call at the start of a line. */
 const TEST_START = /^\s*(?:it|test|describe)(?:\.[A-Za-z]+(?:\([^)]*\))?)*\(/;
@@ -669,13 +702,14 @@ function staysViolations(entry: Stays, src: string): string[] {
     const next = (lines.slice(k + 1).find((l) => l.trim() !== "") ?? "").trim();
     let end = lines.length;
     for (let t = k + 1; t < lines.length; t++) if (TEST_START.test(lines[t]!)) { end = t; break; }
-    const started = lines.slice(k + 1, end).find((l) => DAEMON_START.test(l));
+    // The joined rest of the test, so a call split between its name and its paren is seen too.
+    const started = DAEMON_START.exec(lines.slice(k + 1, end).join("\n"))?.[0];
     return { site: { test, call: lines[k]!.trim(), next }, started };
   });
   const have = found.map((f) => key(f.site)).sort();
   const want = entry.sites.map(key).sort();
   if (JSON.stringify(have) !== JSON.stringify(want)) out.push(`call sites ${JSON.stringify(have)}, pinned ${JSON.stringify(want)}`);
-  for (const f of found) if (f.started) out.push(`a daemon start after the pinned call in "${f.site.test}": ${f.started.trim()}`);
+  for (const f of found) if (f.started) out.push(`a daemon start after the pinned call in "${f.site.test}": ${f.started.replace(/\s+/g, " ")}`);
   return out;
 }
 
@@ -734,17 +768,27 @@ const UNMIGRATED = new Set([
   "tests/v2-24-2-relay-send-operator-auth.test.ts",
   "tests/v2-4-2-tty-guard.test.ts",
   "tests/v2-6-2-recovery-flow.test.ts",
-  "tests/v2-6-2-spawn-to-ready.test.ts",
   "tests/v2-6-4-hook-token-extraction.test.ts",
   "tests/v2-6-tether-broadcast-trace.test.ts",
-  "tests/v2-7-1-dashboard-impersonation-block.test.ts",
-  "tests/v2-7-1-no-token-in-stderr.test.ts",
   "tests/v2-7-tether-cross-process-notification.test.ts",
   "tests/v2-7-tether-reaper-idle-sse.test.ts",
   "tests/v2-7-tether-sse-keepalive-integration.test.ts",
   "tests/v2-9-0-autowake-headless-push-smoke.test.ts",
   "tests/v2-9-1-autowake-server-close-recursion.test.ts",
   "tests/webhook-delivery-busy.test.ts",
+]);
+
+/**
+ * Files that define a LOCAL picker (localPickers) and are not migrated yet: each takes a port that way for a daemon or
+ * a server another process binds, and leaves this list when it moves to spawnDaemonReady (or its own entry says why it
+ * stays). EXACT both ways, like UNMIGRATED.
+ */
+const UNMIGRATED_LOCAL = new Set([
+  "tests/adr-0047-deploy-check.test.ts",
+  "tests/adr-0048-deploy-gate.test.ts",
+  "tests/helpers/relay-http-harness.ts",
+  "tests/v2-18-0-check-relay-json-hardening.test.ts", // its getFreePort is a local copy; PR-2c migrates the file
+  "tests/v2-5-mcp-subscriptions-http.test.ts",
 ]);
 
 function walk(dir: string, out: string[] = []): string[] {
@@ -777,6 +821,41 @@ describe("item 9: the scan, no getFreePort outside the helper but the unmigrated
     expect([...UNMIGRATED].filter((f) => STAYS.has(f)), "a file on both lists").toEqual([]);
   });
 
+  it("the local-picker detector's own controls: each definition form and close shape it claims, and not a kept server or an inline pick", () => {
+    const picker = (head: string) =>
+      `${head}\n  return new Promise((resolve) => {\n    const s = net.createServer();\n    s.listen(0, "127.0.0.1", () => {\n      const port = (s.address() as net.AddressInfo).port;\n      s.close(() => resolve(port));\n    });\n  });\n}`;
+    expect(localPickers(picker("function freePort(): Promise<number> {")), "a function declaration").toEqual(["freePort"]);
+    expect(localPickers(picker("async function findFreePort() {")), "an async function").toEqual(["findFreePort"]);
+    expect(localPickers(picker("const pick = async (): Promise<number> => {")), "a const arrow").toEqual(["pick"]);
+    expect(localPickers(picker("let pick2 = function () {")), "a function expression").toEqual(["pick2"]);
+    expect(
+      localPickers('const freePort = () =>\n  new Promise<number>((res) => {\n    const s = net.createServer().listen(0, "127.0.0.1", () => {\n      const p = (s.address() as net.AddressInfo).port;\n      s.close(() => res(p));\n    });\n  });'),
+      "an arrow straight to new Promise, res(p)",
+    ).toEqual(["freePort"]);
+    expect(
+      localPickers("function p() {\n  srv.listen({ port: 0 }, () => {\n    const port = addr();\n    srv.close((err) => { if (err) reject(err); else resolve(port); });\n  });\n}"),
+      "listen({ port: 0 }) and a block callback",
+    ).toEqual(["p"]);
+    // Not a picker: a server kept open, its close() only for cleanup (operator-tripwire's canary shape).
+    expect(
+      localPickers('async function canary() {\n  const srv = http.createServer();\n  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));\n  return { port: 1, close: () => new Promise((r) => srv.close(() => r())) };\n}'),
+      "a kept server with a cleanup close",
+    ).toEqual([]);
+    // The NAMED LIMIT, pinned: an inline pick-then-close (no named function) is not seen.
+    expect(localPickers('it("x", async () => {\n  const s = net.createServer().listen(0);\n  s.close(() => go(s));\n});'), "an inline pick (the named limit)").toEqual([]);
+    // A picker only in a comment is not code.
+    expect(localPickers("// function freePort() { s.listen(0); s.close(() => resolve(port)); }"), "a // line").toEqual([]);
+  });
+
+  it("every file under tests/ that defines a LOCAL picker is the helper or an UNMIGRATED_LOCAL entry, and every entry still does", () => {
+    const users = walk(path.join(REPO_ROOT, "tests"))
+      .map((f) => path.relative(REPO_ROOT, f).split(path.sep).join("/"))
+      .filter((rel) => !EXEMPT.has(rel) && localPickers(fs.readFileSync(path.join(REPO_ROOT, rel), "utf-8")).length > 0)
+      .sort();
+    expect(users.filter((f) => !UNMIGRATED_LOCAL.has(f)), "a local pick-then-close port picker that is not on the list: use spawnDaemonReady").toEqual([]);
+    expect([...UNMIGRATED_LOCAL].filter((f) => !users.includes(f)), "a list entry that no longer defines a local picker: remove it").toEqual([]);
+  });
+
   // Review R1 (#525), nit: the count alone missed a newline before `(`, an aliased call, and a dead-port call swapped for
   // a daemon start (the count unchanged).
   it("the STAYS check's own controls: it sees every call form, and a swapped call site even when the count holds", () => {
@@ -797,6 +876,9 @@ describe("item 9: the scan, no getFreePort outside the helper but the unmigrated
     expect(staysViolations(entry, moved), "an intact pinned pair moved into another test").not.toEqual([]);
     const after = rowA + row(B.test, `${B.call}\n${B.next}\nconst d = await spawnDaemonReady({ args: [DIST_INDEX], env: {} });`);
     expect(staysViolations(entry, after), "a daemon started after the pinned pair, in the pinned test").not.toEqual([]);
+    // Review R3 (#525), the named limit it left: a daemon-start call split between its name and its paren.
+    const split = rowA + row(B.test, `${B.call}\n${B.next}\nconst d = await startDaemon\n  (c);`);
+    expect(staysViolations(entry, split), "a daemon start split between its name and its paren").not.toEqual([]);
   });
 
   it("each STAYS file calls getFreePort exactly the counted number of times (a new daemon start cannot hide behind its entry)", () => {
