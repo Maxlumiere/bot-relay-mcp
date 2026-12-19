@@ -225,6 +225,12 @@ describe("review R1 (#546) A1/A2: the trace analysis fails CLOSED (pure; always 
     expect(() => run([frame("10.000000"), `100  10.100000 fsyn(5<${DBF}-wal>) = 0`, EXIT])).toThrow(/INSTRUMENT FAULT.*ambiguous/);
     expect(() => run([frame("10.000000"), `100  10.100000 pwritev(5<${DBF}-wal>, [{iov_base="", iov_len=24}], 1, 32) = 24`, EXIT])).toThrow(/INSTRUMENT FAULT.*ambiguous/);
   });
+  it("an UNFINISHED write on the WAL (another thread's call interleaved: INFERRED as the shape of job 155815785334's fault, whose printed line was cut) still counts its frame once it resumes", () => {
+    const unfinished = `100  10.100000 pwrite64(5<${DBF}-wal>, "${hex(frameHeader(3, 3))}", 24, 4152 <unfinished ...>`;
+    const r = run([frame("10.000000"), unfinished, "101  10.100100 futex(0x7f, FUTEX_WAKE_PRIVATE, 1) = 0", "100  10.100200 <... pwrite64 resumed>) = 24", EXIT]);
+    expect([r.counts.w.frames, r.counts.w.commits]).toEqual([2, 2]);
+    expect(() => run([frame("10.000000"), unfinished, "100  10.100200 <... pwrite64 resumed>) = -1 ENOSPC (No space left on device)", EXIT])).toThrow(/INSTRUMENT FAULT.*failed pwrite64/);
+  });
   it("A2: a FAILED fsync or write on a database file is an INSTRUMENT FAULT", () => {
     expect(() => run([frame("10.000000"), `100  10.100000 fsync(5<${DBF}-wal>) = -1 EIO (Input/output error)`, EXIT])).toThrow(/INSTRUMENT FAULT.*failed/);
   });
