@@ -38,18 +38,9 @@ jobs:
           cat /proc/pressure/io || true
       - name: Install strace only if missing (the Tools step says whether it was preinstalled)
         run: command -v strace || { sudo apt-get update && sudo apt-get install -y strace; }
-      - name: Baseline runs (10, pre-registered band rule), then 2 under io pressure
-        timeout-minutes: 25
-        run: |
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            echo "::group::baseline run $i"
-            RELAY_FSYNC_COUNT_MEASURE=1 npx vitest run tests/fsync-count-bar.test.ts -t "COUNT BAR MEASURE" --silent=false 2>&1 | tee "m-$i.log" | grep -E "FSYNC-COUNT|Error|FAIL|failed" || true
-            echo "::endgroup::"
-          done
-          for i in 1 2; do
-            echo "::group::pressure run $i"
-            RELAY_FSYNC_COUNT_MEASURE=1 RELAY_FSYNC_COUNT_MEASURE_PRESSURE=1 npx vitest run tests/fsync-count-bar.test.ts -t "COUNT BAR MEASURE" --silent=false 2>&1 | grep -E "FSYNC-COUNT|Error|FAIL|failed" || true
-            echo "::endgroup::"
-          done
-          echo "=== SUMMARY ==="
-          grep -h "FSYNC-COUNT" m-*.log | sed -E 's/^.*FSYNC-COUNT /FSYNC-COUNT /' | sort | uniq -c
+      - name: The whole timing-bars step as CI will run it (count bar first, then the latency bars)
+        timeout-minutes: 30
+        env:
+          RELAY_TIMING_OFFCPU: '1'
+          RELAY_FSYNC_COUNT: '1'
+        run: node scripts/run-timing-bars.mjs

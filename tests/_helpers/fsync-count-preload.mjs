@@ -6,8 +6,8 @@
 /**
  * TEST-ONLY PRELOAD for the fsync-count bar's KNOWN-BAD rows (tests/fsync-count-bar.test.ts). Loaded with
  * `node --import` into a spawned daemon, never into the product. It finds the daemon's OWN connection (the first
- * better-sqlite3 Database on a file named relay.db: the daemon follows RELAY_DB_PATH to its instance's file, so the
- * configured path is not the opened one; the same module instance the daemon requires) and, after every
+ * better-sqlite3 Database on a file named relay.db, matched by name so a resolved or normalised path still matches;
+ * the same module instance the daemon requires) and, after every
  * POST /mcp response has been sent, applies FSYNC_COUNT_KNOWN_BAD to it:
  *   - extra-commit: one more commit (an INSERT into a scratch table) per operation;
  *   - full: `synchronous = FULL` (then every commit fsyncs the WAL);

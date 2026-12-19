@@ -164,9 +164,10 @@ describe("the fsync-count rule (pure; always runs): two-sided against the baseli
   it("the committed baseline holds every workload the bar runs, and only those", () => {
     const b = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "fsync-count-baseline.json"), "utf8")) as Baseline;
     expect(Object.keys(b.workloads).sort()).toEqual(WORKLOADS.map((w) => w.name).sort());
-    for (const [name, e] of Object.entries(b.workloads)) {
+    for (const [name, e] of Object.entries(b.workloads) as Array<[string, Baseline["workloads"][string] & { measured: number[] }]>) {
       expect(Number.isInteger(e.commits) && e.commits >= 0, `${name} commits`).toBe(true);
-      expect(e.frames.min <= e.frames.max, `${name} band`).toBe(true);
+      expect(e.measured.length, `${name}: the band comes from 10 baseline runs`).toBe(10);
+      expect(e.frames, `${name}: the band is the pre-registered rule applied to its own runs`).toEqual(frameBand(e.measured));
     }
   });
 });

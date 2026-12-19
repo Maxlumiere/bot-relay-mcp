@@ -77,8 +77,9 @@ export function decodeXx(s: string): Buffer | null {
 }
 
 /**
- * A path as strace -y prints it under -xx, where every byte may be hex-escaped (INFERRED from CI run 50485002872: a
- * plain-text path match found no WAL at all). Plain characters are kept, so an unescaped path decodes to itself.
+ * A path as strace -y prints it under -xx: every byte hex-escaped (CI run 50485002872 matched plain text and found no
+ * WAL; decoded, run 50485865735 found exactly one, the configured file). Plain characters are kept, so an unescaped
+ * path decodes to itself.
  */
 export function decodeStracePath(s: string): string {
   const bytes: number[] = [];
@@ -385,8 +386,8 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
     }
   }
   const lines = fs.readFileSync(trace, "utf8").split("\n");
-  // The database the daemon ACTUALLY wrote (MEASURED: RELAY_DB_PATH is followed to the instance's own file, so the
-  // configured path is not the one strace names). Exactly one WAL must have been written under this run's root.
+  // The database the daemon ACTUALLY wrote, read from the trace rather than assumed from RELAY_DB_PATH (MEASURED on
+  // CI run 50485865735: it is the configured file). Exactly one WAL must have been written under this run's root.
   const wals = walPaths(lines, fs.realpathSync(root));
   if (wals.length !== 1) {
     const any = walPaths(lines, "");
