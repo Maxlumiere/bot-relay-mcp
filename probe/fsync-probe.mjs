@@ -72,12 +72,20 @@ if (mode === "daemon") {
     ["(c) wrong-token get_messages x20 + 3s", 20, "get_messages", { agent_name: "victim" }, "wrong"],
     ["(b) again x20 + 3s", 20, "register_agent", { name: "victim", role: "worker", capabilities: [] }, "wrong"],
     ["(b) x40 + 3s", 40, "register_agent", { name: "victim", role: "worker", capabilities: [] }, "wrong"],
-    ["control x400 serial + 3s", 400, "register_agent", {}, undefined],
+    ["control x200 serial (60 s deadline) + 3s", 200, "register_agent", {}, undefined],
   ]) {
     console.log(`${new Date().toISOString()} start ${label}`);
     await win(label, async () => {
       if (label.includes("burst")) await Promise.all(Array.from({ length: n }, () => rpc(tool, args, tok)));
-      else for (let i = 0; i < n; i++) await rpc(tool, args, tok ? `${tok}-${i}-${Math.random()}` : undefined);
+      else {
+        const began = Date.now();
+        for (let i = 0; i < n; i++) {
+          const t = Date.now();
+          const body = await rpc(tool, args, tok ? `${tok}-${i}-${Math.random()}` : undefined);
+          if (i % 25 === 0 || Date.now() - t > 1000) console.log(`  call ${i}: ${Date.now() - t} ms: ${body.slice(0, 160).replace(/\s+/g, " ")}`);
+          if (Date.now() - began > 60000) { console.log(`  DEADLINE after ${i + 1} calls`); break; }
+        }
+      }
       await sleep(3000);
     });
   }
