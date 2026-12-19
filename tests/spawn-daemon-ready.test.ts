@@ -844,12 +844,7 @@ const UNMIGRATED = new Set([
  * a server another process binds, and leaves this list when it moves to spawnDaemonReady (or its own entry says why it
  * stays). EXACT both ways, like UNMIGRATED.
  */
-const UNMIGRATED_LOCAL = new Set([
-  "tests/adr-0047-deploy-check.test.ts",
-  "tests/adr-0048-deploy-gate.test.ts",
-  "tests/helpers/relay-http-harness.ts",
-  "tests/v2-5-mcp-subscriptions-http.test.ts",
-]);
+const UNMIGRATED_LOCAL = new Set<string>([]);
 
 function walk(dir: string, out: string[] = []): string[] {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
