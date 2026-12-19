@@ -35,23 +35,52 @@ const EXPECTED = [
   "CEILING, a host stall during PREPARATION",
 ];
 
-const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "timing-bars-")), "report.json");
-const r = spawnSync(
-  "npx",
-  ["vitest", "run", FILE, "-t", "BARS", "--silent=false", "--reporter=verbose", "--reporter=json", `--outputFile.json=${out}`],
-  { cwd: ROOT, stdio: "inherit", env: { ...process.env, RELAY_TIMING_BARS: "1" }, shell: process.platform === "win32" },
-);
-let report;
-try {
-  report = JSON.parse(fs.readFileSync(out, "utf-8"));
-} catch (err) {
-  console.error(`timing bars: FAIL, no vitest JSON report (${err.message}); vitest exit ${r.status}`);
-  process.exit(1);
+/**
+ * THE FSYNC-COUNT BAR (tests/fsync-count-bar.test.ts), FIRST, when RELAY_FSYNC_COUNT=1 (the Linux timing-bars job): its
+ * exact set must run and pass, and its baseline row writes its verdict to a file the latency bars then read (a green
+ * count bar in the same job is one of the host-I/O exemption's three conditions: tests/_helpers/host-io-exemption.ts).
+ * Unset (macOS, the pre-publish gate): the count bar does not run, no verdict exists, so no stall can be exempted.
+ */
+const COUNT_FILE = "tests/fsync-count-bar.test.ts";
+const COUNT_EXPECTED = [
+  "COUNT BAR: the latency bars' workloads hold the committed baseline",
+  "COUNT BAR KNOWN-BAD: one extra commit per operation",
+  "COUNT BAR KNOWN-BAD: synchronous=FULL",
+  "COUNT BAR KNOWN-BAD: wal_autocheckpoint lowered",
+  "COUNT BAR KNOWN-GOOD: the same workloads under injected io pressure",
+];
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "timing-bars-"));
+/** One vitest step, its exact set asserted (vitest exits 0 when -t matches nothing). Returns whether it held. */
+function step(name, file, filter, expected, env) {
+  const out = path.join(tmp, `${name}.json`);
+  const r = spawnSync(
+    "npx",
+    ["vitest", "run", file, "-t", filter, "--silent=false", "--reporter=verbose", "--reporter=json", `--outputFile.json=${out}`],
+    { cwd: ROOT, stdio: "inherit", env: { ...process.env, ...env }, shell: process.platform === "win32" },
+  );
+  let report;
+  try {
+    report = JSON.parse(fs.readFileSync(out, "utf-8"));
+  } catch (err) {
+    console.error(`${name}: FAIL, no vitest JSON report (${err.message}); vitest exit ${r.status}`);
+    return false;
+  }
+  // A FINAL NOT_EVALUATED is reported as itself (never "FAIL") and still fails the gate (timing-bars-report.mjs).
+  const { ok, lines } = timingBarsReport(report.testResults.flatMap((f) => f.assertionResults), expected);
+  for (const line of lines) (ok ? console.log : console.error)(line.replace(/^timing bars:/, `${name}:`));
+  if (ok && r.status !== 0) console.error(`${name}: FAIL, vitest exited ${r.status} though every expected test passed`);
+  return ok && r.status === 0;
 }
-// A FINAL NOT_EVALUATED is reported as itself (never "FAIL") and still fails the gate (timing-bars-report.mjs).
-const { ok, lines } = timingBarsReport(report.testResults.flatMap((f) => f.assertionResults), EXPECTED);
-for (const line of lines) (ok ? console.log : console.error)(line);
-if (!ok || r.status !== 0) {
-  if (ok) console.error(`timing bars: FAIL, vitest exited ${r.status} though every expected test passed`);
-  process.exit(1);
+
+const countEnv = {};
+let countOk = true;
+if (process.env.RELAY_FSYNC_COUNT === "1") {
+  const verdict = path.join(tmp, "fsync-count-verdict.json");
+  countOk = step("fsync-count bar", COUNT_FILE, "COUNT BAR", COUNT_EXPECTED, { RELAY_FSYNC_COUNT_VERDICT: verdict });
+  countEnv.RELAY_FSYNC_COUNT_VERDICT = verdict;
+} else {
+  console.log("fsync-count bar: not run (RELAY_FSYNC_COUNT is not 1): no count verdict, so the latency bars exempt no stall as host I/O");
 }
+const barsOk = step("timing bars", FILE, "BARS", EXPECTED, { RELAY_TIMING_BARS: "1", ...countEnv });
+if (!countOk || !barsOk) process.exit(1);

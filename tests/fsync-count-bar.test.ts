@@ -32,6 +32,7 @@ import {
   liveRun,
   parseStraceLine,
   straceUnavailable,
+  walPaths,
   WORKLOADS,
   type Baseline,
   type Counts,
@@ -69,6 +70,18 @@ describe("the fsync-count instrument (pure; always runs): the strace parser and 
     expect(parseStraceLine(`4321  ${at()} pwrite64(24<${DB}-shm>, "\\x00", 1, 4095) = 1`, DB), "-shm").toBeNull();
     expect(parseStraceLine(`4321  ${at()} fsync(9</tmp/other.db-wal>) = 0`, DB), "another database").toBeNull();
     expect(parseStraceLine(`4321  ${at()} write(2<pipe:[123]>, "\\x6f\\x6b", 2) = 2`, DB), "stderr").toBeNull();
+  });
+
+  it("the database is the ONE -wal written under the run's root (the daemon follows RELAY_DB_PATH to its instance file)", () => {
+    const root = "/tmp/fsync-count-abc";
+    const lines = [
+      `1  1.000000 pwrite64(5</tmp/fsync-count-abc/instances/x1/relay.db-wal>, "\\x00", 1, 0) = 1`,
+      `1  1.100000 fsync(5</tmp/fsync-count-abc/instances/x1/relay.db-wal>) = 0`,
+      `1  1.200000 pwrite64(6</tmp/elsewhere/relay.db-wal>, "\\x00", 1, 0) = 1`,
+      `1  1.300000 pwrite64(7</tmp/fsync-count-abcd/relay.db-wal>, "\\x00", 1, 0) = 1`,
+    ];
+    expect(walPaths(lines, root)).toEqual(["/tmp/fsync-count-abc/instances/x1/relay.db-wal"]);
+    expect(walPaths([], root)).toEqual([]);
   });
 
   it("decodeXx decodes -xx bytes and refuses anything else (never a guess)", () => {
@@ -180,7 +193,7 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     if (pressure) console.log(`FSYNC-COUNT io pressure: some avg10 max ${pressure.maxAvg10().toFixed(2)} over ${pressure.samples()} readings`);
     report(r.counts);
     console.log(countLine("(idle)", r.idleCounts));
-    console.log(`FSYNC-COUNT stop: ${r.stop}; strace lines ${r.straceLines}`);
+    console.log(`FSYNC-COUNT stop: ${r.stop}; strace lines ${r.straceLines}; the database written: ${r.dbFile}`);
   }, LIVE_TIMEOUT);
 
   it.runIf(LIVE)("COUNT BAR: the latency bars' workloads hold the committed baseline (two-sided)", async () => {

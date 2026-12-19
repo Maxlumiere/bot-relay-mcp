@@ -6,7 +6,8 @@
 /**
  * TEST-ONLY PRELOAD for the fsync-count bar's KNOWN-BAD rows (tests/fsync-count-bar.test.ts). Loaded with
  * `node --import` into a spawned daemon, never into the product. It finds the daemon's OWN connection (the first
- * better-sqlite3 Database whose file is RELAY_DB_PATH; the same module instance the daemon requires) and, after every
+ * better-sqlite3 Database on a file named relay.db: the daemon follows RELAY_DB_PATH to its instance's file, so the
+ * configured path is not the opened one; the same module instance the daemon requires) and, after every
  * POST /mcp response has been sent, applies FSYNC_COUNT_KNOWN_BAD to it:
  *   - extra-commit: one more commit (an INSERT into a scratch table) per operation;
  *   - full: `synchronous = FULL` (then every commit fsyncs the WAL);
@@ -20,21 +21,20 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const mode = process.env.FSYNC_COUNT_KNOWN_BAD;
-const dbPath = process.env.RELAY_DB_PATH;
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const Database = createRequire(path.join(repo, "package.json"))("better-sqlite3");
 
 let db = null;
 const prepare = Database.prototype.prepare;
 Database.prototype.prepare = function (...args) {
-  if (db === null && this.name === dbPath) db = this;
+  if (db === null && typeof this.name === "string" && path.basename(this.name) === "relay.db") db = this;
   return prepare.apply(this, args);
 };
 
 let once = false;
 const apply = () => {
   if (db === null) {
-    process.stderr.write(`[fsync-count-preload] KNOWN-BAD ${mode} NOT APPLIED: no connection to ${dbPath} was seen\n`);
+    process.stderr.write(`[fsync-count-preload] KNOWN-BAD ${mode} NOT APPLIED: no connection to a relay.db was seen\n`);
     return;
   }
   if (mode === "extra-commit") {

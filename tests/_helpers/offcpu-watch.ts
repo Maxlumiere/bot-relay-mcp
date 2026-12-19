@@ -4,7 +4,7 @@
 // See LICENSE for full terms.
 
 /**
- * REPORT-ONLY, OPT-IN (RELAY_TIMING_OFFCPU=1): SEE an off-CPU wait of the MAIN thread. The timing bars' A/A control has
+ * OPT-IN (RELAY_TIMING_OFFCPU=1): SEE an off-CPU wait of the MAIN thread. The timing bars' A/A control has
  * breached its 500 ms ceiling on Linux with the main thread off-CPU and the idle sentinel unaffected (#366's header;
  * #450 f9dd87d): the sync-call recorder saw nothing (its stated blind spots). This asks the KERNEL instead.
  *
@@ -15,7 +15,9 @@
  *   `syscall` (number + args), and, for a call whose first argument is a file descriptor, the file it names.
  * - On recovery, ONE stall record: start, duration, samples; the main thread drains them when the watch stops.
  * - Linux only: elsewhere the watch reports "not supported" (never a silent pass). Inert without the flag.
- * Nothing here is a verdict input. The extra main-thread work (one store per 10 ms) is measured, never assumed.
+ * Nothing here DECIDES a verdict. Its records are ONE input of the ceiling's host-I/O exemption (ruling 6c3afb3e,
+ * tests/_helpers/host-io-exemption.ts), which can only turn a freeze into NOT_EVALUATED, never a pass; an unavailable
+ * reading exempts nothing. The extra main-thread work (one store per 10 ms) is measured, never assumed.
  */
 import { Worker, isMainThread } from "node:worker_threads";
 
@@ -39,6 +41,11 @@ export interface StallRecord {
   startedAtMs: number;
   durationMs: number;
   samples: ThreadSample[];
+  /**
+   * /proc/pressure/io "some avg10", read at the stall's FIRST sample (~the threshold into it, so the stall itself has
+   * added little), or null when unreadable. The host-I/O exemption's (b) (tests/_helpers/host-io-exemption.ts).
+   */
+  ioSomeAvg10?: number | null;
 }
 export interface OffCpuWatch {
   supported: boolean;
@@ -132,6 +139,8 @@ const sample = (startedAt) => {
   else if (kids.length > 0) s.children = kids;
   return s;
 };
+// io "some avg10" from /proc/pressure/io, or null when unreadable (never a zero).
+const ioSomeAvg10 = () => { const t = read(procRoot + "/pressure/io"); const m = t === null ? null : /^some avg10=(\S+)/m.exec(t); const v = m ? Number(m[1]) : NaN; return Number.isFinite(v) ? v : null; };
 const records = [];
 let stall = null;
 let lastSample = 0;
@@ -142,6 +151,7 @@ const timer = setInterval(() => {
   if (t - last >= thresholdMs) {
     if (!stall) stall = { startedAtMs: last, samples: [] };
     if (t - lastSample >= sampleEveryMs) {
+      if (stall.samples.length === 0) stall.ioSomeAvg10 = ioSomeAvg10();
       const s = sample(stall.startedAtMs);
       if (sampleDelayMs > 0) { const until = now() + sampleDelayMs; while (now() < until) {} } // TESTS ONLY
       // The heartbeat RE-CHECKED after the reads: if the main thread recovered while they ran, the sample may describe
@@ -294,6 +304,7 @@ export function offCpuLines(label: string, watch: OffCpuWatch | null, records: S
         : v.kind === "running"
           ? "running (CPU, or already recovered)"
           : "inconclusive (state changed during the stall)";
-    return `OFFCPU ${label} | stall ${r.durationMs} ms | ${verdict} | state observed while the heartbeat was stale; the last sample may be post-recovery | samples: ${seen.join(" | ") || "none taken"}`;
+    const io = r.ioSomeAvg10 === undefined ? "" : ` | io some avg10 at the first sample ${r.ioSomeAvg10 === null ? "unavailable" : r.ioSomeAvg10.toFixed(2)}`;
+    return `OFFCPU ${label} | stall ${r.durationMs} ms | ${verdict}${io} | state observed while the heartbeat was stale; the last sample may be post-recovery | samples: ${seen.join(" | ") || "none taken"}`;
   });
 }

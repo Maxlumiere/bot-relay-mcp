@@ -263,6 +263,18 @@ export interface LiveRun {
   straceLines: number;
   idleCounts: Counts;
   stop: string;
+  /** The database file the daemon wrote (strace's path for it). */
+  dbFile: string;
+}
+
+/** The distinct `-wal` paths written under `root` in a strace stream (writes only: any write call names it). */
+export function walPaths(lines: readonly string[], root: string): string[] {
+  const out = new Set<string>();
+  for (const l of lines) {
+    const m = /^\d+\s+\d+\.\d+\s+(?:write|pwrite64|pwritev|pwritev2)\(\d+<(.*?-wal)>/.exec(l);
+    if (m && (root === "" || m[1].startsWith(root + path.sep))) out.add(m[1]);
+  }
+  return [...out];
 }
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -353,7 +365,15 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
     }
   }
   const lines = fs.readFileSync(trace, "utf8").split("\n");
-  const events = lines.map((l) => parseStraceLine(l, dbPath)).filter((e): e is FsEvent => e !== null);
+  // The database the daemon ACTUALLY wrote (MEASURED: RELAY_DB_PATH is followed to the instance's own file, so the
+  // configured path is not the one strace names). Exactly one WAL must have been written under this run's root.
+  const wals = walPaths(lines, fs.realpathSync(root));
+  if (wals.length !== 1) {
+    const any = walPaths(lines, "");
+    throw new Error(`INSTRUMENT FAULT (fsync-count): ${wals.length} WAL files written under ${root}; exactly one is required (configured ${dbPath}). Every -wal written: ${any.join(", ") || "none"}`);
+  }
+  const dbFile = wals[0].slice(0, -"-wal".length);
+  const events = lines.map((l) => parseStraceLine(l, dbFile)).filter((e): e is FsEvent => e !== null);
   const labels = labelEvents(events);
   const counts: Record<string, Counts> = {};
   let idleCounts = emptyCounts();
@@ -363,5 +383,5 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
     else counts[w.name] = c;
   }
   fs.rmSync(root, { recursive: true, force: true });
-  return { counts, straceLines: lines.length, idleCounts, stop };
+  return { counts, straceLines: lines.length, idleCounts, stop, dbFile };
 }

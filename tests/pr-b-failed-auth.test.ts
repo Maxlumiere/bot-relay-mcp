@@ -26,6 +26,7 @@ import { AsyncLocalStorage } from "async_hooks";
 import childProcess, { spawn } from "child_process";
 import { installSyncRecorder, type SyncRecorder } from "./_helpers/sync-call-recorder.js";
 import { barStartsText, barsTest, sysLine } from "./_helpers/timing-sysline.js";
+import { hostIoExemption, readCountBarVerdict, type HostIoEvidence, type OffCpuEvidence } from "./_helpers/host-io-exemption.js";
 import { LAPSE_MAX_BUSY, OCCUPANCY_FLOOR, lapseReport, lapsedPool, occupancy, type PoolOccupancy, type PoolWork } from "./_helpers/pool-occupancy.js";
 
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pr-b-")));
@@ -1031,9 +1032,10 @@ export function unionOverlapMs(b: Gap, gaps: Gap[]): number {
  * reading and its loop-delay breaches are ONE source, the main ticker's gaps, so a loop reading over the ceiling always
  * carries its breach.) No sentinel stream: an INSTRUMENT FAULT.
  */
-export function ceilingVerdict(label: string, readings: Array<Pick<Reading, "healthMax" | "eldMax" | "breaches" | "sentinelGaps"> & { sentinelFault?: string; proc?: ProcCounters; procWhy?: string }>): { verdict: Verdict; why: string } {
+export function ceilingVerdict(label: string, readings: Array<Pick<Reading, "healthMax" | "eldMax" | "breaches" | "sentinelGaps"> & { sentinelFault?: string; proc?: ProcCounters; procWhy?: string }>, hostIo?: HostIoEvidence): { verdict: Verdict; why: string } {
   const freezes: string[] = [];
   const hostStalls: string[] = [];
+  const hostIoStalls: string[] = [];
   readings.forEach((r, i) => {
     if (!Array.isArray(r.sentinelGaps)) {
       throw new Error(`INSTRUMENT FAULT (${label}): reading ${i + 1} has no sentinel stream${r.sentinelFault ? ` (${r.sentinelFault})` : ""}, so the exemption rule cannot be applied; no ceiling verdict is possible`);
@@ -1049,10 +1051,21 @@ export function ceilingVerdict(label: string, readings: Array<Pick<Reading, "hea
       // T-A (parked): a breach the sentinel does not overlap at all says so, with the window's counters (report only).
       const tA = covered === 0 ? "; no sentinel overlap: a daemon freeze or unseen contention (T-A parked)" : "";
       const at = `round ${i + 1} ${b.kind} ${ms.toFixed(1)} ms, the sentinel covers ${covered.toFixed(1)} ms of it, uncovered ${uncovered.toFixed(1)} ms (a freeze iff >= ${CEILING_MS})${tA}; ${fmtProc(r.proc, r.procWhy)}`;
-      (uncovered >= CEILING_MS ? freezes : hostStalls).push(at);
+      if (uncovered < CEILING_MS) hostStalls.push(at);
+      else if (hostIo === undefined) freezes.push(at);
+      else {
+        // The host-I/O exemption (tests/_helpers/host-io-exemption.ts): ALL of its conditions, or the freeze stands.
+        const x = hostIoExemption(b, r.sentinelGaps, CEILING_MS, hostIo);
+        if (x.exempt) hostIoStalls.push(`${at}; ${x.why}`);
+        else freezes.push(`${at}; no host-I/O exemption: ${x.why}`);
+      }
     }
   });
   if (freezes.length) return { verdict: "FAIL", why: `a single reading over the ${CEILING_MS} ms ceiling NOT covered by the sentinel's own stall (a freeze: its UNCOVERED time is itself over the ceiling): ${freezes.join("; ")}` };
+  if (hostIoStalls.length) {
+    const also = hostStalls.length ? `; and sentinel-covered: ${hostStalls.join("; ")}` : "";
+    return { verdict: "NOT_EVALUATED", why: `HOST-IO NOT_EVALUATED: over the ${CEILING_MS} ms ceiling and uncovered by the sentinel, but a host I/O wait by every pre-registered condition (re-run under (4); tripwire: 3 in any 30 runs → design review): ${hostIoStalls.join("; ")}${also}` };
+  }
   if (hostStalls.length) return { verdict: "NOT_EVALUATED", why: `over the ${CEILING_MS} ms ceiling but COVERED by the sentinel's own stall: a sentinel-covered breach, NOT_EVALUATED under the exemption rule (6) (its uncovered time is under the ceiling; coverage is the rule, not proof of the cause): ${hostStalls.join("; ")}` };
   return { verdict: "PASS", why: "" };
 }
@@ -1331,7 +1344,13 @@ interface BarStats {
   /** DECLARED by the bar (runBar's poolControl), never inferred from the readings: a pool-loaded bar whose control
    * readings lack their occupancy is an INSTRUMENT FAULT, not a bar that silently skips the check. */
   pooled: boolean;
+  /** The off-CPU watch's records for this bar (RELAY_TIMING_OFFCPU=1), or null when it was not running: the host-I/O
+   * exemption's evidence (tests/_helpers/host-io-exemption.ts). Absent evidence never exempts. */
+  offcpu?: OffCpuEvidence | null;
 }
+
+/** The host-I/O exemption's evidence for a bar: its off-CPU records and this job's count-bar verdict. */
+const hostIoOf = (b: Pick<BarStats, "offcpu">): HostIoEvidence => ({ offcpu: b.offcpu ?? null, countBar: readCountBarVerdict() });
 
 /**
  * DETAIL (b), T-A's ruling: only the SERIAL bars step (RELAY_TIMING_BARS=1, scripts/run-timing-bars.mjs) takes gate
@@ -1374,7 +1393,9 @@ async function runBar(label: string, port: number, load: Load, opts: BarOpts = {
     console.log(`offcpu: unavailable (${err instanceof Error ? err.message : String(err)})`);
     return bar(); // the boundary itself could not load: the bar runs untouched
   }
-  return withOffCpuWatch(label, bar);
+  let evidence: OffCpuEvidence | null = null;
+  const stats = await withOffCpuWatch(label, bar, { onRecords: (e) => (evidence = e) });
+  return { ...stats, offcpu: evidence };
 }
 async function runBarMeasured(label: string, port: number, load: Load, opts: BarOpts, rec: SyncRecorder | null, signal: AbortSignal = NEVER_ABORTED): Promise<BarStats> {
   // `measureImpl`: a seam for the WIRING MUTANT only (a measure that drops the occupancy reading).
@@ -1459,7 +1480,7 @@ function barOutcome(b: BarStats, compares: CompareSpec = { max: 0 }): Outcome {
   } else if (b.compares > (compares.max ?? 0)) {
     fail.push(`bcrypt compares ${b.compares} > ${compares.max ?? 0}`);
   }
-  const ceiling = ceilingVerdict(b.label, b.auth);
+  const ceiling = ceilingVerdict(b.label, b.auth, hostIoOf(b));
   for (const [name, v] of [["AVAILABILITY", b.health], ["LOOP", b.eld]] as const) {
     if (v.verdict === "FAIL") fail.push(`${name} median paired d ${v.d.toFixed(1)} ms >= ${EFFECT_MS} ms`);
     if (v.verdict === "NOT_EVALUATED") ne.push(`${name} same-run A/A noise ${v.noise.toFixed(1)} ms > ${NOISE_LIMIT_MS} ms`);
@@ -1496,7 +1517,7 @@ function expectBarHolds(b: BarStats, compares: CompareSpec = { max: 0 }): void {
   } else {
     expect(b.compares, `${b.label}: bcrypt compares`).toBeLessThanOrEqual(compares.max ?? 0);
   }
-  const ceiling = ceilingVerdict(b.label, b.auth);
+  const ceiling = ceilingVerdict(b.label, b.auth, hostIoOf(b));
   expect(ceiling.verdict, `${b.label}: ${ceiling.why}`).not.toBe("FAIL");
   expect(b.health.verdict, `${b.label}: AVAILABILITY median paired d ${b.health.d.toFixed(1)} ms >= the ${EFFECT_MS} ms effect size (A/A noise ${b.health.noise.toFixed(1)})`).not.toBe("FAIL");
   expect(b.eld.verdict, `${b.label}: LOOP median paired d ${b.eld.d.toFixed(1)} ms >= the ${EFFECT_MS} ms effect size (A/A noise ${b.eld.noise.toFixed(1)})`).not.toBe("FAIL");
@@ -1751,6 +1772,23 @@ describe("the timing-bar decision rule (pure; always runs; not matched by the is
     expect(v(rd({ healthMax: 600, breaches: [], sentinelGaps: [gap(1000, 600)] })), "a /health reading with no sample interval to locate it").toBe("FAIL");
     expect(ceilingVerdict("t", [rd({ eldMax: 602, breaches: [loop(1000, 602)], sentinelGaps: [gap(998, 606)] }), rd({ eldMax: 600, breaches: [loop(5000, 600)] })]).verdict, "one freeze among host stalls: FAIL wins").toBe("FAIL");
     expect(() => ceilingVerdict("t", [rd(), { ...rd(), sentinelGaps: undefined }]), "no sentinel stream").toThrow(/INSTRUMENT FAULT/);
+  });
+  it("THE CEILING's HOST-I/O EXEMPTION (ruling 6c3afb3e): a FREEZE with every pre-registered condition met reads NOT_EVALUATED, greppable as HOST-IO; one condition unmet, or no evidence passed, leaves it a FAIL", () => {
+    const loop = (from: number, ms: number) => ({ from, to: from + ms, kind: "loop-delay" as const });
+    const rd = (o: Partial<Pick<Reading, "healthMax" | "eldMax" | "breaches" | "sentinelGaps">> = {}) => ({ healthMax: 30, eldMax: 20, breaches: [], sentinelGaps: [], ...o });
+    const fsyncD = (atMs: number) => ({ atMs, state: "D", syscall: "fsync", wchan: "folio_wait_bit_common", fdTarget: "/tmp/pr-b-x/relay.db-wal" });
+    const freeze = rd({ eldMax: 776, breaches: [loop(10_000, 776)] });
+    const ev = (o: Partial<HostIoEvidence> = {}): HostIoEvidence => ({ offcpu: { supported: true, records: [{ startedAtMs: 10_000, durationMs: 781, samples: [fsyncD(153), fsyncD(183), fsyncD(213)], ioSomeAvg10: 9.53 }] }, countBar: { verdict: "PASS" }, ...o });
+    const yes = ceilingVerdict("t", [rd(), freeze], ev());
+    expect(yes.verdict, yes.why).toBe("NOT_EVALUATED");
+    expect(yes.why).toMatch(/^HOST-IO NOT_EVALUATED: over the 500 ms ceiling and uncovered by the sentinel, but a host I\/O wait by every pre-registered condition/);
+    expect(ceilingVerdict("t", [rd(), freeze]).verdict, "no evidence passed (the old call): a FAIL, exactly as before").toBe("FAIL");
+    const noCount = ceilingVerdict("t", [rd(), freeze], ev({ countBar: { verdict: "FAIL" } }));
+    expect([noCount.verdict, noCount.why]).toEqual(["FAIL", expect.stringMatching(/no host-I\/O exemption: \(c\) the count bar is FAIL, not PASS/)]);
+    expect(ceilingVerdict("t", [rd(), freeze], ev({ offcpu: null })).verdict, "the watch off").toBe("FAIL");
+    // a second, unexplained freeze in the same bar: FAIL wins over the exempt one
+    const other = rd({ eldMax: 600, breaches: [loop(50_000, 600)] });
+    expect(ceilingVerdict("t", [freeze, other], ev()).verdict).toBe("FAIL");
   });
   it("T-A BREACH DIAGNOSTICS (review R1): EVERY breached reading of EVERY arm gets a line with its round and counters, whatever the verdict picks: a covered auth breach beside a FAIL, and a control-arm breach the ceiling never judges", () => {
     const r = (o: Partial<Reading> = {}): Reading => ({ healthMax: 30, eldMax: 20, eldHist: 20, mainGapCount: 0, tickerBusy: 0, shed: 0, breaches: [], sentinelGaps: [], sentinelMax: 0, loadGapMax: 0, gcMax: 0, windowFrom: 0, ...o });
