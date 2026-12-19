@@ -13,7 +13,7 @@
  * - The guard's exception is exact (condition 4), with its known-bads; the module issues no write (condition 1).
  * - Windows (condition 2): the handle never blocks SQLite's WAL delete at its last close (share mode includes delete).
  */
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, afterAll } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -33,6 +33,7 @@ const dbm = await import("../src/db.js");
 const { DurabilityBarrier, walSyncPrimitive } = await import("../src/durable-barrier.js");
 
 const cleanups: (() => void)[] = [];
+afterAll(() => fs.rmSync(DIR, { recursive: true, force: true })); // review R1 NIT: no top-level temp dir left behind
 afterEach(() => {
   for (const c of cleanups.splice(0).reverse()) c();
   dbm.closeDb();
@@ -50,6 +51,8 @@ function held(): any {
 
 describe("the PREMISE (ruling b077d132 condition 5): SQLite locks the DB and the -shm, never the -wal", () => {
   it.skipIf(!UNIX)("F_GETLK from another process: idle and inside a read transaction, the -wal is unlocked while the DB and -shm are locked", () => {
+    const py = spawnSync("python3", ["--version"], { encoding: "utf8" });
+    expect(py.status, `the premise row needs python3 on this runner (review R1 NIT): ${py.error ?? py.stderr}`).toBe(0);
     const db = held();
     const probe = () => {
       const r = spawnSync("python3", [path.join(FIX, "getlk.py"), DB, `${DB}-wal`, `${DB}-shm`], { encoding: "utf8" });
@@ -119,6 +122,18 @@ describe("identity (condition 3)", () => {
     expect(b.durableSeq()).toBe(4);
   });
 
+  it.skipIf(!UNIX)("a -wal replaced WHILE the sync runs fails closed AT COMPLETION (review R1 A1): the old inode's sync certifies nothing", async () => {
+    held();
+    const p = walSyncPrimitive(DB, { _pauseAfterFsyncMsForTests: 600 } as never);
+    cleanups.push(() => void p.close());
+    const s = p.sync().then(() => null, (e) => e);
+    await new Promise((r) => setTimeout(r, 200)); // inside the sync (its pause after the fsync)
+    const r = spawnSync(process.execPath, [path.join(FIX, "replace-wal.cjs"), DB], { encoding: "utf8" });
+    expect(r.stdout).toContain("REPLACED");
+    const e = await s;
+    expect(e?.code, "the completion re-checks the identity").toBe("wal-replaced");
+  });
+
   it("an ABSENT -wal: the sync fails 'wal-absent' and the file is NEVER created", async () => {
     const plain = path.join(DIR, "plain.db");
     fs.writeFileSync(plain, "");
@@ -143,6 +158,30 @@ describe("the guard's exception is exact (condition 4)", () => {
     held();
     _takeFsSpyViolations();
     fs.closeSync(fs.openSync(`${DB}-wal`, fs.constants.O_RDONLY));
+    expect(_takeFsSpyViolations().length).toBe(1);
+  });
+
+  // Review R1 C1: the exception is EXACT: the ruled flags only, and this repo's own module only.
+  const O_CLOEXEC = process.platform === "linux" ? 0o2000000 : 0x1000000;
+  for (const [what, flags] of [
+    ["without O_NOFOLLOW", fs.constants.O_RDONLY | O_CLOEXEC],
+    ["without O_CLOEXEC", fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)],
+  ] as const) {
+    it.skipIf(!UNIX)(`KNOWN-BAD: the barrier module opening the -wal ${what} is still a violation`, async () => {
+      held();
+      _takeFsSpyViolations();
+      const p = walSyncPrimitive(DB, { _flagsForTests: flags } as never);
+      await p.sync().catch(() => undefined);
+      p.close();
+      expect(_takeFsSpyViolations().length).toBe(1);
+    });
+  }
+
+  it.skipIf(!UNIX)("KNOWN-BAD: a module merely NAMED durable-barrier elsewhere (a decoy src/durable-barrier.ts) opening the -wal is still a violation", async () => {
+    held();
+    _takeFsSpyViolations();
+    const { openDecoy } = await import("./fixtures/durable-barrier/decoy/src/durable-barrier.js");
+    fs.closeSync(openDecoy(fs.realpathSync(`${DB}-wal`), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | O_CLOEXEC));
     expect(_takeFsSpyViolations().length).toBe(1);
   });
 
@@ -176,7 +215,7 @@ describe("the module issues no write (condition 1)", () => {
 });
 
 describe("Windows (condition 2): the handle never blocks SQLite's WAL delete at its last close", () => {
-  it("the connection's last close with the barrier's handle STILL OPEN succeeds; once the handle closes the -wal is gone", async () => {
+  it("the connection's last close, run while the barrier's handle is STILL OPEN, does not throw; once the handle closes too, the -wal is gone", async () => {
     const db = held();
     const p = walSyncPrimitive(DB);
     await p.sync();
