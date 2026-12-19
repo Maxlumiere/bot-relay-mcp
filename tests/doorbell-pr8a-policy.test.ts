@@ -53,6 +53,13 @@ function writePolicy(body: unknown, mode = 0o600): void {
   fs.writeFileSync(POLICY, typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body), { mode });
   fs.chmodSync(POLICY, mode);
 }
+/**
+ * What a watch that could not open the DB is reported with: the DB's state when it exited (the files, an integrity
+ * check, its open holders), so a rare "database disk image is malformed" names the state it met (CI job 155823794408).
+ */
+function dbEvidence(): string {
+  return "";
+}
 const env = (): Record<string, string> => ({ PATH: process.env.PATH ?? "", HOME: path.join(ROOT, "home"), RELAY_DB_PATH: DB, RELAY_FILESYSTEM_MARKERS: "0", NODE_OPTIONS: `--require ${systemBinarySeamPath()}` });
 const relay = (args: string[]) => spawnSync("node", [RELAY_BIN, ...args], { env: env(), encoding: "utf-8", timeout: 30_000 });
 const read = (rs: string | null, ids: string[], from: Record<string, string | null>) => ({
@@ -250,10 +257,13 @@ describe("the CLI: --arm-check reads the policy first (loud); doorbell status an
 
 describe("ADD 1 (CRITICAL): the STREAMING `relay watch --json` takes NO policy: it wakes without a file and with an invalid one", () => {
   beforeEach(() => resetDb());
-  /** Did the streaming watch wake on new mail? `why` says what happened when it did not. */
-  async function streamingWakes(extraEnv: Record<string, string> = {}): Promise<{ woke: boolean; why: string }> {
-    return await new Promise<{ woke: boolean; why: string }>((resolve) => {
-      const w = spawn(process.execPath, [RELAY_BIN, "watch", "p-bob", "--json", "--interval", "1"], { env: { ...env(), RELAY_HTTP_PORT: "1", ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
+  /**
+   * Did the streaming watch wake on new mail? `why` says what happened when it did not. `exited`: had the watch EXITED
+   * when this resolved? The next row's resetDb deletes the DB, so a watch still exiting must not outlive its row.
+   */
+  async function streamingWakes(extraEnv: Record<string, string> = {}): Promise<{ woke: boolean; why: string; exited: boolean }> {
+    const w = spawn(process.execPath, [RELAY_BIN, "watch", "p-bob", "--json", "--interval", "1"], { env: { ...env(), RELAY_HTTP_PORT: "1", ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
+    const r = await new Promise<{ woke: boolean; why: string }>((resolve) => {
       let out = "";
       let err = "";
       let sent = false;
@@ -280,9 +290,10 @@ describe("ADD 1 (CRITICAL): the STREAMING `relay watch --json` takes NO policy: 
         clearTimeout(guard);
         // A first resolve wins: after a wake (SIGTERM) or the guard (SIGKILL), this one is ignored.
         const how = `code ${code}${signal ? `, signal ${signal}` : ""}`;
-        resolve({ woke: false, why: sent ? `the watch exited (${how}) after the mail was sent, with no wake line; ${said()}` : `the watch exited (${how}) before the mail was sent; ${said()}` });
+        resolve({ woke: false, why: sent ? `the watch exited (${how}) after the mail was sent, with no wake line; ${said()}${dbEvidence()}` : `the watch exited (${how}) before the mail was sent; ${said()}${dbEvidence()}` });
       });
     });
+    return { ...r, exited: w.exitCode !== null || w.signalCode !== null };
   }
   it("no policy file → the streaming watch still emits its wake line on new mail", async () => {
     fs.rmSync(POLICY, { force: true });
@@ -303,6 +314,31 @@ describe("ADD 1 (CRITICAL): the STREAMING `relay watch --json` takes NO policy: 
     const r = await streamingWakes({ RELAY_DB_PATH: path.join(notADir, "relay.db") });
     expect(r.woke).toBe(false);
     expect(r.why, "the failure names the early exit, its code, and the watch's own DEGRADED line").toMatch(/exited \(code 1[^)]*\) before the mail was sent[\s\S]*\[sentinel\] DEGRADED/);
+  }, 30_000);
+  // The next row's resetDb deletes and recreates the DB: a watch still exiting must not overlap it (CI job 155823794408:
+  // the next watch met "database disk image is malformed" at its first open; the read is in the PR).
+  it("the helper resolves only once its watch has EXITED, so no watch outlives its row", async () => {
+    fs.rmSync(POLICY, { force: true });
+    const r = await streamingWakes();
+    expect(r.woke, r.why).toBe(true);
+    expect(r.exited, "the watch was still running when the helper resolved").toBe(true);
+  }, 30_000);
+  // A watch that cannot open the DB is reported WITH the DB's state. Planted: the schema page is overwritten past the
+  // 100-byte header, so the header reads and the first query is SQLITE_CORRUPT.
+  it("a watch that cannot open a CORRUPT DB is reported with the DB's files, an integrity check and its open holders", async () => {
+    db.closeDb(); // never write a DB file under this process's own handle
+    const fd = fs.openSync(DB, "r+");
+    try {
+      fs.writeSync(fd, Buffer.alloc(3996, 0xa5), 0, 3996, 100);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const r = await streamingWakes();
+    expect(r.woke).toBe(false);
+    expect(r.why, "the watch's own reason").toMatch(/could not be opened|malformed|not a database/);
+    expect(r.why, "the DB's files").toMatch(/inst files: [^;]*relay\.db \d+B/);
+    expect(r.why, "an integrity check").toMatch(/integrity_check \(a fresh read-only connection\): /);
+    expect(r.why, "the open holders").toMatch(/open holders \(lsof\): /);
   }, 30_000);
 });
 
