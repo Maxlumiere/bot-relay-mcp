@@ -926,10 +926,6 @@ const STAYS = new Map<string, Stays>([
  * The rest follow. Each entry leaves this list when its group migrates.
  */
 const UNMIGRATED = new Set([
-  "tests/f1-286-codex-r1.test.ts",
-  "tests/sec-20-revoked-cannot-send.test.ts",
-  "tests/v2-24-2-relay-send-operator-auth.test.ts",
-  "tests/v2-6-2-recovery-flow.test.ts",
 ]);
 
 /**
