@@ -24,7 +24,7 @@ delete process.env.RELAY_AGENT_TOKEN;
 delete process.env.RELAY_AGENT_NAME;
 
 const dbm = await import("../src/db.js");
-const { DurabilityBarrier, DurabilityError, DEFAULT_DEADLINE_MS, gateRequest } = await import("../src/durable-barrier.js");
+const { DurabilityBarrier, DEFAULT_DEADLINE_MS, gateRequest } = await import("../src/durable-barrier.js");
 const { installCommitAccounting } = await import("../src/commit-accounting.js");
 const { startDaemonDurability } = await import("../src/daemon-durability.js");
 const { requestContext } = await import("../src/request-context.js");
@@ -129,7 +129,7 @@ describe("the barrier core (§2.2) and its failure policy (§2.7, row 13)", () =
     const t0 = Date.now();
     const r = await settled(b.durable(1));
     expect(r.ok).toBe(false);
-    expect((r as { e: InstanceType<typeof DurabilityError> }).e.code).toBe("deadline");
+    expect((r as { e: { code: string; message: string } }).e.code).toBe("deadline");
     expect(Date.now() - t0).toBeGreaterThanOrEqual(75);
   });
 
@@ -150,7 +150,7 @@ describe("the barrier core (§2.2) and its failure policy (§2.7, row 13)", () =
     const t0 = Date.now();
     const r = await settled(b.durable(3));
     expect(Date.now() - t0, "fails fast").toBeLessThan(30);
-    expect((r as { e: InstanceType<typeof DurabilityError> }).e.code).toBe("unavailable");
+    expect((r as { e: { code: string; message: string } }).e.code).toBe("unavailable");
     expect(st.calls.length, "a third sync never started").toBe(2);
     expect(b.stats().failedFast).toBe(1);
     expect(errors.mock.calls.filter((c) => String(c[0]).includes("durability UNAVAILABLE")).length).toBe(1);
@@ -168,13 +168,13 @@ describe("the barrier core (§2.2) and its failure policy (§2.7, row 13)", () =
     const p = settled(b.durable(4, { signal: ac.signal }));
     ac.abort();
     const r = await p;
-    expect((r as { e: InstanceType<typeof DurabilityError> }).e.code).toBe("cancelled");
+    expect((r as { e: { code: string; message: string } }).e.code).toBe("cancelled");
     st.calls[0].resolve();
     await tick();
     expect(b.durableSeq()).toBe(4);
     const pre = new AbortController();
     pre.abort();
-    expect(((await settled(b.durable(5, { signal: pre.signal }))) as { e: InstanceType<typeof DurabilityError> }).e.code).toBe("cancelled");
+    expect(((await settled(b.durable(5, { signal: pre.signal }))) as { e: { code: string; message: string } }).e.code).toBe("cancelled");
     expect(b.stats().cancelled).toBe(2);
   });
 
@@ -183,7 +183,7 @@ describe("the barrier core (§2.2) and its failure policy (§2.7, row 13)", () =
     const { b, st } = barrierWith({ seq: () => seq });
     const p = settled(b.durable(2));
     st.calls[0].reject(Object.assign(new Error("EIO: i/o error, fsync '/secret/path/relay.db-wal'"), { code: "EIO" }));
-    const r = (await p) as { ok: false; e: InstanceType<typeof DurabilityError> };
+    const r = (await p) as { ok: false; e: { code: string; message: string } };
     expect(r.e.code).toBe("sync-failed");
     expect(r.e.message).not.toMatch(/secret|relay\.db/);
     expect(b.durableSeq()).toBe(0);
@@ -220,7 +220,7 @@ describe("the barrier core (§2.2) and its failure policy (§2.7, row 13)", () =
     const { b, st } = barrierWith({ seq: () => 5 });
     const p = settled(b.durable(5));
     b.closeSync();
-    expect(((await p) as { e: InstanceType<typeof DurabilityError> }).e.code).toBe("closed");
+    expect(((await p) as { e: { code: string; message: string } }).e.code).toBe("closed");
     expect(st.closes).toBe(1);
     const wasm = new DurabilityBarrier({ commitSeq: () => 9, inTransaction: () => false, primitive: null });
     await wasm.durable(9);
