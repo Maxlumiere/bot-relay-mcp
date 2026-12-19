@@ -25,9 +25,9 @@ import { describe, it, expect } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { spawn, type ChildProcess } from "child_process";
+import type { ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -50,16 +50,6 @@ const { readVaultToken } = await import("../extensions/vscode/src/vault-path.js"
 const AGENT = "watcher";
 const STALE_SECRET = "OLDsecretStorageTokenThatNoLongerAuthenticates11";
 
-async function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      if ((await fetch(`http://127.0.0.1:${port}/health`)).ok) return;
-    } catch { /* not up */ }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error(`daemon :${port} not healthy`);
-}
 
 /** POST health_check with the token; returns whether the daemon ACCEPTED it. */
 async function tokenAuthenticates(port: number, token: string): Promise<boolean> {
@@ -89,7 +79,6 @@ function resolveTetherToken(staleSecret: string): string {
 describe("v2.16.1 — autowake token auto-syncs across a rotation (shipped reconnect path)", () => {
   it("rotate + hook rewrites vault while SecretStorage stays stale → reconnect authenticates with the vault, ZERO manual set", async () => {
     expect(fs.existsSync(DIST_INDEX), "run npm run build first").toBe(true);
-    const port = await getFreePort();
     let daemon: ChildProcess | null = null;
     try {
       // Mint the agent + vault (T1) in-process; the daemon shares the DB.
@@ -97,11 +86,11 @@ describe("v2.16.1 — autowake token auto-syncs across a rotation (shipped recon
       expect(c.status).toBe("created");
       const T1 = c.status === "created" ? c.token : "";
 
-      daemon = spawn("node", [DIST_INDEX], {
-        env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HTTP_PORT: String(port), RELAY_HTTP_HOST: "127.0.0.1" },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      await waitForHealth(port, 8000);
+      // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+      // a daemon that never comes up fails here with its stderr (the finally below removes ROOT).
+      const started = await spawnDaemonReady({ args: [DIST_INDEX], env: { ...process.env, RELAY_TRANSPORT: "http" } });
+      daemon = started.child;
+      const port = started.port;
 
       // 1. SecretStorage is STALE, but resolution picks the VAULT (T1) + authenticates.
       expect(resolveTetherToken(STALE_SECRET), "vault must win over stale SecretStorage").toBe(T1);
@@ -123,5 +112,5 @@ describe("v2.16.1 — autowake token auto-syncs across a rotation (shipped recon
       db.closeDb(); // this process's own handle on the DB, first
       await stopAndRemove([daemon], ROOT); // then the daemon's exit, awaited, before its root is removed
     }
-  }, 40_000);
+  }, 40_000 + SPAWN_READY_WORST_MS);
 });

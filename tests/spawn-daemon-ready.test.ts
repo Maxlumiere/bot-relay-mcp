@@ -809,12 +809,26 @@ const STAYS = new Map<string, Stays>([
       why: "three DEAD ports, on purpose: the rows where no relay daemon may answer (DEGRADED naming \"daemon unreachable\", twice, and MUTE when a louder dead config path is present). Its daemon rows start through spawnDaemonReady. A foreign listener that took a dead port does NOT always make these rows fail. One that accepts and never answers is, to the hook, an unreachable daemon, so the two DEGRADED rows then test the same path. The MUTE row asserts only MUTE, which the dead config path decides whatever answers on the port, so with any listener there it passes without its \"daemon down\" half being exercised: a NAMED LIMIT, not a guarantee. Review R1 (#542) corrected an earlier claim that a listener could only make these rows fail.",
     },
   ],
+  [
+    "tests/v2-16-4-codex-coldstart-launch-register.test.ts",
+    {
+      calls: 1,
+      sites: [
+        {
+          test: "(T1) daemon DOWN → wrapper still exec's Codex promptly, inherited marker cleared, none exported",
+          call: "const deadPort = await getFreePort(); // nothing listening",
+          next: "await pointRecordAt(h, deadPort);",
+        },
+      ],
+      why: "a DEAD port on purpose: row T1 points the Codex launcher at a port where no daemon listens and asserts it still execs promptly with no session marker. Its daemon starts through spawnDaemonReady; T2 and T3 bind their own servers on port 0. A foreign listener that took the dead port can make T1 FAIL (a relay that registers exports a marker) or pass by another path (a hung or non-relay listener exercises the bounded-timeout path that T2 covers, not connection-refused): a NAMED LIMIT, not a guarantee.",
+    },
+  ],
 ]);
 
 /**
  * Not migrated yet: PR-2 (as ruled, 270a2988: after item 8 has landed), split by file group (2a: the owner-door files;
- * 2b: the three that proceeded past their readiness deadline; 2c: the hooks files). The tether and autowake files and
- * the rest follow. Each entry leaves this list when its group migrates.
+ * 2b: the three that proceeded past their readiness deadline; 2c: the hooks files; 2d: the tether and autowake files).
+ * The rest follow. Each entry leaves this list when its group migrates.
  */
 const UNMIGRATED = new Set([
   "tests/chaos.test.ts",
