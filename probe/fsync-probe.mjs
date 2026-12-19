@@ -29,6 +29,13 @@ if (mode === "sqlite") {
   db.prepare("SELECT count(*) FROM t").get();
   mark("noop-update");
   db.prepare("UPDATE t SET x = x WHERE 0").run();
+  console.log("synchronous after writes", db.pragma("synchronous", { simple: true }));
+  mark("explicit-full-2");
+  db.pragma("synchronous = FULL");
+  ins.run(100); ins.run(101);
+  mark("explicit-normal-2");
+  db.pragma("synchronous = NORMAL");
+  ins.run(102); ins.run(103);
   mark("ckpt");
   db.pragma("wal_checkpoint(TRUNCATE)");
   mark("close");
@@ -49,14 +56,14 @@ if (mode === "daemon") {
     if (Date.now() - t0 > 20000) { console.log("NOT READY", err.slice(-2000)); process.exit(1); }
     await new Promise((r) => setTimeout(r, 50));
   }
-  const rpc = (tool, args, token) => fetch("http://127.0.0.1:37791/mcp", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(token ? { "X-Agent-Token": token } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: args } }) }).then((r) => r.text());
+  const rpc = (tool, args, token) => fetch("http://127.0.0.1:37791/mcp", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(token ? { "X-Agent-Token": token } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: args } }), signal: AbortSignal.timeout(5000) }).then((r) => r.text()).catch((e) => { console.log(`RPC ${tool} failed: ${e.name} ${e.message}`); return ""; });
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const windows = [];
   const win = async (label, fn) => { const from = Date.now() / 1000; await fn(); windows.push({ label, from, to: Date.now() / 1000 }); };
   await sleep(1000);
   await win("idle 3s", () => sleep(3000));
-  const reg = await rpc("register_agent", { name: "victim", role: "worker", capabilities: [] });
-  console.log("victim registered:", reg.slice(0, 160));
+  console.log("first control reply:", (await rpc("register_agent", {})).slice(0, 200));
+  console.log("first wrong-token reply:", (await rpc("get_messages", { agent_name: "victim" }, "wrong-0")).slice(0, 200));
   await win("idle 3s (b)", () => sleep(3000));
   for (const [label, n, tool, args, tok] of [
     ["control x20 serial", 20, "register_agent", {}, undefined],
@@ -65,7 +72,9 @@ if (mode === "daemon") {
     ["(c) wrong-token get_messages x20 + 3s", 20, "get_messages", { agent_name: "victim" }, "wrong"],
     ["(b) again x20 + 3s", 20, "register_agent", { name: "victim", role: "worker", capabilities: [] }, "wrong"],
     ["(b) x40 + 3s", 40, "register_agent", { name: "victim", role: "worker", capabilities: [] }, "wrong"],
+    ["control x400 serial + 3s", 400, "register_agent", {}, undefined],
   ]) {
+    console.log(`${new Date().toISOString()} start ${label}`);
     await win(label, async () => {
       if (label.includes("burst")) await Promise.all(Array.from({ length: n }, () => rpc(tool, args, tok)));
       else for (let i = 0; i < n; i++) await rpc(tool, args, tok ? `${tok}-${i}-${Math.random()}` : undefined);

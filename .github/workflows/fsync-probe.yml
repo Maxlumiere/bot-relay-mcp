@@ -42,8 +42,10 @@ jobs:
         run: |
           d=$(mktemp -d)
           strace -f -qq -ttt -y -x -s 32 -e trace=fsync,fdatasync,pwrite64,pwritev,pwritev2,write,sync_file_range -o "$d/st" node probe/fsync-probe.mjs sqlite "$d"
-          grep -E 't\.db|marker' "$d/st"
+          grep -E 't\.db|marker' "$d/st" | cut -c1-220
       - name: Daemon workload under strace
+        timeout-minutes: 6
         run: node probe/fsync-probe.mjs daemon
       - name: Daemon workload under strace, again (repeatability)
+        timeout-minutes: 6
         run: node probe/fsync-probe.mjs daemon
