@@ -59,6 +59,13 @@ export interface CheckpointWorker {
   lastStarvedAt(): number | null;
   /** Stop it: the worker's connection closes, the daemon connection's autocheckpoint is 1000 again. Idempotent. */
   stop(): Promise<void>;
+  /** RED STUBS (review R1): inert. */
+  stopSync(): boolean;
+  launches(): readonly number[];
+  starvationReports(): readonly { at: number; unbackfilledBytes: number; attempts: number; restart: string }[];
+  mainThreadCheckpoints(): boolean;
+  lastBeatAt(): number | null;
+  hangMs(): number;
   /** TESTS ONLY: end the worker thread abruptly (a death). */
   _killForTests(): Promise<void>;
 }
@@ -226,6 +233,12 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
         autocheckpoint(AUTOCHECKPOINT_DEFAULT);
         state = "stopped";
       },
+      stopSync: () => false,
+      launches: () => [],
+      starvationReports: () => [],
+      mainThreadCheckpoints: () => false,
+      lastBeatAt: () => null,
+      hangMs: () => 0,
       _killForTests: async () => {
         if (worker !== null) await worker.terminate();
       },
@@ -245,4 +258,9 @@ export function checkpointHealth(now: number = Date.now()): "worker" | "starved"
   if (processWorker === null || processWorker.state() !== "running") return "main-thread";
   const at = processWorker.lastStarvedAt();
   return at !== null && now - at < STARVED_WINDOW_MS ? "starved" : "worker";
+}
+
+/** RED STUB (review R1 A5): names no binary. */
+export function loadedSqliteBinary(): string | null {
+  return null;
 }

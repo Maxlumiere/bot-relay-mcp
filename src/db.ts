@@ -636,6 +636,11 @@ function migrateSchemaToV1_7(db: CompatDatabase): void {
   }
 }
 
+/** RED STUB (review R1 / ruling d3c4beb2 (b)): accepted, never run. */
+export function registerBeforeCloseDb(_hook: () => void): () => void {
+  return () => undefined;
+}
+
 export function closeDb(): void {
   const db = _db;
   try {
