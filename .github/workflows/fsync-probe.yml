@@ -1,0 +1,49 @@
+name: fsync probe (temporary, removed before review)
+
+on:
+  push:
+    branches: [feat/fsync-count-bar]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: fsync probe (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Tools
+        run: |
+          set -x
+          which strace || true
+          strace -V || true
+          cat /proc/sys/kernel/yama/ptrace_scope || true
+          uname -a
+          df -T /tmp . || true
+          grep -E '^(Dirty|Writeback):' /proc/meminfo
+          cat /proc/pressure/io || true
+      - name: Install strace only if missing (the Tools step says whether it was preinstalled)
+        run: command -v strace || { sudo apt-get update && sudo apt-get install -y strace; }
+      - name: SQLite calibration under strace
+        run: |
+          d=$(mktemp -d)
+          strace -f -qq -ttt -y -x -s 32 -e trace=fsync,fdatasync,pwrite64,pwritev,pwritev2,write,sync_file_range -o "$d/st" node probe/fsync-probe.mjs sqlite "$d"
+          grep -E 't\.db|marker' "$d/st"
+      - name: Daemon workload under strace
+        run: node probe/fsync-probe.mjs daemon
+      - name: Daemon workload under strace, again (repeatability)
+        run: node probe/fsync-probe.mjs daemon
