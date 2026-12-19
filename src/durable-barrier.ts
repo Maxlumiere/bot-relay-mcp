@@ -16,7 +16,8 @@
  * THE -wal HANDLE: the one declared exception to INV-DB-01's "a native process never fs-opens a DB-family file"
  * (ruling b077d132). That rule exists because closing ANY descriptor drops all the process's fcntl locks on the inode;
  * SQLite holds none on the -wal (MEASURED; a CI row pins it on Linux and macOS: tests/durable-barrier-handle.test.ts).
- * - Opened ONCE, read-only and never following a link (O_RDONLY|O_NOFOLLOW; libuv adds O_CLOEXEC to every open), at the
+ * - Opened ONCE, read-only and never following a link (O_RDONLY|O_NOFOLLOW; libuv adds O_CLOEXEC to every open; O_RDWR on
+ *   Windows only, where a read-only handle cannot be flushed: MEASURED, WAL_OPEN_FLAGS), at the
  *   realpath of `${dbPath}-wal`. Never created: an absent -wal defers the open. This module issues no write of any kind
  *   (a static row pins it).
  * - Identity: the handle's (dev, ino) must equal the path's before every sync. A mismatch FAILS CLOSED: the waiters fail
@@ -382,11 +383,19 @@ function memberRealpath(dbPath: string, member: string): string | null {
   }
 }
 
-/** The one -wal open (INV-DB-01 exception, ruling b077d132): read-only, no link followed, never created. */
+/**
+ * The -wal's open flags (ruling b077d132 conditions 1 and 2): read-only and never following a link on Linux and macOS
+ * (MEASURED: a read-only descriptor syncs there). Windows: read-write, because FlushFileBuffers needs write access
+ * (MEASURED on windows-2022: fsync through a read-only descriptor fails EPERM, through a read-write one succeeds); still
+ * never created (no O_CREAT) and never written (the module issues no write).
+ */
+const WAL_OPEN_FLAGS = process.platform === "win32" ? fs.constants.O_RDWR : fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+
+/** The one -wal open (INV-DB-01 exception, ruling b077d132): never created, flags per OS above. */
 function openWal(dbPath: string, member: string): { fd: number; dev: bigint; ino: bigint } | null {
   const real = memberRealpath(dbPath, member);
   if (real === null) return null;
-  const fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  const fd = fs.openSync(real, WAL_OPEN_FLAGS);
   const st = fs.fstatSync(fd, { bigint: true });
   return { fd, dev: st.dev, ino: st.ino };
 }
