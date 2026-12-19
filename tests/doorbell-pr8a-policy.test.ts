@@ -18,6 +18,7 @@ import os from "os";
 import path from "path";
 import { spawn, spawnSync } from "child_process";
 import { fileURLToPath } from "url";
+import { createRequire } from "module";
 import { openWindow, within, type TestWindow } from "./helpers/watch-window.js";
 import { startToken } from "./helpers/start-token.js";
 import { systemBinarySeamPath } from "./_helpers/system-binary-seam-env.js";
@@ -54,11 +55,46 @@ function writePolicy(body: unknown, mode = 0o600): void {
   fs.chmodSync(POLICY, mode);
 }
 /**
- * What a watch that could not open the DB is reported with: the DB's state when it exited (the files, an integrity
- * check, its open holders), so a rare "database disk image is malformed" names the state it met (CI job 155823794408).
+ * What a watch that exited without a wake is reported with: OBSERVATIONS of the DB taken right after it exited (the
+ * instance dir's files, an integrity check, its open holders). Taken after the exit, so they describe the DB then, not
+ * necessarily what the watch met; still, a rare "database disk image is malformed" (CI job 155823794408) is no longer
+ * a bare message.
  */
 function dbEvidence(): string {
-  return "";
+  const files = fs.existsSync(INST)
+    ? fs
+        .readdirSync(INST)
+        .map((f) => {
+          try {
+            return `${f} ${fs.statSync(path.join(INST, f)).size}B`;
+          } catch {
+            return `${f} (gone)`;
+          }
+        })
+        .join(", ")
+    : "(no instance dir)";
+  // A fresh READ-ONLY connection through the SAME SQLite library (better-sqlite3) as this process's `db` module: it
+  // never writes the DB's pages (SQLite may still create or initialise the -wal/-shm sidecars), and a SQLite close,
+  // unlike an fs close of the file, keeps the other connection's POSIX locks (SQLite's own per-file bookkeeping).
+  let integrity: string;
+  try {
+    const Better = createRequire(import.meta.url)("better-sqlite3");
+    const c = new Better(DB, { readonly: true, fileMustExist: true });
+    try {
+      integrity = JSON.stringify(c.pragma("integrity_check", { simple: false }));
+    } finally {
+      c.close();
+    }
+  } catch (err) {
+    integrity = `threw: ${(err as Error).message}`;
+  }
+  const l = spawnSync("lsof", ["-F", "pc", DB], { encoding: "utf-8", timeout: 5000 });
+  const holders = l.error
+    ? `lsof unavailable (${l.error.message})`
+    : l.stdout.trim()
+      ? l.stdout.trim().replace(/\n/g, " ")
+      : `(none listed; lsof exit ${l.status}${l.stderr.trim() ? `: ${l.stderr.trim()}` : ""})`;
+  return ` | the DB's state: inst files: ${files}; integrity_check (a fresh read-only connection): ${integrity}; open holders (lsof): ${holders}`;
 }
 const env = (): Record<string, string> => ({ PATH: process.env.PATH ?? "", HOME: path.join(ROOT, "home"), RELAY_DB_PATH: DB, RELAY_FILESYSTEM_MARKERS: "0", NODE_OPTIONS: `--require ${systemBinarySeamPath()}` });
 const relay = (args: string[]) => spawnSync("node", [RELAY_BIN, ...args], { env: env(), encoding: "utf-8", timeout: 30_000 });
@@ -263,7 +299,28 @@ describe("ADD 1 (CRITICAL): the STREAMING `relay watch --json` takes NO policy: 
    */
   async function streamingWakes(extraEnv: Record<string, string> = {}): Promise<{ woke: boolean; why: string; exited: boolean }> {
     const w = spawn(process.execPath, [RELAY_BIN, "watch", "p-bob", "--json", "--interval", "1"], { env: { ...env(), RELAY_HTTP_PORT: "1", ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
-    const r = await new Promise<{ woke: boolean; why: string }>((resolve) => {
+    // Settled by the child's exit, or by a spawn 'error' (which emits no exit): the wait below can never hang on it.
+    let spawnFailed = false;
+    const exited = new Promise<void>((done) => {
+      w.once("exit", () => done());
+      w.once("error", () => {
+        spawnFailed = true;
+        done();
+      });
+    });
+    const r = await new Promise<{ woke: boolean; why: string }>((resolveOnce) => {
+      // The FIRST outcome wins; a later one is dropped before anything is computed (no evidence after a wake).
+      let settled = false;
+      const resolve = (v: { woke: boolean; why: string }): void => {
+        if (settled) return;
+        settled = true;
+        resolveOnce(v);
+      };
+      w.once("error", (e) => {
+        clearTimeout(send);
+        clearTimeout(guard);
+        resolve({ woke: false, why: `the watch could not be started: ${e.message}` });
+      });
       let out = "";
       let err = "";
       let sent = false;
@@ -288,12 +345,21 @@ describe("ADD 1 (CRITICAL): the STREAMING `relay watch --json` takes NO policy: 
       w.on("exit", (code, signal) => {
         clearTimeout(send);
         clearTimeout(guard);
-        // A first resolve wins: after a wake (SIGTERM) or the guard (SIGKILL), this one is ignored.
+        // After a wake (SIGTERM) or the guard (SIGKILL) the outcome is already settled: gather no evidence.
+        if (settled) return;
         const how = `code ${code}${signal ? `, signal ${signal}` : ""}`;
         resolve({ woke: false, why: sent ? `the watch exited (${how}) after the mail was sent, with no wake line; ${said()}${dbEvidence()}` : `the watch exited (${how}) before the mail was sent; ${said()}${dbEvidence()}` });
       });
     });
-    return { ...r, exited: w.exitCode !== null || w.signalCode !== null };
+    // Wait for the EXIT before the next row's resetDb touches the DB: SIGTERM (a wake already sent it), then SIGKILL
+    // after 5 s.
+    if (!spawnFailed && w.exitCode === null && w.signalCode === null) {
+      w.kill("SIGTERM");
+      const hard = setTimeout(() => w.kill("SIGKILL"), 5_000);
+      await exited;
+      clearTimeout(hard);
+    }
+    return { ...r, exited: spawnFailed || w.exitCode !== null || w.signalCode !== null };
   }
   it("no policy file → the streaming watch still emits its wake line on new mail", async () => {
     fs.rmSync(POLICY, { force: true });
