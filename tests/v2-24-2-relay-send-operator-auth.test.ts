@@ -113,9 +113,6 @@ describe("v2.24.2 — relay send survives operator-auth (ADR-0006 P1)", () => {
     const child = started.child;
     const PORT = started.port;
     fs.writeFileSync(CONFIG_PATH, JSON.stringify({ ...cfg, http_port: PORT }), { mode: 0o600 });
-    // The stderr: the helper's capture up to readiness (its last 64 KiB), then every later chunk.
-    let daemonErr = started.stderr();
-    child.stderr!.on("data", (d: Buffer) => { daemonErr += d.toString(); });
 
     try {
 
