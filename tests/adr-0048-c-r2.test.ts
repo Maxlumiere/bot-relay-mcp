@@ -364,6 +364,8 @@ function stubs(dir: string): { curlLog: string; nodeLog: string } {
 function timed(hook: string, tag: string, env: Record<string, string>, input: string, hooksDir: string) {
   const dir = path.join(ROOT, `stubs-${tag}`);
   const { curlLog, nodeLog } = stubs(dir);
+  // The budget tree's own seam: every relay_budget_for call appends "<step>|<SECONDS>" (tests/_helpers/hook-budget-tree.ts).
+  const budgetLog = path.join(dir, "budget.log");
   const t0 = Date.now() / 1000;
   const r = spawnSync("bash", [path.join(hooksDir, hook)], {
     encoding: "utf-8",
@@ -382,6 +384,7 @@ function timed(hook: string, tag: string, env: Record<string, string>, input: st
       RELAY_HTTP_PORT: "1",
       RELAY_HOOK_NOTICE_REMIND_SECS: "0",
       RELAY_WAKE_COVERAGE_STATUS_PATH: path.join(ROOT, "wc.json"),
+      RELAY_TEST_BUDGET_LOG: budgetLog,
       T0: t0.toFixed(3),
       ...env,
     },
@@ -390,7 +393,31 @@ function timed(hook: string, tag: string, env: Record<string, string>, input: st
   const out = `${r.stdout ?? ""}\n${r.stderr ?? ""}`;
   const lines = (f: string) => (fs.existsSync(f) ? fs.readFileSync(f, "utf-8").split("\n").filter(Boolean) : []);
   const curls = lines(curlLog).map((l) => { const [kind, cap, at] = l.split(" "); return { kind, cap: cap ? Number(cap) : NaN, at: Number(at) }; });
-  return { secs, out, curls, verbs: lines(nodeLog), verdict: (/\[RELAY\] VERDICT=[^\n]*/.exec(out) ?? [""])[0] };
+  return { secs, out, curls, verbs: lines(nodeLog), verdict: (/\[RELAY\] VERDICT=[^\n]*/.exec(out) ?? [""])[0], timeline: budgetTimeline(lines(budgetLog), secs) };
+}
+
+/**
+ * The hook's budget timeline from its "<step>|<SECONDS>" log: for each budgeted step, the interval since the previous
+ * budget request (or since the hook started) and the hook's SECONDS when it asked; then the tail to the hook's exit.
+ * An interval covers the PREVIOUS step's own run plus any unbudgeted work after it: a long one points at that stretch,
+ * it does not say which of the two took the time. SECONDS ticks on whole wall-clock seconds, so an interval is
+ * accurate to 1 s; the tail mixes that with the row's wall clock, so it is approximate.
+ */
+function budgetTimeline(entries: string[], totalSecs: number): string {
+  let prev = 0;
+  const rows = entries.map((e) => {
+    const at = Number(e.slice(e.lastIndexOf("|") + 1));
+    const step = e.slice(0, e.lastIndexOf("|"));
+    const row = `+${at - prev}s before "${step}" (at ${at}s)`;
+    prev = at;
+    return row;
+  });
+  rows.push(
+    entries.length === 0
+      ? `no budgeted step ran; the hook exited at ${totalSecs.toFixed(1)}s (wall clock)`
+      : `~+${(totalSecs - prev).toFixed(1)}s after the last budget request, to the hook's exit at ${totalSecs.toFixed(1)}s (approximate: wall clock minus whole-second SECONDS)`,
+  );
+  return rows.join("\n");
 }
 
 /**
@@ -400,8 +427,8 @@ function timed(hook: string, tag: string, env: Record<string, string>, input: st
  */
 function expectEveryCallInsideTheBudget(r: ReturnType<typeof timed>, budget: number): void {
   for (const c of r.curls) {
-    expect(Number.isFinite(c.cap) && c.cap >= 1, `a ${c.kind} call without a budget cap: ${JSON.stringify(r.curls)}\n${r.out}`).toBe(true);
-    expect(c.at + c.cap, `the ${c.kind} call (at ${c.at}s, cap ${c.cap}s) runs past ${budget}s - ${MARGIN}s margin: ${JSON.stringify(r.curls)}`).toBeLessThanOrEqual(budget - MARGIN + 1.5);
+    expect(Number.isFinite(c.cap) && c.cap >= 1, `a ${c.kind} call without a budget cap: ${JSON.stringify(r.curls)}\n${whyOf(r)}`).toBe(true);
+    expect(c.at + c.cap, `the ${c.kind} call (at ${c.at}s, cap ${c.cap}s) runs past ${budget}s - ${MARGIN}s margin: ${JSON.stringify(r.curls)}\n${whyOf(r)}`).toBeLessThanOrEqual(budget - MARGIN + 1.5);
   }
 }
 
@@ -410,7 +437,7 @@ function expectEveryCallInsideTheBudget(r: ReturnType<typeof timed>, budget: num
  * names the step that ate the budget).
  */
 function whyOf(r: ReturnType<typeof timed>): string {
-  return r.out;
+  return `${r.out}\n--- the hook's budget timeline (where the time went) ---\n${r.timeline}`;
 }
 
 function vaultToken(): string {
@@ -477,7 +504,9 @@ describe("Codex #291 R2 #1 — REMOTE path: after the resolver, every HTTP call 
     const plant = path.join(ROOT, "plant-slow-start.sh");
     fs.writeFileSync(plant, 'if [ -z "${RELAY_TEST_PLANTED:-}" ]; then export RELAY_TEST_PLANTED=1; sleep 3; fi\n');
     const r = timed("check-relay.sh", "plant", { RELAY_AGENT_TOKEN: "tok_" + "p".repeat(20), STUB_D_mail: "0.1", BASH_ENV: plant }, "", REAL_BUDGET_HOOKS);
-    expect(whyOf(r), "the planted gap, before the first budgeted step").toMatch(/\+(?:[3-9]|\d{2,})s before "[^"]+" \(at \d+s\)/);
+    // The FIRST entry, by name: the planted start is the interval before the hook's first budget request (check-relay.sh
+    // reads its payload first). Any other >= 3s interval (a slow resolver, say) cannot satisfy this.
+    expect(whyOf(r), "the planted gap, as the timeline's FIRST entry").toMatch(/--- the hook's budget timeline \(where the time went\) ---\n\+(?:[3-9]|\d{2,})s before "the hook payload read" \(at \d+s\)\n/);
   }, 40_000);
 });
 
