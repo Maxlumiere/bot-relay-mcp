@@ -34,92 +34,52 @@
  * Q-HTTP-3 — DELETE /mcp closes the session and removes it from the cap
  */
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import fs from "fs";
 import path from "path";
 import os from "os";
-import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(HERE, "..");
 const DIST_ENTRY = path.join(PROJECT_ROOT, "dist", "index.js");
 
 interface DaemonHandle {
-  child: ChildProcessWithoutNullStreams;
+  child: ChildProcess;
   port: number;
   baseUrl: string;
   tmpDir: string;
 }
 
-async function findFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      if (typeof addr === "object" && addr) {
-        const port = addr.port;
-        srv.close(() => resolve(port));
-      } else {
-        srv.close();
-        reject(new Error("findFreePort: server.address() not an AddressInfo"));
-      }
-    });
-    srv.on("error", reject);
-  });
-}
-
-async function waitForHealth(baseUrl: string, timeoutMs = 8000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  let lastErr: unknown = null;
-  while (Date.now() < deadline) {
-    try {
-      const r = await fetch(`${baseUrl}/health`);
-      if (r.ok) return;
-    } catch (err) {
-      lastErr = err;
-    }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error(
-    `daemon /health never came up at ${baseUrl} within ${timeoutMs}ms${lastErr ? `: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}` : ""}`,
-  );
-}
-
 async function spawnDaemon(): Promise<DaemonHandle> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-relay-v25-http-"));
-  const port = await findFreePort();
-  const child = spawn(
-    process.execPath,
-    [DIST_ENTRY, "--transport=http", `--port=${port}`, "--host=127.0.0.1"],
-    {
-      env: {
-        ...process.env,
-        RELAY_DB_PATH: path.join(tmpDir, "relay.db"),
-        RELAY_CONFIG_PATH: path.join(tmpDir, "config.json"),
-        RELAY_HOME: tmpDir,
-        // Tighten the cap + idle so Q-HTTP-3 can verify session reaping
-        // without making the test slow.
-        RELAY_HTTP_MAX_SESSIONS: "8",
-        RELAY_HTTP_SESSION_IDLE_SECONDS: "60",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
+  // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE; a
+  // daemon that never comes up fails here with its stderr. The port and host come from the helper (RELAY_HTTP_PORT,
+  // RELAY_HTTP_HOST), so no --port or --host flag: a flag would override them.
+  const d = await spawnDaemonReady({
+    args: [DIST_ENTRY, "--transport=http"],
+    env: {
+      ...process.env,
+      RELAY_DB_PATH: path.join(tmpDir, "relay.db"),
+      RELAY_CONFIG_PATH: path.join(tmpDir, "config.json"),
+      RELAY_HOME: tmpDir,
+      // Tighten the cap + idle so Q-HTTP-3 can verify session reaping
+      // without making the test slow.
+      RELAY_HTTP_MAX_SESSIONS: "8",
+      RELAY_HTTP_SESSION_IDLE_SECONDS: "60",
     },
-  );
-  child.stdout.on("data", () => {
-    /* drain — the daemon logs to stderr; stdout is for MCP frames in stdio mode and unused in http mode */
+  }).catch((err: unknown) => {
+    // The start failed: nothing was handed back to stop, so remove the dir here (the helper already killed the child).
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    throw err;
   });
-  child.stderr.on("data", (_chunk: Buffer) => {
-    /* stderr drained in setup but not echoed; uncomment for debugging */
-  });
-  const baseUrl = `http://127.0.0.1:${port}`;
-  await waitForHealth(baseUrl);
-  return { child, port, baseUrl, tmpDir };
+  return { child: d.child, port: d.port, baseUrl: d.baseUrl, tmpDir };
 }
 
 async function tearDownDaemon(handle: DaemonHandle): Promise<void> {
@@ -209,7 +169,7 @@ async function sendMessageViaHttp(
 // (check() returns non-null), so a wider budget still FAILS if it never arrives; it stops
 // failing only when delivery is merely SLOW under load. Widening this budget is safe;
 // TIGHTENING it to "speed up" the test reintroduces the #210 load-flake. (Distinct from
-// `waitForHealth`, a readiness gate that is intentionally left alone.)
+// the daemon's readiness, which spawnDaemonReady decides by the daemon's own listening line.)
 async function waitFor<T>(
   check: () => T | null,
   timeoutMs = 8_000, // WAIT BUDGET, not an SLA (#210) — widen-safe, do NOT tighten
@@ -237,7 +197,7 @@ describe("v2.5.0 R1 — real HTTP MCP subscriptions (Option A contract)", () => 
     aliceToken = (await registerAgentViaHttp(daemon.baseUrl, "alice", daemon.tmpDir)).agentToken;
     await registerAgentViaHttp(daemon.baseUrl, "bob", daemon.tmpDir);
     await registerAgentViaHttp(daemon.baseUrl, "carol", daemon.tmpDir);
-  }, 15_000);
+  }, 15_000 + SPAWN_READY_WORST_MS);
 
   afterAll(async () => {
     if (daemon) await tearDownDaemon(daemon);
