@@ -821,7 +821,10 @@ jobs:
             echo "draft=$d" >> "$GITHUB_OUTPUT"
           else
             rc=$?
-            code=$(grep -oE 'HTTP [0-9]{3}' gh-err.txt | head -1 || true)
+            # No pipe (tests/shell-pipe-mask-scan.test.ts): -m1 stops at the first matching line; the expansion keeps
+            # its first match only, so the output stays one line.
+            code=$(grep -m1 -oE 'HTTP [0-9]{3}' gh-err.txt || true)
+            code=${code%%$'\n'*}
             echo "draft=" >> "$GITHUB_OUTPUT"
             echo "error=gh api ${code:-exit $rc}" >> "$GITHUB_OUTPUT"
           fi
