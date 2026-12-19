@@ -822,20 +822,10 @@ const UNMIGRATED = new Set([
   "tests/inv-db-01-single-owner-blackbox.test.ts", // 2d: its racers are MEANT to exit (losers), which spawnDaemonReady treats as a failure
   "tests/sec-20-revoked-cannot-send.test.ts",
   "tests/transport-http-config-warn.test.ts",
-  "tests/v0-4-1-tether-auto-reconnect.test.ts",
   "tests/v2-16-0-fresh-install-smoke.test.ts",
-  "tests/v2-16-1-autowake-token-reconnect.test.ts",
-  "tests/v2-16-3-codex-tether-handshake.test.ts",
-  "tests/v2-16-4-codex-coldstart-launch-register.test.ts",
   "tests/v2-24-2-relay-send-operator-auth.test.ts",
   "tests/v2-4-2-tty-guard.test.ts",
   "tests/v2-6-2-recovery-flow.test.ts",
-  "tests/v2-6-tether-broadcast-trace.test.ts",
-  "tests/v2-7-tether-cross-process-notification.test.ts",
-  "tests/v2-7-tether-reaper-idle-sse.test.ts",
-  "tests/v2-7-tether-sse-keepalive-integration.test.ts",
-  "tests/v2-9-0-autowake-headless-push-smoke.test.ts",
-  "tests/v2-9-1-autowake-server-close-recursion.test.ts",
   "tests/webhook-delivery-busy.test.ts",
 ]);
 
