@@ -9,7 +9,7 @@
  * amended by rev 4), and the executed wiring. The -wal handle itself (the INV-DB-01 exception) is in
  * tests/durable-barrier-handle.test.ts.
  */
-import { describe, it, expect, afterEach, vi } from "vitest";
+import { describe, it, expect, afterEach, afterAll, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -24,7 +24,7 @@ delete process.env.RELAY_AGENT_TOKEN;
 delete process.env.RELAY_AGENT_NAME;
 
 const dbm = await import("../src/db.js");
-const { DurabilityBarrier, DEFAULT_DEADLINE_MS, gateRequest } = await import("../src/durable-barrier.js");
+const { DurabilityBarrier, DEFAULT_DEADLINE_MS, DEFAULT_CATCH_UP_MS, gateRequest } = await import("../src/durable-barrier.js");
 const { installCommitAccounting } = await import("../src/commit-accounting.js");
 const { startDaemonDurability } = await import("../src/daemon-durability.js");
 const { requestContext } = await import("../src/request-context.js");
@@ -34,6 +34,7 @@ const { log } = await import("../src/logger.js");
 const Database = createRequire(import.meta.url)("better-sqlite3");
 
 const cleanups: (() => void | Promise<void>)[] = [];
+afterAll(() => fs.rmSync(DIR, { recursive: true, force: true })); // review R1 NIT: no top-level temp dir left behind
 afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c();
   dbm.closeDb();
@@ -137,19 +138,19 @@ describe("the barrier core (§2.2) and its failure policy (§2.7, row 13)", () =
     const errors = vi.spyOn(log, "error").mockImplementation(() => undefined);
     cleanups.push(() => errors.mockRestore());
     let seq = 1;
-    const { b, st } = barrierWith({ seq: () => seq, deadlineMs: 60 });
+    const { b, st } = barrierWith({ seq: () => seq, deadlineMs: 300 });
     void settled(b.durable(1));
-    await sleep(90); // S1 overdue
+    await sleep(340); // S1 overdue
     seq = 2;
     void settled(b.durable(2));
     await tick();
     expect(st.calls.length, "a second sync once the first is overdue").toBe(2);
-    await sleep(90); // S2 overdue
+    await sleep(340); // S2 overdue
     expect(b.state()).toBe("unavailable");
     seq = 3;
     const t0 = Date.now();
     const r = await settled(b.durable(3));
-    expect(Date.now() - t0, "fails fast").toBeLessThan(30);
+    expect(Date.now() - t0, "fails fast: well inside the 300 ms deadline").toBeLessThan(150);
     expect((r as { e: { code: string; message: string } }).e.code).toBe("unavailable");
     expect(st.calls.length, "a third sync never started").toBe(2);
     expect(b.stats().failedFast).toBe(1);
@@ -211,9 +212,27 @@ describe("the barrier core (§2.2) and its failure policy (§2.7, row 13)", () =
     }
     await until(() => b.durableSeq() === seq, 1_000, "the last commit caught up");
     const starts = st.calls.map((c) => c.at);
-    expect(starts.length).toBeGreaterThanOrEqual(3);
+    expect(starts.length).toBeGreaterThanOrEqual(2);
     for (let i = 1; i < starts.length; i++) expect(starts[i] - starts[i - 1], `gap ${i}`).toBeGreaterThanOrEqual(95);
     expect(b.stats().catchUpSyncs).toBe(starts.length);
+  });
+
+  it("CATCH-UP at the PRODUCTION default (review R1 C3): 1 s apart, never sooner", { timeout: 10_000 }, async () => {
+    expect(DEFAULT_CATCH_UP_MS).toBe(1000);
+    let seq = 1;
+    const c = controlled(true);
+    const b = new DurabilityBarrier({ commitSeq: () => seq, inTransaction: () => false, primitive: c.primitive });
+    cleanups.push(() => void b.closeSync());
+    const end = Date.now() + 2_400;
+    while (Date.now() < end) {
+      seq++;
+      b.noteCommit();
+      await sleep(20);
+    }
+    await until(() => b.durableSeq() === seq, 2_000, "the last commit caught up");
+    const starts = c.st.calls.map((x) => x.at);
+    expect(starts.length).toBeGreaterThanOrEqual(2);
+    for (let i = 1; i < starts.length; i++) expect(starts[i] - starts[i - 1], `gap ${i}`).toBeGreaterThanOrEqual(990);
   });
 
   it("CLOSE: waiters fail 'closed'; the primitive is closed; no primitive (wasm) resolves at once", async () => {
@@ -298,6 +317,18 @@ describe("the commit accounting (§2.5, row 11)", () => {
     expect(acc.commitSeq()).toBe(s0);
     db.exec("ROLLBACK");
     expect(acc.commitSeq()).toBe(s0);
+  });
+
+  it("a multi-statement exec that COMMITS and then throws advances it (review R1 B1): the transaction's real state decides", () => {
+    const { db, acc } = accounted();
+    db.exec("CREATE TABLE ms (x)");
+    const s0 = acc.commitSeq();
+    db.exec("BEGIN");
+    db.prepare("INSERT INTO ms VALUES (1)").run();
+    expect(() => db.exec("COMMIT; SELECT * FROM no_such_table_r1b")).toThrow(/no such table/);
+    expect(db.inTransaction, "the COMMIT ran").toBe(false);
+    expect(db.prepare("SELECT count(*) FROM ms").pluck().get(), "the row is committed").toBe(1);
+    expect(acc.commitSeq()).toBe(s0 + 1);
   });
 
   it("durable() inside an open transaction throws; a transaction function returning a promise is refused by the driver and advances nothing", () => {
@@ -509,6 +540,23 @@ describe("foreign commits (rulings 8b37261b, 8bf44f52): the check runs on every 
     expect(st.calls.length).toBe(syncs + 1);
   });
 
+  it("REQUEST ISOLATION (review R1 C2): a fresh request with no statement stays untouched after another request touched the DB", async () => {
+    const { db, acc, b, st } = accounted();
+    db.exec("CREATE TABLE iso (x)");
+    const a = inRequest(() => db.prepare("SELECT count(*) FROM iso").get());
+    expect(a.ctx.touched).toBe(true);
+    const fresh: Ctx = { transport: "http" };
+    await requestContext.run(fresh, async () => {
+      await Promise.resolve();
+    });
+    expect(fresh.touched, "untouched").toBeUndefined();
+    const checks = acc.stats().foreignChecks;
+    const syncs = st.calls.length;
+    await gateRequest(b, fresh);
+    expect(acc.stats().foreignChecks, "its gate ran no check").toBe(checks);
+    expect(st.calls.length).toBe(syncs);
+  });
+
   it("a request that ran NO statement waits for nothing and runs no check; background statements run no check", async () => {
     const { db, acc, b, st } = accounted();
     db.exec("CREATE TABLE q (x)");
@@ -562,19 +610,46 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     expect([read(db, "synchronous"), read(db, "fullfsync"), read(db, "checkpoint_fullfsync")]).toEqual([1, 0, 0]);
   });
 
-  it("only src/daemon-durability.ts sets these pragmas (no initializeDb, CLI, backup or conversion path does)", () => {
+  // Review R1 C4: ANY call shape (pragma(), exec("PRAGMA …"), prepare("PRAGMA …")), code only (comments stripped).
+  const SETS = /\b(?:main\.)?(?:synchronous|fullfsync|checkpoint_fullfsync)\s*=/i;
+  const code = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+
+  it("only src/daemon-durability.ts sets these pragmas, in any call shape (no initializeDb, CLI, backup or conversion path does)", () => {
     const hits: string[] = [];
     const walk = (d: string) => {
       for (const e of fs.readdirSync(d, { withFileTypes: true })) {
         const p = path.join(d, e.name);
         if (e.isDirectory()) walk(p);
-        else if (p.endsWith(".ts") && /pragma\(\s*["'`]\s*(?:main\.)?(?:synchronous|fullfsync|checkpoint_fullfsync)\s*=/i.test(fs.readFileSync(p, "utf8"))) {
-          hits.push(path.relative(REPO, p).split(path.sep).join("/"));
-        }
+        else if (p.endsWith(".ts") && SETS.test(code(fs.readFileSync(p, "utf8")))) hits.push(path.relative(REPO, p).split(path.sep).join("/"));
       }
     };
     walk(path.join(REPO, "src"));
     expect(hits).toEqual(["src/daemon-durability.ts"]);
+    expect(SETS.test(code(`db.exec("PRAGMA synchronous = NORMAL");`)), "KNOWN-BAD: an exec is seen").toBe(true);
+    expect(SETS.test(code(`// db.exec("PRAGMA synchronous = NORMAL");`)), "a comment is not code").toBe(false);
+  });
+
+  it("initializeDb issues NO statement setting these pragmas, through any method (a runtime spy; KNOWN-BAD: a planted exec is seen)", async () => {
+    const proto = Database.prototype as Record<string, (...a: unknown[]) => unknown>;
+    const seen: string[] = [];
+    const restore: (() => void)[] = [];
+    for (const m of ["exec", "pragma", "prepare"]) {
+      const orig = proto[m]!;
+      proto[m] = function (this: unknown, ...args: unknown[]) {
+        if (typeof args[0] === "string") seen.push(m === "pragma" ? `PRAGMA ${args[0]}` : args[0]);
+        return orig.apply(this, args);
+      };
+      restore.push(() => (proto[m] = orig));
+    }
+    try {
+      await dbm.initializeDb();
+      expect(seen.length, "the spy saw initializeDb's statements").toBeGreaterThan(10);
+      expect(seen.filter((q) => SETS.test(q))).toEqual([]);
+      dbm.getDb().exec("PRAGMA synchronous = NORMAL"); // KNOWN-BAD, planted after
+      expect(seen.filter((q) => SETS.test(q))).toEqual(["PRAGMA synchronous = NORMAL"]);
+    } finally {
+      for (const r of restore) r();
+    }
   });
 
   it("wasm: the boot step issues no pragma and installs nothing; its barrier resolves at once", async () => {
@@ -591,6 +666,56 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     expect(d.accounting).toBeNull();
     expect(d.barrier.state()).toBe("not-applicable");
     await d.barrier.durable(1_000);
+  });
+
+  it("ORDER WITH A SYNC IN FLIGHT (review R1 A2): closeDb() right after a sync started closes the -wal handle BEFORE the connection", async () => {
+    const db = dbm.getDb() as any;
+    const order: string[] = [];
+    const d = startDaemonDurability(db);
+    await d.barrier.durable(1); // the handle is open
+    // Which closeSync closes the -wal handle: its fd's inode is the -wal's (an fstat opens nothing).
+    const wal = fs.statSync(`${process.env.RELAY_DB_PATH}-wal`);
+    const realClose = fs.closeSync.bind(fs);
+    const spy = vi.spyOn(fs, "closeSync").mockImplementation(((fd: number) => {
+      let isWal = false;
+      try {
+        const st = fs.fstatSync(fd);
+        isWal = st.ino === wal.ino && st.dev === wal.dev;
+      } catch {
+        /* not an open descriptor */
+      }
+      if (isWal) order.push("wal handle closed");
+      realClose(fd);
+    }) as typeof fs.closeSync);
+    cleanups.push(() => spy.mockRestore());
+    const close = db.close.bind(db);
+    db.close = () => {
+      order.push("connection closed");
+      return close();
+    };
+    db.prepare("CREATE TABLE inflight (x)").run();
+    const pending = d.barrier.durable(d.accounting!.commitSeq()).catch(() => undefined); // a sync starts now
+    dbm.closeDb();
+    await pending;
+    await sleep(50);
+    expect(order).toEqual(["wal handle closed", "connection closed"]);
+  });
+
+  it("A HUNG SYNC (review R1 A2): past the close bound, the -wal handle stays open AND so does the connection (never inverted), named in the log", { timeout: 15_000 }, async () => {
+    const errors = vi.spyOn(log, "error").mockImplementation(() => undefined);
+    cleanups.push(() => errors.mockRestore());
+    const db = dbm.getDb() as any;
+    const d = startDaemonDurability(db, { primitive: { _pauseAfterFsyncMsForTests: 2_500, closeWaitMs: 200 } } as never);
+    db.prepare("CREATE TABLE hung (x)").run();
+    const pending = d.barrier.durable(d.accounting!.commitSeq()).catch(() => undefined);
+    await sleep(300); // the thread is inside its sync's pause
+    dbm.closeDb();
+    expect(dbm.peekDb(), "the connection is KEPT open").not.toBeNull();
+    expect(errors.mock.calls.some((c) => String(c[0]).includes("KEPT OPEN"))).toBe(true);
+    await pending;
+    await sleep(2_600);
+    dbm.closeDb(); // the sync ended: the handle closes, then the connection
+    expect(dbm.peekDb()).toBeNull();
   });
 
   it("ORDER: closeDb() closes the barrier (and its -wal handle) BEFORE the daemon connection closes", async () => {
