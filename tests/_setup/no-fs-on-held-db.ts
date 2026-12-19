@@ -61,14 +61,40 @@ const record = (name: string, hits: string[], stack: string | undefined) =>
 const hitsOf = (args: unknown[], positions: number[]): string[] => pathOperands(args, positions).filter(heldFamily);
 const noFd = (err: unknown) => (err as { code?: string } | null)?.code === "ENOENT";
 
+/**
+ * THE ONE EXCEPTION (ruling b077d132, ADR-0056 PR-A): the durability barrier's -wal handle. SQLite holds no fcntl lock on
+ * the -wal (MEASURED; pinned per OS in tests/durable-barrier-handle.test.ts), so its close drops nothing. Exact: the
+ * IMMEDIATE caller is src/durable-barrier.ts (or its dist build), the ONE path opened is a held DB's -wal at its realpath,
+ * and the flags are within O_RDONLY|O_NOFOLLOW (O_RDWR on Windows, where a read-only handle cannot be flushed). Any
+ * other module, any other member of the family (the DB, the -shm), or any other flag is still a violation.
+ */
+const BARRIER_CALLER = /[\\/](?:src|dist)[\\/]durable-barrier\.(?:ts|js):\d+/;
+function barrierWalOpen(args: unknown[], hits: string[], stack: string | undefined): boolean {
+  if (hits.length !== 1 || !BARRIER_CALLER.test(stack?.split("\n")[2] ?? "")) return false;
+  const p = hits[0]!;
+  if (!p.endsWith("-wal")) return false;
+  let real: string;
+  try {
+    real = fs.realpathSync(p);
+  } catch {
+    return false;
+  }
+  if (real !== p) return false;
+  const allowed = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (process.platform === "win32" ? fs.constants.O_RDWR : 0);
+  const flags = args[1];
+  return typeof flags === "number" && (flags & ~allowed) === 0;
+}
+
 const anyFs = fs as unknown as Record<string, (...a: unknown[]) => unknown>;
 // fd level
 {
   const orig = anyFs.openSync!;
   anyFs.openSync = function (this: unknown, ...args: unknown[]) {
     const hits = hitsOf(args, [0]);
+    const stack = hits.length > 0 ? new Error().stack : undefined;
     const fd = orig.apply(this, args);
-    if (hits.length > 0) record("openSync", hits, new Error().stack); // an fd was acquired (it returned)
+    // an fd was acquired (it returned)
+    if (hits.length > 0 && !barrierWalOpen(args, hits, stack)) record("openSync", hits, stack);
     return fd;
   };
 }

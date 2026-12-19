@@ -1,0 +1,668 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * ADR-0056 PR-A (the foundation): the barrier core and its failure policy (§2.2, §2.7: rows 13 and 4's coalescing),
+ * the commit accounting (§2.5: row 11, and ruling 8b37261b's foreign commits), the scope of the pragmas (row 5, as
+ * amended by rev 4), and the executed wiring. The -wal handle itself (the INV-DB-01 exception) is in
+ * tests/durable-barrier-handle.test.ts.
+ */
+import { describe, it, expect, afterEach, vi } from "vitest";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { createRequire } from "module";
+import { fileURLToPath } from "url";
+import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const DIR = fs.mkdtempSync(path.join(os.tmpdir(), "durable-barrier-"));
+process.env.RELAY_DB_PATH = path.join(DIR, "relay.db");
+delete process.env.RELAY_AGENT_TOKEN;
+delete process.env.RELAY_AGENT_NAME;
+
+const dbm = await import("../src/db.js");
+const { DurabilityBarrier, DurabilityError, DEFAULT_DEADLINE_MS, gateRequest } = await import("../src/durable-barrier.js");
+const { installCommitAccounting } = await import("../src/commit-accounting.js");
+const { startDaemonDurability } = await import("../src/daemon-durability.js");
+const { requestContext } = await import("../src/request-context.js");
+const { openReadOnly, openNativeDb } = await import("../src/sqlite-compat.js");
+const { readDriverHeader } = await import("../src/db-header.js");
+const { log } = await import("../src/logger.js");
+const Database = createRequire(import.meta.url)("better-sqlite3");
+
+const cleanups: (() => void | Promise<void>)[] = [];
+afterEach(async () => {
+  for (const c of cleanups.splice(0).reverse()) await c();
+  dbm.closeDb();
+  for (const f of fs.readdirSync(DIR)) fs.rmSync(path.join(DIR, f), { recursive: true, force: true });
+});
+
+const tick = () => new Promise((r) => setImmediate(r));
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function until(f: () => boolean, ms = 5_000, what = "condition"): Promise<void> {
+  const end = Date.now() + ms;
+  while (!f()) {
+    if (Date.now() > end) throw new Error(`timed out after ${ms} ms waiting for: ${what}`);
+    await sleep(5);
+  }
+}
+const settled = <T>(p: Promise<T>) => p.then((v) => ({ ok: true as const, v }), (e: Error) => ({ ok: false as const, e }));
+
+/** A sync primitive the row controls: each sync() is a pending call it resolves or rejects. */
+function controlled(auto = false) {
+  const calls: { resolve: () => void; reject: (e: Error) => void; at: number }[] = [];
+  const st = { calls, closes: 0, closedWhileInFlight: -1, inFlight: 0, auto };
+  return {
+    st,
+    primitive: {
+      sync(): Promise<void> {
+        st.inFlight++;
+        return new Promise<void>((resolve, reject) => {
+          const done = (f: () => void) => () => {
+            st.inFlight--;
+            f();
+          };
+          calls.push({ resolve: done(resolve), reject: (e) => done(() => reject(e))(), at: Date.now() });
+          if (st.auto) calls[calls.length - 1].resolve();
+        });
+      },
+      close() {
+        st.closes++;
+        st.closedWhileInFlight = st.inFlight;
+      },
+    },
+  };
+}
+
+function barrierWith(opts: { seq: () => number; auto?: boolean; deadlineMs?: number; catchUpMs?: number; inTxn?: () => boolean }) {
+  const c = controlled(opts.auto);
+  const b = new DurabilityBarrier({
+    commitSeq: opts.seq,
+    inTransaction: opts.inTxn ?? (() => false),
+    primitive: c.primitive,
+    deadlineMs: opts.deadlineMs,
+    catchUpMs: opts.catchUpMs ?? 60_000,
+  });
+  cleanups.push(() => b.closeSync());
+  return { b, ...c };
+}
+
+describe("the barrier core (§2.2) and its failure policy (§2.7, row 13)", () => {
+  it("a seq already durable resolves at once; another starts ONE sync, which advances durableSeq to the seq it STARTED at", async () => {
+    let seq = 3;
+    const { b, st } = barrierWith({ seq: () => seq });
+    const p = b.durable(2);
+    expect(st.calls.length).toBe(1);
+    seq = 7; // a commit after the sync started is not covered by it
+    st.calls[0].resolve();
+    await p;
+    expect(b.durableSeq()).toBe(3);
+    await b.durable(3); // already durable: no sync
+    expect(st.calls.length).toBe(1);
+  });
+
+  it("COALESCING (row 4's mechanism): waiters a healthy in-flight sync does not cover wait for it, then ONE next sync covers them all", async () => {
+    let seq = 1;
+    const { b, st } = barrierWith({ seq: () => seq });
+    const first = b.durable(1);
+    seq = 9;
+    const rest = Array.from({ length: 20 }, (_, i) => b.durable(2 + (i % 8)));
+    await tick();
+    expect(st.calls.length, "no second sync while the first is healthy").toBe(1);
+    st.calls[0].resolve();
+    await first;
+    await tick();
+    expect(st.calls.length).toBe(2);
+    st.calls[1].resolve();
+    await Promise.all(rest);
+    expect(b.stats()).toMatchObject({ syncs: 2, demandSyncs: 2 });
+    expect(b.durableSeq()).toBe(9);
+  });
+
+  it("DEADLINE: a waiter whose sync hangs fails at the deadline with a named error (the default deadline is 5 s)", async () => {
+    expect(DEFAULT_DEADLINE_MS).toBe(5000);
+    expect(new DurabilityBarrier({ commitSeq: () => 1, inTransaction: () => false, primitive: controlled().primitive }).deadlineMs()).toBe(5000);
+    const { b } = barrierWith({ seq: () => 1, deadlineMs: 80 });
+    const t0 = Date.now();
+    const r = await settled(b.durable(1));
+    expect(r.ok).toBe(false);
+    expect((r as { e: InstanceType<typeof DurabilityError> }).e.code).toBe("deadline");
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(75);
+  });
+
+  it("AT MOST 2 IN FLIGHT: an overdue sync lets a second start; with both overdue a third NEVER starts and a new waiter fails at once ('unavailable', logged once)", async () => {
+    const errors = vi.spyOn(log, "error").mockImplementation(() => undefined);
+    cleanups.push(() => errors.mockRestore());
+    let seq = 1;
+    const { b, st } = barrierWith({ seq: () => seq, deadlineMs: 60 });
+    void settled(b.durable(1));
+    await sleep(90); // S1 overdue
+    seq = 2;
+    void settled(b.durable(2));
+    await tick();
+    expect(st.calls.length, "a second sync once the first is overdue").toBe(2);
+    await sleep(90); // S2 overdue
+    expect(b.state()).toBe("unavailable");
+    seq = 3;
+    const t0 = Date.now();
+    const r = await settled(b.durable(3));
+    expect(Date.now() - t0, "fails fast").toBeLessThan(30);
+    expect((r as { e: InstanceType<typeof DurabilityError> }).e.code).toBe("unavailable");
+    expect(st.calls.length, "a third sync never started").toBe(2);
+    expect(b.stats().failedFast).toBe(1);
+    expect(errors.mock.calls.filter((c) => String(c[0]).includes("durability UNAVAILABLE")).length).toBe(1);
+    // LATE COMPLETION: the first sync completes after its deadline: durableSeq still advances to its start seq.
+    st.calls[0].resolve();
+    await tick();
+    expect(b.durableSeq()).toBe(1);
+    expect(b.stats().lateCompletions).toBe(1);
+    expect(b.state()).toBe("ok");
+  });
+
+  it("CANCELLATION: an aborted waiter is removed and rejected; its commit still becomes durable with the sync", async () => {
+    const { b, st } = barrierWith({ seq: () => 4 });
+    const ac = new AbortController();
+    const p = settled(b.durable(4, { signal: ac.signal }));
+    ac.abort();
+    const r = await p;
+    expect((r as { e: InstanceType<typeof DurabilityError> }).e.code).toBe("cancelled");
+    st.calls[0].resolve();
+    await tick();
+    expect(b.durableSeq()).toBe(4);
+    const pre = new AbortController();
+    pre.abort();
+    expect(((await settled(b.durable(5, { signal: pre.signal }))) as { e: InstanceType<typeof DurabilityError> }).e.code).toBe("cancelled");
+    expect(b.stats().cancelled).toBe(2);
+  });
+
+  it("A SYNC ERROR fails the waiters it covered (named, no path); the next waiter starts a new sync (the retry)", async () => {
+    let seq = 2;
+    const { b, st } = barrierWith({ seq: () => seq });
+    const p = settled(b.durable(2));
+    st.calls[0].reject(Object.assign(new Error("EIO: i/o error, fsync '/secret/path/relay.db-wal'"), { code: "EIO" }));
+    const r = (await p) as { ok: false; e: InstanceType<typeof DurabilityError> };
+    expect(r.e.code).toBe("sync-failed");
+    expect(r.e.message).not.toMatch(/secret|relay\.db/);
+    expect(b.durableSeq()).toBe(0);
+    seq = 3;
+    const q = b.durable(3);
+    expect(st.calls.length).toBe(2);
+    st.calls[1].resolve();
+    await q;
+    expect(b.durableSeq()).toBe(3);
+  });
+
+  it("INSIDE A TRANSACTION durable() throws synchronously (it could certify uncommitted work)", () => {
+    const { b } = barrierWith({ seq: () => 2, inTxn: () => true });
+    expect(() => b.durable(2)).toThrow(/inside an open transaction/);
+  });
+
+  it("CATCH-UP: commits with nobody waiting are synced in the background, at most once per period", async () => {
+    let seq = 1;
+    const { b, st } = barrierWith({ seq: () => seq, auto: true, catchUpMs: 100 });
+    const end = Date.now() + 650;
+    while (Date.now() < end) {
+      seq++;
+      b.noteCommit();
+      await sleep(5);
+    }
+    await until(() => b.durableSeq() === seq, 1_000, "the last commit caught up");
+    const starts = st.calls.map((c) => c.at);
+    expect(starts.length).toBeGreaterThanOrEqual(3);
+    for (let i = 1; i < starts.length; i++) expect(starts[i] - starts[i - 1], `gap ${i}`).toBeGreaterThanOrEqual(95);
+    expect(b.stats().catchUpSyncs).toBe(starts.length);
+  });
+
+  it("CLOSE: waiters fail 'closed'; the primitive is closed; no primitive (wasm) resolves at once", async () => {
+    const { b, st } = barrierWith({ seq: () => 5 });
+    const p = settled(b.durable(5));
+    b.closeSync();
+    expect(((await p) as { e: InstanceType<typeof DurabilityError> }).e.code).toBe("closed");
+    expect(st.closes).toBe(1);
+    const wasm = new DurabilityBarrier({ commitSeq: () => 9, inTransaction: () => false, primitive: null });
+    await wasm.durable(9);
+    expect(wasm.state()).toBe("not-applicable");
+  });
+});
+
+/** The daemon connection, accounted, with a barrier on a controlled primitive (auto-resolving). */
+function accounted() {
+  const db = dbm.getDb() as any;
+  const acc = installCommitAccounting(db);
+  cleanups.push(() => acc.uninstall());
+  const c = controlled(true);
+  const b = new DurabilityBarrier({ commitSeq: acc.commitSeq, refresh: acc.checkForeign, inTransaction: () => db.inTransaction, primitive: c.primitive, catchUpMs: 60_000 });
+  cleanups.push(() => b.closeSync());
+  return { db, acc, b, st: c.st };
+}
+type Ctx = { transport: "http"; touchedSeq?: number; touched?: boolean };
+const inRequest = <T>(f: () => T): { r: T; touched: number; ctx: Ctx } => {
+  const ctx: Ctx = { transport: "http" };
+  const r = requestContext.run(ctx, f);
+  return { r, touched: ctx.touchedSeq ?? 0, ctx };
+};
+
+describe("the commit accounting (§2.5, row 11)", () => {
+  it("an autocommit write advances commitSeq once; a read does not; the request's mark is the seq after it", () => {
+    const { db, acc } = accounted();
+    db.exec("CREATE TABLE a (x)");
+    const s0 = acc.commitSeq();
+    const w = inRequest(() => db.prepare("INSERT INTO a VALUES (1)").run());
+    expect(acc.commitSeq()).toBe(s0 + 1);
+    expect(w.touched).toBe(s0 + 1);
+    const r = inRequest(() => db.prepare("SELECT count(*) FROM a").pluck().get());
+    expect(acc.commitSeq()).toBe(s0 + 1);
+    expect(r.touched).toBe(s0 + 1);
+  });
+
+  it("a NESTED transaction's inner writes do not advance it; the outermost commit does, ONCE", () => {
+    const { db, acc } = accounted();
+    db.exec("CREATE TABLE n (x)");
+    const s0 = acc.commitSeq();
+    let inside = -1;
+    db.transaction(() => {
+      db.prepare("INSERT INTO n VALUES (1)").run();
+      db.transaction(() => {
+        db.prepare("INSERT INTO n VALUES (2)").run();
+      })();
+      db.prepare("INSERT INTO n VALUES (3)").run();
+      inside = acc.commitSeq();
+    })();
+    expect(inside).toBe(s0);
+    expect(acc.commitSeq()).toBe(s0 + 1);
+  });
+
+  it("a ROLLBACK (a thrown transaction function, or an explicit one) and a FAILED COMMIT advance nothing", () => {
+    const { db, acc } = accounted();
+    db.exec("CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (pid INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)");
+    const s0 = acc.commitSeq();
+    expect(() =>
+      db.transaction(() => {
+        db.prepare("INSERT INTO p VALUES (1)").run();
+        throw new Error("planted");
+      })(),
+    ).toThrow("planted");
+    expect(acc.commitSeq()).toBe(s0);
+    db.exec("BEGIN");
+    db.prepare("INSERT INTO p VALUES (2)").run();
+    db.exec("ROLLBACK");
+    expect(acc.commitSeq()).toBe(s0);
+    // A deferred foreign key violated at COMMIT: the COMMIT fails and the transaction stays open.
+    db.exec("BEGIN");
+    db.prepare("INSERT INTO c VALUES (99)").run();
+    expect(() => db.exec("COMMIT")).toThrow(/FOREIGN KEY/);
+    expect(db.inTransaction).toBe(true);
+    expect(acc.commitSeq()).toBe(s0);
+    db.exec("ROLLBACK");
+    expect(acc.commitSeq()).toBe(s0);
+  });
+
+  it("durable() inside an open transaction throws; a transaction function returning a promise is refused by the driver and advances nothing", () => {
+    const { db, acc, b } = accounted();
+    db.exec("CREATE TABLE t (x)");
+    db.exec("BEGIN");
+    expect(() => b.durable(acc.commitSeq())).toThrow(/inside an open transaction/);
+    db.exec("ROLLBACK");
+    const s0 = acc.commitSeq();
+    expect(() =>
+      db.transaction(async () => {
+        db.prepare("INSERT INTO t VALUES (1)").run();
+      })(),
+    ).toThrow(/cannot return a promise/);
+    expect(acc.commitSeq()).toBe(s0);
+    expect(db.prepare("SELECT count(*) FROM t").pluck().get()).toBe(0);
+  });
+
+  it("the keyed send's BEGIN IMMEDIATE…COMMIT advances it exactly ONCE; a duplicate's transaction (which writes nothing) not at all", () => {
+    const { acc } = accounted();
+    dbm.registerAgent("ka", "r", []);
+    dbm.registerAgent("kb", "r", []);
+    const via: string[] = [];
+    cleanups.push(acc.onAdvance((_s, cause) => via.push(cause)));
+    const first = dbm.sendMessageIdempotent("ka", "kb", "hello", "normal", "log", null, "k-0001");
+    expect(first.duplicate).toBe(false);
+    console.log(`[row 11] a keyed send's advances: ${via.join(", ")}`);
+    expect(via.filter((c) => c === "commit")).toEqual(["commit"]);
+    via.length = 0;
+    const again = dbm.sendMessageIdempotent("ka", "kb", "hello", "normal", "log", null, "k-0001");
+    expect(again.duplicate).toBe(true);
+    expect(via.filter((c) => c === "commit")).toEqual([]);
+  });
+
+  it("a transaction()'s commit is counted ONCE although both its statement-level end and its wrapper see it", () => {
+    const { db, acc } = accounted();
+    db.exec("CREATE TABLE once (x)");
+    const via: string[] = [];
+    cleanups.push(acc.onAdvance((_s, cause) => via.push(cause)));
+    for (const v of ["default", "deferred", "immediate", "exclusive"] as const) {
+      const t = db.transaction(() => db.prepare("INSERT INTO once VALUES (1)").run());
+      (v === "default" ? t : t[v])();
+    }
+    expect(via).toEqual(["commit", "commit", "commit", "commit"]);
+  });
+
+  it("a read INSIDE a transaction is marked at its end: the new seq if it committed, the unchanged one if it rolled back", () => {
+    const { db, acc } = accounted();
+    db.exec("CREATE TABLE m (x)");
+    const s0 = acc.commitSeq();
+    const committed = inRequest(() =>
+      db.transaction(() => {
+        db.prepare("SELECT count(*) FROM m").get();
+        db.prepare("INSERT INTO m VALUES (1)").run();
+      })(),
+    );
+    expect(committed.touched).toBe(s0 + 1);
+    const rolled = inRequest(() => {
+      try {
+        db.transaction(() => {
+          db.prepare("SELECT count(*) FROM m").get();
+          db.prepare("INSERT INTO m VALUES (2)").run();
+          throw new Error("planted");
+        })();
+      } catch {
+        /* the planted rollback */
+      }
+    });
+    expect(rolled.touched).toBe(s0 + 1);
+    expect(acc.commitSeq()).toBe(s0 + 1);
+  });
+
+  it("a statement PREPARED BEFORE the install is still accounted, and an iterate read is marked when it is exhausted", () => {
+    const db = dbm.getDb() as any;
+    db.exec("CREATE TABLE early (x)");
+    const early = db.prepare("INSERT INTO early VALUES (?)");
+    const { acc } = accounted();
+    const s0 = acc.commitSeq();
+    early.run(1);
+    expect(acc.commitSeq()).toBe(s0 + 1);
+    const it = inRequest(() => [...db.prepare("SELECT x FROM early").iterate()]);
+    expect(it.r.length).toBe(1);
+    expect(it.touched).toBe(s0 + 1);
+  });
+});
+
+describe("foreign commits (rulings 8b37261b, 8bf44f52): the check runs on every durable() call; the effect waits for the GLOBAL seq", () => {
+  function foreign() {
+    const other = new Database(process.env.RELAY_DB_PATH);
+    other.pragma("synchronous = NORMAL");
+    cleanups.push(() => other.close());
+    return other;
+  }
+
+  it("another connection commits at NORMAL, the daemon reads it: the request's gate runs a barrier before the reply", async () => {
+    const { db, acc, b, st } = accounted();
+    db.exec("CREATE TABLE f (x)");
+    await b.durable(acc.commitSeq());
+    const syncs = st.calls.length;
+    foreign().prepare("INSERT INTO f VALUES (1)").run();
+    const read = inRequest(() => db.prepare("SELECT count(*) FROM f").pluck().get());
+    expect(read.r).toBe(1);
+    expect(read.touched, "its own mark alone is already durable").toBeLessThanOrEqual(b.durableSeq());
+    await gateRequest(b, read.ctx);
+    expect(st.calls.length, "a barrier ran").toBe(syncs + 1);
+    expect(acc.stats().foreign).toBe(1);
+  });
+
+  it("KNOWN-BAD: with the data_version check disabled, the same gate runs no barrier", async () => {
+    const { db, acc, b, st } = accounted();
+    acc._foreignCheckForTests = false;
+    db.exec("CREATE TABLE f (x)");
+    await b.durable(acc.commitSeq());
+    const syncs = st.calls.length;
+    foreign().prepare("INSERT INTO f VALUES (1)").run();
+    const read = inRequest(() => db.prepare("SELECT count(*) FROM f").pluck().get());
+    expect(read.r).toBe(1);
+    await gateRequest(b, read.ctx);
+    expect(st.calls.length).toBe(syncs);
+  });
+
+  it("RIGHT AFTER BOOT (8bf44f52 (2)): another connection commits, the daemon READS it before any commit of its own: a barrier runs before the reply", async () => {
+    const db = dbm.getDb() as any; // the schema exists: the boot's own work is done before the install
+    const { acc, b, st } = accounted();
+    await b.durable(acc.commitSeq()); // the startup catch-up: the inherited state (seq 1) is durable
+    expect(acc.stats().commits, "no commit of the daemon's own yet").toBe(0);
+    const syncs = st.calls.length;
+    foreign().prepare("INSERT INTO agents (id, name, role, capabilities, last_seen, created_at) VALUES ('x', 'boot-foreign', 'r', '[]', 'now', 'now')").run();
+    const read = inRequest(() => db.prepare("SELECT count(*) FROM agents WHERE name = 'boot-foreign'").pluck().get());
+    expect(read.r).toBe(1);
+    expect(read.ctx.touched).toBe(true);
+    await gateRequest(b, read.ctx);
+    expect(st.calls.length).toBe(syncs + 1);
+  });
+
+  it("KNOWN-BAD for (2): a gate that skips when the request's own mark is already durable runs no barrier there", async () => {
+    const db = dbm.getDb() as any;
+    const { acc, b, st } = accounted();
+    await b.durable(acc.commitSeq());
+    const syncs = st.calls.length;
+    foreign().prepare("INSERT INTO agents (id, name, role, capabilities, last_seen, created_at) VALUES ('y', 'boot-foreign-2', 'r', '[]', 'now', 'now')").run();
+    const read = inRequest(() => db.prepare("SELECT count(*) FROM agents WHERE name = 'boot-foreign-2'").pluck().get());
+    const shortcut = (read.ctx.touchedSeq ?? 0) > b.durableSeq() ? gateRequest(b, read.ctx) : Promise.resolve();
+    await shortcut;
+    expect(st.calls.length).toBe(syncs);
+  });
+
+  it("THE INTERLEAVING (8bf44f52 (1)): R2's gate consumes the change first; R1's check sees nothing new, yet R1 waits for the barrier (the GLOBAL seq)", async () => {
+    const { db, acc, b, st } = accounted();
+    db.exec("CREATE TABLE i (x)");
+    st.auto = false;
+    const first = b.durable(acc.commitSeq());
+    st.calls[0]!.resolve();
+    await first;
+    foreign().prepare("INSERT INTO i VALUES (1)").run();
+    const r1 = inRequest(() => db.prepare("SELECT count(*) FROM i").pluck().get());
+    const r2 = inRequest(() => db.prepare("SELECT count(*) FROM i").pluck().get());
+    let r2Done = false;
+    let r1Done = false;
+    const p2 = gateRequest(b, r2.ctx).then(() => (r2Done = true));
+    const p1 = gateRequest(b, r1.ctx).then(() => (r1Done = true));
+    await tick();
+    expect(st.calls.length, "R2's barrier is in flight").toBe(2);
+    expect([r1Done, r2Done], "neither replied before the barrier").toEqual([false, false]);
+    st.calls[1]!.resolve();
+    await Promise.all([p1, p2]);
+  });
+
+  it("KNOWN-BAD for (1): a per-request 'did MY check see a change' flag lets R1 reply BEFORE the barrier completes", async () => {
+    const db = dbm.getDb() as any;
+    const acc = installCommitAccounting(db);
+    cleanups.push(() => acc.uninstall());
+    const c = controlled(false);
+    const b = new DurabilityBarrier({ commitSeq: acc.commitSeq, refresh: acc.checkForeign, inTransaction: () => db.inTransaction, primitive: c.primitive, catchUpMs: 60_000, _perRequestFlagForTests: true });
+    cleanups.push(() => b.closeSync());
+    db.exec("CREATE TABLE i (x)");
+    const first = b.durable(acc.commitSeq());
+    c.st.calls[0]!.resolve();
+    await first;
+    foreign().prepare("INSERT INTO i VALUES (1)").run();
+    const r1 = inRequest(() => db.prepare("SELECT count(*) FROM i").pluck().get());
+    const r2 = inRequest(() => db.prepare("SELECT count(*) FROM i").pluck().get());
+    let r1Done = false;
+    const p2 = gateRequest(b, r2.ctx);
+    void gateRequest(b, r1.ctx).then(() => (r1Done = true));
+    await tick();
+    expect(r1Done, "R1 replied with the foreign row before any barrier completed").toBe(true);
+    c.st.calls[1]!.resolve();
+    await p2;
+  });
+
+  it("THE WINDOW: a foreign commit landing between the read and the gate's check still advances the seq (a spurious advance, allowed)", async () => {
+    const { db, acc, b, st } = accounted();
+    db.exec("CREATE TABLE w (x)");
+    await b.durable(acc.commitSeq());
+    const other = foreign();
+    const read = inRequest(() => db.prepare("SELECT count(*) FROM w").pluck().get());
+    expect(read.r, "the read's snapshot did not include it").toBe(0);
+    let fired = false;
+    acc._beforeForeignCheckForTests = () => {
+      if (fired) return;
+      fired = true;
+      other.prepare("INSERT INTO w VALUES (1)").run();
+    };
+    const syncs = st.calls.length;
+    const s0 = acc.commitSeq();
+    await gateRequest(b, read.ctx);
+    expect(acc.commitSeq()).toBe(s0 + 1);
+    expect(st.calls.length).toBe(syncs + 1);
+  });
+
+  it("a request that ran NO statement waits for nothing and runs no check; background statements run no check", async () => {
+    const { db, acc, b, st } = accounted();
+    db.exec("CREATE TABLE q (x)");
+    db.prepare("SELECT count(*) FROM q").get(); // background: no request context
+    const checks = acc.stats().foreignChecks;
+    await gateRequest(b, { touched: false });
+    await gateRequest(b, undefined);
+    expect(acc.stats().foreignChecks).toBe(checks);
+    expect(st.calls.length).toBe(0);
+  });
+
+  it("another connection's PASSIVE and RESTART checkpoints do not move data_version (TRUNCATE: MEASURED and printed, an extra barrier at most); the daemon's own commits are not foreign", () => {
+    const { db, acc } = accounted();
+    db.exec("CREATE TABLE k (x)");
+    for (let i = 0; i < 50; i++) db.prepare("INSERT INTO k VALUES (?)").run(i);
+    acc.checkForeign();
+    expect(acc.stats().foreign, "the daemon's own commits").toBe(0);
+    const other = foreign();
+    const moved: Record<string, number> = {};
+    for (const mode of ["PASSIVE", "RESTART", "TRUNCATE"]) {
+      const before = acc.stats().foreign;
+      other.pragma(`wal_checkpoint(${mode})`);
+      db.prepare("SELECT count(*) FROM k").get();
+      acc.checkForeign();
+      moved[mode] = acc.stats().foreign - before;
+    }
+    console.log(`[foreign] data_version advances caused by another connection's checkpoint: ${JSON.stringify(moved)}`);
+    expect(moved.PASSIVE).toBe(0);
+    expect(moved.RESTART).toBe(0);
+    expect(moved.TRUNCATE).toBeLessThanOrEqual(1); // ruling 8b37261b: it would only cost an extra barrier
+  });
+});
+
+describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () => {
+  const read = (db: any, name: string) => Number(db.prepare(`PRAGMA ${name}`).pluck().get());
+
+  it("the daemon connection reads synchronous 1, fullfsync 1, checkpoint_fullfsync 1 (read back, and logged as read)", () => {
+    const info = vi.spyOn(log, "info").mockImplementation(() => undefined);
+    cleanups.push(() => info.mockRestore());
+    const db = dbm.getDb() as any;
+    const d = startDaemonDurability(db);
+    cleanups.push(() => d.stop(0));
+    expect(d.pragmas).toEqual({ synchronous: 1, fullfsync: 1, checkpoint_fullfsync: 1 });
+    expect([read(db, "synchronous"), read(db, "fullfsync"), read(db, "checkpoint_fullfsync")]).toEqual([1, 1, 1]);
+    expect(info.mock.calls.some((c) => String(c[0]).includes("synchronous=1 fullfsync=1 checkpoint_fullfsync=1 (read back)"))).toBe(true);
+  });
+
+  it("initializeDb (every CLI opener's path) sets none: synchronous reads today's effective 1 after its writes, fullfsync and checkpoint_fullfsync 0", async () => {
+    await dbm.initializeDb();
+    const db = dbm.getDb() as any;
+    expect([read(db, "synchronous"), read(db, "fullfsync"), read(db, "checkpoint_fullfsync")]).toEqual([1, 0, 0]);
+  });
+
+  it("only src/daemon-durability.ts sets these pragmas (no initializeDb, CLI, backup or conversion path does)", () => {
+    const hits: string[] = [];
+    const walk = (d: string) => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (p.endsWith(".ts") && /pragma\(\s*["'`]\s*(?:main\.)?(?:synchronous|fullfsync|checkpoint_fullfsync)\s*=/i.test(fs.readFileSync(p, "utf8"))) {
+          hits.push(path.relative(REPO, p).split(path.sep).join("/"));
+        }
+      }
+    };
+    walk(path.join(REPO, "src"));
+    expect(hits).toEqual(["src/daemon-durability.ts"]);
+  });
+
+  it("wasm: the boot step issues no pragma and installs nothing; its barrier resolves at once", async () => {
+    const file = path.join(DIR, "plain.db");
+    const n = openNativeDb(file, {}, readDriverHeader(file));
+    n.exec("CREATE TABLE t (x)");
+    n.close();
+    const wasm = await openReadOnly(file, "wasm");
+    cleanups.push(() => wasm.close());
+    const pragma = vi.spyOn(wasm, "pragma");
+    const d = startDaemonDurability(wasm);
+    cleanups.push(() => d.stop(0));
+    expect(pragma).not.toHaveBeenCalled();
+    expect(d.accounting).toBeNull();
+    expect(d.barrier.state()).toBe("not-applicable");
+    await d.barrier.durable(1_000);
+  });
+
+  it("ORDER: closeDb() closes the barrier (and its -wal handle) BEFORE the daemon connection closes", async () => {
+    const db = dbm.getDb() as any;
+    const order: string[] = [];
+    const d = startDaemonDurability(db);
+    await d.barrier.durable(1); // a real sync: the -wal handle is open
+    const close = db.close.bind(db);
+    db.close = () => {
+      order.push("connection closed");
+      return close();
+    };
+    const closeSync = d.barrier.closeSync.bind(d.barrier);
+    d.barrier.closeSync = () => {
+      order.push("barrier closed");
+      closeSync();
+    };
+    dbm.closeDb();
+    expect(order).toEqual(["barrier closed", "connection closed"]);
+  });
+});
+
+describe("row 4: coalescing under 50 concurrent keyed sends (counted and printed)", () => {
+  it("50 keyed sends, each awaiting durable() of its own mark: the syncs are coalesced (controlled 30 ms syncs: ≤ 3)", async () => {
+    const { acc, b, st } = accounted();
+    st.auto = false;
+    dbm.registerAgent("ca", "r", []);
+    dbm.registerAgent("cb", "r", []);
+    const pump = setInterval(() => {
+      for (const c of st.calls.splice(0)) setTimeout(c.resolve, 30);
+    }, 1);
+    cleanups.push(() => clearInterval(pump));
+    await Promise.all(
+      Array.from({ length: 50 }, async (_, i) => {
+        await sleep(i % 5);
+        const ctx: { transport: "http"; touchedSeq?: number } = { transport: "http" };
+        await requestContext.run(ctx, async () => {
+          dbm.sendMessageIdempotent("ca", "cb", `m${i}`, "normal", "log", null, `key-${String(i).padStart(4, "0")}`);
+          await b.durable(ctx.touchedSeq!);
+        });
+      }),
+    );
+    const n = b.stats().syncs;
+    console.log(`[row 4] 50 concurrent keyed sends → ${n} WAL syncs (commitSeq ${acc.commitSeq()}, durableSeq ${b.durableSeq()})`);
+    expect(n).toBeGreaterThanOrEqual(1);
+    expect(n).toBeLessThanOrEqual(3);
+  });
+});
+
+describe("EXECUTED WIRING: a spawned daemon", () => {
+  it("logs its daemon connection's read-back pragmas, and its shutdown stops the barrier before the database closes", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "durable-daemon-"));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const d = await spawnDaemonReady({
+      args: [path.join(REPO, "dist", "index.js")],
+      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HOME: dir, RELAY_DB_PATH: path.join(dir, "relay.db"), RELAY_CONFIG_PATH: path.join(dir, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
+    });
+    const exited = new Promise((r) => d.child.once("exit", r));
+    cleanups.push(async () => {
+      if (d.child.exitCode === null) {
+        d.child.kill("SIGKILL");
+        await exited;
+      }
+    });
+    await until(() => d.stderr().includes("checkpoint_fullfsync=1 (read back)"), 10_000, "the read-back line");
+    expect(d.stderr()).toContain("[durable] daemon connection (ADR-0056 §2.1): synchronous=1 fullfsync=1 checkpoint_fullfsync=1 (read back)");
+    d.child.kill("SIGTERM");
+    await exited;
+    const err = d.stderr();
+    const stopAt = err.indexOf("[shutdown] durability barrier stopped");
+    const closeAt = err.indexOf("[shutdown] database closed");
+    expect(stopAt, err.slice(-1500)).toBeGreaterThan(-1);
+    expect(closeAt).toBeGreaterThan(stopAt);
+  });
+});
