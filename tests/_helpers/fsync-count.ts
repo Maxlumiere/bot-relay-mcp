@@ -77,13 +77,32 @@ export function decodeXx(s: string): Buffer | null {
 }
 
 /**
+ * A path as strace -y prints it under -xx, where every byte may be hex-escaped (INFERRED from CI run 50485002872: a
+ * plain-text path match found no WAL at all). Plain characters are kept, so an unescaped path decodes to itself.
+ */
+export function decodeStracePath(s: string): string {
+  const bytes: number[] = [];
+  for (let i = 0; i < s.length; ) {
+    const m = /^\\x([0-9a-f]{2})/.exec(s.slice(i, i + 4));
+    if (m) {
+      bytes.push(parseInt(m[1], 16));
+      i += 4;
+    } else {
+      for (const b of Buffer.from(s[i], "utf8")) bytes.push(b);
+      i += 1;
+    }
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+/**
  * One strace line (-f -ttt -y -xx) → an event on the relay database's files, or null (another file, another call,
  * a "resumed" continuation). An "<unfinished ...>" line carries the call and its arguments, so it counts at its start.
  */
 export function parseStraceLine(line: string, dbPath: string): FsEvent | null {
   const m = /^(\d+)\s+(\d+\.\d+)\s+([a-z0-9_]+)\((\d+)<(.*?)>(.*)$/.exec(line);
   if (!m || !CALLS.has(m[3])) return null;
-  const file = relayFile(m[5], dbPath);
+  const file = relayFile(decodeStracePath(m[5]), dbPath);
   if (file === null) return null;
   const ev: FsEvent = { pid: Number(m[1]), t: Number(m[2]), call: m[3] as FsEvent["call"], file };
   if (!SYNCS.has(ev.call)) {
@@ -271,8 +290,9 @@ export interface LiveRun {
 export function walPaths(lines: readonly string[], root: string): string[] {
   const out = new Set<string>();
   for (const l of lines) {
-    const m = /^\d+\s+\d+\.\d+\s+(?:write|pwrite64|pwritev|pwritev2)\(\d+<(.*?-wal)>/.exec(l);
-    if (m && (root === "" || m[1].startsWith(root + path.sep))) out.add(m[1]);
+    const m = /^\d+\s+\d+\.\d+\s+(?:write|pwrite64|pwritev|pwritev2)\(\d+<(.*?)>/.exec(l);
+    const p = m ? decodeStracePath(m[1]) : "";
+    if (p.endsWith("-wal") && (root === "" || p.startsWith(root + path.sep))) out.add(p);
   }
   return [...out];
 }
@@ -370,7 +390,8 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
   const wals = walPaths(lines, fs.realpathSync(root));
   if (wals.length !== 1) {
     const any = walPaths(lines, "");
-    throw new Error(`INSTRUMENT FAULT (fsync-count): ${wals.length} WAL files written under ${root}; exactly one is required (configured ${dbPath}). Every -wal written: ${any.join(", ") || "none"}`);
+    const sample = lines.filter((l) => /pwrite64|fsync/.test(l)).slice(0, 4).map((l) => l.slice(0, 200));
+    throw new Error(`INSTRUMENT FAULT (fsync-count): ${wals.length} WAL files written under ${root}; exactly one is required (configured ${dbPath}). Every -wal written: ${any.join(", ") || "none"}. ${lines.length} strace lines; the first writes/fsyncs: ${JSON.stringify(sample)}`);
   }
   const dbFile = wals[0].slice(0, -"-wal".length);
   const events = lines.map((l) => parseStraceLine(l, dbFile)).filter((e): e is FsEvent => e !== null);

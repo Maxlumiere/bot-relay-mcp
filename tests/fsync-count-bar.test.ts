@@ -25,6 +25,7 @@ import {
   countLine,
   countVerdict,
   countWindow,
+  decodeStracePath,
   decodeXx,
   emptyCounts,
   frameBand,
@@ -82,6 +83,11 @@ describe("the fsync-count instrument (pure; always runs): the strace parser and 
     ];
     expect(walPaths(lines, root)).toEqual(["/tmp/fsync-count-abc/instances/x1/relay.db-wal"]);
     expect(walPaths([], root)).toEqual([]);
+    // -xx prints the -y path hex-escaped too (MEASURED): it is decoded before any match
+    const hexPath = [...Buffer.from("/tmp/fsync-count-abc/relay.db-wal")].map((b) => `\\x${b.toString(16).padStart(2, "0")}`).join("");
+    expect(walPaths([`1  1.000000 pwrite64(5<${hexPath}>, "\\x00", 1, 0) = 1`], root)).toEqual(["/tmp/fsync-count-abc/relay.db-wal"]);
+    expect(parseStraceLine(`1  1.000000 fsync(5<${hexPath}>) = 0`, "/tmp/fsync-count-abc/relay.db")).toMatchObject({ call: "fsync", file: "wal" });
+    expect(decodeStracePath("/plain/path")).toBe("/plain/path");
   });
 
   it("decodeXx decodes -xx bytes and refuses anything else (never a guess)", () => {
