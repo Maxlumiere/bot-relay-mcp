@@ -259,12 +259,6 @@ async function main(): Promise<void> {
   // Pre-initialize the DB so schema + purge run up front.
   // v1.11: async init supports both native (sync under hood) and wasm (async wasm load).
   await initializeDb();
-  // ADR-0056 §2.4 (rulings afb2520b): every native server process runs its WAL checkpoints on a worker thread, so a
-  // checkpoint's fsyncs never stall this loop. Refused (SQLite's own autocheckpoint stays) on wasm. It stops BEFORE the
-  // database closes, so the daemon's close stays the last connection's close (the WAL's final checkpoint and removal).
-  const checkpointWorker = startCheckpointWorker(getDb());
-  setProcessCheckpointWorker(checkpointWorker);
-  onShutdown(SHUTDOWN_PHASE.LISTENERS, "checkpoint worker stopped", () => checkpointWorker.stop());
   // Review R2 P2-b (ruling 95d16285): a process that serves the instance (an HTTP daemon, or the wasm single owner)
   // reconciles the auth-rejection pending markers left by processes no longer running: each loss is logged, then removed.
   // Review R3 (ruling 629da266): and again on an unref'd timer at the production default, so a long-running daemon also
@@ -276,6 +270,12 @@ async function main(): Promise<void> {
   // Review R8 (ruling 84addac6): every server process records refusals: prove its DB dir can take a marker (a loud warn
   // if not; it never refuses to start).
   probeMarkerDir();
+  // ADR-0056 §2.4 (rulings afb2520b): every native server process runs its WAL checkpoints on a worker thread, so a
+  // checkpoint's fsyncs never stall this loop. Refused (SQLite's own autocheckpoint stays) on wasm. It stops BEFORE the
+  // database closes, so the daemon's close stays the last connection's close (the WAL's final checkpoint and removal).
+  const checkpointWorker = startCheckpointWorker(getDb());
+  setProcessCheckpointWorker(checkpointWorker);
+  onShutdown(SHUTDOWN_PHASE.LISTENERS, "checkpoint worker stopped", () => checkpointWorker.stop());
 
   let httpServer: HttpServer | null = null;
 
