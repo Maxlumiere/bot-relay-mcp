@@ -111,7 +111,7 @@ export function parseStraceLine(line: string, dbPath: string): FsEvent | null {
   if (file === null) return null;
   const ev: FsEvent = { pid: Number(m[1]), t: Number(m[2]), call: m[3] as FsEvent["call"], file };
   if (!SYNCS.has(ev.call)) {
-    const w = /^, "((?:\\x[0-9a-f]{2})*)"(?:\.\.\.)?, (\d+)(?:, (\d+))?\)/.exec(m[6]);
+    const w = /^, "((?:\\x[0-9a-f]{2})*)"(?:\.\.\.)?, (\d+)(?:, (\d+))?(?:\)| <unfinished \.\.\.>$)/.exec(m[6]);
     if (w) {
       ev.head = decodeXx(w[1]) ?? undefined;
       ev.len = Number(w[2]);
@@ -442,7 +442,8 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
     }
     return null;
   };
-  const ambiguous = (line: string): never => fault(`an ambiguous record on a database file (it does not parse as a counted call): ${line.slice(0, 200)}`);
+  const shown = (line: string) => (line.length <= 260 ? line : `${line.slice(0, 160)} … ${line.slice(-100)}`);
+  const ambiguous = (line: string): never => fault(`an ambiguous record on a database file (it does not parse as a counted call): ${shown(line)}`);
   // ASSUMED: one traced process (the daemon spawns nothing during the workloads), so a descriptor number names one
   // file until its close, whichever thread uses it.
   const fds = new Map<string, string>();
