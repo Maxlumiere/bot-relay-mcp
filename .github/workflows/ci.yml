@@ -415,6 +415,11 @@ jobs:
           RELAY_TIMING_OFFCPU: '1'
           RELAY_FSYNC_COUNT: '1'
         run: node scripts/run-timing-bars.mjs
+      - name: "ADR-0056 PR-A: the foreign check's cost per effect on the bars' request mix (MEASURED, printed)"
+        # After the bars, on the same runner and alone (ruling 8bf44f52: the Linux cost and the barrier counts are printed
+        # in the PR). A measurement: it asserts only that it measured.
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/durable-cost.test.ts --silent=false --reporter=verbose
 
   # The FLOATING latest 24's timing bars: the NIGHTLY only, NOT required (a breach is a named ticket).
   timing-bars-latest:
@@ -568,6 +573,11 @@ jobs:
       - name: INV-DB-01 slice 3 by-path rows + the never-unlink scan (Windows)
         if: ${{ !cancelled() }}
         run: npx vitest run tests/inv-db-01-s3-by-path.test.ts tests/inv-db-01-s3-no-unlink-scan.test.ts --reporter=verbose
+      # ADR-0056 PR-A (ruling b077d132 condition 2): the barrier's -wal handle on Windows: a read-only descriptor's flush
+      # MEASURED (printed), the primitive's sync, and the handle never blocking SQLite's WAL delete at its last close.
+      - name: "ADR-0056 PR-A: the barrier's -wal handle (Windows)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/durable-barrier-handle.test.ts --silent=false --reporter=verbose
       # #433 R2 P1-2: the remote mint.secret's directory chain is private BEFORE its temp file exists. Its WINDOWS leg (a
       # parent with an inheritable foreign ACE) is the point, so it runs HERE, and the next step fails unless the JSON
       # report shows that ONE row PASSED (a filter that matched nothing, or a skip, would otherwise read as green).

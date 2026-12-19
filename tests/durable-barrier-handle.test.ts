@@ -1,0 +1,188 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * ADR-0056 PR-A: the barrier's -wal handle, THE ONE INV-DB-01 EXCEPTION (ruling b077d132), on Linux, macOS AND Windows.
+ * - The PREMISE (condition 5): SQLite holds no fcntl lock on the -wal while it holds the DB's and the -shm's, so closing
+ *   the barrier's descriptor drops nothing. If this row ever goes red, the exception is void until a new ruling.
+ * - The flags (condition 1, 2): a sync through a read-only descriptor, MEASURED per OS; the primitive uses O_RDWR only
+ *   where that measurement fails.
+ * - Identity (condition 3): a replaced -wal fails closed, then reopens for later commits; an absent -wal is never created.
+ * - The guard's exception is exact (condition 4), with its known-bads; the module issues no write (condition 1).
+ * - Windows (condition 2): the handle never blocks SQLite's WAL delete at its last close (share mode includes delete).
+ */
+import { describe, it, expect, afterEach } from "vitest";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { spawnSync } from "child_process";
+import { fileURLToPath } from "url";
+import { _takeFsSpyViolations } from "./_setup/no-fs-on-held-db.js";
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const FIX = path.join(REPO, "tests", "fixtures", "durable-barrier");
+const DIR = fs.mkdtempSync(path.join(os.tmpdir(), "durable-handle-"));
+const DB = path.join(DIR, "relay.db");
+process.env.RELAY_DB_PATH = DB;
+delete process.env.RELAY_AGENT_TOKEN;
+delete process.env.RELAY_AGENT_NAME;
+
+const dbm = await import("../src/db.js");
+const { DurabilityBarrier, walSyncPrimitive } = await import("../src/durable-barrier.js");
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  for (const c of cleanups.splice(0).reverse()) c();
+  dbm.closeDb();
+  for (const f of fs.readdirSync(DIR)) fs.rmSync(path.join(DIR, f), { recursive: true, force: true });
+});
+const UNIX = process.platform !== "win32";
+
+/** The daemon-like connection: held natively (db.ts), in WAL, with frames written. */
+function held(): any {
+  const db = dbm.getDb() as any;
+  db.exec("CREATE TABLE IF NOT EXISTS h (x)");
+  db.prepare("INSERT INTO h VALUES (1)").run();
+  return db;
+}
+
+describe("the PREMISE (ruling b077d132 condition 5): SQLite locks the DB and the -shm, never the -wal", () => {
+  it.skipIf(!UNIX)("F_GETLK from another process: idle and inside a read transaction, the -wal is unlocked while the DB and -shm are locked", () => {
+    const db = held();
+    const probe = () => {
+      const r = spawnSync("python3", [path.join(FIX, "getlk.py"), DB, `${DB}-wal`, `${DB}-shm`], { encoding: "utf8" });
+      expect(r.status, r.stderr).toBe(0);
+      const j = JSON.parse(r.stdout) as Record<string, string>;
+      console.log(`[premise ${process.platform}] ${JSON.stringify(j)}`);
+      return j;
+    };
+    for (const when of ["idle", "read"]) {
+      if (when === "read") {
+        db.exec("BEGIN");
+        db.prepare("SELECT count(*) FROM h").get();
+      }
+      const j = probe();
+      expect(j[DB], `the DB (${when})`).toMatch(/^locked:/);
+      expect(j[`${DB}-shm`], `the -shm (${when})`).toMatch(/^locked:/);
+      expect(j[`${DB}-wal`], `the -wal (${when})`).toBe("none");
+    }
+    db.exec("COMMIT");
+  });
+});
+
+describe("the descriptor's flags (conditions 1 and 2), MEASURED per OS", () => {
+  it("a read-only descriptor's sync on this OS (measured in a child), and the primitive's sync succeeds here", async () => {
+    held();
+    const r = spawnSync(process.execPath, [path.join(FIX, "fsync-modes.cjs"), `${DB}-wal`], { encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(0);
+    const m = JSON.parse(r.stdout) as { rdonly: string; rdwr: string };
+    console.log(`[flags ${process.platform}] fsync through O_RDONLY: ${m.rdonly}; through O_RDWR: ${m.rdwr}`);
+    expect(m.rdwr).toBe("ok");
+    if (UNIX) expect(m.rdonly, "a read-only descriptor syncs on Linux and macOS").toBe("ok");
+    // MEASURED on windows-2022 (CI run of dce791a4): EPERM. The primitive is read-write there (ruling b077d132 (2)).
+    else expect(m.rdonly, "Windows: FlushFileBuffers needs write access").not.toBe("ok");
+    const p = walSyncPrimitive(DB);
+    cleanups.push(() => p.close());
+    await p.sync();
+  });
+});
+
+describe("identity (condition 3)", () => {
+  it("a REPLACED -wal fails closed (a named error, nothing marked durable); the next sync reopens the new file, for later commits", async () => {
+    held();
+    let seq = 2;
+    const b = new DurabilityBarrier({ commitSeq: () => seq, inTransaction: () => false, primitive: walSyncPrimitive(DB), catchUpMs: 60_000 });
+    cleanups.push(() => b.closeSync());
+    await b.durable(2);
+    expect(b.durableSeq()).toBe(2);
+    const r = spawnSync(process.execPath, [path.join(FIX, "replace-wal.cjs"), DB], { encoding: "utf8" });
+    console.log(`[identity ${process.platform}] replacing the held -wal: status ${r.status}; ${r.stdout.trim()} ${r.stderr.split("\n").find((l) => /Error|E[A-Z]+:/.test(l)) ?? ""}`);
+    if (!UNIX) {
+      // Windows: SQLite holds its -wal without delete sharing, so the file cannot be renamed away under it (MEASURED
+      // on windows-2022: the plant fails). The fault this row plants cannot happen there; the barrier still syncs.
+      expect(r.status, "Windows refuses to rename a -wal SQLite holds").not.toBe(0);
+      expect(r.stderr).toMatch(/EBUSY|EPERM|EACCES/);
+      seq = 3;
+      await b.durable(3);
+      expect(b.durableSeq()).toBe(3);
+      return;
+    }
+    expect(r.stdout).toContain("REPLACED");
+    seq = 3;
+    const failed = await b.durable(3).then(() => null, (e) => e);
+    expect(failed?.code).toBe("wal-replaced");
+    expect(b.durableSeq(), "nothing marked durable by a sync of another inode").toBe(2);
+    seq = 4;
+    await b.durable(4);
+    expect(b.durableSeq()).toBe(4);
+  });
+
+  it("an ABSENT -wal: the sync fails 'wal-absent' and the file is NEVER created", async () => {
+    const plain = path.join(DIR, "plain.db");
+    fs.writeFileSync(plain, "");
+    const p = walSyncPrimitive(plain);
+    const e = await p.sync().then(() => null, (err) => err);
+    expect(e?.code).toBe("wal-absent");
+    expect(fs.existsSync(`${plain}-wal`)).toBe(false);
+  });
+});
+
+describe("the guard's exception is exact (condition 4)", () => {
+  it("the barrier's -wal open, while the DB is held natively, is admitted", async () => {
+    held();
+    _takeFsSpyViolations();
+    const p = walSyncPrimitive(DB);
+    await p.sync();
+    p.close();
+    expect(_takeFsSpyViolations()).toEqual([]);
+  });
+
+  it("KNOWN-BAD: another module (this test) opening the held DB's -wal is still a violation", () => {
+    held();
+    _takeFsSpyViolations();
+    fs.closeSync(fs.openSync(`${DB}-wal`, fs.constants.O_RDONLY));
+    expect(_takeFsSpyViolations().length).toBe(1);
+  });
+
+  for (const member of ["", "-shm"] as const) {
+    it(`KNOWN-BAD: the barrier module opening the held DB's ${member || "main file"} is still a violation`, async () => {
+      held();
+      _takeFsSpyViolations();
+      const p = walSyncPrimitive(DB, { _memberForTests: member });
+      await p.sync().catch(() => undefined);
+      p.close();
+      expect(_takeFsSpyViolations().length).toBe(1);
+    });
+  }
+});
+
+describe("the module issues no write (condition 1)", () => {
+  const FORBIDDEN = /\b(?:write|writeSync|writeFile|writeFileSync|writev|writevSync|appendFile|appendFileSync|ftruncate|ftruncateSync|truncate|truncateSync|createWriteStream|copyFile|copyFileSync|cp|cpSync|rename|renameSync|unlink|unlinkSync|rm|rmSync|rmdir|rmdirSync|mkdir|mkdirSync|symlink|symlinkSync|link|linkSync|chmod|chmodSync|fchmod|fchmodSync|utimes|utimesSync|futimes|futimesSync|O_CREAT|O_TRUNC|O_WRONLY|O_APPEND|O_EXCL)\b/g;
+  const scan = (text: string) => [...text.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "").matchAll(FORBIDDEN)].map((m) => m[0]);
+
+  it("src/durable-barrier.ts names no fs write, create or truncate (comments excluded); O_RDWR only in a Windows branch", () => {
+    const text = fs.readFileSync(path.join(REPO, "src", "durable-barrier.ts"), "utf8");
+    expect(scan(text)).toEqual([]);
+    for (const line of text.split("\n").filter((l) => l.includes("O_RDWR") && !/^\s*(?:\*|\/\/)/.test(l))) {
+      expect(line, "O_RDWR only where a read-only sync fails (Windows)").toMatch(/win32/);
+    }
+  });
+
+  it("KNOWN-BAD: the same scan flags a planted write and a planted create flag", () => {
+    expect(scan("fs.writeSync(fd, buf); const f = fs.constants.O_RDONLY | fs.constants.O_CREAT;")).toEqual(["writeSync", "O_CREAT"]);
+  });
+});
+
+describe("Windows (condition 2): the handle never blocks SQLite's WAL delete at its last close", () => {
+  it("the connection's last close with the barrier's handle STILL OPEN succeeds; once the handle closes the -wal is gone", async () => {
+    const db = held();
+    const p = walSyncPrimitive(DB);
+    await p.sync();
+    db.close(); // bypassing closeDb's hook on purpose: the worst order
+    p.close();
+    dbm.closeDb(); // releases db.ts's reference (its handle is already closed)
+    expect(fs.existsSync(`${DB}-wal`)).toBe(false);
+  });
+});
