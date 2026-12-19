@@ -42,8 +42,8 @@ describe("the host-I/O exemption (pure; every OS): ALL conditions, or the freeze
 
   it.each([
     ["one sample in futex (state S)", [...samples(19), smp(900, { state: "S", syscall: "futex", fdTarget: undefined })], /\(a\) the stall at 10000 \(781 ms\): 1 of 20 conclusive samples are not fsync in state D on this daemon's database \(first: S futex\)/],
-    ["one fsync on ANOTHER file", [...samples(19), smp(900, { fdTarget: "/tmp/other/x.log" })], /\(a\) 1 of 20 .* fd→\/tmp\/other\/x\.log/],
-    ["fsync but RUNNING (state R)", [...samples(19), smp(900, { state: "R" })], /\(a\) 1 of 20/],
+    ["one fsync on ANOTHER file", [...samples(19), smp(900, { fdTarget: "/tmp/other/x.log" })], /\(a\) the stall at 10000 \(781 ms\): 1 of 20 .* fd→\/tmp\/other\/x\.log/],
+    ["fsync but RUNNING (state R)", [...samples(19), smp(900, { state: "R" })], /\(a\) the stall at 10000 \(781 ms\): 1 of 20 /],
     ["only ONE conclusive sample", [smp(153)], /\(a\) the stall at 10000 \(781 ms\) has 1 conclusive samples, fewer than 2/],
   ])("(a) %s: not exempt, named", (_name, ss, re) => {
     const v = judge(good({ offcpu: { supported: true, records: [stall({ samples: ss as ThreadSample[] })] } }));
