@@ -636,13 +636,26 @@ function migrateSchemaToV1_7(db: CompatDatabase): void {
   }
 }
 
-/** RED STUB (review R1 / ruling d3c4beb2 (b)): accepted, never run. */
-export function registerBeforeCloseDb(_hook: () => void): () => void {
-  return () => undefined;
+/**
+ * ADR-0056 §2.4 (ruling d3c4beb2 (b)): what must happen BEFORE the daemon connection closes, on EVERY close path. The
+ * checkpoint worker registers its synchronous stop here, so its connection never outlives the daemon's. Each runs once
+ * per close, in registration order; a hook's throw is logged and never stops the close.
+ */
+const beforeCloseHooks = new Set<() => void>();
+export function registerBeforeCloseDb(hook: () => void): () => void {
+  beforeCloseHooks.add(hook);
+  return () => beforeCloseHooks.delete(hook);
 }
 
 export function closeDb(): void {
   const db = _db;
+  for (const hook of [...beforeCloseHooks]) {
+    try {
+      hook();
+    } catch (err) {
+      log.warn(`[db] a before-close step failed (the close goes on): ${(err as Error).message}`);
+    }
+  }
   try {
     // A close can throw: a refused final write-back under wasm (reported by name), whose handles are cleared
     // regardless; or a busy NATIVE connection, which is still open and held, so its reference is KEPT and a retry

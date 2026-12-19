@@ -13,7 +13,7 @@ import { startStdioServer } from "./transport/stdio.js";
 import { drainHttpServer, startHttpServer } from "./transport/http.js";
 import { installDeadHandleExit } from "./dead-handle.js";
 import { registerConfigSecret } from "./secret-registry.js";
-import { closeDb, getDb, initializeDb } from "./db.js";
+import { closeDb, getDb, initializeDb, registerBeforeCloseDb } from "./db.js";
 import { setProcessCheckpointWorker, startCheckpointWorker } from "./checkpoint-worker.js";
 import { markInstanceServer, markStdioServer, ownedDbPath } from "./sqlite-compat.js";
 import { OWNER_PEEK_HOST } from "./owner-endpoint.js";
@@ -275,6 +275,8 @@ async function main(): Promise<void> {
   // database closes, so the daemon's close stays the last connection's close (the WAL's final checkpoint and removal).
   const checkpointWorker = startCheckpointWorker(getDb());
   setProcessCheckpointWorker(checkpointWorker);
+  // Ruling d3c4beb2 (b): EVERY path that closes the daemon connection (closeDb) stops the worker first, synchronously.
+  registerBeforeCloseDb(() => void checkpointWorker.stopSync());
   onShutdown(SHUTDOWN_PHASE.LISTENERS, "checkpoint worker stopped", () => checkpointWorker.stop());
 
   let httpServer: HttpServer | null = null;
