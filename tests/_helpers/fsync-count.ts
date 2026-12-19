@@ -48,6 +48,8 @@ export interface FsEvent {
   off?: number;
   /** The bytes strace printed (-xx, at most -s of them), decoded. */
   head?: Buffer;
+  /** A write's result (bytes written), from its line or, for an unfinished call, from its resumption. */
+  ret?: number;
 }
 
 const CALLS = new Set(["fsync", "fdatasync", "write", "pwrite64", "pwritev", "pwritev2", "sync_file_range"]);
@@ -116,6 +118,8 @@ export function parseStraceLine(line: string, dbPath: string): FsEvent | null {
       ev.head = decodeXx(w[1]) ?? undefined;
       ev.len = Number(w[2]);
       if (w[3] !== undefined) ev.off = Number(w[3]);
+      const r = /\) = (-?\d+)(?: .*)?$/.exec(m[6]);
+      if (r) ev.ret = Number(r[1]);
     }
   }
   return ev;
@@ -136,6 +140,11 @@ export const emptyCounts = (): Counts => ({ frames: 0, commits: 0, checkpoints: 
  * Labels every event of the stream, in strace's order (the classification looks ahead to the next relay-file event,
  * so it runs over the WHOLE stream before any window is cut).
  */
+/** Review R2: a counted frame header, or a write that would validate a checkpoint, must return EXACTLY its length. */
+function shortWrite(e: FsEvent): never {
+  throw new Error(`INSTRUMENT FAULT (fsync-count): a short write: ${e.call} on the ${e.file === "db" ? "database file" : "WAL"} returned ${e.ret ?? "nothing"} of ${e.len ?? "?"} bytes`);
+}
+
 export function labelEvents(events: readonly FsEvent[]): Label[] {
   const labels: Label[] = [];
   let afterWalHeader = false;
@@ -146,6 +155,7 @@ export function labelEvents(events: readonly FsEvent[]): Label[] {
   events.forEach((e, i) => {
     if (!SYNCS.has(e.call)) {
       if (e.file === "wal" && e.len === WAL_FRAME_HEADER) {
+        if (e.ret !== e.len) shortWrite(e);
         const commit = e.head !== undefined && e.head.length >= 8 && e.head.readUInt32BE(4) !== 0;
         labels.push(commit ? "commit-frame" : "frame");
         afterWalHeader = false;
@@ -164,6 +174,7 @@ export function labelEvents(events: readonly FsEvent[]): Label[] {
       let k = i + 1;
       let writeBack = 0;
       while (k < events.length && events[k].file === "db" && !SYNCS.has(events[k].call)) {
+        if (events[k].ret !== events[k].len) shortWrite(events[k]); // review R2: a zero-byte or short write-back validates nothing
         writeBack++;
         k++;
       }
@@ -447,7 +458,7 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
   // ASSUMED: one traced process (the daemon spawns nothing during the workloads), so a descriptor number names one
   // file until its close, whichever thread uses it.
   const fds = new Map<string, string>();
-  const pending = new Map<string, { call: string; path: string }>();
+  const pending = new Map<string, { call: string; path: string; ev?: FsEvent }>();
   // The measured span: SQLite itself creates and unlinks -journal at the database's creation, and removes -wal and -shm
   // at the last close (MEASURED, the calibration's trace), so identity changes are faults only between the first
   // window's start and the last window's end, where every counted event lies.
@@ -472,6 +483,7 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
       const r = /^<\.\.\. ([a-z0-9_]+) resumed>.*\) = (-?\d+)/.exec(rest);
       if (!r || r[1] !== p.call) ambiguous(line);
       if (Number(r![2]) < 0) fault(`a failed ${p.call} on ${p.path}: ${line.slice(0, 200)}`);
+      if (p.ev && !SYNCS.has(p.ev.call)) p.ev.ret = Number(r![2]); // a resumed write's result (review R2)
       pending.delete(tid);
       continue;
     }
@@ -508,7 +520,7 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
     if (ret && Number(ret[1]) < 0) fault(`a failed ${name} on ${p}: ${line.slice(0, 200)}`);
     const ev = parseStraceLine(line, dbFile);
     if (ev === null || (!SYNCS.has(name) && (ev.len === undefined || ev.head === undefined))) ambiguous(line);
-    if (unfinished) pending.set(tid, { call: name, path: p });
+    if (unfinished) pending.set(tid, { call: name, path: p, ev: ev! });
     events.push(ev!);
   }
   if (pending.size) fault(`${pending.size} call(s) on a database file never resumed (${[...pending.values()].map((x) => `${x.call} ${x.path}`).join(", ")}): the trace is cut`);
