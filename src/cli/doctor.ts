@@ -390,13 +390,21 @@ async function checkDaemon(): Promise<CheckResult> {
       const res = await healthGetHost(host, port, 1000, signal);
       if (res.status < 200 || res.status >= 300) return { ok: false as const, status: res.status };
       // Body read inside the bound.
-      return { ok: true as const, data: JSON.parse(res.text) as { version?: string; protocol_version?: string } };
+      return { ok: true as const, data: JSON.parse(res.text) as { version?: string; protocol_version?: string; checkpoints?: string } };
     });
     if (probe.ok) {
+      // ADR-0056 §2.4: where the daemon's checkpoints run. "starved" (a reader pins the WAL) and "main-thread" (the worker
+      // is not running: each checkpoint's fsync stalls the daemon's loop again) are WARNs; an older daemon has no field.
+      const cp = probe.data.checkpoints;
+      const cpWarn = cp === "starved" || cp === "main-thread";
       return {
         name: "daemon /health",
-        status: "PASS",
-        detail: `responding on http://${host}:${port} (version=${probe.data.version ?? "?"}, protocol_version=${probe.data.protocol_version ?? "?"})`,
+        status: cpWarn ? "WARN" : "PASS",
+        detail:
+          `responding on http://${host}:${port} (version=${probe.data.version ?? "?"}, protocol_version=${probe.data.protocol_version ?? "?"}` +
+          `${cp === undefined ? "" : `, checkpoints=${cp}`})` +
+          (cp === "starved" ? ": its checkpoint worker is STARVED (a reader keeps the WAL from being backfilled; see the daemon's log)" : "") +
+          (cp === "main-thread" ? ": checkpoints run on the daemon's main thread (its checkpoint worker is not running; see the daemon's log)" : ""),
       };
     }
     return { name: "daemon /health", status: "WARN", detail: `http://${host}:${port}/health returned ${probe.status}` };

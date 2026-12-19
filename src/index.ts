@@ -13,7 +13,8 @@ import { startStdioServer } from "./transport/stdio.js";
 import { drainHttpServer, startHttpServer } from "./transport/http.js";
 import { installDeadHandleExit } from "./dead-handle.js";
 import { registerConfigSecret } from "./secret-registry.js";
-import { closeDb, initializeDb } from "./db.js";
+import { closeDb, getDb, initializeDb, registerBeforeCloseDb } from "./db.js";
+import { setProcessCheckpointWorker, startCheckpointWorker } from "./checkpoint-worker.js";
 import { markInstanceServer, markStdioServer, ownedDbPath } from "./sqlite-compat.js";
 import { OWNER_PEEK_HOST } from "./owner-endpoint.js";
 import { onShutdown, shutdown, SHUTDOWN_PHASE, waitBudgetMs } from "./shutdown.js";
@@ -269,6 +270,14 @@ async function main(): Promise<void> {
   // Review R8 (ruling 84addac6): every server process records refusals: prove its DB dir can take a marker (a loud warn
   // if not; it never refuses to start).
   probeMarkerDir();
+  // ADR-0056 §2.4 (rulings afb2520b): every native server process runs its WAL checkpoints on a worker thread, so a
+  // checkpoint's fsyncs never stall this loop. Refused (SQLite's own autocheckpoint stays) on wasm. It stops BEFORE the
+  // database closes, so the daemon's close stays the last connection's close (the WAL's final checkpoint and removal).
+  const checkpointWorker = startCheckpointWorker(getDb());
+  setProcessCheckpointWorker(checkpointWorker);
+  // Ruling d3c4beb2 (b): EVERY path that closes the daemon connection (closeDb) stops the worker first, synchronously.
+  registerBeforeCloseDb(() => void checkpointWorker.stopSync());
+  onShutdown(SHUTDOWN_PHASE.LISTENERS, "checkpoint worker stopped", () => checkpointWorker.stop());
 
   let httpServer: HttpServer | null = null;
 
