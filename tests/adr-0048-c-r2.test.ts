@@ -405,6 +405,14 @@ function expectEveryCallInsideTheBudget(r: ReturnType<typeof timed>, budget: num
   }
 }
 
+/**
+ * What a real-clock row prints when it fails (such a row must say WHERE the time went, so a CI failure
+ * names the step that ate the budget).
+ */
+function whyOf(r: ReturnType<typeof timed>): string {
+  return r.out;
+}
+
 function vaultToken(): string {
   const token = "vaulttok_" + "r".repeat(20);
   // #433 R1 P1-3: a remote's vault entries are its OWN (scoped by destination), never the unscoped vault.
@@ -447,18 +455,29 @@ describe("Codex #291 R2 #1 — REMOTE path: after the resolver, every HTTP call 
 
   it("check-relay.sh: a resolver that would take 7.5s is cut at its pre-mail share, so the mail read still runs", () => {
     const r = timed("check-relay.sh", "w", { RELAY_AGENT_TOKEN: "tok_" + "w".repeat(20), STUB_WHERE: "7.5", STUB_D_mail: "8" }, "", REAL_BUDGET_HOOKS);
-    expect(r.out).toMatch(/relay where timed out after [1-5]s/);
-    expect(r.verbs, r.out).toContain("pending");
+    expect(r.out, whyOf(r)).toMatch(/relay where timed out after [1-5]s/);
+    expect(r.verbs, whyOf(r)).toContain("pending");
     expectEveryCallInsideTheBudget(r, 10);
-    expect(r.secs, r.out).toBeLessThan(10);
+    expect(r.secs, whyOf(r)).toBeLessThan(10);
   }, 40_000);
 
   it("check-relay.sh: a slow resolver (4.5s) + a remote mail read that hangs → the read's cap is what is LEFT (never a fixed 4s); inside the 10s budget", () => {
     const r = timed("check-relay.sh", "c", { RELAY_AGENT_TOKEN: "tok_" + "s".repeat(20), STUB_WHERE: "4.5", STUB_D_mail: "8" }, "", REAL_BUDGET_HOOKS);
-    expect(r.verbs, r.out).toEqual(expect.arrayContaining(["where", "pending"]));
-    expect(r.curls.map((c) => c.kind), r.out).toContain("mail");
+    expect(r.verbs, whyOf(r)).toEqual(expect.arrayContaining(["where", "pending"]));
+    expect(r.curls.map((c) => c.kind), whyOf(r)).toContain("mail");
     expectEveryCallInsideTheBudget(r, 10);
-    expect(r.secs, r.out).toBeLessThan(10);
+    expect(r.secs, whyOf(r)).toBeLessThan(10);
+  }, 40_000);
+
+  // CONTROL for whyOf (CI job 155805282540 spent ~7 s beyond its resolver's cut and the log could not
+  // say where): plant an UNCAPPED slow stretch the hook does not budget (3 s at shell start, through BASH_ENV, once:
+  // exported so no child bash repeats it). What the row would print on failure must name it: the gap, and the first
+  // budgeted step it came before.
+  it("check-relay.sh: CONTROL — a planted uncapped 3s stretch at the hook's start is NAMED in what the row prints on failure", () => {
+    const plant = path.join(ROOT, "plant-slow-start.sh");
+    fs.writeFileSync(plant, 'if [ -z "${RELAY_TEST_PLANTED:-}" ]; then export RELAY_TEST_PLANTED=1; sleep 3; fi\n');
+    const r = timed("check-relay.sh", "plant", { RELAY_AGENT_TOKEN: "tok_" + "p".repeat(20), STUB_D_mail: "0.1", BASH_ENV: plant }, "", REAL_BUDGET_HOOKS);
+    expect(whyOf(r), "the planted gap, before the first budgeted step").toMatch(/\+(?:[3-9]|\d{2,})s before "[^"]+" \(at \d+s\)/);
   }, 40_000);
 });
 
