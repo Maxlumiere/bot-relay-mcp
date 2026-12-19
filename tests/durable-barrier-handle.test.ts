@@ -98,6 +98,17 @@ describe("identity (condition 3)", () => {
     await b.durable(2);
     expect(b.durableSeq()).toBe(2);
     const r = spawnSync(process.execPath, [path.join(FIX, "replace-wal.cjs"), DB], { encoding: "utf8" });
+    console.log(`[identity ${process.platform}] replacing the held -wal: status ${r.status}; ${r.stdout.trim()} ${r.stderr.split("\n").find((l) => /Error|E[A-Z]+:/.test(l)) ?? ""}`);
+    if (!UNIX) {
+      // Windows: SQLite holds its -wal without delete sharing, so the file cannot be renamed away under it (MEASURED
+      // on windows-2022: the plant fails). The fault this row plants cannot happen there; the barrier still syncs.
+      expect(r.status, "Windows refuses to rename a -wal SQLite holds").not.toBe(0);
+      expect(r.stderr).toMatch(/EBUSY|EPERM|EACCES/);
+      seq = 3;
+      await b.durable(3);
+      expect(b.durableSeq()).toBe(3);
+      return;
+    }
     expect(r.stdout).toContain("REPLACED");
     seq = 3;
     const failed = await b.durable(3).then(() => null, (e) => e);
