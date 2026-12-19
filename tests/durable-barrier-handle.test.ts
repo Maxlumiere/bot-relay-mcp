@@ -81,6 +81,8 @@ describe("the descriptor's flags (conditions 1 and 2), MEASURED per OS", () => {
     console.log(`[flags ${process.platform}] fsync through O_RDONLY: ${m.rdonly}; through O_RDWR: ${m.rdwr}`);
     expect(m.rdwr).toBe("ok");
     if (UNIX) expect(m.rdonly, "a read-only descriptor syncs on Linux and macOS").toBe("ok");
+    // MEASURED on windows-2022 (CI run of dce791a4): EPERM. The primitive is read-write there (ruling b077d132 (2)).
+    else expect(m.rdonly, "Windows: FlushFileBuffers needs write access").not.toBe("ok");
     const p = walSyncPrimitive(DB);
     cleanups.push(() => p.close());
     await p.sync();
