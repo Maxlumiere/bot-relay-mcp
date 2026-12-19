@@ -3,19 +3,85 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE for full terms.
 
-/** RED STUB (ADR-0056 PR-A): the daemon's boot step, inert: no pragma, no accounting, no barrier. */
-import type { CompatDatabase } from "./sqlite-compat.js";
+/**
+ * ADR-0056 PR-A, the daemon's boot step (§2.1 as corrected by rev 4 points 3 and 7, §2.5, the barrier core of §2.2,
+ * §2.7). Run ONLY by the server's boot path (src/index.ts), after initializeDb(): never by initializeDb itself, a CLI
+ * opener, a backup or a conversion, whose connections keep today's effective NORMAL (rev 4 point 3).
+ *
+ * On the daemon's NATIVE connection:
+ * - the pragmas: `synchronous = NORMAL` (today's effective value under WAL, now explicit instead of a compile default),
+ *   `fullfsync = 1` and `checkpoint_fullfsync = 1` (every sync SQLite itself issues uses F_FULLFSYNC on macOS). They are
+ *   READ BACK and logged: the boot line is evidence, not an intention;
+ * - the commit accounting (src/commit-accounting.ts) and the durability barrier with its -wal handle
+ *   (src/durable-barrier.ts), closed before the connection closes on every close path.
+ * NO effect site waits on the barrier yet (PR-G): this is inert on the wire; its catch-up syncs the WAL off the loop.
+ *
+ * wasm: nothing here applies (its write-back is its own durability, rev 3 §2.1): the process barrier resolves at once.
+ */
+import { getDbPath, registerBeforeCloseDb } from "./db.js";
+import { driverOf, type CompatDatabase } from "./sqlite-compat.js";
 import { installCommitAccounting, type CommitAccounting } from "./commit-accounting.js";
-import { DurabilityBarrier } from "./durable-barrier.js";
+import { DurabilityBarrier, setProcessBarrier, walSyncPrimitive } from "./durable-barrier.js";
+import { log } from "./logger.js";
 
 export interface DaemonDurability {
   barrier: DurabilityBarrier;
   accounting: CommitAccounting | null;
+  /** The read-back values (native), or null (wasm). */
   pragmas: { synchronous: number; fullfsync: number; checkpoint_fullfsync: number } | null;
+  /** Stop after the in-flight syncs, waiting at most `maxWaitMs` for them (the shutdown step). */
   stop(maxWaitMs: number): Promise<void>;
 }
-export function startDaemonDurability(db: CompatDatabase, _opts: { diag?: boolean } = {}): DaemonDurability {
-  const accounting = installCommitAccounting(db);
-  const barrier = new DurabilityBarrier({ commitSeq: accounting.commitSeq, inTransaction: () => false, primitive: null });
-  return { barrier, accounting, pragmas: null, stop: async () => undefined };
+
+const readPragma = (db: CompatDatabase, name: "synchronous" | "fullfsync" | "checkpoint_fullfsync"): number =>
+  Number((db as unknown as { prepare(s: string): { pluck(): { get(): unknown } } }).prepare(`PRAGMA ${name}`).pluck().get());
+
+export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean } = {}): DaemonDurability {
+  if (driverOf(db) !== "native") {
+    const barrier = new DurabilityBarrier({ commitSeq: () => 0, inTransaction: () => false, primitive: null });
+    setProcessBarrier(barrier);
+    log.info("[durable] the daemon connection is wasm: its write-back is its own durability; the barrier resolves at once");
+    return { barrier, accounting: null, pragmas: null, stop: async () => setProcessBarrier(null) };
+  }
+  db.pragma("synchronous = NORMAL");
+  db.pragma("fullfsync = 1");
+  db.pragma("checkpoint_fullfsync = 1");
+  const pragmas = {
+    synchronous: readPragma(db, "synchronous"),
+    fullfsync: readPragma(db, "fullfsync"),
+    checkpoint_fullfsync: readPragma(db, "checkpoint_fullfsync"),
+  };
+  log.info(
+    `[durable] daemon connection (ADR-0056 §2.1): synchronous=${pragmas.synchronous} fullfsync=${pragmas.fullfsync} checkpoint_fullfsync=${pragmas.checkpoint_fullfsync} (read back)`,
+  );
+  const native = db as unknown as Parameters<typeof installCommitAccounting>[0];
+  // RELAY_DURABLE_DIAG=1 (a measurement only, ruling 8b37261b point 3): the data_version check's cost per call.
+  const accounting = installCommitAccounting(native, { diag: opts.diag ?? process.env.RELAY_DURABLE_DIAG === "1" });
+  const barrier = new DurabilityBarrier({
+    commitSeq: accounting.commitSeq,
+    refresh: accounting.checkForeign,
+    inTransaction: () => native.inTransaction,
+    primitive: walSyncPrimitive(getDbPath()),
+  });
+  const offAdvance = accounting.onAdvance(() => barrier.noteCommit());
+  barrier.noteCommit(); // the inherited state (seq 1) is not known durable yet
+  setProcessBarrier(barrier);
+  const offClose = registerBeforeCloseDb(() => {
+    barrier.closeSync();
+    offAdvance();
+    accounting.uninstall();
+    setProcessBarrier(null);
+  });
+  return {
+    barrier,
+    accounting,
+    pragmas,
+    async stop(maxWaitMs: number) {
+      await barrier.close(maxWaitMs);
+      offClose();
+      offAdvance();
+      accounting.uninstall();
+      setProcessBarrier(null);
+    },
+  };
 }
