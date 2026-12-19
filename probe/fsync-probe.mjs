@@ -47,8 +47,8 @@ if (mode === "sqlite") {
 if (mode === "daemon") {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "fsync-probe-"));
   const trace = path.join(root, "strace.out");
-  const env = { ...process.env, RELAY_TRANSPORT: "http", RELAY_HOME: root, RELAY_DB_PATH: path.join(root, "relay.db"), RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "", RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: "37791" };
-  const child = spawn("strace", ["-f", "-qq", "-ttt", "-y", "-x", "-s", "32", "-e", "trace=fsync,fdatasync,pwrite64,pwritev,pwritev2,write,sync_file_range", "-o", trace, process.execPath, "dist/index.js"], { env, stdio: ["ignore", "inherit", "pipe"] });
+  const env = { ...process.env, RELAY_TRANSPORT: "http", RELAY_HOME: root, RELAY_DB_PATH: path.join(root, "relay.db"), RELAY_CONFIG_PATH: path.join(root, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "", RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: "37791", RELAY_HTTP_RATE_LIMIT_PER_MINUTE: "100000" };
+  const child = spawn("strace", ["-f", "-qq", "-ttt", "-y", "-x", "-s", "32", "-e", "trace=fsync,fdatasync,pwrite64,pwritev,pwritev2,write,sync_file_range", "-o", trace, process.execPath, "dist/index.js"], { env, stdio: ["ignore", "inherit", "pipe"], detached: true });
   let err = "";
   child.stderr.on("data", (d) => { err += d; });
   const t0 = Date.now();
@@ -90,8 +90,11 @@ if (mode === "daemon") {
     });
   }
   await win("idle 3s (end)", () => sleep(3000));
-  child.kill("SIGTERM");
-  await new Promise((r) => child.on("exit", r));
+  const exited = new Promise((r) => child.on("exit", (code, sig) => r(`exit ${code} ${sig}`)));
+  process.kill(-child.pid, "SIGTERM"); // the whole group: strace AND the traced daemon
+  const how = await Promise.race([exited, sleep(15000).then(() => "TIMEOUT")]);
+  console.log(`stop: ${how}`);
+  if (how === "TIMEOUT") { try { process.kill(-child.pid, "SIGKILL"); } catch {} await Promise.race([exited, sleep(5000)]); }
   const lines = fs.readFileSync(trace, "utf8").split("\n").filter(Boolean);
   console.log(`strace lines: ${lines.length}`);
   const ts = (l) => Number(l.split(/\s+/)[1]);
