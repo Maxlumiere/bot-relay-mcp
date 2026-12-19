@@ -231,6 +231,33 @@ describe("review R1 (#546) A1/A2: the trace analysis fails CLOSED (pure; always 
     expect([r.counts.w.frames, r.counts.w.commits]).toEqual([2, 2]);
     expect(() => run([frame("10.000000"), unfinished, "100  10.100200 <... pwrite64 resumed>) = -1 ENOSPC (No space left on device)", EXIT])).toThrow(/INSTRUMENT FAULT.*failed pwrite64/);
   });
+  const fsyncW = (t: string) => `100  ${t} fsync(5<${DBF}-wal>) = 0`;
+  const dbW = (t: string, ret = 4096) => `100  ${t} pwrite64(6<${DBF}>, "${hex(Array(32).fill(0x53))}"..., 4096, 0) = ${ret}`;
+  const fsyncD = (t: string) => `100  ${t} fsync(6<${DBF}>) = 0`;
+  it("review R2: a ZERO-byte write-back between the WAL fsync and the DB fsync validates nothing: an INSTRUMENT FAULT (direct call)", () => {
+    expect(() => run([frame("10.000000"), page("10.000100"), fsyncW("10.100000"), dbW("10.100100", 0), fsyncD("10.100200"), EXIT])).toThrow(/INSTRUMENT FAULT.*short write.*returned 0 of 4096/);
+  });
+  it("review R2: a SHORT write-back through a RESUMED call is an INSTRUMENT FAULT (both parse sites pinned)", () => {
+    const lines = [frame("10.000000"), page("10.000100"), fsyncW("10.100000"),
+      `100  10.100100 pwrite64(6<${DBF}>, "${hex(Array(32).fill(0x53))}"..., 4096, 0 <unfinished ...>`,
+      "101  10.100150 futex(0x7f, FUTEX_WAKE_PRIVATE, 1) = 0",
+      "100  10.100160 <... pwrite64 resumed>) = 1024",
+      fsyncD("10.100200"), EXIT];
+    expect(() => run(lines)).toThrow(/INSTRUMENT FAULT.*short write.*returned 1024 of 4096/);
+  });
+  it("review R2: a SHORT counted frame-header write is an INSTRUMENT FAULT", () => {
+    const short = `100  10.000000 pwrite64(5<${DBF}-wal>, "${hex(frameHeader(2, 2))}", 24, 32) = 12`;
+    expect(() => run([short, page("10.000100"), EXIT])).toThrow(/INSTRUMENT FAULT.*short write.*returned 12 of 24/);
+  });
+  it("review R2 KNOWN-GOOD: a FULL-length write-back between the WAL fsync and the DB fsync still classes as a checkpoint (direct and resumed)", () => {
+    const direct = run([frame("10.000000"), page("10.000100"), fsyncW("10.100000"), dbW("10.100100"), fsyncD("10.100200"), EXIT]).counts.w;
+    expect([direct.checkpoints, direct.fsyncs.checkpointWal, direct.fsyncs.checkpointDb, direct.fsyncs.nonCheckpoint]).toEqual([1, 1, 1, 0]);
+    const resumed = run([frame("10.000000"), page("10.000100"), fsyncW("10.100000"),
+      `100  10.100100 pwrite64(6<${DBF}>, "${hex(Array(32).fill(0x53))}"..., 4096, 0 <unfinished ...>`,
+      "100  10.100160 <... pwrite64 resumed>) = 4096",
+      fsyncD("10.100200"), EXIT]).counts.w;
+    expect([resumed.checkpoints, resumed.fsyncs.nonCheckpoint]).toEqual([1, 0]);
+  });
   it("A2: a FAILED fsync or write on a database file is an INSTRUMENT FAULT", () => {
     expect(() => run([frame("10.000000"), `100  10.100000 fsync(5<${DBF}-wal>) = -1 EIO (Input/output error)`, EXIT])).toThrow(/INSTRUMENT FAULT.*failed/);
   });
