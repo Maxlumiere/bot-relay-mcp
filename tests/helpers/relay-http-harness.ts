@@ -13,64 +13,30 @@
  * daemon-spawn + MCP-client round-trip rather than re-inventing it (the
  * v2.5 R0 lesson: exercise the shipped HTTP daemon, not InMemory).
  *
- * Spawns the actual built `dist/index.js` daemon as a subprocess on a free
- * port with an isolated temp DB, and connects via the same
+ * Spawns the actual built `dist/index.js` daemon as a subprocess through
+ * spawnDaemonReady (its own listening line on its own port) with an isolated temp DB, and connects via the same
  * StreamableHTTPClientTransport the VSCode extension uses.
  */
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { mintHeaders } from "../_helpers/mint.js";
 import { stopAndRemove } from "../_helpers/stop-and-remove.js";
+import { spawnDaemonReady } from "../_helpers/spawn-daemon-ready.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(HERE, "..", "..");
 const DIST_ENTRY = path.join(PROJECT_ROOT, "dist", "index.js");
 
 export interface DaemonHandle {
-  child: ChildProcessWithoutNullStreams;
+  child: ChildProcess;
   port: number;
   baseUrl: string;
   tmpDir: string;
-}
-
-export async function findFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      if (typeof addr === "object" && addr) {
-        const port = addr.port;
-        srv.close(() => resolve(port));
-      } else {
-        srv.close();
-        reject(new Error("findFreePort: server.address() not an AddressInfo"));
-      }
-    });
-    srv.on("error", reject);
-  });
-}
-
-export async function waitForHealth(baseUrl: string, timeoutMs = 8000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  let lastErr: unknown = null;
-  while (Date.now() < deadline) {
-    try {
-      const r = await fetch(`${baseUrl}/health`);
-      if (r.ok) return;
-    } catch (err) {
-      lastErr = err;
-    }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error(
-    `daemon /health never came up at ${baseUrl} within ${timeoutMs}ms${lastErr ? `: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}` : ""}`,
-  );
 }
 
 /** PR-D: each spawned daemon's dir (where it keeps its registration secret), by baseUrl. */
@@ -78,30 +44,24 @@ const DAEMON_DIRS = new Map<string, string>();
 
 export async function spawnDaemon(): Promise<DaemonHandle> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-relay-tether-harness-"));
-  const port = await findFreePort();
-  const child = spawn(
-    process.execPath,
-    [DIST_ENTRY, "--transport=http", `--port=${port}`, "--host=127.0.0.1"],
-    {
-      env: {
-        ...process.env,
-        RELAY_DB_PATH: path.join(tmpDir, "relay.db"),
-        RELAY_CONFIG_PATH: path.join(tmpDir, "config.json"),
-        RELAY_HOME: tmpDir,
-      },
-      stdio: ["ignore", "pipe", "pipe"],
+  // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE; a
+  // daemon that never comes up fails here with its stderr. The port and host come from the helper (RELAY_HTTP_PORT,
+  // RELAY_HTTP_HOST), so no --port or --host flag: a flag would override them.
+  const d = await spawnDaemonReady({
+    args: [DIST_ENTRY, "--transport=http"],
+    env: {
+      ...process.env,
+      RELAY_DB_PATH: path.join(tmpDir, "relay.db"),
+      RELAY_CONFIG_PATH: path.join(tmpDir, "config.json"),
+      RELAY_HOME: tmpDir,
     },
-  );
-  child.stdout.on("data", () => {
-    /* drain — http-mode daemon logs to stderr; stdout unused */
+  }).catch((err: unknown) => {
+    // The start failed: nothing was handed back to stop, so remove the dir here (the helper already killed the child).
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    throw err;
   });
-  child.stderr.on("data", () => {
-    /* drain — uncomment to debug daemon output */
-  });
-  const baseUrl = `http://127.0.0.1:${port}`;
-  await waitForHealth(baseUrl);
-  DAEMON_DIRS.set(baseUrl, tmpDir);
-  return { child, port, baseUrl, tmpDir };
+  DAEMON_DIRS.set(d.baseUrl, tmpDir);
+  return { child: d.child, port: d.port, baseUrl: d.baseUrl, tmpDir };
 }
 
 export async function tearDownDaemon(handle: DaemonHandle): Promise<void> {
