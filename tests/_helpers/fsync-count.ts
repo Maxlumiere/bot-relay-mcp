@@ -386,13 +386,35 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
     }
   }
   const lines = fs.readFileSync(trace, "utf8").split("\n");
+  let analysed: Omit<LiveRun, "stop">;
+  try {
+    analysed = analyzeTrace(lines, fs.realpathSync(root), windows, stop, dbPath);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+  return { ...analysed, stop };
+}
+
+/** A workload's window on the trace's clock (seconds since the epoch). */
+export interface TraceWindow {
+  name: string;
+  from: number;
+  to: number;
+}
+
+/**
+ * The trace → each window's counts. Pure (a row feeds it lines). `stop` is how the traced daemon ended (liveRun's
+ * reading); `configured` is RELAY_DB_PATH, named in a fault only.
+ */
+export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = ""): Omit<LiveRun, "stop"> {
+  void stop;
   // The database the daemon ACTUALLY wrote, read from the trace rather than assumed from RELAY_DB_PATH (MEASURED on
   // CI run 50485865735: it is the configured file). Exactly one WAL must have been written under this run's root.
-  const wals = walPaths(lines, fs.realpathSync(root));
+  const wals = walPaths(lines, root);
   if (wals.length !== 1) {
     const any = walPaths(lines, "");
     const sample = lines.filter((l) => /pwrite64|fsync/.test(l)).slice(0, 4).map((l) => l.slice(0, 200));
-    throw new Error(`INSTRUMENT FAULT (fsync-count): ${wals.length} WAL files written under ${root}; exactly one is required (configured ${dbPath}). Every -wal written: ${any.join(", ") || "none"}. ${lines.length} strace lines; the first writes/fsyncs: ${JSON.stringify(sample)}`);
+    throw new Error(`INSTRUMENT FAULT (fsync-count): ${wals.length} WAL files written under ${root}; exactly one is required (configured ${configured}). Every -wal written: ${any.join(", ") || "none"}. ${lines.length} strace lines; the first writes/fsyncs: ${JSON.stringify(sample)}`);
   }
   const dbFile = wals[0].slice(0, -"-wal".length);
   const events = lines.map((l) => parseStraceLine(l, dbFile)).filter((e): e is FsEvent => e !== null);
@@ -404,6 +426,6 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
     if (w.name === "(idle)") idleCounts = c;
     else counts[w.name] = c;
   }
-  fs.rmSync(root, { recursive: true, force: true });
-  return { counts, straceLines: lines.length, idleCounts, stop, dbFile };
+  return { counts, straceLines: lines.length, idleCounts, dbFile };
 }
+

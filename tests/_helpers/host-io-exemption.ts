@@ -38,6 +38,8 @@ export interface OffCpuEvidence {
 }
 export interface HostIoEvidence {
   offcpu: OffCpuEvidence | null;
+  /** THIS daemon's database files (the db and its -wal), as the off-CPU watch's readlink names them. */
+  dbFiles?: readonly string[];
   /** This job's count-bar verdict, or why there is none. */
   countBar: { verdict: string } | { missing: string };
 }

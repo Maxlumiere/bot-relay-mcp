@@ -1350,7 +1350,7 @@ interface BarStats {
 }
 
 /** The host-I/O exemption's evidence for a bar: its off-CPU records and this job's count-bar verdict. */
-const hostIoOf = (b: Pick<BarStats, "offcpu">): HostIoEvidence => ({ offcpu: b.offcpu ?? null, countBar: readCountBarVerdict() });
+const hostIoOf = (b: Pick<BarStats, "offcpu">): HostIoEvidence => ({ offcpu: b.offcpu ?? null, dbFiles: [path.join(ROOT, "relay.db"), path.join(ROOT, "relay.db-wal")], countBar: readCountBarVerdict() });
 
 /**
  * DETAIL (b), T-A's ruling: only the SERIAL bars step (RELAY_TIMING_BARS=1, scripts/run-timing-bars.mjs) takes gate
@@ -1778,7 +1778,7 @@ describe("the timing-bar decision rule (pure; always runs; not matched by the is
     const rd = (o: Partial<Pick<Reading, "healthMax" | "eldMax" | "breaches" | "sentinelGaps">> = {}) => ({ healthMax: 30, eldMax: 20, breaches: [], sentinelGaps: [], ...o });
     const fsyncD = (atMs: number) => ({ atMs, state: "D", syscall: "fsync", wchan: "folio_wait_bit_common", fdTarget: "/tmp/pr-b-x/relay.db-wal" });
     const freeze = rd({ eldMax: 776, breaches: [loop(10_000, 776)] });
-    const ev = (o: Partial<HostIoEvidence> = {}): HostIoEvidence => ({ offcpu: { supported: true, records: [{ startedAtMs: 10_000, durationMs: 781, samples: [fsyncD(153), fsyncD(183), fsyncD(213)], ioSomeAvg10: 9.53 }] }, countBar: { verdict: "PASS" }, ...o });
+    const ev = (o: Partial<HostIoEvidence> = {}): HostIoEvidence => ({ offcpu: { supported: true, records: [{ startedAtMs: 10_000, durationMs: 781, samples: [fsyncD(153), fsyncD(183), fsyncD(213)], ioSomeAvg10: 9.53 }] }, dbFiles: ["/tmp/pr-b-x/relay.db", "/tmp/pr-b-x/relay.db-wal"], countBar: { verdict: "PASS" }, ...o });
     const yes = ceilingVerdict("t", [rd(), freeze], ev());
     expect(yes.verdict, yes.why).toBe("NOT_EVALUATED");
     expect(yes.why).toMatch(/^HOST-IO NOT_EVALUATED: over the 500 ms ceiling and uncovered by the sentinel, but a host I\/O wait by every pre-registered condition/);

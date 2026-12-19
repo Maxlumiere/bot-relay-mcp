@@ -35,6 +35,7 @@ import {
   straceUnavailable,
   walPaths,
   WORKLOADS,
+  analyzeTrace,
   type Baseline,
   type Counts,
   type FsEvent,
@@ -115,12 +116,22 @@ describe("the fsync-count instrument (pure; always runs): the strace parser and 
     expect(c.checkpoints).toBe(0);
   });
 
+  it("review R1 A3: a WAL fsync followed by a DB fsync with NO write-back between is not a checkpoint: both NON-checkpoint", () => {
+    const c = countAll([L.frame(2, 2), L.page(), L.fsyncWal(), L.fsyncDb()]);
+    expect([c.checkpoints, c.fsyncs.nonCheckpoint], JSON.stringify(c)).toEqual([0, 2]);
+  });
+
+  it("review R1 A3: a WAL fsync, write-back, then a NEW WAL frame before the DB fsync is not a checkpoint either", () => {
+    const c = countAll([L.fsyncWal(), L.dbWrite(), L.frame(3, 3), L.fsyncDb()]);
+    expect([c.checkpoints, c.fsyncs.nonCheckpoint], JSON.stringify(c)).toEqual([0, 2]);
+  });
+
   it("a database fsync outside a checkpoint is NON-checkpoint too", () => {
     expect(countAll([L.fsyncDb()]).fsyncs.nonCheckpoint).toBe(1);
   });
 
   it("events are counted in the window their stamp falls in, the classification having seen the whole stream", () => {
-    const ev = parse([`1  10.000000 pwrite64(3<${DB}-wal>, "${hex(frameHeader(2, 2))}", 24, 32) = 24`, `1  20.000000 fsync(3<${DB}-wal>) = 0`, `1  20.100000 fsync(4<${DB}>) = 0`]);
+    const ev = parse([`1  10.000000 pwrite64(3<${DB}-wal>, "${hex(frameHeader(2, 2))}", 24, 32) = 24`, `1  20.000000 fsync(3<${DB}-wal>) = 0`, `1  20.050000 pwrite64(4<${DB}>, "${hex(Array(32).fill(0x53))}"..., 4096, 0) = 4096`, `1  20.100000 fsync(4<${DB}>) = 0`]);
     const labels = labelEvents(ev);
     expect(countWindow(ev, labels, 9, 11).commits).toBe(1);
     expect(countWindow(ev, labels, 19, 21).checkpoints, "the -wal fsync's look-ahead crossed no window edge").toBe(1);
@@ -169,6 +180,55 @@ describe("the fsync-count rule (pure; always runs): two-sided against the baseli
       expect(e.measured.length, `${name}: the band comes from 10 baseline runs`).toBe(10);
       expect(e.frames, `${name}: the band is the pre-registered rule applied to its own runs`).toEqual(frameBand(e.measured));
     }
+  });
+});
+
+describe("review R1 (#546) A1/A2: the trace analysis fails CLOSED (pure; always runs)", () => {
+  const R = "/tmp/fc-root";
+  const DBF = `${R}/relay.db`;
+  const q = (p: string) => `"${hex([...Buffer.from(p)])}"`;
+  const frame = (t: string, fd = 5) => `100  ${t} pwrite64(${fd}<${DBF}-wal>, "${hex(frameHeader(2, 2))}", 24, 32) = 24`;
+  const page = (t: string, fd = 5) => `100  ${t} pwrite64(${fd}<${DBF}-wal>, "${hex(Array(32).fill(0))}"..., 4096, 56) = 4096`;
+  const EXIT = "100  19.000000 +++ exited with 0 +++";
+  const good = () => [frame("10.000000"), page("10.000100"), EXIT];
+  const WIN = [{ name: "w", from: 9, to: 11 }];
+  const run = (lines: string[], stop = "exit 0") => analyzeTrace(lines, R, WIN, stop, DBF);
+
+  it("CONTROL: a complete trace of one commit counts it", () => {
+    expect(run(good()).counts.w.commits).toBe(1);
+  });
+  it("A1: a rename of a database file during the run is an INSTRUMENT FAULT (later fsyncs would otherwise drop silently)", () => {
+    const lines = [frame("10.000000"), `100  10.100000 renameat2(AT_FDCWD, ${q(`${DBF}-wal`)}, AT_FDCWD, ${q(`${DBF}-wal.old`)}, 0) = 0`, `100  10.200000 fsync(5<${DBF}-wal.old>) = 0`, EXIT];
+    expect(() => run(lines)).toThrow(/INSTRUMENT FAULT.*renameat2.*relay\.db-wal/);
+  });
+  it("A1: an unlink of a database file during the run is an INSTRUMENT FAULT", () => {
+    expect(() => run([frame("10.000000"), `100  10.100000 unlinkat(AT_FDCWD, ${q(`${DBF}-wal`)}, 0) = 0`, EXIT])).toThrow(/INSTRUMENT FAULT.*unlinkat.*relay\.db-wal/);
+  });
+  it("A1: a descriptor that named a database file and later names another path, with no close between, is an INSTRUMENT FAULT", () => {
+    expect(() => run([frame("10.000000"), `100  10.200000 fsync(5<${R}/moved-away>) = 0`, EXIT])).toThrow(/INSTRUMENT FAULT.*fd 5.*relay\.db-wal.*moved-away/);
+  });
+  it("A1 control: the same descriptor number reused AFTER a close names another file harmlessly", () => {
+    expect(() => run([frame("10.000000"), `100  10.100000 close(5<${DBF}-wal>) = 0`, `100  10.200000 fsync(5<${R}/config.json>) = 0`, EXIT])).not.toThrow();
+  });
+  it("A2: a trace that did not END cleanly (a timeout, a forced kill, still running) is an INSTRUMENT FAULT", () => {
+    for (const stop of ["TIMEOUT, killed: exit null SIGKILL", "TIMEOUT, killed: still running", "exit 1"]) expect(() => run(good(), stop), stop).toThrow(/INSTRUMENT FAULT.*did not exit cleanly/);
+  });
+  it("A2: no exit record for the traced daemon in the trace (the trace is cut) is an INSTRUMENT FAULT", () => {
+    expect(() => run([frame("10.000000"), page("10.000100")])).toThrow(/INSTRUMENT FAULT.*no exit record/);
+  });
+  it("A2: a relevant record that does not parse (an fsync or a write on a database file) is an INSTRUMENT FAULT, never a skipped line", () => {
+    expect(() => run([frame("10.000000"), `100  10.100000 pwrite64(5<${DBF}-wal>, 0x7ffd1234, 24, 32) = 24`, EXIT])).toThrow(/INSTRUMENT FAULT.*ambiguous/);
+    expect(() => run([frame("10.000000"), `100  10.100000 fsyn(5<${DBF}-wal>) = 0`, EXIT])).toThrow(/INSTRUMENT FAULT.*ambiguous/);
+    expect(() => run([frame("10.000000"), `100  10.100000 pwritev(5<${DBF}-wal>, [{iov_base="", iov_len=24}], 1, 32) = 24`, EXIT])).toThrow(/INSTRUMENT FAULT.*ambiguous/);
+  });
+  it("A2: a FAILED fsync or write on a database file is an INSTRUMENT FAULT", () => {
+    expect(() => run([frame("10.000000"), `100  10.100000 fsync(5<${DBF}-wal>) = -1 EIO (Input/output error)`, EXIT])).toThrow(/INSTRUMENT FAULT.*failed/);
+  });
+  it("A2: an unfinished call never resumed is an INSTRUMENT FAULT; resumed with success, it counts once", () => {
+    expect(() => run([frame("10.000000"), `100  10.100000 fsync(5<${DBF}-wal> <unfinished ...>`, EXIT])).toThrow(/INSTRUMENT FAULT.*never resumed/);
+    const ok = run([frame("10.000000"), `100  10.100000 fsync(5<${DBF}-wal> <unfinished ...>`, "100  10.200000 <... fsync resumed>) = 0", EXIT]);
+    expect(ok.counts.w.fsyncs.nonCheckpoint).toBe(1);
+    expect(() => run([frame("10.000000"), `100  10.100000 fsync(5<${DBF}-wal> <unfinished ...>`, "100  10.200000 <... fsync resumed>) = -1 EIO (Input/output error)", EXIT])).toThrow(/INSTRUMENT FAULT.*failed/);
   });
 });
 

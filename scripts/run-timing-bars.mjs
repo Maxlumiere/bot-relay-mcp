@@ -17,6 +17,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { timingBarsReport } from "./timing-bars-report.mjs";
+import { stepEnvs } from "./fsync-count-env.mjs";
+import crypto from "node:crypto";
 
 // The repo root from this script's own PHYSICAL location: never the caller's cwd (a release-guard requirement).
 const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
@@ -52,12 +54,12 @@ const COUNT_EXPECTED = [
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "timing-bars-"));
 /** One vitest step, its exact set asserted (vitest exits 0 when -t matches nothing). Returns whether it held. */
-function step(name, file, filter, expected, env) {
+function step(name, file, filter, expected, childEnv) {
   const out = path.join(tmp, `${name}.json`);
   const r = spawnSync(
     "npx",
     ["vitest", "run", file, "-t", filter, "--silent=false", "--reporter=verbose", "--reporter=json", `--outputFile.json=${out}`],
-    { cwd: ROOT, stdio: "inherit", env: { ...process.env, ...env }, shell: process.platform === "win32" },
+    { cwd: ROOT, stdio: "inherit", env: childEnv, shell: process.platform === "win32" },
   );
   let report;
   try {
@@ -73,14 +75,18 @@ function step(name, file, filter, expected, env) {
   return ok && r.status === 0;
 }
 
-const countEnv = {};
+// This invocation's identity: the count bar writes it into its verdict, and the latency bars accept only a verdict
+// carrying it (tests/_helpers/host-io-exemption.ts readCountBarVerdict).
+const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf-8" });
+const ran = process.env.RELAY_FSYNC_COUNT === "1";
+const { countEnv, barsEnv } = stepEnvs(process.env, {
+  ran,
+  verdictFile: path.join(tmp, "fsync-count-verdict.json"),
+  nonce: crypto.randomUUID(),
+  head: head.status === 0 ? head.stdout.trim() : "unknown",
+});
 let countOk = true;
-if (process.env.RELAY_FSYNC_COUNT === "1") {
-  const verdict = path.join(tmp, "fsync-count-verdict.json");
-  countOk = step("fsync-count bar", COUNT_FILE, "COUNT BAR", COUNT_EXPECTED, { RELAY_FSYNC_COUNT_VERDICT: verdict });
-  countEnv.RELAY_FSYNC_COUNT_VERDICT = verdict;
-} else {
-  console.log("fsync-count bar: not run (RELAY_FSYNC_COUNT is not 1): no count verdict, so the latency bars exempt no stall as host I/O");
-}
-const barsOk = step("timing bars", FILE, "BARS", EXPECTED, { RELAY_TIMING_BARS: "1", ...countEnv });
+if (ran) countOk = step("fsync-count bar", COUNT_FILE, "COUNT BAR", COUNT_EXPECTED, countEnv);
+else console.log("fsync-count bar: not run (RELAY_FSYNC_COUNT is not 1): no count verdict, so the latency bars exempt no stall as host I/O");
+const barsOk = step("timing bars", FILE, "BARS", EXPECTED, barsEnv);
 if (!countOk || !barsOk) process.exit(1);

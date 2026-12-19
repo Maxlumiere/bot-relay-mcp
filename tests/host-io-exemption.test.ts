@@ -10,7 +10,9 @@
  * naming the unmet condition.
  */
 import { describe, it, expect } from "vitest";
-import { HOST_IO_T, hostIoExemption, isRelayDbFile, readCountBarVerdict, type HostIoEvidence } from "./_helpers/host-io-exemption.js";
+import { HOST_IO_T, hostIoExemption, readCountBarVerdict, type HostIoEvidence } from "./_helpers/host-io-exemption.js";
+// @ts-expect-error -- a plain .mjs module with JSDoc types, no declaration file
+import { COUNT_VERDICT_KEYS, stepEnvs } from "../scripts/fsync-count-env.mjs";
 import type { StallRecord, ThreadSample } from "./_helpers/offcpu-watch.js";
 
 const CEILING = 500;
@@ -19,7 +21,8 @@ const smp = (atMs: number, extra: Partial<ThreadSample> = {}): ThreadSample => (
 const samples = (n: number, extra: Partial<ThreadSample> = {}) => Array.from({ length: n }, (_, i) => smp(153 + 30 * i, extra));
 const stall = (o: Partial<StallRecord> = {}): StallRecord => ({ startedAtMs: 10_000, durationMs: 781, samples: samples(20), ioSomeAvg10: 9.53, ...o });
 const breach = { from: 10_000, to: 10_778 };
-const good = (o: Partial<HostIoEvidence> = {}): HostIoEvidence => ({ offcpu: { supported: true, records: [stall()] }, countBar: { verdict: "PASS" }, ...o });
+const DB_FILES = ["/tmp/pr-b-ZV6t0d/relay.db", WAL];
+const good = (o: Partial<HostIoEvidence> = {}): HostIoEvidence => ({ offcpu: { supported: true, records: [stall()] }, dbFiles: DB_FILES, countBar: { verdict: "PASS" }, ...o });
 const judge = (ev: HostIoEvidence, gaps: Array<{ from: number; to: number }> = []) => hostIoExemption(breach, gaps, CEILING, ev);
 
 describe("the host-I/O exemption (pure; every OS): ALL conditions, or the freeze stands", () => {
@@ -34,14 +37,14 @@ describe("the host-I/O exemption (pure; every OS): ALL conditions, or the freeze
     expect(judge(good({ offcpu: { supported: true, records: [stall({ ioSomeAvg10: 5.0 })] } })).exempt).toBe(true);
     const v = judge(good({ offcpu: { supported: true, records: [stall({ ioSomeAvg10: 4.99 })] } }));
     expect(v.exempt).toBe(false);
-    expect(v.why).toMatch(/\(b\) io "some avg10" at the first sample 4\.99 < T = 5/);
+    expect(v.why).toMatch(/\(b\) the stall at 10000 \(781 ms\): io "some avg10" at its first sample 4\.99 < T = 5/);
   });
 
   it.each([
-    ["one sample in futex (state S)", [...samples(19), smp(900, { state: "S", syscall: "futex", fdTarget: undefined })], /\(a\) 1 of 20 conclusive samples are not fsync in state D on the relay database \(first: S futex\)/],
+    ["one sample in futex (state S)", [...samples(19), smp(900, { state: "S", syscall: "futex", fdTarget: undefined })], /\(a\) the stall at 10000 \(781 ms\): 1 of 20 conclusive samples are not fsync in state D on this daemon's database \(first: S futex\)/],
     ["one fsync on ANOTHER file", [...samples(19), smp(900, { fdTarget: "/tmp/other/x.log" })], /\(a\) 1 of 20 .* fd→\/tmp\/other\/x\.log/],
     ["fsync but RUNNING (state R)", [...samples(19), smp(900, { state: "R" })], /\(a\) 1 of 20/],
-    ["only ONE conclusive sample", [smp(153)], /\(a\) 1 conclusive sample\(s\) over the breach, fewer than 2/],
+    ["only ONE conclusive sample", [smp(153)], /\(a\) the stall at 10000 \(781 ms\) has 1 conclusive samples, fewer than 2/],
   ])("(a) %s: not exempt, named", (_name, ss, re) => {
     const v = judge(good({ offcpu: { supported: true, records: [stall({ samples: ss as ThreadSample[] })] } }));
     expect(v.exempt).toBe(false);
@@ -62,7 +65,7 @@ describe("the host-I/O exemption (pure; every OS): ALL conditions, or the freeze
 
   it("(b) an unreadable pressure reading: not exempt", () => {
     const v = judge(good({ offcpu: { supported: true, records: [stall({ ioSomeAvg10: null })] } }));
-    expect([v.exempt, v.why]).toEqual([false, expect.stringMatching(/\(b\) io pressure unreadable at a stall's first sample/)]);
+    expect([v.exempt, v.why]).toEqual([false, expect.stringMatching(/\(b\) the stall at 10000 \(781 ms\): io pressure unreadable at its first sample/)]);
     expect(judge(good({ offcpu: { supported: true, records: [stall({ ioSomeAvg10: undefined })] } })).exempt).toBe(false);
   });
 
@@ -82,11 +85,12 @@ describe("the host-I/O exemption (pure; every OS): ALL conditions, or the freeze
 
   it("every unmet condition is named at once (a FAIL line carries them all)", () => {
     const v = judge({ offcpu: { supported: true, records: [stall({ ioSomeAvg10: 1, samples: [smp(153, { syscall: "futex", state: "S" })] })] }, countBar: { verdict: "FAIL" } });
-    expect(v.why).toMatch(/\(c\).*\(a\).*\(a\).*\(b\)/);
+    expect(v.why).toMatch(/\(a\).*\(a\).*\(b\).*\(c\)/);
   });
 
-  it("the relay database's own files only", () => {
-    expect([isRelayDbFile("/tmp/a/relay.db"), isRelayDbFile("/tmp/a/relay.db-wal"), isRelayDbFile("/tmp/a/relay.db-shm"), isRelayDbFile("/tmp/a/other.db-wal"), isRelayDbFile("/tmp/a/xrelay.db"), isRelayDbFile(undefined)]).toEqual([true, true, false, false, false, false]);
+  it("this daemon's own database files only: the db and its -wal (the -shm, another file, no target: not)", () => {
+    const on = (fdTarget: string | undefined) => judge(good({ offcpu: { supported: true, records: [stall({ samples: samples(3, { fdTarget }) })] } })).exempt;
+    expect([on("/tmp/pr-b-ZV6t0d/relay.db"), on(WAL), on("/tmp/pr-b-ZV6t0d/relay.db-shm"), on("/tmp/pr-b-ZV6t0d/other.db-wal"), on(undefined)]).toEqual([true, true, false, false, false]);
   });
 });
 
@@ -97,5 +101,63 @@ describe("the count bar's verdict file (RELAY_FSYNC_COUNT_VERDICT): read, never 
     expect(readCountBarVerdict({ RELAY_FSYNC_COUNT_VERDICT: "/x" }, () => "{}")).toEqual({ missing: expect.stringMatching(/has no verdict/) });
     expect(readCountBarVerdict({ RELAY_FSYNC_COUNT_VERDICT: "/x" }, () => "not json")).toEqual({ missing: expect.stringMatching(/could not be read/) });
     expect(readCountBarVerdict({ RELAY_FSYNC_COUNT_VERDICT: "/x" }, () => JSON.stringify({ verdict: "PASS", reasons: [] }))).toEqual({ verdict: "PASS" });
+  });
+});
+
+describe("review R1 (#546): the exemption's evidence is THIS run's, per stall, and named in full", () => {
+  it("B1: an UNSAMPLED stall cannot borrow another stall's samples: 300 ms of good fsync plus a 900 ms stall with no sample exempts nothing", () => {
+    const sampled = stall({ startedAtMs: 10_000, durationMs: 300, samples: samples(3) });
+    const unsampled = stall({ startedAtMs: 10_300, durationMs: 900, samples: [] });
+    const v = hostIoExemption({ from: 10_000, to: 11_200 }, [], CEILING, good({ offcpu: { supported: true, records: [sampled, unsampled] } }));
+    expect(v.exempt, v.why).toBe(false);
+    expect(v.why).toMatch(/\(a\) the stall at 10300 \(900 ms\) has 0 conclusive samples, fewer than 2/);
+  });
+  it("B1: a stall whose OWN pressure is under T is not credited, even beside a qualifying one", () => {
+    const ok = stall({ startedAtMs: 10_000, durationMs: 300, samples: samples(3) });
+    const low = stall({ startedAtMs: 10_300, durationMs: 900, samples: samples(3), ioSomeAvg10: 1.0 });
+    const v = hostIoExemption({ from: 10_000, to: 11_200 }, [], CEILING, good({ offcpu: { supported: true, records: [ok, low] } }));
+    expect([v.exempt, v.why]).toEqual([false, expect.stringMatching(/\(b\) the stall at 10300 \(900 ms\): io "some avg10" at its first sample 1\.00 < T = 5/)]);
+  });
+  it("B1 control: two QUALIFYING stalls that together explain the breach exempt it", () => {
+    const a = stall({ startedAtMs: 10_000, durationMs: 300, samples: samples(3) });
+    const b = stall({ startedAtMs: 10_300, durationMs: 900, samples: samples(3) });
+    expect(hostIoExemption({ from: 10_000, to: 11_200 }, [], CEILING, good({ offcpu: { supported: true, records: [a, b] } })).exempt).toBe(true);
+  });
+  it("B2: an fsync on ANOTHER run's relay.db-wal is not this daemon's database: not exempt", () => {
+    const v = judge(good({ offcpu: { supported: true, records: [stall({ samples: samples(5, { fdTarget: "/tmp/another-run/relay.db-wal" }) })] } }));
+    expect([v.exempt, v.why]).toEqual([false, expect.stringMatching(/not fsync in state D on this daemon's database.*fd→\/tmp\/another-run\/relay\.db-wal/)]);
+    const none = judge(good({ dbFiles: undefined }));
+    expect([none.exempt, none.why]).toEqual([false, expect.stringMatching(/\(a\) this daemon's database files were not given/)]);
+  });
+  it("NIT: no early return: the watch off AND no count verdict AND an unexplained breach name (a), (b), (c) and (d) together", () => {
+    const v = judge({ offcpu: null, dbFiles: DB_FILES, countBar: { missing: "not set" } });
+    expect(v.exempt).toBe(false);
+    for (const k of ["(a)", "(b)", "(c)", "(d)"]) expect(v.why, k).toContain(k);
+  });
+});
+
+describe("review R1 (#546) B3: the count verdict is bound to THIS invocation of the timing-bars runner", () => {
+  const read = (env: Record<string, string>, body: unknown) => readCountBarVerdict(env, () => JSON.stringify(body));
+  const env = { RELAY_FSYNC_COUNT_VERDICT: "/x", RELAY_FSYNC_COUNT_NONCE: "n-1", RELAY_FSYNC_COUNT_HEAD: "h-1" };
+  it("a PASS carrying this invocation's nonce and head: accepted", () => {
+    expect(read(env, { verdict: "PASS", nonce: "n-1", head: "h-1" })).toEqual({ verdict: "PASS" });
+  });
+  it("a PASS with no nonce, another nonce, or another head: NOT a verdict for this run", () => {
+    expect(read(env, { verdict: "PASS" })).toEqual({ missing: expect.stringMatching(/not this invocation's/) });
+    expect(read(env, { verdict: "PASS", nonce: "n-0", head: "h-1" })).toEqual({ missing: expect.stringMatching(/not this invocation's/) });
+    expect(read(env, { verdict: "PASS", nonce: "n-1", head: "h-0" })).toEqual({ missing: expect.stringMatching(/not this invocation's/) });
+    expect(read({ RELAY_FSYNC_COUNT_VERDICT: "/x" }, { verdict: "PASS", nonce: "", head: "" })).toEqual({ missing: expect.stringMatching(/no nonce/) });
+  });
+  it("the runner: a count bar that did NOT run leaves the latency bars NO verdict, even one inherited from the parent", () => {
+    const parent = { PATH: "/bin", RELAY_FSYNC_COUNT_VERDICT: "/old/verdict.json", RELAY_FSYNC_COUNT_NONCE: "old", RELAY_FSYNC_COUNT_HEAD: "old" };
+    const { barsEnv } = stepEnvs(parent, { ran: false, verdictFile: "/new/v.json", nonce: "n-2", head: "h-2" });
+    for (const k of COUNT_VERDICT_KEYS) expect(barsEnv[k], k).toBeUndefined();
+    expect(barsEnv.PATH).toBe("/bin");
+    expect(barsEnv.RELAY_TIMING_BARS).toBe("1");
+  });
+  it("the runner: a count bar that ran hands BOTH steps the same file, nonce and head (and none inherited)", () => {
+    const parent = { RELAY_FSYNC_COUNT_VERDICT: "/old", RELAY_FSYNC_COUNT_NONCE: "old", RELAY_FSYNC_COUNT_HEAD: "old" };
+    const { countEnv, barsEnv } = stepEnvs(parent, { ran: true, verdictFile: "/new/v.json", nonce: "n-3", head: "h-3" });
+    for (const e of [countEnv, barsEnv]) expect([e.RELAY_FSYNC_COUNT_VERDICT, e.RELAY_FSYNC_COUNT_NONCE, e.RELAY_FSYNC_COUNT_HEAD]).toEqual(["/new/v.json", "n-3", "h-3"]);
   });
 });
