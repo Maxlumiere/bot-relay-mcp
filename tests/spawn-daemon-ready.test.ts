@@ -918,6 +918,20 @@ const STAYS = new Map<string, Stays>([
       why: "a DEAD port on purpose: row T1 points the Codex launcher at a port where no daemon listens and asserts it still execs promptly with no session marker. Its daemon starts through spawnDaemonReady; T2 and T3 bind their own servers on port 0. A foreign listener that took the dead port can make T1 FAIL (a relay that registers exports a marker) or pass by another path (a hung or non-relay listener exercises the bounded-timeout path that T2 covers, not connection-refused): a NAMED LIMIT, not a guarantee.",
     },
   ],
+  [
+    "tests/f1-286-codex-r1.test.ts",
+    {
+      calls: 1,
+      sites: [
+        {
+          test: "(a) config resolves, but the configured DB is missing: the hook ends before the read, so NOT HEALTHY",
+          call: "RELAY_HTTP_PORT: String(await getFreePort()),",
+          next: "}),",
+        },
+      ],
+      why: "a port with NO daemon, on purpose, and never contacted: row (a) runs the SessionStart hook against a configured DB that is missing. The hook takes its no-usable-DB branch (hooks/check-relay.sh): the mail decision, relay pending (src/cli/pending.ts), fails locally on the missing DB, and the hook ends before liveness and registration, the parts that would use the port (READ, review R1 #547). A listener on the port cannot change the row. Its daemon rows start through spawnDaemonReady.",
+    },
+  ],
 ]);
 
 /**
