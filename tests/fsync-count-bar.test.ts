@@ -201,6 +201,10 @@ describe("review R1 (#546) A1/A2: the trace analysis fails CLOSED (pure; always 
     const lines = [frame("10.000000"), `100  10.100000 renameat2(AT_FDCWD, ${q(`${DBF}-wal`)}, AT_FDCWD, ${q(`${DBF}-wal.old`)}, 0) = 0`, `100  10.200000 fsync(5<${DBF}-wal.old>) = 0`, EXIT];
     expect(() => run(lines)).toThrow(/INSTRUMENT FAULT.*renameat2.*relay\.db-wal/);
   });
+  it("A1 control: SQLite's own unlinks OUTSIDE the measured windows (the -journal at creation, the -wal and -shm at the last close) are not faults", () => {
+    const lines = [`100  5.000000 unlinkat(AT_FDCWD, ${q(`${DBF}-journal`)}, 0) = 0`, frame("10.000000"), `100  18.000000 unlinkat(AT_FDCWD, ${q(`${DBF}-wal`)}, 0) = 0`, EXIT];
+    expect(run(lines).counts.w.commits).toBe(1);
+  });
   it("A1: an unlink of a database file during the run is an INSTRUMENT FAULT", () => {
     expect(() => run([frame("10.000000"), `100  10.100000 unlinkat(AT_FDCWD, ${q(`${DBF}-wal`)}, 0) = 0`, EXIT])).toThrow(/INSTRUMENT FAULT.*unlinkat.*relay\.db-wal/);
   });
@@ -274,7 +278,8 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
       expect(reasons, reasons.join("\n")).toEqual([]);
     } finally {
       const out = process.env.RELAY_FSYNC_COUNT_VERDICT;
-      if (out) fs.writeFileSync(out, JSON.stringify({ verdict: reasons.length === 0 ? "PASS" : "FAIL", reasons, at: new Date().toISOString() }));
+      // Bound to this invocation (review R1 B3): the latency bars accept it only with the runner's own nonce and head.
+      if (out) fs.writeFileSync(out, JSON.stringify({ verdict: reasons.length === 0 ? "PASS" : "FAIL", reasons, nonce: process.env.RELAY_FSYNC_COUNT_NONCE ?? "", head: process.env.RELAY_FSYNC_COUNT_HEAD ?? "", at: new Date().toISOString() }));
     }
   }, LIVE_TIMEOUT);
 

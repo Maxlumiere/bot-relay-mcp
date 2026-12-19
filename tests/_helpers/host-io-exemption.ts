@@ -7,14 +7,15 @@
  * THE HOST-I/O EXEMPTION of the timing bars' ceiling (6) (ruling of 16 Dec, re-scoped 19 Dec, 6c3afb3e). Pure.
  *
  * A ceiling breach whose uncovered time would make it a FREEZE (FAIL) is NOT_EVALUATED, as HOST I/O, only when ALL hold:
- *   (a) the main thread was seen stalled over the breach (the off-CPU watch, tests/_helpers/offcpu-watch.ts), and EVERY
- *       conclusive sample of every stall overlapping it is `fsync` or `fdatasync`, in state D, on the relay database's
- *       OWN file (`relay.db` or `relay.db-wal`), with at least 2 such samples (the watch names a cause only on two);
- *   (b) io pressure "some avg10", read at each such stall's FIRST sample, is >= HOST_IO_T (5.0, pre-registered a
+ *   (a) the main thread was seen stalled over the breach (the off-CPU watch, tests/_helpers/offcpu-watch.ts), and EACH
+ *       stall overlapping it has at least 2 conclusive samples, every one `fsync` or `fdatasync`, in state D, on THIS
+ *       daemon's database (the db or its -wal, the exact paths the caller passes: never a basename match);
+ *   (b) io pressure "some avg10", read at EACH such stall's FIRST sample, is >= HOST_IO_T (5.0, pre-registered a
  *       priori: every stall logs its reading; after 10 readings it goes back for review);
- *   (c) this job's fsync-count bar is green (tests/fsync-count-bar.test.ts wrote PASS to RELAY_FSYNC_COUNT_VERDICT):
- *       the counts that drive the checkpoint's fsyncs are the baseline's, so the stall is the host's, not more work;
- *   (d) and the stalls EXPLAIN the breach: its time not covered by the sentinel's gaps or by those stalls is under the
+ *   (c) THIS invocation's fsync-count bar is green (tests/fsync-count-bar.test.ts wrote PASS, with the runner's nonce
+ *       and the checkout's head, to RELAY_FSYNC_COUNT_VERDICT): the counts that drive the checkpoint's fsyncs are the
+ *       baseline's, so the stall is the host's, not more work;
+ *   (d) and the QUALIFYING stalls explain the breach: its time not covered by the sentinel's gaps or by them is under the
  *       ceiling (stricter than (a)-(c) alone: a short fsync inside a long freeze exempts nothing).
  * ANY missing evidence (the watch off or unavailable, no stall, an unreadable pressure, no verdict file) means NO
  * exemption: a FREEZE stays a FAIL. Silence is never produced by an absent input.
@@ -45,7 +46,6 @@ export interface HostIoEvidence {
 }
 
 /** The relay database's own files (the daemon's DB in the bars is <tmp>/relay.db). */
-export const isRelayDbFile = (p: string | undefined): boolean => p !== undefined && /(^|\/)relay\.db(-wal)?$/.test(p);
 
 /** The union of `parts` overlapping `b` (ms), merged first so no time counts twice. */
 function unionOverlap(b: Interval, parts: Interval[]): number {
@@ -68,9 +68,15 @@ function unionOverlap(b: Interval, parts: Interval[]): number {
 /** The count bar's verdict file (RELAY_FSYNC_COUNT_VERDICT), or why there is none. Never throws. */
 export function readCountBarVerdict(env: NodeJS.ProcessEnv = process.env, read: (f: string) => string = (f) => fs.readFileSync(f, "utf8")): HostIoEvidence["countBar"] {
   const f = env.RELAY_FSYNC_COUNT_VERDICT;
-  if (!f) return { missing: "RELAY_FSYNC_COUNT_VERDICT is not set (the count bar did not run in this job)" };
+  if (!f) return { missing: "RELAY_FSYNC_COUNT_VERDICT is not set (the count bar did not run in this invocation)" };
+  // Review R1 B3: only THIS invocation's verdict counts. scripts/run-timing-bars.mjs gives both steps one nonce and the
+  // checkout's head, and clears any inherited verdict when the count bar does not run (scripts/fsync-count-env.mjs).
+  const nonce = env.RELAY_FSYNC_COUNT_NONCE;
+  const head = env.RELAY_FSYNC_COUNT_HEAD;
+  if (!nonce || !head) return { missing: "no nonce or head for this invocation (RELAY_FSYNC_COUNT_NONCE / _HEAD): a verdict cannot be bound to it" };
   try {
-    const v = JSON.parse(read(f)) as { verdict?: unknown };
+    const v = JSON.parse(read(f)) as { verdict?: unknown; nonce?: unknown; head?: unknown };
+    if (v.nonce !== nonce || v.head !== head) return { missing: `the verdict file ${f} is not this invocation's (its nonce/head ${String(v.nonce)}/${String(v.head)}, this run's ${nonce}/${head})` };
     return typeof v.verdict === "string" ? { verdict: v.verdict } : { missing: `the verdict file ${f} has no verdict` };
   } catch (err) {
     return { missing: `the verdict file ${f} could not be read (${err instanceof Error ? err.message : String(err)})` };
@@ -79,29 +85,68 @@ export function readCountBarVerdict(env: NodeJS.ProcessEnv = process.env, read: 
 
 /**
  * Does the host-I/O exemption apply to this breach? `exempt` with the evidence named, or not with EVERY unmet
- * condition named (the FAIL line carries them).
+ * condition named, (a) to (d), none skipped (review R1: no early return).
+ * Review R1 B1: the evidence qualifies PER STALL. A stall's interval is credited to (d) only when that stall itself has
+ * 2+ conclusive samples, all fsync in state D on THIS daemon's database (B2: ev.dbFiles, never a basename), and its own
+ * first-sample pressure is >= T; and every stall over the breach must qualify.
  */
 export function hostIoExemption(breach: Interval, sentinelGaps: Interval[], ceilingMs: number, ev: HostIoEvidence, t: number = HOST_IO_T): { exempt: boolean; why: string } {
-  const unmet: string[] = [];
-  if ("missing" in ev.countBar) unmet.push(`(c) no count-bar verdict: ${ev.countBar.missing}`);
-  else if (ev.countBar.verdict !== "PASS") unmet.push(`(c) the count bar is ${ev.countBar.verdict}, not PASS`);
-  if (ev.offcpu === null) return { exempt: false, why: [...unmet, "(a) the off-CPU watch was not running (RELAY_TIMING_OFFCPU unset)"].join("; ") };
-  if (!ev.offcpu.supported) return { exempt: false, why: [...unmet, `(a) the off-CPU watch gave no reading: ${ev.offcpu.why ?? "not supported"}`].join("; ") };
-  const stalls = ev.offcpu.records.filter((r) => r.startedAtMs < breach.to && r.startedAtMs + r.durationMs > breach.from);
-  if (stalls.length === 0) return { exempt: false, why: [...unmet, "(a) no main-thread stall was recorded over the breach"].join("; ") };
-  const samples = stalls.flatMap((r) => r.samples.filter((s) => !s.inconclusive));
-  const notFsync = samples.filter((s) => !(s.state === "D" && (s.syscall === "fsync" || s.syscall === "fdatasync") && isRelayDbFile(s.fdTarget)));
-  if (samples.length < 2) unmet.push(`(a) ${samples.length} conclusive sample(s) over the breach, fewer than 2`);
-  if (notFsync.length) unmet.push(`(a) ${notFsync.length} of ${samples.length} conclusive samples are not fsync in state D on the relay database (first: ${notFsync[0].state} ${notFsync[0].syscall}${notFsync[0].fdTarget ? ` fd→${notFsync[0].fdTarget}` : ""})`);
-  const readings = stalls.map((r) => r.ioSomeAvg10);
-  if (readings.some((x) => x === undefined || x === null)) unmet.push("(b) io pressure unreadable at a stall's first sample");
-  else if (readings.some((x) => (x as number) < t)) unmet.push(`(b) io "some avg10" at the first sample ${readings.map((x) => (x as number).toFixed(2)).join("/")} < T = ${t}`);
+  const a: string[] = [];
+  const b: string[] = [];
+  const c: string[] = [];
+  const d: string[] = [];
+  if ("missing" in ev.countBar) c.push(`(c) no count-bar verdict: ${ev.countBar.missing}`);
+  else if (ev.countBar.verdict !== "PASS") c.push(`(c) the count bar is ${ev.countBar.verdict}, not PASS`);
+  const files = ev.dbFiles ?? [];
+  if (files.length === 0) a.push("(a) this daemon's database files were not given, so no sample can be attributed to it");
+  let stalls: StallRecord[] = [];
+  if (ev.offcpu === null) a.push("(a) the off-CPU watch was not running (RELAY_TIMING_OFFCPU unset)");
+  else if (!ev.offcpu.supported) a.push(`(a) the off-CPU watch gave no reading: ${ev.offcpu.why ?? "not supported"}`);
+  else {
+    stalls = ev.offcpu.records.filter((r) => r.startedAtMs < breach.to && r.startedAtMs + r.durationMs > breach.from);
+    if (stalls.length === 0) a.push("(a) no main-thread stall was recorded over the breach");
+  }
+  if (stalls.length === 0) b.push("(b) no stall over the breach, so no io pressure at a stall's first sample");
+  const credited: Interval[] = [];
+  const targets = new Set<string>();
+  const readings: number[] = [];
+  let conclusive = 0;
+  for (const r of stalls) {
+    const at = `the stall at ${Math.round(r.startedAtMs)} (${Math.round(r.durationMs)} ms)`;
+    const ss = r.samples.filter((x) => !x.inconclusive);
+    let ok = true;
+    if (ss.length < 2) {
+      a.push(`(a) ${at} has ${ss.length} conclusive samples, fewer than 2`);
+      ok = false;
+    }
+    const bad = ss.filter((x) => !(x.state === "D" && (x.syscall === "fsync" || x.syscall === "fdatasync") && x.fdTarget !== undefined && files.includes(x.fdTarget)));
+    if (bad.length) {
+      a.push(`(a) ${at}: ${bad.length} of ${ss.length} conclusive samples are not fsync in state D on this daemon's database (first: ${bad[0].state} ${bad[0].syscall}${bad[0].fdTarget ? ` fd→${bad[0].fdTarget}` : ""})`);
+      ok = false;
+    }
+    if (r.ioSomeAvg10 === undefined || r.ioSomeAvg10 === null || !Number.isFinite(r.ioSomeAvg10)) {
+      b.push(`(b) ${at}: io pressure unreadable at its first sample`);
+      ok = false;
+    } else {
+      readings.push(r.ioSomeAvg10);
+      if (r.ioSomeAvg10 < t) {
+        b.push(`(b) ${at}: io "some avg10" at its first sample ${r.ioSomeAvg10.toFixed(2)} < T = ${t}`);
+        ok = false;
+      }
+    }
+    if (ok) {
+      credited.push({ from: r.startedAtMs, to: r.startedAtMs + r.durationMs });
+      conclusive += ss.length;
+      for (const x of ss) targets.add(x.fdTarget as string);
+    }
+  }
   const len = breach.to - breach.from;
-  const unexplained = len - unionOverlap(breach, [...sentinelGaps, ...stalls.map((r) => ({ from: r.startedAtMs, to: r.startedAtMs + r.durationMs }))]);
-  if (unexplained >= ceilingMs) unmet.push(`(d) ${unexplained.toFixed(1)} ms of the ${len.toFixed(1)} ms breach is covered by neither the sentinel nor the fsync stall(s) (>= ${ceilingMs})`);
+  const unexplained = len - unionOverlap(breach, [...sentinelGaps, ...credited]);
+  if (unexplained >= ceilingMs) d.push(`(d) ${unexplained.toFixed(1)} ms of the ${len.toFixed(1)} ms breach is covered by neither the sentinel nor the fsync stall(s) (>= ${ceilingMs})`);
+  const unmet = [...a, ...b, ...c, ...d];
   if (unmet.length) return { exempt: false, why: unmet.join("; ") };
   return {
     exempt: true,
-    why: `HOST-IO NOT_EVALUATED: every one of ${samples.length} conclusive samples is fsync in state D on the relay database (${[...new Set(samples.map((s) => s.fdTarget))].join(", ")}); io "some avg10" at the first sample ${readings.map((x) => (x as number).toFixed(2)).join("/")} >= T = ${t}; the count bar is PASS; unexplained ${unexplained.toFixed(1)} ms < ${ceilingMs}`,
+    why: `HOST-IO NOT_EVALUATED: every one of ${conclusive} conclusive samples is fsync in state D on the relay database (${[...targets].join(", ")}); io "some avg10" at the first sample ${readings.map((x) => x.toFixed(2)).join("/")} >= T = ${t}; the count bar is PASS; unexplained ${unexplained.toFixed(1)} ms < ${ceilingMs}`,
   };
 }

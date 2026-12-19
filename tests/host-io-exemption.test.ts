@@ -95,12 +95,13 @@ describe("the host-I/O exemption (pure; every OS): ALL conditions, or the freeze
 });
 
 describe("the count bar's verdict file (RELAY_FSYNC_COUNT_VERDICT): read, never guessed", () => {
-  it("unset, unreadable, without a verdict, or a PASS", () => {
+  it("unset, unreadable, without a verdict, or a PASS (the env carries this invocation's nonce and head: review R1 B3)", () => {
+    const E = { RELAY_FSYNC_COUNT_VERDICT: "/x", RELAY_FSYNC_COUNT_NONCE: "n", RELAY_FSYNC_COUNT_HEAD: "h" };
     expect(readCountBarVerdict({})).toEqual({ missing: expect.stringMatching(/not set/) });
-    expect(readCountBarVerdict({ RELAY_FSYNC_COUNT_VERDICT: "/x" }, () => { throw new Error("ENOENT"); })).toEqual({ missing: expect.stringMatching(/could not be read \(ENOENT\)/) });
-    expect(readCountBarVerdict({ RELAY_FSYNC_COUNT_VERDICT: "/x" }, () => "{}")).toEqual({ missing: expect.stringMatching(/has no verdict/) });
-    expect(readCountBarVerdict({ RELAY_FSYNC_COUNT_VERDICT: "/x" }, () => "not json")).toEqual({ missing: expect.stringMatching(/could not be read/) });
-    expect(readCountBarVerdict({ RELAY_FSYNC_COUNT_VERDICT: "/x" }, () => JSON.stringify({ verdict: "PASS", reasons: [] }))).toEqual({ verdict: "PASS" });
+    expect(readCountBarVerdict(E, () => { throw new Error("ENOENT"); })).toEqual({ missing: expect.stringMatching(/could not be read \(ENOENT\)/) });
+    expect(readCountBarVerdict(E, () => JSON.stringify({ nonce: "n", head: "h" }))).toEqual({ missing: expect.stringMatching(/has no verdict/) });
+    expect(readCountBarVerdict(E, () => "not json")).toEqual({ missing: expect.stringMatching(/could not be read/) });
+    expect(readCountBarVerdict(E, () => JSON.stringify({ verdict: "PASS", reasons: [], nonce: "n", head: "h" }))).toEqual({ verdict: "PASS" });
   });
 });
 

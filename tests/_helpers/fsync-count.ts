@@ -51,6 +51,10 @@ export interface FsEvent {
 }
 
 const CALLS = new Set(["fsync", "fdatasync", "write", "pwrite64", "pwritev", "pwritev2", "sync_file_range"]);
+/** Calls that change which file a path names: one on a database file during a run is an INSTRUMENT FAULT. */
+const IDENTITY_CALLS = new Set(["rename", "renameat", "renameat2", "unlink", "unlinkat"]);
+/** What strace traces: the counted calls, the identity calls, and close (a descriptor's lifetime). */
+export const TRACED_CALLS: readonly string[] = [...CALLS, ...IDENTITY_CALLS, "close"];
 const SYNCS = new Set(["fsync", "fdatasync", "sync_file_range"]);
 export const WAL_FRAME_HEADER = 24;
 export const WAL_HEADER = 32;
@@ -135,7 +139,10 @@ export const emptyCounts = (): Counts => ({ frames: 0, commits: 0, checkpoints: 
 export function labelEvents(events: readonly FsEvent[]): Label[] {
   const labels: Label[] = [];
   let afterWalHeader = false;
-  let inCheckpoint = false;
+  // Review R1 A3: a WAL fsync is a CHECKPOINT fsync only when it opens a validated write-back sequence: one or more
+  // writes to the database file, then the database's fsync, with no other WAL or database event between. A WAL fsync
+  // followed by a database fsync with no write-back (or by a new frame) is NOT a checkpoint.
+  const checkpointDb = new Set<number>();
   events.forEach((e, i) => {
     if (!SYNCS.has(e.call)) {
       if (e.file === "wal" && e.len === WAL_FRAME_HEADER) {
@@ -154,22 +161,23 @@ export function labelEvents(events: readonly FsEvent[]): Label[] {
         afterWalHeader = false;
         return;
       }
-      const next = events[i + 1];
-      if (next !== undefined && next.file === "db") {
+      let k = i + 1;
+      let writeBack = 0;
+      while (k < events.length && events[k].file === "db" && !SYNCS.has(events[k].call)) {
+        writeBack++;
+        k++;
+      }
+      const dbSync = events[k];
+      if (writeBack > 0 && dbSync !== undefined && dbSync.file === "db" && SYNCS.has(dbSync.call)) {
         labels.push("checkpoint-wal");
-        inCheckpoint = true;
+        checkpointDb.add(k);
         return;
       }
       labels.push("non-checkpoint");
       return;
     }
     // the database file
-    if (inCheckpoint) {
-      labels.push("checkpoint-db");
-      inCheckpoint = false;
-      return;
-    }
-    labels.push("non-checkpoint");
+    labels.push(checkpointDb.has(i) ? "checkpoint-db" : "non-checkpoint");
   });
   return labels;
 }
@@ -344,7 +352,7 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
   const d = await spawnDaemonReady({
     args: [...nodeArgs, path.join(REPO, "dist", "index.js")],
     env,
-    wrapper: { program: "strace", args: ["-f", "-qq", "-ttt", "-y", "-xx", "-s", "32", "--kill-on-exit", "-e", "trace=fsync,fdatasync,write,pwrite64,pwritev,pwritev2,sync_file_range", "-o", trace] },
+    wrapper: { program: "strace", args: ["-f", "-q", "-ttt", "-y", "-xx", "-s", "32", "--kill-on-exit", "-e", `trace=${TRACED_CALLS.join(",")}`, "-o", trace] },
   });
   const rpc = (tool: string, args: Record<string, unknown>, token?: string) =>
     fetch(`${d.baseUrl}/mcp`, {
@@ -407,17 +415,102 @@ export interface TraceWindow {
  * reading); `configured` is RELAY_DB_PATH, named in a fault only.
  */
 export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = ""): Omit<LiveRun, "stop"> {
-  void stop;
+  const fault = (why: string): never => {
+    throw new Error(`INSTRUMENT FAULT (fsync-count): ${why}`);
+  };
+  // Review R1 A2: a cut trace counts nothing. The daemon must have ended by its own clean exit, and the trace must hold
+  // its exit record.
+  if (stop !== "exit 0") fault(`the traced daemon did not exit cleanly (${stop}): its trace may be cut`);
   // The database the daemon ACTUALLY wrote, read from the trace rather than assumed from RELAY_DB_PATH (MEASURED on
   // CI run 50485865735: it is the configured file). Exactly one WAL must have been written under this run's root.
   const wals = walPaths(lines, root);
   if (wals.length !== 1) {
     const any = walPaths(lines, "");
     const sample = lines.filter((l) => /pwrite64|fsync/.test(l)).slice(0, 4).map((l) => l.slice(0, 200));
-    throw new Error(`INSTRUMENT FAULT (fsync-count): ${wals.length} WAL files written under ${root}; exactly one is required (configured ${configured}). Every -wal written: ${any.join(", ") || "none"}. ${lines.length} strace lines; the first writes/fsyncs: ${JSON.stringify(sample)}`);
+    fault(`${wals.length} WAL files written under ${root}; exactly one is required (configured ${configured}). Every -wal written: ${any.join(", ") || "none"}. ${lines.length} strace lines; the first writes/fsyncs: ${JSON.stringify(sample)}`);
   }
   const dbFile = wals[0].slice(0, -"-wal".length);
-  const events = lines.map((l) => parseStraceLine(l, dbFile)).filter((e): e is FsEvent => e !== null);
+  const family = new Set(["", "-wal", "-shm", "-journal"].map((x) => dbFile + x));
+  const first = lines.map((l) => /^(\d+)\s/.exec(l)).find((m) => m !== null);
+  const pid = first ? first[1] : "?";
+  if (!lines.some((l) => new RegExp(`^${pid}\\s+\\d+\\.\\d+\\s+\\+\\+\\+ exited with 0 \\+\\+\\+`).test(l))) fault(`no exit record ("+++ exited with 0 +++") for the traced daemon (pid ${pid}): the trace is cut`);
+  const mentions = (line: string): string | null => {
+    for (const m of line.matchAll(/<([^<>]*)>/g)) if (family.has(decodeStracePath(m[1]))) return decodeStracePath(m[1]);
+    for (const m of line.matchAll(/"((?:\\x[0-9a-f]{2})*)"/g)) {
+      const b = decodeXx(m[1]);
+      if (b && family.has(b.toString("utf8"))) return b.toString("utf8");
+    }
+    return null;
+  };
+  const ambiguous = (line: string): never => fault(`an ambiguous record on a database file (it does not parse as a counted call): ${line.slice(0, 200)}`);
+  // ASSUMED: one traced process (the daemon spawns nothing during the workloads), so a descriptor number names one
+  // file until its close, whichever thread uses it.
+  const fds = new Map<string, string>();
+  const pending = new Map<string, { call: string; path: string }>();
+  // The measured span: SQLite itself creates and unlinks -journal at the database's creation, and removes -wal and -shm
+  // at the last close (MEASURED, the calibration's trace), so identity changes are faults only between the first
+  // window's start and the last window's end, where every counted event lies.
+  const spanFrom = Math.min(...windows.map((w) => w.from));
+  const spanTo = Math.max(...windows.map((w) => w.to));
+  const inSpan = (t: number) => t >= spanFrom && t <= spanTo;
+  const events: FsEvent[] = [];
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    if (!line) continue;
+    const head = /^(\d+)\s+(\d+\.\d+)\s+(.*)$/.exec(line);
+    if (!head) {
+      if (mentions(line)) ambiguous(line);
+      continue;
+    }
+    const tid = head[1];
+    const rest = head[3];
+    if (rest.startsWith("+++") || rest.startsWith("---")) continue;
+    if (rest.startsWith("<...")) {
+      const p = pending.get(tid);
+      if (p === undefined) continue;
+      const r = /^<\.\.\. ([a-z0-9_]+) resumed>.*\) = (-?\d+)/.exec(rest);
+      if (!r || r[1] !== p.call) ambiguous(line);
+      if (Number(r![2]) < 0) fault(`a failed ${p.call} on ${p.path}: ${line.slice(0, 200)}`);
+      pending.delete(tid);
+      continue;
+    }
+    const call = /^([a-z0-9_]+)\((.*)$/.exec(rest);
+    if (!call) {
+      if (mentions(line)) ambiguous(line);
+      continue;
+    }
+    const name = call[1];
+    const args = call[2];
+    if (IDENTITY_CALLS.has(name)) {
+      const hit = mentions(line);
+      if (hit && inSpan(Number(head[2]))) fault(`${name} of ${hit} during the run: records on it would then name another path (review R1 A1)`);
+      continue;
+    }
+    const fdm = /^(\d+)<(.*?)>/.exec(args);
+    if (name === "close") {
+      if (fdm) fds.delete(fdm[1]);
+      continue;
+    }
+    if (!CALLS.has(name) || !fdm) {
+      if (mentions(line)) ambiguous(line);
+      continue;
+    }
+    const p = decodeStracePath(fdm[2]);
+    const known = fds.get(fdm[1]);
+    if (known !== undefined && known !== p && inSpan(Number(head[2]))) fault(`fd ${fdm[1]} named ${known}, then ${p}, with no close between (a rename or an fd transition; review R1 A1)`);
+    if (family.has(p)) fds.set(fdm[1], p);
+    const file = relayFile(p, dbFile);
+    if (file === null) continue;
+    const unfinished = / <unfinished \.\.\.>$/.test(args);
+    const ret = /\) = (-?\d+)(?: .*)?$/.exec(args);
+    if (!unfinished && !ret) ambiguous(line);
+    if (ret && Number(ret[1]) < 0) fault(`a failed ${name} on ${p}: ${line.slice(0, 200)}`);
+    const ev = parseStraceLine(line, dbFile);
+    if (ev === null || (!SYNCS.has(name) && (ev.len === undefined || ev.head === undefined))) ambiguous(line);
+    if (unfinished) pending.set(tid, { call: name, path: p });
+    events.push(ev!);
+  }
+  if (pending.size) fault(`${pending.size} call(s) on a database file never resumed (${[...pending.values()].map((x) => `${x.call} ${x.path}`).join(", ")}): the trace is cut`);
   const labels = labelEvents(events);
   const counts: Record<string, Counts> = {};
   let idleCounts = emptyCounts();

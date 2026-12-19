@@ -17,7 +17,11 @@ export const COUNT_VERDICT_KEYS = ["RELAY_FSYNC_COUNT_VERDICT", "RELAY_FSYNC_COU
  * @returns {{ countEnv: Record<string, string | undefined>; barsEnv: Record<string, string | undefined> }}
  */
 export function stepEnvs(parent, o) {
-  const countEnv = { ...parent, RELAY_FSYNC_COUNT_VERDICT: o.verdictFile };
-  const barsEnv = { ...parent, RELAY_TIMING_BARS: "1", ...(o.ran ? { RELAY_FSYNC_COUNT_VERDICT: o.verdictFile } : {}) };
+  // Review R1 B3: nothing a parent exported can carry a verdict into either step.
+  const clean = { ...parent };
+  for (const k of COUNT_VERDICT_KEYS) delete clean[k];
+  const verdict = { RELAY_FSYNC_COUNT_VERDICT: o.verdictFile, RELAY_FSYNC_COUNT_NONCE: o.nonce, RELAY_FSYNC_COUNT_HEAD: o.head };
+  const countEnv = { ...clean, ...verdict };
+  const barsEnv = { ...clean, RELAY_TIMING_BARS: "1", ...(o.ran ? verdict : {}) };
   return { countEnv, barsEnv };
 }
