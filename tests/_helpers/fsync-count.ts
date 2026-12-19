@@ -1,0 +1,367 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * THE FSYNC-COUNT BAR's instrument and rule (ruling 6c3afb3e; issue #527, corrected).
+ *
+ * MEASURED (CI runs 50481301648, 50482881536): the bundled SQLite runs WAL at NORMAL (compiled
+ * DEFAULT_WAL_SYNCHRONOUS=1), so a commit writes WAL frames and NO fsync. The daemon's fsyncs come only from the
+ * automatic checkpoint (wal_autocheckpoint, 1000 frames), which runs inside a commit on the main thread: fsync the
+ * `-wal`, write the pages back to the database file, fsync it. The next writer then rewrites the WAL header and
+ * fsyncs it (a WAL restart). This bar pins, per workload, what drives those fsyncs.
+ *
+ * THE INSTRUMENT, Linux only: strace LAUNCHES the daemon (ptrace_scope 1 refuses an attach to a non-descendant) with
+ * -f -ttt -y -xx, and only the relay database's own files are read (`relay.db`, `relay.db-wal`; `-shm` is a memory map
+ * SQLite never fsyncs). From the stream:
+ *   - a WAL FRAME is a 24-byte write to `-wal` (SQLite writes each frame's header on its own, then the page);
+ *   - a COMMIT is a frame whose header's "database size after commit" field (bytes 4-7) is non-zero;
+ *   - a CHECKPOINT fsync is an `-wal` fsync whose NEXT relay-file event is a write to, or an fsync of, the database file,
+ *     plus that checkpoint's database fsync; a RESTART fsync is the `-wal` fsync right after the 32-byte WAL header
+ *     write at offset 0. Every other fsync of these files is NON-CHECKPOINT.
+ *   - A checkpoint is counted once, by its database fsync.
+ * Events are assigned to a workload's WINDOW by strace's wall-clock stamp (CLOCK_REALTIME, the clock Date.now() reads).
+ *
+ * THE RULE (pre-registered), two-sided against tests/fixtures/fsync-count-baseline.json: commits EXACTLY the baseline;
+ * WAL frames inside the baseline's band; non-checkpoint fsyncs EXACTLY 0; |checkpoints - frames/1000| <= 1. A decrease
+ * is red too. The baseline moves only in its own commit, with a reason.
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { ChildProcess } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { spawnDaemonReady } from "./spawn-daemon-ready.js";
+
+/** One syscall strace saw, on one of the relay database's files. */
+export interface FsEvent {
+  pid: number;
+  /** Seconds since the epoch (strace -ttt). */
+  t: number;
+  call: "fsync" | "fdatasync" | "write" | "pwrite64" | "pwritev" | "pwritev2" | "sync_file_range";
+  /** Which of the database's files. */
+  file: "db" | "wal";
+  /** Bytes requested (writes). */
+  len?: number;
+  /** File offset (pwrite64). */
+  off?: number;
+  /** The bytes strace printed (-xx, at most -s of them), decoded. */
+  head?: Buffer;
+}
+
+const CALLS = new Set(["fsync", "fdatasync", "write", "pwrite64", "pwritev", "pwritev2", "sync_file_range"]);
+const SYNCS = new Set(["fsync", "fdatasync", "sync_file_range"]);
+export const WAL_FRAME_HEADER = 24;
+export const WAL_HEADER = 32;
+/** wal_autocheckpoint's compiled default (MEASURED, compile options), the frames between automatic checkpoints. */
+export const AUTOCHECKPOINT_FRAMES = 1000;
+
+/** The relay database's file a path names: the db itself, its WAL, or none (the -shm, any other file). */
+export function relayFile(p: string, dbPath: string): "db" | "wal" | null {
+  if (p === dbPath) return "db";
+  if (p === `${dbPath}-wal`) return "wal";
+  return null;
+}
+
+/** Decodes a strace -xx string body ("\x00\x1f..."). Anything else in it is a parse failure (null), never a guess. */
+export function decodeXx(s: string): Buffer | null {
+  if (s.length % 4 !== 0) return null;
+  const out = Buffer.alloc(s.length / 4);
+  for (let i = 0; i < out.length; i++) {
+    const m = /^\\x([0-9a-f]{2})$/.exec(s.slice(i * 4, i * 4 + 4));
+    if (!m) return null;
+    out[i] = parseInt(m[1], 16);
+  }
+  return out;
+}
+
+/**
+ * One strace line (-f -ttt -y -xx) → an event on the relay database's files, or null (another file, another call,
+ * a "resumed" continuation). An "<unfinished ...>" line carries the call and its arguments, so it counts at its start.
+ */
+export function parseStraceLine(line: string, dbPath: string): FsEvent | null {
+  const m = /^(\d+)\s+(\d+\.\d+)\s+([a-z0-9_]+)\((\d+)<(.*?)>(.*)$/.exec(line);
+  if (!m || !CALLS.has(m[3])) return null;
+  const file = relayFile(m[5], dbPath);
+  if (file === null) return null;
+  const ev: FsEvent = { pid: Number(m[1]), t: Number(m[2]), call: m[3] as FsEvent["call"], file };
+  if (!SYNCS.has(ev.call)) {
+    const w = /^, "((?:\\x[0-9a-f]{2})*)"(?:\.\.\.)?, (\d+)(?:, (\d+))?\)/.exec(m[6]);
+    if (w) {
+      ev.head = decodeXx(w[1]) ?? undefined;
+      ev.len = Number(w[2]);
+      if (w[3] !== undefined) ev.off = Number(w[3]);
+    }
+  }
+  return ev;
+}
+
+export interface Counts {
+  frames: number;
+  commits: number;
+  /** Checkpoints, each counted once by its database fsync. */
+  checkpoints: number;
+  fsyncs: { checkpointWal: number; checkpointDb: number; walRestart: number; nonCheckpoint: number };
+}
+export type Label = "frame" | "commit-frame" | "wal-header" | "checkpoint-wal" | "checkpoint-db" | "wal-restart" | "non-checkpoint" | "write";
+
+export const emptyCounts = (): Counts => ({ frames: 0, commits: 0, checkpoints: 0, fsyncs: { checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0 } });
+
+/**
+ * Labels every event of the stream, in strace's order (the classification looks ahead to the next relay-file event,
+ * so it runs over the WHOLE stream before any window is cut).
+ */
+export function labelEvents(events: readonly FsEvent[]): Label[] {
+  const labels: Label[] = [];
+  let afterWalHeader = false;
+  let inCheckpoint = false;
+  events.forEach((e, i) => {
+    if (!SYNCS.has(e.call)) {
+      if (e.file === "wal" && e.len === WAL_FRAME_HEADER) {
+        const commit = e.head !== undefined && e.head.length >= 8 && e.head.readUInt32BE(4) !== 0;
+        labels.push(commit ? "commit-frame" : "frame");
+        afterWalHeader = false;
+      } else if (e.file === "wal" && e.len === WAL_HEADER && e.off === 0) {
+        labels.push("wal-header");
+        afterWalHeader = true;
+      } else labels.push("write");
+      return;
+    }
+    if (e.file === "wal") {
+      if (afterWalHeader) {
+        labels.push("wal-restart");
+        afterWalHeader = false;
+        return;
+      }
+      const next = events[i + 1];
+      if (next !== undefined && next.file === "db") {
+        labels.push("checkpoint-wal");
+        inCheckpoint = true;
+        return;
+      }
+      labels.push("non-checkpoint");
+      return;
+    }
+    // the database file
+    if (inCheckpoint) {
+      labels.push("checkpoint-db");
+      inCheckpoint = false;
+      return;
+    }
+    labels.push("non-checkpoint");
+  });
+  return labels;
+}
+
+/** Counts the labelled events whose stamp is inside [from, to] (seconds). */
+export function countWindow(events: readonly FsEvent[], labels: readonly Label[], from: number, to: number): Counts {
+  const c = emptyCounts();
+  events.forEach((e, i) => {
+    if (e.t < from || e.t > to) return;
+    switch (labels[i]) {
+      case "commit-frame":
+        c.commits++;
+        c.frames++;
+        break;
+      case "frame":
+        c.frames++;
+        break;
+      case "checkpoint-wal":
+        c.fsyncs.checkpointWal++;
+        break;
+      case "checkpoint-db":
+        c.fsyncs.checkpointDb++;
+        c.checkpoints++;
+        break;
+      case "wal-restart":
+        c.fsyncs.walRestart++;
+        break;
+      case "non-checkpoint":
+        c.fsyncs.nonCheckpoint++;
+        break;
+      default:
+        break;
+    }
+  });
+  return c;
+}
+
+export interface BaselineEntry {
+  commits: number;
+  frames: { min: number; max: number };
+}
+export type Baseline = { workloads: Record<string, BaselineEntry> };
+
+/**
+ * THE RULE, pure: two-sided against the baseline. Every reason is named; an empty list is a PASS. A workload measured
+ * but absent from the baseline, or in the baseline but not measured, is a failure too (the set is exact).
+ */
+export function countVerdict(measured: Record<string, Counts>, baseline: Baseline): string[] {
+  const out: string[] = [];
+  for (const name of Object.keys(baseline.workloads)) if (!(name in measured)) out.push(`${name}: in the baseline but not measured`);
+  for (const [name, c] of Object.entries(measured)) {
+    const b = baseline.workloads[name];
+    if (!b) {
+      out.push(`${name}: measured but not in the baseline`);
+      continue;
+    }
+    if (c.commits !== b.commits) out.push(`${name}: ${c.commits} commits, the baseline is exactly ${b.commits} (${c.commits > b.commits ? "MORE" : "FEWER"})`);
+    if (c.frames < b.frames.min || c.frames > b.frames.max) out.push(`${name}: ${c.frames} WAL frames, outside the baseline band [${b.frames.min}, ${b.frames.max}] (${c.frames > b.frames.max ? "MORE" : "FEWER"})`);
+    if (c.fsyncs.nonCheckpoint !== 0) out.push(`${name}: ${c.fsyncs.nonCheckpoint} non-checkpoint fsync(s), must be exactly 0 (an fsync outside a checkpoint: e.g. synchronous=FULL)`);
+    if (Math.abs(c.checkpoints - c.frames / AUTOCHECKPOINT_FRAMES) > 1) {
+      out.push(`${name}: ${c.checkpoints} checkpoint(s) for ${c.frames} WAL frames, inconsistent with one per ${AUTOCHECKPOINT_FRAMES} frames (|${c.checkpoints} - ${(c.frames / AUTOCHECKPOINT_FRAMES).toFixed(2)}| > 1)`);
+    }
+  }
+  return out;
+}
+
+/** The band rule, pre-registered before the baseline runs: [min, max] of the runs, widened by 5% of the median, rounded out. */
+export function frameBand(runs: readonly number[]): { min: number; max: number } {
+  if (runs.length === 0) throw new Error("frameBand: no runs");
+  const s = [...runs].sort((a, b) => a - b);
+  const med = s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
+  const w = 0.05 * med;
+  return { min: Math.floor(s[0] - w), max: Math.ceil(s[s.length - 1] + w) };
+}
+
+export function countLine(name: string, c: Counts): string {
+  return `FSYNC-COUNT ${name} | commits ${c.commits} | WAL frames ${c.frames} | checkpoints ${c.checkpoints} | fsyncs: checkpoint -wal ${c.fsyncs.checkpointWal}, checkpoint db ${c.fsyncs.checkpointDb}, WAL restart ${c.fsyncs.walRestart}, non-checkpoint ${c.fsyncs.nonCheckpoint}`;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The live run (Linux, strace).
+
+/** A workload: `n` calls of one tool, serial or as one burst, then `settleMs` so the write-behind flush lands inside. */
+export interface Workload {
+  name: string;
+  n: number;
+  tool: string;
+  args: Record<string, unknown>;
+  /** A fresh wrong token on every call. */
+  wrongToken?: boolean;
+  burst?: boolean;
+}
+/** The write-behind audit flushes AUTH_REJECTION_FLUSH_MS (1 s) after a refusal: the settle covers it with a margin. */
+export const SETTLE_MS = 2_000;
+
+/** The latency bars' own loads (tests/pr-b-failed-auth.test.ts), at their N = 20, plus a long control window. */
+export const WORKLOADS: readonly Workload[] = [
+  { name: "control x20 serial", n: 20, tool: "register_agent", args: {} },
+  { name: "control x20 burst", n: 20, tool: "register_agent", args: {}, burst: true },
+  { name: "(b) wrong token, register_agent x20", n: 20, tool: "register_agent", args: { name: "count-b", role: "worker", capabilities: [] }, wrongToken: true, burst: true },
+  { name: "(c) wrong token, get_messages x20", n: 20, tool: "get_messages", args: { agent_name: "count-c" }, wrongToken: true, burst: true },
+  { name: "control x200 serial", n: 200, tool: "register_agent", args: {} },
+];
+
+/** The known-bad injections (tests/_helpers/fsync-count-preload.mjs), into the daemon's OWN connection. */
+export type KnownBad = "extra-commit" | "full" | "autocheckpoint-100";
+
+export interface LiveRun {
+  counts: Record<string, Counts>;
+  /** Every relay-file event and its label, for a failure's report. */
+  straceLines: number;
+  idleCounts: Counts;
+  stop: string;
+}
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const PRELOAD = path.join(REPO, "tests", "_helpers", "fsync-count-preload.mjs");
+
+/** Is strace usable here? Linux only; a missing binary is named. */
+export function straceUnavailable(platform: NodeJS.Platform = process.platform): string | null {
+  if (platform !== "linux") return `not supported on ${platform}: the instrument is strace (Linux only)`;
+  const dirs = (process.env.PATH ?? "").split(path.delimiter);
+  return dirs.some((d) => d && fs.existsSync(path.join(d, "strace"))) ? null : "strace is not on PATH";
+}
+
+/** The daemon's pid under strace: strace's only child (Linux /proc). */
+function tracedPid(strace: ChildProcess): number | null {
+  try {
+    const kids = fs.readFileSync(`/proc/${strace.pid}/task/${strace.pid}/children`, "utf8").trim().split(/\s+/).filter(Boolean);
+    return kids.length ? Number(kids[0]) : null;
+  } catch {
+    return null;
+  }
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Runs the workloads against a fresh daemon under strace, one window each, and counts each window. The daemon is
+ * stopped with SIGTERM (its own graceful stop), and strace's --kill-on-exit ends it if strace itself must be killed.
+ */
+export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly Workload[]; onWindow?: (name: string) => void } = {}): Promise<LiveRun> {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "fsync-count-"));
+  const dbPath = path.join(root, "relay.db");
+  const trace = path.join(root, "strace.out");
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    RELAY_TRANSPORT: "http",
+    RELAY_HOME: root,
+    RELAY_DB_PATH: dbPath,
+    RELAY_CONFIG_PATH: path.join(root, "config.json"),
+    RELAY_AGENT_TOKEN: "",
+    RELAY_AGENT_NAME: "",
+    // The per-IP request limit only decides WHEN a request is refused; raised so no window is cut short by it.
+    RELAY_HTTP_RATE_LIMIT_PER_MINUTE: "100000",
+    ...(opts.knownBad ? { FSYNC_COUNT_KNOWN_BAD: opts.knownBad } : {}),
+  };
+  const nodeArgs = opts.knownBad ? ["--import", PRELOAD] : [];
+  const d = await spawnDaemonReady({
+    args: [...nodeArgs, path.join(REPO, "dist", "index.js")],
+    env,
+    wrapper: { program: "strace", args: ["-f", "-qq", "-ttt", "-y", "-xx", "-s", "32", "--kill-on-exit", "-e", "trace=fsync,fdatasync,write,pwrite64,pwritev,pwritev2,sync_file_range", "-o", trace] },
+  });
+  const rpc = (tool: string, args: Record<string, unknown>, token?: string) =>
+    fetch(`${d.baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(token ? { "X-Agent-Token": token } : {}) },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: args } }),
+      signal: AbortSignal.timeout(10_000),
+    }).then((r) => r.text());
+  const windows: Array<{ name: string; from: number; to: number }> = [];
+  let stop = "";
+  try {
+    await sleep(500);
+    const idleFrom = Date.now() / 1000;
+    await sleep(SETTLE_MS);
+    windows.push({ name: "(idle)", from: idleFrom, to: Date.now() / 1000 });
+    for (const w of opts.workloads ?? WORKLOADS) {
+      opts.onWindow?.(w.name);
+      const from = Date.now() / 1000;
+      const tok = (i: number) => (w.wrongToken ? `wrong-${i}-${Math.random().toString(36).slice(2)}` : undefined);
+      if (w.burst) await Promise.all(Array.from({ length: w.n }, (_, i) => rpc(w.tool, w.args, tok(i))));
+      else for (let i = 0; i < w.n; i++) await rpc(w.tool, w.args, tok(i));
+      await sleep(SETTLE_MS);
+      windows.push({ name: w.name, from, to: Date.now() / 1000 });
+    }
+  } finally {
+    const exited = new Promise<string>((r) => d.child.once("close", (code, sig) => r(`exit ${code}${sig ? ` ${sig}` : ""}`)));
+    const pid = tracedPid(d.child);
+    if (pid !== null) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        /* already gone */
+      }
+    }
+    stop = await Promise.race([exited, sleep(20_000).then(() => "TIMEOUT")]);
+    if (stop === "TIMEOUT") {
+      d.child.kill("SIGKILL"); // --kill-on-exit takes the daemon with it
+      stop = `TIMEOUT, killed: ${await Promise.race([exited, sleep(5_000).then(() => "still running")])}`;
+    }
+  }
+  const lines = fs.readFileSync(trace, "utf8").split("\n");
+  const events = lines.map((l) => parseStraceLine(l, dbPath)).filter((e): e is FsEvent => e !== null);
+  const labels = labelEvents(events);
+  const counts: Record<string, Counts> = {};
+  let idleCounts = emptyCounts();
+  for (const w of windows) {
+    const c = countWindow(events, labels, w.from, w.to);
+    if (w.name === "(idle)") idleCounts = c;
+    else counts[w.name] = c;
+  }
+  fs.rmSync(root, { recursive: true, force: true });
+  return { counts, straceLines: lines.length, idleCounts, stop };
+}
