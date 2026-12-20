@@ -71,12 +71,15 @@ const noFd = (err: unknown) => (err as { code?: string } | null)?.code === "ENOE
  * named like it included), member of the family (the DB, the -shm) or flag set is still a violation.
  */
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-const BARRIER_FILES = [path.join(REPO_ROOT, "src", "durable-barrier.ts"), path.join(REPO_ROOT, "dist", "durable-barrier.js")];
+// Compared with forward slashes: V8's frames name the module with them on Windows (MEASURED on windows-2022:
+// "at openWal (D:/a/…/src/durable-barrier.ts:527:17)"), or as a file:/// URL.
+const slash = (p: string) => p.replace(/\\/g, "/");
+const BARRIER_FILES = [path.join(REPO_ROOT, "src", "durable-barrier.ts"), path.join(REPO_ROOT, "dist", "durable-barrier.js")].map(slash);
 const O_CLOEXEC = process.platform === "linux" ? 0o2000000 : process.platform === "darwin" ? 0x1000000 : 0;
 const BARRIER_FLAGS =
   process.platform === "win32" ? fs.constants.O_RDWR : fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? NaN) | O_CLOEXEC;
 function barrierWalOpen(args: unknown[], hits: string[], stack: string | undefined): boolean {
-  const caller = stack?.split("\n")[2] ?? "";
+  const caller = slash(stack?.split("\n")[2] ?? "").replace("file:///", process.platform === "win32" ? "" : "/");
   if (hits.length !== 1 || !BARRIER_FILES.some((f) => caller.includes(`(${f}:`) || caller.includes(` ${f}:`))) return false;
   const p = hits[0]!;
   if (!p.endsWith("-wal")) return false;
