@@ -33,6 +33,7 @@ import {
   mainThreadVerdict,
   workerEmptiedFromLog,
   barrierVerdict,
+  antiSpinVerdict,
   liveRun,
   parseStraceLine,
   straceUnavailable,
@@ -253,6 +254,20 @@ describe("THE PARTIAL CHECKPOINT (ruling b23e8ac3; pure; always runs)", () => {
   });
 });
 
+describe("THE ANTI-SPIN ROW (ruling 1a9ce28a; pure; always runs)", () => {
+  const W = { name: "(boot-idle)", from: 100, to: 105 };
+  const sync = (t: number, pid = 777) => ({ e: { pid, t, call: "fsync" as const, file: "wal" as const }, label: "barrier-sync" as const });
+  it("CONTROL: none, or ONE in the span's first 1.2 s off the main thread: PASS", () => {
+    expect(antiSpinVerdict([], W, 4321)).toEqual([]);
+    expect(antiSpinVerdict([sync(101.0)], W, 4321)).toEqual([]);
+  });
+  it("KNOWN-BAD: two syncs (a barrier with nothing to do that still syncs), a late one, or one on main: each red", () => {
+    expect(antiSpinVerdict([sync(100.5), sync(101.0)], W, 4321).join()).toMatch(/2 barrier syncs in 5\.00 s .* at most 1/);
+    expect(antiSpinVerdict([sync(102.0)], W, 4321).join()).toMatch(/2\.00 s into the idle span, after its first 1\.2 s/);
+    expect(antiSpinVerdict([sync(100.5, 4321)], W, 4321).join()).toMatch(/on the MAIN thread/);
+  });
+});
+
 describe("THE BARRIER ROW (ADR-0056 PR-A: off the main thread, at most 1/s + 1; pure; always runs)", () => {
   const b = (n: number, main = 0): Counts => ({ ...emptyCounts(), fsyncs: { ...emptyCounts().fsyncs, barrier: n }, mainThread: { ...emptyCounts().mainThread, barrier: main, total: main } });
   it("CONTROL: at the ceiling (ceil(seconds) + 1), off the main thread: PASS", () => {
@@ -433,6 +448,8 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     expect(countVerdict(r.counts, baseline()).join("\n")).toMatch(/control x200 serial: \d+ checkpoint\(s\) for \d+ WAL frames, inconsistent/);
   }, LIVE_TIMEOUT);
 
+  // MEASURED (probe job 156271795616): the period-50 known-bad is caught by THE BOUND ALONE (partials <= completes + 1);
+  // the restart rows miss it. The bound is therefore load-bearing: never relax it without a ruling (ruling 1a9ce28a).
   it.runIf(LIVE)("COUNT BAR KNOWN-BAD: a 50 ms PERIOD trigger restored on the checkpoint worker is red (ruling b23e8ac3; the rule that catches it is printed)", async () => {
     needInstrument();
     const r = await liveRun({ knownBad: "period-50" });
@@ -441,6 +458,24 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     const all = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied), ...barrierVerdict(r.counts, r.windowSecs)];
     console.log(`FSYNC-COUNT period-50 caught by:\n${all.join("\n") || "(nothing)"}`);
     expect(all, "a period trigger must be red under the new labelling").not.toEqual([]);
+  }, LIVE_TIMEOUT);
+
+  it.runIf(LIVE)("COUNT BAR ANTI-SPIN KNOWN-GOOD: over 5 s idle right after boot, at most ONE barrier sync, in the first 1.2 s, none on main (ruling 1a9ce28a)", async () => {
+    needInstrument();
+    const r = await liveRun({ bootIdleMs: 5_000 });
+    const w = r.windowsAt.find((x) => x.name === "(boot-idle)")!;
+    const syncs = r.labelled.filter((x) => x.label === "barrier-sync" && x.e.t >= w.from && x.e.t <= w.to).map((x) => (x.e.t - w.from).toFixed(2));
+    console.log(`FSYNC-COUNT anti-spin: barrier syncs at ${JSON.stringify(syncs)} s into the ${(w.to - w.from).toFixed(2)} s span`);
+    const reasons = antiSpinVerdict(r.labelled, w, r.mainTid);
+    expect(reasons, reasons.join("\n")).toEqual([]);
+  }, LIVE_TIMEOUT);
+
+  it.runIf(LIVE)("COUNT BAR ANTI-SPIN KNOWN-BAD: a barrier made to sync on every tick is red", async () => {
+    needInstrument();
+    const r = await liveRun({ bootIdleMs: 5_000, knownBad: "barrier-spin" });
+    expect(r.daemonStderr, "the injection landed on the daemon's barrier").toContain("KNOWN-BAD barrier-spin APPLIED to the daemon's barrier");
+    const w = r.windowsAt.find((x) => x.name === "(boot-idle)")!;
+    expect(antiSpinVerdict(r.labelled, w, r.mainTid).join("\n")).toMatch(/barrier syncs in .* at most 1 \(anti-spin\)/);
   }, LIVE_TIMEOUT);
 
   it.runIf(LIVE)("COUNT BAR KNOWN-GOOD: the same workloads under injected io pressure give the baseline's counts", async () => {

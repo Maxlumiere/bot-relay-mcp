@@ -13,14 +13,16 @@
  *   - full: `synchronous = FULL` (then every commit fsyncs the WAL);
  *   - autocheckpoint-100: `wal_autocheckpoint = 100` (a checkpoint every 100 frames instead of 1000);
  *   - period-50: the checkpoint worker started with a 50 ms PERIOD trigger restored (its test seam periodMsForTests,
- *     added to the workerData of the thread body checkpoint-worker-thread.js when the daemon constructs it).
+ *     added to the workerData of the thread body checkpoint-worker-thread.js when the daemon constructs it);
+ *   - barrier-spin: the daemon's durability barrier (the SAME dist/durable-barrier.js instance the daemon loaded) made
+ *     to start a sync on every 250 ms tick whatever it has to do: the anti-spin row's KNOWN-BAD.
  * A mode it cannot apply (no connection found when the first response finishes) is printed loudly on stderr, so the
  * row's own assertion that the injection landed fails, never a silent pass.
  */
 import http from "node:http";
 import path from "node:path";
 import { createRequire, syncBuiltinESMExports } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const mode = process.env.FSYNC_COUNT_KNOWN_BAD;
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -45,6 +47,23 @@ if (mode === "period-50") {
   syncBuiltinESMExports();
 }
 
+if (mode === "barrier-spin") {
+  // The same module URL the daemon imports (dist/index.js → ./durable-barrier.js), so the same ESM instance.
+  const barrierUrl = pathToFileURL(path.join(repo, "dist", "durable-barrier.js")).href;
+  let announced = false;
+  const tick = setInterval(async () => {
+    const { getProcessBarrier } = await import(barrierUrl);
+    const b = getProcessBarrier();
+    if (b === null || b.state() !== "ok") return;
+    if (!announced) {
+      process.stderr.write("[fsync-count-preload] KNOWN-BAD barrier-spin APPLIED to the daemon's barrier\n");
+      announced = true;
+    }
+    if (b.inFlightCount() === 0) b.start("catch-up"); // a sync with nothing to do: what the row must catch
+  }, 250);
+  tick.unref();
+}
+
 let db = null;
 const prepare = Database.prototype.prepare;
 Database.prototype.prepare = function (...args) {
@@ -54,7 +73,7 @@ Database.prototype.prepare = function (...args) {
 
 let once = false;
 const apply = () => {
-  if (mode === "period-50") return; // applied at the worker's construction (above), never here
+  if (mode === "period-50" || mode === "barrier-spin") return; // applied above, never here
   if (db === null) {
     process.stderr.write(`[fsync-count-preload] KNOWN-BAD ${mode} NOT APPLIED: no connection to a relay.db was seen\n`);
     return;

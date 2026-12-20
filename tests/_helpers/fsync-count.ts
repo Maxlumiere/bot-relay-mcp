@@ -362,6 +362,23 @@ export function barrierVerdict(measured: Record<string, Counts>, windowSecs: Rec
   return out;
 }
 
+/**
+ * THE ANTI-SPIN ROW (ruling 1a9ce28a), pure: over an idle span starting right after boot, the barrier syncs at most
+ * ONCE in total (its catch-up of the boot's commits), within the span's first ANTI_SPIN_FIRST_S seconds, and never on
+ * the main thread. A barrier that syncs with nothing to do (every tick, every second) is red.
+ */
+export const ANTI_SPIN_FIRST_S = 1.2;
+export function antiSpinVerdict(labelled: ReadonlyArray<{ e: FsEvent; label: Label }>, w: TraceWindow, mainTid: number | null): string[] {
+  const syncs = labelled.filter((x) => x.label === "barrier-sync" && x.e.t >= w.from && x.e.t <= w.to);
+  const out: string[] = [];
+  if (syncs.length > 1) out.push(`${syncs.length} barrier syncs in ${(w.to - w.from).toFixed(2)} s of an idle daemon right after boot, at most 1 (anti-spin)`);
+  for (const x of syncs) {
+    if (x.e.t - w.from > ANTI_SPIN_FIRST_S) out.push(`a barrier sync ${(x.e.t - w.from).toFixed(2)} s into the idle span, after its first ${ANTI_SPIN_FIRST_S} s`);
+    if (mainTid !== null && x.e.pid === mainTid) out.push("a barrier sync on the MAIN thread");
+  }
+  return out;
+}
+
 /** The band rule, pre-registered before the baseline runs: [min, max] of the runs, widened by 5% of the median, rounded out. */
 export function frameBand(runs: readonly number[]): { min: number; max: number } {
   if (runs.length === 0) throw new Error("frameBand: no runs");
@@ -390,6 +407,11 @@ export interface Workload {
 }
 /** The write-behind audit flushes AUTH_REJECTION_FLUSH_MS (1 s) after a refusal: the settle covers it with a margin. */
 export const SETTLE_MS = 2_000;
+/**
+ * Ruling 1a9ce28a: the strict idle window opens only after at least 2 of the barrier's catch-up intervals (2.5 s) past
+ * the daemon's last boot commit, so the catch-up of the boot's commits runs OUTSIDE it (no hook into the daemon).
+ */
+export const IDLE_SETTLE_MS = 3_000;
 
 /** The latency bars' own loads (tests/pr-b-failed-auth.test.ts), at their N = 20, plus a long control window. */
 export const WORKLOADS: readonly Workload[] = [
@@ -401,7 +423,7 @@ export const WORKLOADS: readonly Workload[] = [
 ];
 
 /** The known-bad injections (tests/_helpers/fsync-count-preload.mjs), into the daemon's OWN connection. */
-export type KnownBad = "extra-commit" | "full" | "autocheckpoint-100" | "period-50";
+export type KnownBad = "extra-commit" | "full" | "autocheckpoint-100" | "period-50" | "barrier-spin";
 
 export interface LiveRun {
   counts: Record<string, Counts>;
@@ -462,7 +484,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * Runs the workloads against a fresh daemon under strace, one window each, and counts each window. The daemon is
  * stopped with SIGTERM (its own graceful stop), and strace's --kill-on-exit ends it if strace itself must be killed.
  */
-export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly Workload[]; onWindow?: (name: string) => void } = {}): Promise<LiveRun> {
+export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly Workload[]; onWindow?: (name: string) => void; bootIdleMs?: number } = {}): Promise<LiveRun> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "fsync-count-"));
   const dbPath = path.join(root, "relay.db");
   const trace = path.join(root, "strace.out");
@@ -495,11 +517,18 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
   let stop = "";
   const mainTid = tracedPid(d.child);
   try {
-    await sleep(500);
-    const idleFrom = Date.now() / 1000;
-    await sleep(SETTLE_MS);
-    windows.push({ name: "(idle)", from: idleFrom, to: Date.now() / 1000 });
-    for (const w of opts.workloads ?? WORKLOADS) {
+    if (opts.bootIdleMs !== undefined) {
+      // THE ANTI-SPIN SPAN (ruling 1a9ce28a): idle, from the daemon's readiness, no workload at all.
+      const from = Date.now() / 1000;
+      await sleep(opts.bootIdleMs);
+      windows.push({ name: "(boot-idle)", from, to: Date.now() / 1000 });
+    } else {
+      await sleep(IDLE_SETTLE_MS);
+      const idleFrom = Date.now() / 1000;
+      await sleep(SETTLE_MS);
+      windows.push({ name: "(idle)", from: idleFrom, to: Date.now() / 1000 });
+    }
+    for (const w of opts.bootIdleMs !== undefined ? [] : (opts.workloads ?? WORKLOADS)) {
       opts.onWindow?.(w.name);
       const from = Date.now() / 1000;
       const tok = (i: number) => (w.wrongToken ? `wrong-${i}-${Math.random().toString(36).slice(2)}` : undefined);
