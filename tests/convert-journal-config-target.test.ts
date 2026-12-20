@@ -171,3 +171,41 @@ describe("convert-journal's config target (ruling 866bd2e6): never the getConfig
     expect(readCfg(instCfg)).toEqual({ sqlite_driver: "wasm", http_port: 4321 });
   }, 60_000);
 });
+
+/**
+ * Review R1 (#555): an unreadable target config is found in the PREFLIGHT, before any change (it was found only by the
+ * writer, after the journal and the stamp had changed the DB), and a refusal never quotes the parser's text (Node's
+ * messages can quote the config's bytes, secrets included).
+ */
+describe("review R1 (#555): an unreadable target config is refused BEFORE any change, and never quoted", () => {
+  const MALFORMED = "{ not json at all\n";
+  it("RED: a MALFORMED colocated config → refused; the DB, its directory (side files) and the config byte-identical", async () => {
+    fs.writeFileSync(instCfg, MALFORMED, { mode: 0o600 });
+    const before = { db: sha(instDb), dir: listing(instDir), cfg: sha(instCfg) };
+    const err = await convertJournal({ to: "wasm", dbPath: instDb }).then(() => null, (e: Error) => e);
+    expect({ db: sha(instDb), dir: listing(instDir), cfg: sha(instCfg) }, "nothing changed (checked first)").toEqual(before);
+    expect(err?.message).toMatch(/convert-journal refused: [\s\S]*not valid JSON/);
+  }, 60_000);
+
+  it("RED: a MALFORMED --config → refused; the DB, its directory (side files) and the config byte-identical", async () => {
+    fs.writeFileSync(looseCfg, MALFORMED, { mode: 0o600 });
+    const before = { db: sha(looseDb), dir: listing(looseDir), cfg: sha(looseCfg) };
+    const err = await convertJournal({ to: "wasm", dbPath: looseDb, configPath: looseCfg }).then(() => null, (e: Error) => e);
+    expect({ db: sha(looseDb), dir: listing(looseDir), cfg: sha(looseCfg) }, "nothing changed (checked first)").toEqual(before);
+    expect(err?.message).toMatch(/convert-journal refused: [\s\S]*not valid JSON/);
+  }, 60_000);
+
+  it("RED: a malformed config holding a PLANTED value (standing for a secret) → the refusal names the path and 'not valid JSON', never the parser's text or the value", async () => {
+    // Not secret-shaped on purpose (the repository's secret scan blocks one in any commit); it stands for a secret.
+    const PLANTED = "zzplanted4711";
+    // MEASURED (Node 24.13.0): an unquoted value makes JSON.parse say `Unexpected token 'z', "{"k": zzplanted4711}" is not
+    // valid JSON`: it quotes the input, here the whole planted value.
+    fs.writeFileSync(looseCfg, `{"k": ${PLANTED}}`, { mode: 0o600 });
+    const err = await convertJournal({ to: "wasm", dbPath: looseDb, configPath: looseCfg }).then(() => null, (e: Error) => e);
+    expect(err, "refused").not.toBeNull();
+    expect(err!.message).toContain(looseCfg);
+    expect(err!.message).toMatch(/not valid JSON/);
+    expect(err!.message, "the planted value is not in the refusal (checked before the parser's text)").not.toContain(PLANTED);
+    expect(err!.message, "nor is the parser's own text").not.toMatch(/Unexpected token/);
+  }, 60_000);
+});
