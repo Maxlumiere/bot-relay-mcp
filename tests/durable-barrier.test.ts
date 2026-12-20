@@ -611,7 +611,7 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
   });
 
   // Review R1 C4: ANY call shape (pragma(), exec("PRAGMA …"), prepare("PRAGMA …")), code only (comments stripped).
-  const SETS = /\b(?:main\.)?(?:synchronous|fullfsync|checkpoint_fullfsync)\s*=/i;
+  const SETS = /\b(?:main\.)?(?:synchronous|fullfsync|checkpoint_fullfsync|journal_size_limit)\s*=/i;
   const code = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
 
   /**
@@ -622,9 +622,15 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
    * statements, each exactly once, on `db`; and every assignment of `db` in that file is the worker's own open of the
    * daemon's database (`openNativeDb(cfg.dbPath, ...)`). Anything else (another file, another pragma, another value,
    * another connection, another call shape) is a violation.
+   *
+   * AND `journal_size_limit` (rulings 764022c2, 33b8bd77): set ONLY by the checkpoint worker's controller, exactly
+   * `journal_size_limit = 0`, exactly once, on the daemon connection (`daemonDb`, the parameter of startCheckpointWorker,
+   * never reassigned). Not by src/daemon-durability.ts, nor anywhere else.
    */
   const WORKER_FILE = "src/checkpoint-worker-thread.ts";
   const WORKER_SETS = ['db.pragma("checkpoint_fullfsync = 1");', 'db.pragma("fullfsync = 1");'];
+  const LIMIT_FILE = "src/checkpoint-worker.ts";
+  const LIMIT_STATEMENT = 'const now = Number(daemonDb.pragma("journal_size_limit = 0", { simple: true }));';
   const pragmaScope = (files: ReadonlyArray<{ rel: string; text: string }>): { hits: string[]; violations: string[] } => {
     const hits: string[] = [];
     const violations: string[] = [];
@@ -632,7 +638,18 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
       const c = code(text);
       if (!SETS.test(c)) continue;
       hits.push(rel);
-      if (rel === "src/daemon-durability.ts") continue;
+      if (rel === "src/daemon-durability.ts") {
+        if (/journal_size_limit/i.test(c)) violations.push(`${rel}: sets journal_size_limit (only the checkpoint worker's controller may)`);
+        continue;
+      }
+      if (rel === LIMIT_FILE) {
+        const lim = c.split("\n").map((l) => l.trim()).filter((l) => SETS.test(l));
+        for (const l of lim) if (l !== LIMIT_STATEMENT) violations.push(`${rel}: "${l.slice(0, 100)}" is not the one allowed statement`);
+        if (lim.filter((l) => l === LIMIT_STATEMENT).length !== 1) violations.push(`${rel}: the allowed journal_size_limit statement must appear exactly once`);
+        if (!/export function startCheckpointWorker\(daemonDb: CompatDatabase\b/.test(c)) violations.push(`${rel}: daemonDb is not startCheckpointWorker's daemon connection`);
+        if (/\bdaemonDb\s*=(?!=)/.test(c)) violations.push(`${rel}: daemonDb is reassigned`);
+        continue;
+      }
       if (rel !== WORKER_FILE) {
         violations.push(`${rel}: sets a durability pragma (only src/daemon-durability.ts and the worker's own connection may)`);
         continue;
@@ -650,7 +667,7 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     return { hits, violations };
   };
 
-  it("only src/daemon-durability.ts sets these pragmas, plus the checkpoint worker's own connection (exactly checkpoint_fullfsync and fullfsync), in any call shape", () => {
+  it("only src/daemon-durability.ts sets these pragmas, plus the checkpoint worker's own connection (exactly checkpoint_fullfsync and fullfsync) and its controller (exactly journal_size_limit = 0 on the daemon connection), in any call shape", () => {
     const files: Array<{ rel: string; text: string }> = [];
     const walk = (d: string) => {
       for (const e of fs.readdirSync(d, { withFileTypes: true })) {
@@ -662,7 +679,7 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     walk(path.join(REPO, "src"));
     const real = pragmaScope(files);
     expect(real.violations).toEqual([]);
-    expect(real.hits.sort(), "both allowances are used (neither is stale)").toEqual(["src/checkpoint-worker-thread.ts", "src/daemon-durability.ts"]);
+    expect(real.hits.sort(), "every allowance is used (none is stale)").toEqual(["src/checkpoint-worker-thread.ts", "src/checkpoint-worker.ts", "src/daemon-durability.ts"]);
     expect(SETS.test(code(`db.exec("PRAGMA synchronous = NORMAL");`)), "KNOWN-BAD: an exec is seen").toBe(true);
     expect(SETS.test(code(`// db.exec("PRAGMA synchronous = NORMAL");`)), "a comment is not code").toBe(false);
     // KNOWN-BADS, each from the real worker file with ONE change.
@@ -676,6 +693,16 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     expect(bad(WORKER_FILE, worker.replace('db.pragma("fullfsync = 1");', 'db.exec("PRAGMA fullfsync = 1");')), "KNOWN-BAD: another call shape").not.toEqual([]);
     expect(bad(WORKER_FILE, worker.replace("db = openNativeDb(cfg.dbPath,", "db = openNativeDb(otherPath,")), "KNOWN-BAD: db is not the worker's own open").not.toEqual([]);
     expect(bad(WORKER_FILE, worker), "CONTROL: the real worker file").toEqual([]);
+    // journal_size_limit KNOWN-BADS, each from the real controller file (or the daemon-durability file) with ONE change.
+    const ctl = files.find((f) => f.rel === LIMIT_FILE)!.text;
+    const dur = files.find((f) => f.rel === "src/daemon-durability.ts")!.text;
+    expect(bad("src/db.ts", LIMIT_STATEMENT), "KNOWN-BAD: journal_size_limit in another module").not.toEqual([]);
+    expect(bad("src/daemon-durability.ts", `${dur}\nconst x = Number(db.pragma("journal_size_limit = 0", { simple: true }));`), "KNOWN-BAD: journal_size_limit by daemon-durability").not.toEqual([]);
+    expect(bad(LIMIT_FILE, ctl.replace('pragma("journal_size_limit = 0"', 'pragma("journal_size_limit = 1048576"')), "KNOWN-BAD: journal_size_limit with another value").not.toEqual([]);
+    expect(bad(LIMIT_FILE, `${ctl}\nconst y = Number(other.pragma("journal_size_limit = 0", { simple: true }));`), "KNOWN-BAD: journal_size_limit on another connection").not.toEqual([]);
+    expect(bad(LIMIT_FILE, ctl.replace("const now = Number(daemonDb.pragma(\"journal_size_limit", "daemonDb = other;\n      const now = Number(daemonDb.pragma(\"journal_size_limit")), "KNOWN-BAD: daemonDb reassigned").not.toEqual([]);
+    expect(bad(LIMIT_FILE, `${ctl}\nconst z = Number(daemonDb.pragma("fullfsync = 1", { simple: true }));`), "KNOWN-BAD: the controller setting another pragma of the set").not.toEqual([]);
+    expect(bad(LIMIT_FILE, ctl), "CONTROL: the real controller file").toEqual([]);
   });
 
   it("initializeDb issues NO statement setting these pragmas, through any method (a runtime spy; KNOWN-BAD: a planted exec is seen)", async () => {
