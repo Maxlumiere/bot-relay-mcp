@@ -20,11 +20,13 @@ import { nativeHandleCount, readDriverHeader } from "../src/db-header.js";
 import { checkpointHealth, loadedSqliteBinary, setProcessCheckpointWorker, startCheckpointWorker, STARVED_WINDOW_MS, type CheckpointWorker } from "../src/checkpoint-worker.js";
 import { publicHealthFields } from "../src/public-health.js";
 import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
+import { log } from "../src/logger.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FIX = path.join(REPO, "tests", "fixtures", "checkpoint-worker");
 const DIST_WORKER = path.join(REPO, "dist", "checkpoint-worker-thread.js");
-const FAST = { workerUrl: DIST_WORKER, tickMs: 20, periodMs: 100, backoffMs: 50 };
+// Ruling 764022c2: the trigger is size only, so the rows' small WALs need a small T (8 pages) to be checkpointed at all.
+const FAST = { workerUrl: DIST_WORKER, tickMs: 20, thresholdPages: 8, backoffMs: 50 };
 
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -155,15 +157,34 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     expect([after.errors, after.starved]).toEqual([0, 0]);
   });
 
-  it("A1 THE 4 MiB TRIGGER: with a 60 s period, a WAL that passes growBytes is checkpointed at once", async () => {
+  it("EMPTIED (ruling df893e97): with no reader, a backfill that leaves nothing unbackfilled is counted, never more than the backfills; the stop line names the count", async () => {
     const { db } = daemonDb();
-    const w = started(db, { periodMs: 60_000, growBytes: 64 * 1024 });
+    const w = started(db);
+    await until(() => w.state() === "running");
+    write(db, 300);
+    await until(async () => ((await w.stats())?.emptied ?? 0) >= 1, 10_000, "an emptying checkpoint");
+    const s = (await w.stats())!;
+    expect(s.emptied, JSON.stringify(s)).toBeLessThanOrEqual(s.backfills);
+    const info = vi.spyOn(log, "info").mockImplementation(() => undefined);
+    try {
+      await w.stop();
+      const line = info.mock.calls.map((c) => String(c[0])).find((m) => m.startsWith("[checkpoint-worker] stopped: "));
+      expect(line, "the stop line").toMatch(/^\[checkpoint-worker\] stopped: \d+ checkpoints \(\d+ backfilled, (\d+) emptied the WAL\)/);
+      expect(Number(/(\d+) emptied the WAL/.exec(line!)![1])).toBeGreaterThanOrEqual(s.emptied);
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it("A1 THE SIZE TRIGGER: a WAL that passes T pages is checkpointed at once (there is no period)", async () => {
+    const { db } = daemonDb();
+    const w = started(db, { thresholdPages: 16 });
     await until(() => w.state() === "running");
     const t0 = Date.now();
     db.exec("CREATE TABLE big (b BLOB)");
-    db.prepare("INSERT INTO big VALUES (?)").run(Buffer.alloc(128 * 1024, 7)); // > 64 KiB of WAL
-    await until(async () => ((await w.stats())?.checkpoints ?? 0) >= 1, 5_000, "a checkpoint before the period");
-    expect(Date.now() - t0, "well before the 60 s period").toBeLessThan(5_000);
+    db.prepare("INSERT INTO big VALUES (?)").run(Buffer.alloc(128 * 1024, 7)); // > 16 pages of WAL
+    await until(async () => ((await w.stats())?.checkpoints ?? 0) >= 1, 5_000, "a checkpoint once past T");
+    expect(Date.now() - t0, "within a few ticks").toBeLessThan(5_000);
   });
 
   it("A1 BUSY is a SKIP (ruling (1)): another process holding the checkpointer lock makes the worker skip, never an error or starvation", async () => {
@@ -310,6 +331,7 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     expect(w.starvations(), "one report for one run of attempts").toBe(s.starved);
     expect(w.starvationReports()[0]).toMatchObject({ attempts: 3, restart: "busy" });
     expect(w.starvationReports()[0].unbackfilledBytes).toBeGreaterThan(16 * 4096);
+    expect(s.emptied, "a pinned reader: no checkpoint emptied the WAL").toBe(0);
     expect(slowest, "a daemon write batch never waits on the worker").toBeLessThan(1_000);
   });
 
@@ -354,8 +376,12 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
  * its content after each restart, so the size signal stays true cycle after cycle.
  *
  * The workload is DETERMINISTIC: each commit rewrites one row of a one-row table, ONE frame (calibrated in the row: the
- * WAL of 10 such commits, from empty, is exactly 10 frames). A restart needs a checkpoint that backfilled, so the rows
- * bound `backfills` (an upper bound on restarts).
+ * WAL of 10 such commits, from empty, is exactly 10 frames). RESTARTS are counted by the test itself, independently of
+ * the worker: with the limit at 0 each restart truncates the -wal at its first commit, so it shows as the file SHRINKING
+ * between two polls (a poll follows every 8 frames, and a restart needs T frames since the last one). The worker's own
+ * counts are not the measure: MEASURED, a checkpoint that runs while the writer appends reports the WAL emptied when it
+ * is not, and the next checkpoint backfills the rest, so `backfills` and `emptied` can exceed the restarts (they bound
+ * them from above, which is what the count bar's main-thread row needs).
  */
 describe("SIZE-ONLY TRIGGER (ruling 764022c2): sparse loads checkpoint nothing, dense loads at most once per T frames, the -wal file does not ratchet", { timeout: 60_000 }, () => {
   const PAGE_FRAME = 4096 + 24;
@@ -374,15 +400,20 @@ describe("SIZE-ONLY TRIGGER (ruling 764022c2): sparse loads checkpoint nothing, 
     expect(fs.statSync(`${file}-wal`).size, "CALIBRATION: 10 commits wrote exactly 10 frames").toBe(32 + 10 * PAGE_FRAME);
     return { db, file, commit };
   }
-  /** `frames` one-frame commits in chunks of `chunk`, a pause after each; the largest -wal file size seen. */
-  async function dense(file: string, commit: () => void, frames: number, chunk = 8, pauseMs = 30): Promise<number> {
+  /** `frames` one-frame commits in chunks of `chunk`, a pause after each: the largest -wal size seen, and the restarts (the file shrank). */
+  async function dense(file: string, commit: () => void, frames: number, chunk = 8, pauseMs = 30): Promise<{ maxWal: number; restarts: number }> {
     let maxWal = 0;
+    let restarts = 0;
+    let prev = fs.statSync(`${file}-wal`).size;
     for (let done = 0; done < frames; ) {
       for (let i = 0; i < chunk && done < frames; i++, done++) commit();
-      maxWal = Math.max(maxWal, fs.statSync(`${file}-wal`).size);
+      const size = fs.statSync(`${file}-wal`).size;
+      if (size < prev) restarts++;
+      prev = size;
+      maxWal = Math.max(maxWal, size);
       await sleep(pauseMs);
     }
-    return maxWal;
+    return { maxWal, restarts };
   }
 
   it("SPARSE: bursts of 1-5 frames, each followed by an idle of more than 3 old periods → NO checkpoint at all (no restart)", async () => {
@@ -408,16 +439,17 @@ describe("SIZE-ONLY TRIGGER (ruling 764022c2): sparse loads checkpoint nothing, 
     expect((await w.stats())!.backfills).toBeGreaterThanOrEqual(1);
   });
 
-  it("DENSE: 10 T frames written steadily → at most 1 backfilling checkpoint per T frames (+1)", async () => {
+  it("DENSE: 10 T frames written steadily → at most 1 WAL restart per T frames (+1); the worker's emptied count bounds them", async () => {
     const T = 64;
     const { db, file, commit } = oneFrameDb();
     const w = started(db, { thresholdPages: T });
     await until(() => w.state() === "running");
-    await dense(file, commit, 10 * T);
+    const { restarts } = await dense(file, commit, 10 * T);
     await sleep(200);
     const s = (await w.stats())!;
-    expect(s.backfills, JSON.stringify(s)).toBeLessThanOrEqual(10 + 1);
-    expect(s.backfills, "the trigger fires on a dense load").toBeGreaterThanOrEqual(5);
+    expect(restarts, `${restarts} restarts for 10 T frames (+ the 10 calibration frames); ${JSON.stringify(s)}`).toBeLessThanOrEqual(10 + 1);
+    expect(restarts, "the trigger fires on a dense load").toBeGreaterThanOrEqual(5);
+    expect(s.emptied, "the worker's emptied count is an upper bound on the restarts").toBeGreaterThanOrEqual(restarts);
   });
 
   it("RATCHET: across 8 dense cycles the -wal file stays within T pages plus one tick's growth and a margin", async () => {
@@ -425,11 +457,11 @@ describe("SIZE-ONLY TRIGGER (ruling 764022c2): sparse loads checkpoint nothing, 
     const { db, file, commit } = oneFrameDb();
     const w = started(db, { thresholdPages: T });
     await until(() => w.state() === "running");
-    const maxWal = await dense(file, commit, 8 * T);
+    const { maxWal, restarts } = await dense(file, commit, 8 * T);
     const bound = 32 + (T + 32) * PAGE_FRAME; // a tick's growth (2 chunks of 8) and a margin of 16 frames
     const s = (await w.stats())!;
     expect(maxWal, `largest -wal ${maxWal} bytes, bound ${bound}; ${JSON.stringify(s)}`).toBeLessThanOrEqual(bound);
-    expect(s.backfills, "8 cycles ran").toBeGreaterThanOrEqual(6);
+    expect(restarts, "8 cycles ran").toBeGreaterThanOrEqual(6);
   });
 
   it("RATCHET KNOWN-BAD: journal_size_limit left unset → the file keeps its high-water size, so the size signal fails (the file grows past the bound, or the trigger fires far more than once per T frames)", async () => {
@@ -438,12 +470,14 @@ describe("SIZE-ONLY TRIGGER (ruling 764022c2): sparse loads checkpoint nothing, 
     const w = started(db, { thresholdPages: T, _journalSizeLimitForTests: null });
     await until(() => w.state() === "running");
     expect(jsl(db), "the known-bad leaves the daemon connection's limit unset").toBe(-1);
-    const maxWal = await dense(file, commit, 8 * T);
+    const { maxWal } = await dense(file, commit, 8 * T);
     await sleep(200);
     const s = (await w.stats())!;
     const grew = maxWal > 32 + (T + 32) * PAGE_FRAME;
     const tooMany = s.backfills > 8 + 1;
     process.stderr.write(`RATCHET KNOWN-BAD: largest -wal ${maxWal} bytes (bound ${32 + (T + 32) * PAGE_FRAME}), backfills ${s.backfills} for 8 T frames\n`);
+    // MEASURED (macOS, 20 Dec): the form that fires is the second. The file keeps its high-water size (72 frames for
+    // T = 64), so the absolute trigger sees T pages on every changed tick: 58 emptying checkpoints for 8 T frames.
     expect(grew || tooMany, `largest -wal ${maxWal}, backfills ${s.backfills}`).toBe(true);
   });
 });
@@ -549,7 +583,7 @@ describe("CONCURRENCY INTEGRITY (ruling d3c4beb2 (c)): the daemon writing while 
   it("integrity_check ok, every row's hash read back, backfills > 0; CONTROL: a planted mismatch is flagged by the same read-back", async () => {
     const { db } = daemonDb();
     db.exec("CREATE TABLE c (id INTEGER PRIMARY KEY, v TEXT NOT NULL, h INTEGER NOT NULL)");
-    const w = started(db, { tickMs: 2, periodMs: 5, growBytes: 64 * 1024 });
+    const w = started(db, { tickMs: 2, thresholdPages: 16 });
     await until(() => w.state() === "running");
     const hash = (s: string) => {
       let h = 0;

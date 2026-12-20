@@ -22,7 +22,7 @@ db.prepare("INSERT INTO t VALUES (1)").run();
 // HOLD_SKIP_READ=1: the worker skips its read at open (the read row's KNOWN-BAD).
 // HOLD_TICK_MS: a test seam that holds back the worker's first tick (the window before its first checkpoint).
 const tickMs = Number(process.env.HOLD_TICK_MS) || 20;
-const w = startCheckpointWorker(db, { tickMs, periodMs: 100, _skipReadAtOpenForTests: process.env.HOLD_SKIP_READ === "1" });
+const w = startCheckpointWorker(db, { tickMs, thresholdPages: 8, _skipReadAtOpenForTests: process.env.HOLD_SKIP_READ === "1" });
 const until = async (f) => {
   for (let i = 0; i < 500 && !f(); i++) await new Promise((r) => setTimeout(r, 20));
 };
