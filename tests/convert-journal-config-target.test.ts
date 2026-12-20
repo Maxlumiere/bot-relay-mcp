@@ -4,15 +4,19 @@
 // See LICENSE for full terms.
 
 /**
- * convert-journal's CONFIG TARGET (ruling 866bd2e6, HIGH). A conversion declares the new driver (`sqlite_driver`) in ONE
- * config file. It may be only:
- *   - the DB's own colocated config (the config.json of the instance directory, or the relay home, that holds the DB);
- *   - or an EXPLICIT one: the `configPath` argument or RELAY_CONFIG_PATH (the two must agree), which must belong to THIS
- *     DB. No config field records a DB path, so a config names a DB by where it sits: a config at an instance's (or the
- *     relay home's) location is that instance's config, and names that location's DB.
- * Anything else is a refusal BEFORE any change. Never the getConfigPath() fallback: for a DB outside every instance it
+ * convert-journal's CONFIG TARGET (rulings 866bd2e6, 16534a5a; HIGH). A conversion declares the new driver
+ * (`sqlite_driver`) in ONE config file:
+ *   - a DB inside an instance directory (or the relay home): that location's own config.json. The `configPath` argument
+ *     (`--config`) or RELAY_CONFIG_PATH naming a different file is refused; naming the same file is fine;
+ *   - a DB outside every instance: ONLY the `configPath` argument, the operator's deliberate choice, accepted as given.
+ *     RELAY_CONFIG_PATH alone is REFUSED (an environment variable is inherited silently by every child process).
+ *   - the argument and RELAY_CONFIG_PATH naming different files: refused.
+ * Every refusal comes BEFORE any change. Never the getConfigPath() fallback: for a DB outside every instance it
  * resolves to the ACTIVE instance's config, a config that does not describe the DB being converted (MEASURED 20 Dec: a
- * conversion of a temp DB wrote `"sqlite_driver":"wasm"` into the live instance config).
+ * conversion of a temp DB wrote `"sqlite_driver":"wasm"` into the live instance config). Inside a test harness, a target
+ * that may land on the account's real config is refused (assertNotRealUserConfigWrite).
+ * The first ruling's "an explicit config must name this DB, if it records a path" has no row: READ, no config key
+ * records a DB path, so the clause has no mechanism (dropped by ruling 16534a5a).
  *
  * Every case runs in its own sandbox: HOME is the case directory, whose relay home holds an ACTIVE instance "a" (the
  * stand-in for the live instance: its config is what getConfigPath() resolves). The DB converted sits OUTSIDE every
@@ -26,6 +30,7 @@ import crypto from "crypto";
 import { openNativeDb } from "../src/sqlite-compat.js";
 import { readDriverHeader } from "../src/db-header.js";
 import { convertJournal } from "../src/convert-journal.js";
+import { configPathForInstance } from "../src/instance.js";
 
 const ROOT = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "convert-cfg-")));
 const KEYS = ["HOME", "USERPROFILE", "RELAY_HOME", "RELAY_CONFIG_PATH", "RELAY_INSTANCE_ID", "RELAY_SQLITE_DRIVER", "RELAY_DB_PATH"] as const;
@@ -92,17 +97,25 @@ describe("convert-journal's config target (ruling 866bd2e6): never the getConfig
     expect(readCfg(instCfg)).toEqual({ sqlite_driver: "native", http_port: 4321 });
   }, 60_000);
 
-  it("RED: RELAY_CONFIG_PATH naming ANOTHER DB's config (the active instance's) → REFUSED, nothing changed", async () => {
+  it("RED: RELAY_CONFIG_PATH ALONE, for a DB with no config of its own → REFUSED with the --config remedy: the env-named config byte-identical, nothing changed", async () => {
+    writeCfg(looseCfg, { other: true });
+    process.env.RELAY_CONFIG_PATH = looseCfg;
+    const before = { ...snapshot(), named: sha(looseCfg) };
+    await expect(convertJournal({ to: "wasm", dbPath: looseDb })).rejects.toThrow(/convert-journal refused: [\s\S]*RELAY_CONFIG_PATH[\s\S]*alone does not confirm[\s\S]*--config <path>/);
+    expect({ ...snapshot(), named: sha(looseCfg) }).toEqual(before);
+  }, 60_000);
+
+  it("RED: RELAY_CONFIG_PATH alone naming the ACTIVE instance's config (the morning's shape, made explicit by env) → REFUSED, that config byte-identical", async () => {
     process.env.RELAY_CONFIG_PATH = instCfg;
     const before = snapshot();
-    await expect(convertJournal({ to: "wasm", dbPath: looseDb })).rejects.toThrow(/convert-journal refused: [\s\S]*is the config of another relay database/);
+    await expect(convertJournal({ to: "wasm", dbPath: looseDb })).rejects.toThrow(/convert-journal refused: [\s\S]*alone does not confirm/);
     expect(snapshot()).toEqual(before);
   }, 60_000);
 
-  it("RED: the configPath ARGUMENT naming another DB's config → REFUSED, nothing changed", async () => {
-    const before = snapshot();
-    await expect(convertJournal({ to: "wasm", dbPath: looseDb, configPath: instCfg })).rejects.toThrow(/convert-journal refused: [\s\S]*is the config of another relay database/);
-    expect(snapshot()).toEqual(before);
+  it("KNOWN-GOOD (ruling 16534a5a (A)): the configPath ARGUMENT naming the active instance's config is the operator's choice, accepted (a daemon run with RELAY_DB_PATH outside every instance reads its driver there)", async () => {
+    const r = await convertJournal({ to: "wasm", dbPath: looseDb, configPath: instCfg });
+    expect([r.converted, r.dbPath, r.configPath, r.config]).toEqual([true, looseDb, instCfg, "wasm"]);
+    expect(readCfg(instCfg)).toEqual({ sqlite_driver: "wasm", http_port: 4321 });
   }, 60_000);
 
   it("RED: the configPath argument and RELAY_CONFIG_PATH naming different files → REFUSED, nothing changed", async () => {
@@ -124,13 +137,32 @@ describe("convert-journal's config target (ruling 866bd2e6): never the getConfig
     expect(sha(instCfg), "the active instance's config is untouched").toBe(cfgBefore);
   }, 60_000);
 
-  it("KNOWN-GOOD: RELAY_CONFIG_PATH naming a config beside the loose DB converts and declares the driver there; the instance config byte-identical", async () => {
+  it("KNOWN-GOOD: the argument and RELAY_CONFIG_PATH naming the SAME file converts and declares the driver there", async () => {
     process.env.RELAY_CONFIG_PATH = looseCfg;
-    const cfgBefore = sha(instCfg);
-    const r = await convertJournal({ to: "wasm", dbPath: looseDb });
-    expect([r.converted, r.config]).toEqual([true, "wasm"]);
+    const r = await convertJournal({ to: "wasm", dbPath: looseDb, configPath: looseCfg });
+    expect([r.converted, r.configPath, r.config]).toEqual([true, looseCfg, "wasm"]);
     expect(readCfg(looseCfg)).toEqual({ sqlite_driver: "wasm" });
-    expect(sha(instCfg)).toBe(cfgBefore);
+  }, 60_000);
+
+  it("A DB INSIDE an instance: the argument naming a DIFFERENT file is refused, nothing changed; naming its own config is fine", async () => {
+    writeCfg(looseCfg, { other: true });
+    const before = { cfg: sha(instCfg), db: sha(instDb), loose: sha(looseCfg) };
+    await expect(convertJournal({ to: "wasm", dbPath: instDb, configPath: looseCfg })).rejects.toThrow(/convert-journal refused: [\s\S]*configPath argument[\s\S]*different file from the DB's own instance config/);
+    expect({ cfg: sha(instCfg), db: sha(instDb), loose: sha(looseCfg) }).toEqual(before);
+    const r = await convertJournal({ to: "wasm", dbPath: instDb, configPath: instCfg });
+    expect([r.converted, r.config]).toEqual([true, "wasm"]);
+  }, 60_000);
+
+  it("THE GUARD (ruling 16534a5a): inside the test harness, a conversion aimed at the account's REAL config is refused before any change (KNOWN-BAD, run by hand: the guard calls removed → this row fails)", async () => {
+    const accountHome = os.userInfo().homedir;
+    // A protected name that does not exist, in a directory that does not exist: even with the guard removed, nothing of
+    // the account's tree can be written (the write's temp file needs that directory).
+    const real = configPathForInstance(`cfgguard${process.pid}x${crypto.randomBytes(4).toString("hex")}`, { HOME: accountHome, USERPROFILE: accountHome });
+    expect(fs.existsSync(path.dirname(real)), `precondition: ${path.dirname(real)} does not exist`).toBe(false);
+    const before = snapshot();
+    await expect(convertJournal({ to: "wasm", dbPath: looseDb, configPath: real })).rejects.toThrow(/\[config-guard\] refusing to write the REAL user config/);
+    expect(snapshot(), "nothing changed").toEqual(before);
+    expect(fs.existsSync(path.dirname(real))).toBe(false);
   }, 60_000);
 
   it("KNOWN-GOOD (unchanged): a DB INSIDE an instance directory declares the driver in that instance's own config", async () => {
