@@ -731,7 +731,7 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     const closeSync = d.barrier.closeSync.bind(d.barrier);
     d.barrier.closeSync = () => {
       order.push("barrier closed");
-      closeSync();
+      return closeSync(); // transparent: closeSync now answers whether it closed (review R1 A2)
     };
     dbm.closeDb();
     expect(order).toEqual(["barrier closed", "connection closed"]);

@@ -9,7 +9,7 @@
  * wired with its catch-up, so the daemon's WAL is synced off the event loop at most once a second while commits are
  * not yet known durable.
  *
- * THE BARRIER: an fsync of the `-wal` file in libuv's pool (never on the loop). One sync covers every commit made
+ * THE BARRIER: an fsync of the `-wal` file on a dedicated thread (never on the loop; review R1 A1/A2: walSyncPrimitive). One sync covers every commit made
  * before it STARTED: fsync acts on the file, not the descriptor, so it covers SQLite's own writes through its own
  * descriptor. A sync that starts at commitSeq S advances `durableSeq` to S when it completes.
  *
@@ -23,9 +23,9 @@
  * - Identity: the handle's (dev, ino) must equal the path's before every sync. A mismatch FAILS CLOSED: the waiters fail
  *   with a named error, nothing is marked durable by a sync of another inode, and the handle is reopened only for later
  *   commits.
- * - Closed BEFORE the daemon connection closes (db.ts registerBeforeCloseDb; on Windows an open handle would leave the
- *   -wal delete-pending at SQLite's last close), and never while a sync on it is in flight (its descriptor number could
- *   be reused): such a close is deferred to that sync's completion.
+ * - Closed BEFORE the daemon connection closes, on every path (db.ts registerBeforeCloseDb; on Windows an open handle would
+ *   leave the -wal delete-pending at SQLite's last close), never while a sync on it runs: a hung sync keeps BOTH open
+ *   (the connection's close is vetoed), so the order is never inverted (review R1 A2).
  *
  * THE FAILURE POLICY (§2.7):
  * - Coalescing: while a healthy sync is in flight, a waiter it does not cover waits for it to end, and the next sync
@@ -43,6 +43,7 @@
  * - wasm (no WAL): durable() resolves at once.
  */
 import fs from "fs";
+import { Worker } from "worker_threads";
 import { log } from "./logger.js";
 
 export type DurabilityErrorCode = "deadline" | "sync-failed" | "wal-replaced" | "wal-absent" | "unavailable" | "cancelled" | "closed";
@@ -58,8 +59,14 @@ export class DurabilityError extends Error {
 /** What the barrier syncs. The real one is the -wal handle (walSyncPrimitive); rows inject their own. */
 export interface SyncPrimitive {
   sync(): Promise<void>;
-  /** Close now if no sync is in flight on it, else at that sync's completion. Idempotent, synchronous. */
-  close(): void;
+  /**
+   * Close, synchronously, waiting at most `waitMs` for an in-flight sync. true: closed now (nothing of it outlives this
+   * call). false: a sync is still running (a hung disk) and NOTHING was closed: the caller keeps the daemon connection
+   * open, so the handle never outlives it. Idempotent once it returned true.
+   */
+  close(waitMs?: number): boolean;
+  /** Whether no sync is running (close(0) would succeed). Absent: always idle. */
+  idle?(): boolean;
 }
 
 export interface BarrierOptions {
@@ -214,21 +221,32 @@ export class DurabilityBarrier {
     this.armCatchUp();
   }
 
-  /** Stop: waiters fail ("closed"), timers stop, the primitive closes (deferred past an in-flight sync). Idempotent. */
-  closeSync(): void {
+  /** Stop accepting work: waiters fail ("closed"), timers stop. Idempotent. */
+  private stopAccepting(): void {
     if (this.closed) return;
     this.closed = true;
     if (this.catchUpTimer) clearTimeout(this.catchUpTimer);
     this.catchUpTimer = null;
     for (const w of [...this.waiters]) this.drop(w, new DurabilityError("closed", "the durability barrier is closed"));
-    this.opts.primitive?.close();
   }
 
-  /** Stop, then wait (at most `maxWaitMs`) for the in-flight syncs: the shutdown's budget bounds a hung disk. */
-  async close(maxWaitMs = this.deadline): Promise<void> {
-    this.closeSync();
+  /**
+   * Stop, and close the primitive SYNCHRONOUSLY (waiting at most `waitMs`, default the primitive's own bound, for an
+   * in-flight sync). false: a sync still runs and the primitive is NOT closed (the caller keeps the connection open).
+   */
+  closeSync(waitMs?: number): boolean {
+    this.stopAccepting();
+    return this.opts.primitive ? this.opts.primitive.close(waitMs) : true;
+  }
+
+  /** Stop, wait (at most `maxWaitMs`, without blocking the loop) for an in-flight sync, then close. As closeSync. */
+  async close(maxWaitMs = this.deadline): Promise<boolean> {
+    this.stopAccepting();
+    const p = this.opts.primitive;
+    if (!p) return true;
     const until = Date.now() + maxWaitMs;
-    while (this.inFlight.length > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+    while (p.idle && !p.idle() && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+    return p.close(0);
   }
 
   private allSlotsOverdue(): boolean {
@@ -324,53 +342,158 @@ export class DurabilityBarrier {
 }
 
 /**
- * The real primitive: an fsync of the daemon DB's -wal through ONE read-only descriptor (the INV-DB-01 exception,
- * ruling b077d132). `dbPath` is the daemon connection's file.
+ * The real primitive (the INV-DB-01 exception, ruling b077d132; review R1 A1/A2): the daemon DB's -wal, synced on a
+ * DEDICATED THREAD through ONE descriptor.
+ * - The descriptor is opened ON THE MAIN THREAD (where the test suite's fs guard sees it), once, at the -wal's realpath:
+ *   one realpath, open and fstat at the first sync, the only fs work this primitive does on the loop (NAMED COST).
+ * - The THREAD does each sync: an identity check (the path's dev/ino against the handle's), fsyncSync, and the identity
+ *   check AGAIN after it (A1): a -wal replaced while the sync was queued or running fails closed ("wal-replaced"), so a
+ *   sync of the old inode never certifies the current WAL's commits.
+ * - CLOSE (A2): the handle closes BEFORE the daemon connection, on every path. close() sets a shared CLOSED flag and
+ *   waits (bounded, Atomics.wait) until the thread is idle; the thread raises BUSY before it reads CLOSED, so a sync it
+ *   has not started yet sees CLOSED and never touches the descriptor. Idle → the descriptor closes now, true. Not idle
+ *   within the bound (a hung disk) → nothing closes, false: the caller must keep the daemon connection open
+ *   (daemon-durability.ts vetoes closeDb), so the order is never inverted.
  */
-export function walSyncPrimitive(dbPath: string, opts: { _memberForTests?: "" | "-shm" } = {}): SyncPrimitive {
-  // A known-bad seam ONLY (the fs guard's exception must still trip when this module opens another member).
+export interface WalPrimitiveOptions {
+  /** How long close() waits for the thread's in-flight sync (default 2 s). */
+  closeWaitMs?: number;
+  /** Known-bad seams ONLY (the fs guard's exception must still trip): another member of the family, other flags. */
+  _memberForTests?: "" | "-shm";
+  _flagsForTests?: number;
+  /** A row seam: the thread pauses this long after each fsync, before its completion check. */
+  _pauseAfterFsyncMsForTests?: number;
+}
+
+/** The sync thread's body: plain JS run with eval (no file to resolve), builtins through process.getBuiltinModule. */
+const SYNC_THREAD = `
+const fs = process.getBuiltinModule("fs");
+const { parentPort, workerData } = process.getBuiltinModule("worker_threads");
+const st = new Int32Array(workerData.ctl);
+const pause = new Int32Array(new SharedArrayBuffer(4));
+parentPort.on("message", (m) => {
+  Atomics.add(st, 0, 1);
+  try {
+    if (Atomics.load(st, 1) === 1) return parentPort.postMessage({ id: m.id, err: "closed" });
+    const same = () => {
+      const s = fs.statSync(workerData.path, { bigint: true, throwIfNoEntry: false });
+      return !!s && String(s.dev) === m.dev && String(s.ino) === m.ino;
+    };
+    if (!same()) return parentPort.postMessage({ id: m.id, err: "wal-replaced" });
+    fs.fsyncSync(m.fd);
+    if (workerData.pauseMs > 0) Atomics.wait(pause, 0, 0, workerData.pauseMs);
+    if (!same()) return parentPort.postMessage({ id: m.id, err: "wal-replaced" });
+    parentPort.postMessage({ id: m.id });
+  } catch (e) {
+    parentPort.postMessage({ id: m.id, err: "sync-failed", detail: String((e && e.code) || e) });
+  } finally {
+    Atomics.sub(st, 0, 1);
+    Atomics.notify(st, 0);
+  }
+});
+`;
+
+export function walSyncPrimitive(dbPath: string, opts: WalPrimitiveOptions = {}): SyncPrimitive {
   const member = opts._memberForTests ?? "-wal";
-  let h: { fd: number; dev: bigint; ino: bigint; refs: number; retired: boolean } | null = null;
+  const flags = opts._flagsForTests ?? WAL_OPEN_FLAGS;
+  const closeWaitMs = opts.closeWaitMs ?? 2000;
+  // ctl[0] BUSY (the thread is inside a sync), ctl[1] CLOSED (the main thread is closing: start nothing).
+  const ctl = new Int32Array(new SharedArrayBuffer(8));
+  type Handle = { fd: number; dev: bigint; ino: bigint; real: string; outstanding: number; retired: boolean };
+  let h: Handle | null = null;
+  const retired: Handle[] = [];
+  let worker: Worker | null = null;
   let closed = false;
-  const release = (x: NonNullable<typeof h>) => {
-    if (x.retired && x.refs === 0) fs.closeSync(x.fd);
+  let nextId = 0;
+  const pending = new Map<number, { x: Handle; resolve: () => void; reject: (e: Error) => void }>();
+  const closeFd = (x: Handle) => {
+    if (x.fd < 0) return;
+    fs.closeSync(x.fd);
+    x.fd = -1;
   };
-  const retire = (x: NonNullable<typeof h>) => {
+  const release = (x: Handle) => {
+    if (x.retired && x.outstanding === 0) {
+      closeFd(x);
+      const i = retired.indexOf(x);
+      if (i >= 0) retired.splice(i, 1);
+    }
+  };
+  const retire = (x: Handle) => {
     if (x.retired) return;
     x.retired = true;
+    if (h === x) h = null; // the NEXT sync reopens, for later commits only
+    retired.push(x);
     release(x);
+  };
+  const thread = (real: string): Worker => {
+    if (worker) return worker;
+    worker = new Worker(SYNC_THREAD, { eval: true, execArgv: [], workerData: { ctl: ctl.buffer, path: real, pauseMs: opts._pauseAfterFsyncMsForTests ?? 0 } });
+    worker.unref();
+    worker.on("message", (m: { id: number; err?: string; detail?: string }) => {
+      const p = pending.get(m.id);
+      if (!p) return;
+      pending.delete(m.id);
+      p.x.outstanding--;
+      if (m.err === "wal-replaced") retire(p.x);
+      release(p.x);
+      if (!m.err) p.resolve();
+      else if (m.err === "wal-replaced") p.reject(new DurabilityError("wal-replaced", "the -wal file is no longer the one this handle syncs"));
+      else if (m.err === "closed") p.reject(new DurabilityError("closed", "the WAL handle is closed"));
+      else p.reject(new DurabilityError("sync-failed", `the WAL sync failed (${m.detail ?? "unknown"})`));
+    });
+    worker.on("error", (err: Error) => {
+      for (const [id, p] of pending) {
+        pending.delete(id);
+        p.x.outstanding--;
+        p.reject(new DurabilityError("sync-failed", `the WAL sync thread failed: ${err.message}`));
+      }
+    });
+    return worker;
   };
   return {
     sync(): Promise<void> {
       if (closed) return Promise.reject(new DurabilityError("closed", "the WAL handle is closed"));
       if (!h) {
-        const opened = openWal(dbPath, member);
+        const opened = openWal(dbPath, member, flags);
         if (!opened) return Promise.reject(new DurabilityError("wal-absent", "the -wal file does not exist (never created here)"));
-        h = { ...opened, refs: 0, retired: false };
-      }
-      const cur = fs.statSync(memberRealpath(dbPath, member) ?? `${dbPath}${member}`, { bigint: true, throwIfNoEntry: false });
-      if (!cur || cur.dev !== h.dev || cur.ino !== h.ino) {
-        const old = h;
-        h = null; // the NEXT sync reopens, for later commits only
-        retire(old);
-        return Promise.reject(new DurabilityError("wal-replaced", "the -wal file is no longer the one this handle syncs"));
+        h = { ...opened, outstanding: 0, retired: false };
       }
       const x = h;
-      x.refs++;
+      const id = ++nextId;
+      x.outstanding++;
       return new Promise<void>((resolve, reject) => {
-        fs.fsync(x.fd, (err) => {
-          x.refs--;
-          release(x);
-          if (err) reject(err);
-          else resolve();
-        });
+        pending.set(id, { x, resolve, reject });
+        thread(x.real).postMessage({ id, fd: x.fd, dev: String(x.dev), ino: String(x.ino) });
       });
     },
-    close(): void {
-      if (closed) return;
-      closed = true;
+    idle(): boolean {
+      return Atomics.load(ctl, 0) === 0;
+    },
+    close(waitMs = closeWaitMs): boolean {
+      if (!closed) {
+        closed = true;
+        Atomics.store(ctl, 1, 1);
+      }
+      const until = Date.now() + waitMs;
+      for (;;) {
+        const busy = Atomics.load(ctl, 0);
+        if (busy === 0) break;
+        const left = until - Date.now();
+        if (left <= 0) return false; // a hung sync: nothing is closed (the caller keeps the connection open)
+        Atomics.wait(ctl, 0, busy, left);
+      }
       if (h) retire(h);
-      h = null;
+      for (const x of [...retired]) {
+        x.outstanding = 0;
+        release(x);
+      }
+      for (const [id, p] of pending) {
+        pending.delete(id);
+        p.reject(new DurabilityError("closed", "the WAL handle is closed"));
+      }
+      void worker?.terminate();
+      worker = null;
+      return true;
     },
   };
 }
@@ -384,20 +507,31 @@ function memberRealpath(dbPath: string, member: string): string | null {
 }
 
 /**
- * The -wal's open flags (ruling b077d132 conditions 1 and 2): read-only and never following a link on Linux and macOS
- * (MEASURED: a read-only descriptor syncs there). Windows: read-write, because FlushFileBuffers needs write access
- * (MEASURED on windows-2022: fsync through a read-only descriptor fails EPERM, through a read-write one succeeds); still
- * never created (no O_CREAT) and never written (the module issues no write).
+ * O_CLOEXEC is not in Node's fs.constants; libuv adds it to every open, and it is passed here EXPLICITLY too, so the
+ * flags this module asks for are the ruled set (ruling b077d132 (1); review R1 C1): Linux 0o2000000, macOS 0x1000000
+ * (MEASURED on this Mac by the row-9 interposer: open flags 0x1000100 = O_CLOEXEC | O_NOFOLLOW | O_RDONLY).
  */
-const WAL_OPEN_FLAGS = process.platform === "win32" ? fs.constants.O_RDWR : fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+const O_CLOEXEC = process.platform === "linux" ? 0o2000000 : process.platform === "darwin" ? 0x1000000 : 0;
+/**
+ * The -wal's open flags (ruling b077d132 conditions 1 and 2): read-only, never following a link, close-on-exec on Linux
+ * and macOS (MEASURED: a read-only descriptor syncs there). Windows: read-write, because FlushFileBuffers needs write
+ * access (MEASURED on windows-2022: fsync through a read-only descriptor fails EPERM, through a read-write one
+ * succeeds); still never created (no O_CREAT) and never written (the module issues no write).
+ */
+const WAL_OPEN_FLAGS = process.platform === "win32" ? fs.constants.O_RDWR : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | O_CLOEXEC;
 
-/** The one -wal open (INV-DB-01 exception, ruling b077d132): never created, flags per OS above. */
-function openWal(dbPath: string, member: string): { fd: number; dev: bigint; ino: bigint } | null {
+/** The one -wal open (INV-DB-01 exception, ruling b077d132): never created; the descriptor never leaks. */
+function openWal(dbPath: string, member: string, flags: number): { fd: number; dev: bigint; ino: bigint; real: string } | null {
   const real = memberRealpath(dbPath, member);
   if (real === null) return null;
-  const fd = fs.openSync(real, WAL_OPEN_FLAGS);
-  const st = fs.fstatSync(fd, { bigint: true });
-  return { fd, dev: st.dev, ino: st.ino };
+  const fd = fs.openSync(real, flags);
+  try {
+    const st = fs.fstatSync(fd, { bigint: true });
+    return { fd, dev: st.dev, ino: st.ino, real };
+  } catch (err) {
+    fs.closeSync(fd); // review R1 NIT: an fstat that throws after the open never leaks the descriptor
+    throw err;
+  }
 }
 
 /**

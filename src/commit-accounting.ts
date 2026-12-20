@@ -158,6 +158,20 @@ function settle(a: Account, wasInTxn: boolean, op: { wrote: boolean; rollback: b
   }
 }
 
+/**
+ * A statement's classification, computed ONCE per statement (review R1 NIT: no regex per execution). BEGIN IMMEDIATE
+ * reads as not read-only; a transaction-control statement writes nothing itself.
+ */
+const classified = new WeakMap<object, { wrote: boolean; rollback: boolean }>();
+function classify(stmt: { readonly: boolean; source: string }): { wrote: boolean; rollback: boolean; failed: false } {
+  let c = classified.get(stmt);
+  if (!c) {
+    c = { wrote: stmt.readonly === false && !TXN_CONTROL_ONLY.test(stmt.source), rollback: ROLLBACK_ONLY.test(stmt.source) };
+    classified.set(stmt, c);
+  }
+  return { ...c, failed: false };
+}
+
 function patchStatementPrototype(proto: any): void {
   if (statementProtoPatched) return;
   statementProtoPatched = true;
@@ -168,8 +182,7 @@ function patchStatementPrototype(proto: any): void {
       const a = accounted.get(this.database);
       if (!a) return orig.apply(this, args);
       const was = a.db.inTransaction;
-      // BEGIN IMMEDIATE reads as not read-only; a transaction-control statement writes nothing itself.
-      const op = { wrote: this.readonly === false && !TXN_CONTROL_ONLY.test(this.source), rollback: ROLLBACK_ONLY.test(this.source), failed: false };
+      const op = classify(this);
       let r: unknown;
       try {
         r = orig.apply(this, args);
@@ -258,8 +271,10 @@ export function installCommitAccounting(db: NativeDb, opts: { diag?: boolean } =
       settle(a, was, { wrote, rollback, failed: false });
       return r;
     } catch (err) {
-      // Outside a transaction, a multi-statement exec may have committed before the throw: a spurious advance is allowed.
-      settle(a, was, { wrote: !was, rollback, failed: was });
+      // A multi-statement exec may have committed before its throw, outside a transaction or by ending one
+      // ("COMMIT; <a failing statement>": review R1 B1). The transaction's REAL state after the call decides, and a
+      // spurious advance is allowed: it counts as a commit unless its SQL is a plain ROLLBACK.
+      settle(a, was, { wrote: true, rollback, failed: false });
       throw err;
     }
   };
