@@ -35,7 +35,13 @@ jobs:
           node -v
       - name: The count bar's pure rows (the per-thread labelling)
         run: npx vitest run tests/fsync-count-bar.test.ts
-      - name: PROBE, which thread runs each fsync (3 runs of the count bar's workloads)
+      - name: THE LIVE COUNT BAR (every row, the known-bads full, autocheckpoint-100 and period-50 included)
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          RELAY_FSYNC_COUNT: '1'
+        run: npx vitest run tests/fsync-count-bar.test.ts --reporter=verbose
+      - name: PROBE, which thread runs each fsync (5 runs of the count bar's workloads)
         timeout-minutes: 15
         env:
           RELAY_FSYNC_PROBE: '1'

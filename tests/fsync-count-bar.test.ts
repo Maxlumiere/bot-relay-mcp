@@ -103,13 +103,13 @@ describe("the fsync-count instrument (pure; always runs): the strace parser and 
   it("frames and commits: a commit is a frame whose 'size after commit' field is non-zero", () => {
     const c = countAll([L.frame(1), L.page(), L.frame(2, 2), L.page(), L.frame(3, 3), L.page()]);
     expect([c.frames, c.commits]).toEqual([3, 2]);
-    expect(c.fsyncs).toEqual({ checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0, barrier: 0 });
+    expect(c.fsyncs).toEqual({ checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0, barrier: 0, partialCheckpoint: 0 });
   });
 
   it("a checkpoint (fsync -wal, write back, fsync the db) and the next WAL restart are CHECKPOINT fsyncs, counted once", () => {
     const c = countAll([L.frame(2, 2), L.page(), L.fsyncWal(), L.dbWrite(), L.dbWrite(), L.fsyncDb(), L.walHeader(), L.fsyncWal(), L.frame(2, 2), L.page()]);
     expect(c.checkpoints).toBe(1);
-    expect(c.fsyncs).toEqual({ checkpointWal: 1, checkpointDb: 1, walRestart: 1, nonCheckpoint: 0, barrier: 0 });
+    expect(c.fsyncs).toEqual({ checkpointWal: 1, checkpointDb: 1, walRestart: 1, nonCheckpoint: 0, barrier: 0, partialCheckpoint: 0 });
     expect(c.commits).toBe(2);
   });
 
@@ -219,6 +219,37 @@ describe("THE MAIN-THREAD ROW (ruling df893e97; pure; always runs)", () => {
     expect(workerEmptiedFromLog(`x\n${line}\ny`)).toBe(15);
     expect(workerEmptiedFromLog("no such line")).toBeNull();
     expect(workerEmptiedFromLog(`${line}\n${line}`)).toBeNull();
+  });
+});
+
+describe("THE PARTIAL CHECKPOINT (ruling b23e8ac3; pure; always runs)", () => {
+  const other = (l: string) => l.replace(/^4321 /, "777 ");
+  it("on a WORKER thread: a -wal fsync, write-back, then no db fsync (the next tick's -wal fsync instead) is a PARTIAL checkpoint; the complete one after it is a checkpoint", () => {
+    const ev = parse([other(L.fsyncWal()), other(L.dbWrite()), other(L.dbWrite()), other(L.fsyncWal()), other(L.dbWrite()), other(L.fsyncDb())]);
+    const c = countWindow(ev, labelEvents(ev, 4321), 0, Number.MAX_SAFE_INTEGER, 4321);
+    expect([c.fsyncs.partialCheckpoint, c.checkpoints, c.fsyncs.nonCheckpoint], JSON.stringify(c)).toEqual([1, 1, 0]);
+  });
+  it("KNOWN-BAD: the same sequence on the MAIN thread stays non-checkpoint (red)", () => {
+    const ev = parse([L.fsyncWal(), L.dbWrite(), L.fsyncWal(), L.dbWrite(), L.fsyncDb()]);
+    const c = countWindow(ev, labelEvents(ev, 4321), 0, Number.MAX_SAFE_INTEGER, 4321);
+    expect([c.fsyncs.partialCheckpoint, c.fsyncs.nonCheckpoint, c.mainThread.nonCheckpoint]).toEqual([0, 1, 1]);
+  });
+  it("KNOWN-BAD: a BARE -wal fsync with no write-back on a worker thread stays non-checkpoint (synchronous=FULL's commit fsync)", () => {
+    const ev = parse([other(L.fsyncWal()), other(L.fsyncWal()), other(L.dbWrite()), other(L.fsyncDb())]);
+    const c = countWindow(ev, labelEvents(ev, 4321), 0, Number.MAX_SAFE_INTEGER, 4321);
+    expect([c.fsyncs.nonCheckpoint, c.fsyncs.partialCheckpoint, c.checkpoints]).toEqual([1, 0, 1]);
+  });
+  it("without a known main thread (labelEvents with no tid) nothing is a partial: the old labelling", () => {
+    const ev = parse([other(L.fsyncWal()), other(L.dbWrite()), other(L.fsyncWal())]);
+    const c = countWindow(ev, labelEvents(ev), 0, Number.MAX_SAFE_INTEGER);
+    expect([c.fsyncs.partialCheckpoint, c.fsyncs.nonCheckpoint]).toEqual([0, 2]);
+  });
+  it("THE BOUND: partials <= completes + 1 per window; one more is red", () => {
+    const base2: Baseline = { workloads: { w: { commits: 0, frames: { min: 0, max: 10 } } } };
+    const w = (partial: number, checkpoints: number): Counts => ({ ...emptyCounts(), checkpoints, fsyncs: { ...emptyCounts().fsyncs, partialCheckpoint: partial } });
+    expect(countVerdict({ w: w(2, 1) }, base2).filter((x) => /partial/.test(x))).toEqual([]);
+    expect(countVerdict({ w: w(1, 0) }, base2).filter((x) => /partial/.test(x))).toEqual([]);
+    expect(countVerdict({ w: w(3, 1) }, base2).join()).toMatch(/w: 3 partial checkpoint\(s\), more than the 1 complete one\(s\) \+ 1/);
   });
 });
 
@@ -369,7 +400,9 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
       const r = await liveRun();
       report(r.counts);
       expect(r.idleCounts, "an idle daemon writes nothing").toEqual(emptyCounts());
-      reasons = countVerdict(r.counts, baseline());
+      // The three rules (rulings df893e97, b23e8ac3, and PR-A's barrier ceiling): the counts against the baseline, the
+      // main thread's fsyncs, the barrier's syncs.
+      reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied), ...barrierVerdict(r.counts, r.windowSecs)];
       expect(reasons, reasons.join("\n")).toEqual([]);
     } finally {
       const out = process.env.RELAY_FSYNC_COUNT_VERDICT;
@@ -400,6 +433,16 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     expect(countVerdict(r.counts, baseline()).join("\n")).toMatch(/control x200 serial: \d+ checkpoint\(s\) for \d+ WAL frames, inconsistent/);
   }, LIVE_TIMEOUT);
 
+  it.runIf(LIVE)("COUNT BAR KNOWN-BAD: a 50 ms PERIOD trigger restored on the checkpoint worker is red (ruling b23e8ac3; the rule that catches it is printed)", async () => {
+    needInstrument();
+    const r = await liveRun({ knownBad: "period-50" });
+    report(r.counts);
+    expect(r.daemonStderr, "the injection landed on the worker's thread").toContain("KNOWN-BAD period-50 APPLIED to the checkpoint worker's thread");
+    const all = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied), ...barrierVerdict(r.counts, r.windowSecs)];
+    console.log(`FSYNC-COUNT period-50 caught by:\n${all.join("\n") || "(nothing)"}`);
+    expect(all, "a period trigger must be red under the new labelling").not.toEqual([]);
+  }, LIVE_TIMEOUT);
+
   it.runIf(LIVE)("COUNT BAR KNOWN-GOOD: the same workloads under injected io pressure give the baseline's counts", async () => {
     needInstrument();
     const p = startIoPressure();
@@ -412,7 +455,7 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     report(r.counts);
     console.log(`FSYNC-COUNT io pressure: some avg10 max ${p.maxAvg10().toFixed(2)} over ${p.samples()} readings`);
     if (p.maxAvg10() < IO_PRESSURE_LANDED) throw new Error(`FIXTURE_FAULT (io pressure): the injected writer never raised io "some avg10" to ${IO_PRESSURE_LANDED} (max ${p.maxAvg10().toFixed(2)}): the known-good was not under pressure, so it shows nothing`);
-    const reasons = countVerdict(r.counts, baseline());
+    const reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied), ...barrierVerdict(r.counts, r.windowSecs)];
     expect(reasons, reasons.join("\n")).toEqual([]);
   }, LIVE_TIMEOUT);
 });
