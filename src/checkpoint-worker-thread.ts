@@ -15,10 +15,14 @@
  * - THE TICK (review R1 A1):
  *   - IDLE: when the -wal file's size and mtime are unchanged since the last checkpoint, nothing is run at all (no
  *     PASSIVE, so no sync). A stat opens no descriptor, so INV-DB-01's fs-open rule holds.
- *   - Otherwise a PASSIVE checkpoint once `periodMs` has passed since the last one, or AT ONCE when the WAL passes
- *     `growBytes` (its size is at least that and larger than at the last checkpoint). NAMED LIMIT: after a WAL reset the
- *     file keeps its size and new frames overwrite it from the start, so content below the old size is seen by the period
- *     only.
+ *   - Otherwise a PASSIVE checkpoint when the -wal file holds at least `thresholdPages` (T, default 1000: SQLite's own
+ *     autocheckpoint cadence) pages: SIZE ONLY, never a period (ruling 764022c2). Each checkpoint that empties the WAL
+ *     lets the next writer RESTART it, and that restart's header sync runs on the writer's thread, the daemon's MAIN
+ *     thread; a size trigger keeps those at most 1 per T frames, on dense and sparse loads alike, and a quiet relay's
+ *     small WAL just stays put (durability never depends on a checkpoint: the barrier syncs the -wal, and the close
+ *     still truncates it). The size is TRUE because the daemon connection runs journal_size_limit = 0 (the controller
+ *     sets it): the first commit after a restart truncates the -wal to its content, so the file never keeps an old
+ *     high-water size.
  *   - BUSY is a SKIP, whether SQLite raises it or the PRAGMA reports it (its `busy` column): never an error and never
  *     starvation (ruling afb2520b (1)).
  * - STARVATION: frames left unbackfilled because a READER pins them (`log - checkpointed` above `starveBytes`) for
@@ -41,14 +45,16 @@ export interface WorkerConfig {
   /** The main thread's own better-sqlite3 binary (null: let better-sqlite3 resolve it, which the controller refuses). */
   nativeBinding: string | null;
   tickMs: number;
-  periodMs: number;
-  growBytes: number;
+  /** T: a checkpoint runs once the -wal file holds at least this many pages (ruling 764022c2: size only). */
+  thresholdPages: number;
   starveBytes: number;
   starveAttempts: number;
   /** Int32 [0]: set to 1 (and notified) once this connection is closed: the controller's synchronous stop waits on it. */
   closedFlag: SharedArrayBuffer;
   /** TESTS ONLY: skip the read at open (the KNOWN-BAD of the read row). */
   skipReadAtOpen?: boolean;
+  /** TESTS ONLY: ALSO checkpoint once this many ms passed since the last one (the SPARSE row's KNOWN-BAD: a period). */
+  periodMsForTests?: number;
 }
 export type WorkerMessage =
   | { type: "open"; pragmas: { checkpoint_fullfsync: number; fullfsync: number; busy_timeout: number; wal_autocheckpoint: number }; sourceId: string }
@@ -66,6 +72,12 @@ export interface WorkerStats {
   checkpoints: number;
   /** Checkpoints that backfilled at least one frame. */
   backfills: number;
+  /**
+   * Checkpoints that backfilled at least one frame AND left none unbackfilled (checkpointed == log): each lets the next
+   * writer restart the WAL, a header sync on the daemon's main thread (ruling df893e97: the count bar bounds the main
+   * thread's restart fsyncs by this count).
+   */
+  emptied: number;
   skippedBusy: number;
   errors: number;
   starved: number;
@@ -112,7 +124,8 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
       return { size: 0, mtime: -1n };
     }
   };
-  const stats: WorkerStats = { ticks: 0, idle: 0, checkpoints: 0, backfills: 0, skippedBusy: 0, errors: 0, starved: 0 };
+  const stats: WorkerStats = { ticks: 0, idle: 0, checkpoints: 0, backfills: 0, emptied: 0, skippedBusy: 0, errors: 0, starved: 0 };
+  const threshold = cfg.thresholdPages * pageSize;
   let last = { at: Date.now(), ...walState() };
   let lastCheckpointed = 0;
   let lastLog = 0;
@@ -136,9 +149,16 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
       return;
     }
     stats.checkpoints++;
-    // A WAL restarted since the last look (log shrank) starts its count again.
-    const before = row.log < lastLog ? 0 : lastCheckpointed;
-    if (row.checkpointed > before) stats.backfills++;
+    // A WAL RESTARTED since the last checkpoint starts its count again. It shows as a log that shrank, or (MEASURED: a
+    // size trigger refills the WAL to the same frame count each cycle) as the same log after a checkpoint that had
+    // emptied it: the file changed (or this tick would have been idle), and a writer appends to an emptied WAL only by
+    // restarting it unless a reader holds an older snapshot, in which case the log grows past the old one.
+    const restarted = row.log < lastLog || (lastLog > 0 && lastCheckpointed === lastLog && row.log === lastLog);
+    const before = restarted ? 0 : lastCheckpointed;
+    if (row.checkpointed > before) {
+      stats.backfills++;
+      if (row.log > 0 && row.checkpointed === row.log) stats.emptied++;
+    }
     lastCheckpointed = row.checkpointed;
     lastLog = row.log;
     const left = Math.max(0, row.log - row.checkpointed) * pageSize;
@@ -164,8 +184,8 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
       stats.idle++; // nothing written since the last checkpoint: no PASSIVE, no sync
       return;
     }
-    const passes = now.size >= cfg.growBytes && now.size > last.size;
-    if (passes || Date.now() - last.at >= cfg.periodMs) checkpoint(now);
+    const period = cfg.periodMsForTests !== undefined && Date.now() - last.at >= cfg.periodMsForTests;
+    if (now.size >= threshold || period) checkpoint(now);
   }, cfg.tickMs);
   port.on("message", (m: unknown) => {
     if (m === "stats") post({ type: "stats", stats: { ...stats } });
