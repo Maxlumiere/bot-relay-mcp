@@ -12,12 +12,23 @@
 - **Fixed:** the target config is read before any change. One that cannot be read, is not valid JSON, or is not a
   JSON object is refused with nothing changed (it was found only after the database had been converted). The refusal
   names the file and the reason, never the JSON parser's message (it can quote the file's contents, secrets included).
+  This is about the parser's text only: a refusal of an invalid `sqlite_driver` value still names that value.
 - **What "before any change" covers:** every precondition (the config target, the config's readability, the database's
-  locks and side files) refuses before anything is written. The verification AFTER the conversion (header, journal
-  mode, integrity, the declared driver) runs once the writes are done: a failure there is reported, not rolled back.
-  The database is then converted as far as it got, the config may already declare the new driver, and the sql.js path
-  has kept a byte-for-byte safety copy in the `backups` directory. Run the command again to finish, or restore the
-  safety copy.
+  locks and side files) refuses before anything is written. Two later refusals come after the database has been
+  written, and neither is rolled back:
+  - **the config changed under the conversion:** the config is read again just before it is written. If someone made
+    it unreadable, not valid JSON, or not a JSON object after the first read, the conversion refuses there. The
+    database is then already converted and the config still declares the OLD driver. Fix the config, then run the
+    command again: it finishes the conversion. (Pinned by a row for exactly that state, a converted database whose
+    config is not yet updated: tests/inv-db-01-s4-convert.test.ts, "Q1 crash consistency ... after the stamp step".)
+  - **the verification after the conversion** (header, journal mode, integrity, the declared driver) runs once every
+    write is done. A failure there is reported: the database is converted as far as it got, the config may already
+    declare the new driver, and the sql.js path has kept a byte-for-byte safety copy in the `backups` directory. What a
+    rerun does then depends on what failed, and no row pins it: run the command again as the message says, and if the
+    failure repeats, restore the safety copy.
+- **Not guarded against:** a concurrent edit of the config file while a conversion writes it (between its last read and
+  its rename) is lost; and a config swapped for a symlink in that window redirects the write. Close every relay process
+  and do not edit the config while converting.
 - **Test harness only:** inside a test run, a conversion aimed at the account's real config is also refused. That
   guard is active only under the test runner; outside it, the target rule above is what protects your config.
 - **Changed:** for a database outside every instance, `RELAY_CONFIG_PATH` alone no longer names the config to write:
