@@ -72,6 +72,7 @@ const INVENTORY: Record<string, Entry> = {
   "src/auth-rejection-audit.ts::processClaim::openSync": { n: 1, source: "an auth-rejection CLAIM (a name matching AUTH_REJECTION_CLAIM_RE, never a DB-family name), opened O_RDONLY|O_NOFOLLOW and fstat'd as a regular file, then read through that fd (ruling 53a6da3d: no path-based read)" },
   // --- config, keys, tokens, instance metadata ---
   "src/convert-journal.ts::writeDriverDeclaration::readFileSync": { n: 1, source: "the instance config.json beside the database (its canonical referent)" },
+  "src/convert-journal.ts::preflightConfig::readFileSync": { n: 1, source: "the conversion's target config.json (its canonical referent), read and parsed BEFORE any change (review R1 of #555); never a DB-family file" },
   "src/convert-journal.ts::writeDriverDeclaration::writeFileSync": { n: 1, source: "a temp file (wx) beside that config, renamed onto it" },
   "src/owner-endpoint.ts::readTrustedRecord::openSync": { n: 1, source: "the owner endpoint record, a dotfile next to the database file (.<name>.relay-owner.json, not a DB-family name), opened O_NOFOLLOW for its trust checks (fstat) and its read" },
   "src/owner-endpoint.ts::readTrustedRecord::readFileSync": { n: 1, source: "the owner endpoint record, read through its trusted descriptor after the identity check" },

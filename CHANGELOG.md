@@ -7,8 +7,19 @@
 - **Fixed (HIGH):** for a database outside every instance directory, `relay convert-journal` fell back to the config
   the CALLER resolves (the active instance's) and declared the new driver there, in a config that does not describe
   the converted database. It now writes the database's own config (the `config.json` of the instance directory, or the
-  relay home, that holds it), or the config you name with the new `--config PATH`. Anything else is refused before any
-  change.
+  relay home, that holds it), or the config you name with the new `--config PATH`. This target rule covers every
+  caller, the CLI and any program that calls the converter.
+- **Fixed:** the target config is read before any change. One that cannot be read, is not valid JSON, or is not a
+  JSON object is refused with nothing changed (it was found only after the database had been converted). The refusal
+  names the file and the reason, never the JSON parser's message (it can quote the file's contents, secrets included).
+- **What "before any change" covers:** every precondition (the config target, the config's readability, the database's
+  locks and side files) refuses before anything is written. The verification AFTER the conversion (header, journal
+  mode, integrity, the declared driver) runs once the writes are done: a failure there is reported, not rolled back.
+  The database is then converted as far as it got, the config may already declare the new driver, and the sql.js path
+  has kept a byte-for-byte safety copy in the `backups` directory. Run the command again to finish, or restore the
+  safety copy.
+- **Test harness only:** inside a test run, a conversion aimed at the account's real config is also refused. That
+  guard is active only under the test runner; outside it, the target rule above is what protects your config.
 - **Changed:** for a database outside every instance, `RELAY_CONFIG_PATH` alone no longer names the config to write:
   it is refused, with the remedy `--config PATH` (an environment variable is inherited silently by every child
   process). A database inside an instance is unchanged: its own config is written, and `--config` or

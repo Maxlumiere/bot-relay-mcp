@@ -188,6 +188,7 @@ function busyRefusal(err: unknown, target: string): never {
 function targetConfigPath(dbPath: string, argument: string | undefined): string {
   const chosen = chooseConfigPath(dbPath, argument);
   assertNotRealUserConfigWrite(chosen);
+  preflightConfig(chosen);
   // Codex #401 R1 P2-7: a DANGLING symlink config is refused BEFORE anything changes (its link is never replaced by a
   // regular file, and its intended referent is not guessed at).
   let st: fs.Stats | null = null;
@@ -203,6 +204,28 @@ function targetConfigPath(dbPath: string, argument: string | undefined): string 
     );
   }
   return chosen;
+}
+/**
+ * Review R1 (#555): the target config is READ before any change. An existing one that cannot be read, is not valid
+ * JSON, or is not a JSON object is refused here, never by the writer after the journal and the stamp have changed the
+ * DB. The refusal names the path and the reason, never the parser's text (it can quote the config's bytes).
+ */
+function preflightConfig(chosen: string): void {
+  if (!fs.existsSync(chosen)) return; // a missing config is created by the write (a dangling link was refused above)
+  const real = fs.realpathSync.native(chosen);
+  const read = readSqliteDriverAt(real);
+  if (read.unreadable !== undefined) {
+    throw new ConvertRefusal(`the config ${real} is unreadable (${read.unreadable}). Fix or remove it, then retry. Nothing was changed.`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(real, "utf-8"));
+  } catch {
+    throw new ConvertRefusal(`the config ${real} is unreadable (not valid JSON). Fix or remove it, then retry. Nothing was changed.`);
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ConvertRefusal(`the config ${real} is not a JSON object. Fix or remove it, then retry. Nothing was changed.`);
+  }
 }
 function chooseConfigPath(dbPath: string, argument: string | undefined): string {
   const own = colocatedConfigPathFor(dbPath);
@@ -232,7 +255,7 @@ function chooseConfigPath(dbPath: string, argument: string | undefined): string 
         `Nothing was changed.`
     );
   }
-  return argument;
+  return path.resolve(argument); // a relative --config is the cwd's; the result names the absolute path written
 }
 /** The canonical spelling of `p`: its realpath, or (an absent leaf) its EXISTING parent's realpath + its name (Codex #401 R1 P2-7). */
 const realOrResolved = (p: string): string => {
@@ -257,11 +280,21 @@ function writeDriverDeclaration(configPath: string, to: ConvertTarget): void {
   assertNotRealUserConfigWrite(target); // ruling 16534a5a: the write itself is guarded too (a test harness only)
   let obj: Record<string, unknown> = {};
   if (fs.existsSync(target)) {
+    // The preflight read it before any change; read again here, a change since is refused by name (never quoted).
     const read = readSqliteDriverAt(target);
     if (read.unreadable !== undefined) {
-      throw new ConvertRefusal(`the instance config ${target} could not be read (${read.unreadable}). Fix or remove that config.json, then retry.`);
+      throw new ConvertRefusal(`the config ${target} became unreadable (${read.unreadable}) after the preflight read it. Fix or remove it, then retry.`);
     }
-    obj = JSON.parse(fs.readFileSync(target, "utf-8")) as Record<string, unknown>;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(target, "utf-8"));
+    } catch {
+      throw new ConvertRefusal(`the config ${target} became unreadable (not valid JSON) after the preflight read it. Fix or remove it, then retry.`);
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new ConvertRefusal(`the config ${target} is no longer a JSON object. Fix or remove it, then retry.`);
+    }
+    obj = parsed as Record<string, unknown>;
   }
   obj.sqlite_driver = to;
   const tmp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.convert.tmp`);

@@ -27,11 +27,24 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import crypto from "crypto";
+import { spawnSync } from "child_process";
+import { fileURLToPath, pathToFileURL } from "url";
 import { openNativeDb } from "../src/sqlite-compat.js";
 import { readDriverHeader } from "../src/db-header.js";
 import { convertJournal } from "../src/convert-journal.js";
 import { configPathForInstance } from "../src/instance.js";
 
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const RELAY_BIN = path.join(REPO, "bin", "relay");
+const DIST_CONVERT = pathToFileURL(path.join(REPO, "dist", "convert-journal.js")).href;
+/** A PLAIN process's env: no VITEST, no NODE_ENV (so the test-harness guard is inactive), HOME the case's sandbox. */
+const plainEnv = (): NodeJS.ProcessEnv => ({
+  PATH: process.env.PATH ?? "",
+  HOME: caseDir,
+  USERPROFILE: caseDir,
+  RELAY_INSTANCE_ID: "a",
+  ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+});
 const ROOT = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "convert-cfg-")));
 const KEYS = ["HOME", "USERPROFILE", "RELAY_HOME", "RELAY_CONFIG_PATH", "RELAY_INSTANCE_ID", "RELAY_SQLITE_DRIVER", "RELAY_DB_PATH"] as const;
 let saved: Record<string, string | undefined>;
@@ -207,5 +220,56 @@ describe("review R1 (#555): an unreadable target config is refused BEFORE any ch
     expect(err!.message).toMatch(/not valid JSON/);
     expect(err!.message, "the planted value is not in the refusal (checked before the parser's text)").not.toContain(PLANTED);
     expect(err!.message, "nor is the parser's own text").not.toMatch(/Unexpected token/);
+  }, 60_000);
+});
+
+describe("review R1 (#555): the target rule covers EVERY caller; relative and symlinked --config; selection by location", () => {
+  it("A PLAIN node process (no VITEST, no NODE_ENV: the harness guard is INACTIVE), an active instance, a DB outside every instance, no argument, no env → REFUSED by the target rule; the instance config byte-identical", () => {
+    const env = plainEnv();
+    expect([env.VITEST, env.NODE_ENV, env.RELAY_CONFIG_PATH]).toEqual([undefined, undefined, undefined]);
+    const before = snapshot();
+    const script =
+      "const { convertJournal } = await import(process.argv[1]);\n" +
+      "try { const r = await convertJournal({ to: 'wasm', dbPath: process.argv[2] }); process.stdout.write(JSON.stringify({ converted: r })); }\n" +
+      "catch (e) { process.stdout.write(JSON.stringify({ refused: e.message })); }\n";
+    const r = spawnSync(process.execPath, ["--input-type=module", "-e", script, DIST_CONVERT, looseDb], { encoding: "utf-8", env, timeout: 60_000 });
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as { refused?: string; converted?: unknown };
+    expect(out.refused, r.stdout).toMatch(/convert-journal refused: [\s\S]*no instance config of its own/);
+    expect(snapshot()).toEqual(before);
+  }, 60_000);
+
+  it("a RELATIVE --config is the cwd's: the CLI writes <cwd>/<name> and prints both the DB and that absolute path", () => {
+    writeCfg(path.join(looseDir, "rel.json"), { other: true });
+    const r = spawnSync(process.execPath, [RELAY_BIN, "convert-journal", "--to", "wasm", "--db-path", looseDb, "--config", "rel.json"], { encoding: "utf-8", env: plainEnv(), cwd: looseDir, timeout: 60_000 });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(readCfg(path.join(looseDir, "rel.json"))).toEqual({ other: true, sqlite_driver: "wasm" });
+    expect(r.stdout).toContain(looseDb);
+    expect(r.stdout).toContain(path.join(looseDir, "rel.json"));
+  }, 60_000);
+
+  it.skipIf(process.platform === "win32")("a SYMLINKED --config writes its REFERENT; the link stays a link (skipped on Windows: a file symlink is privileged)", async () => {
+    const real = path.join(looseDir, "real.json");
+    const link = path.join(looseDir, "link.json");
+    writeCfg(real, { other: 1 });
+    fs.symlinkSync(real, link);
+    const r = await convertJournal({ to: "wasm", dbPath: looseDb, configPath: link });
+    expect(r.converted).toBe(true);
+    expect(fs.lstatSync(link).isSymbolicLink(), "the link survives").toBe(true);
+    expect(readCfg(real)).toEqual({ other: 1, sqlite_driver: "wasm" });
+  }, 60_000);
+
+  it("a DB in an instance that is NOT the active one: its OWN config is written (selected by location); the active instance's config byte-identical", async () => {
+    const bDir = path.join(caseDir, ".bot-relay", "instances", "b");
+    fs.mkdirSync(bDir, { recursive: true });
+    const bDb = path.join(bDir, "relay.db");
+    const bCfg = path.join(bDir, "config.json");
+    makeNativeDb(bDb);
+    writeCfg(bCfg, { sqlite_driver: "native", http_port: 5555 });
+    const aBefore = sha(instCfg);
+    const r = await convertJournal({ to: "wasm", dbPath: bDb });
+    expect([r.converted, r.config]).toEqual([true, "wasm"]);
+    expect(readCfg(bCfg)).toEqual({ sqlite_driver: "wasm", http_port: 5555 });
+    expect(sha(instCfg), "the ACTIVE instance's config is untouched").toBe(aBefore);
   }, 60_000);
 });
