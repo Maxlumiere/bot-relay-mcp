@@ -30,6 +30,8 @@ import {
   emptyCounts,
   frameBand,
   labelEvents,
+  mainThreadVerdict,
+  workerEmptiedFromLog,
   liveRun,
   parseStraceLine,
   straceUnavailable,
@@ -191,6 +193,31 @@ describe("the fsync-count rule (pure; always runs): two-sided against the baseli
       expect(e.measured.length, `${name}: the band comes from 10 baseline runs`).toBe(10);
       expect(e.frames, `${name}: the band is the pre-registered rule applied to its own runs`).toEqual(frameBand(e.measured));
     }
+  });
+});
+
+describe("THE MAIN-THREAD ROW (ruling df893e97; pure; always runs)", () => {
+  const w = (m: Partial<Counts["mainThread"]>): Counts => ({ ...emptyCounts(), mainThread: { ...emptyCounts().mainThread, ...m } });
+  it("CONTROL: restarts within the worker's emptied count, nothing else on main: PASS", () => {
+    expect(mainThreadVerdict({ a: w({ total: 1, walRestart: 1 }), b: w({ total: 2, walRestart: 2 }) }, 3)).toEqual([]);
+    expect(mainThreadVerdict({ a: w({}) }, 0)).toEqual([]);
+  });
+  it("KNOWN-BAD: a daemon-side checkpoint (its write-back fsyncs on main) is red", () => {
+    expect(mainThreadVerdict({ a: w({ total: 2, checkpoint: 2 }) }, 5).join()).toMatch(/2 checkpoint write-back fsync\(s\) on the MAIN thread, must be 0/);
+  });
+  it("KNOWN-BAD: a barrier sync, or any other fsync, on main is red", () => {
+    expect(mainThreadVerdict({ a: w({ total: 1, barrier: 1 }) }, 5).join()).toMatch(/1 barrier sync\(s\) on the MAIN thread/);
+    expect(mainThreadVerdict({ a: w({ total: 1, nonCheckpoint: 1 }) }, 5).join()).toMatch(/1 other fsync\(s\) on the MAIN thread/);
+  });
+  it("KNOWN-BAD: more restarts than the worker's emptied checkpoints, summed over the windows, is red", () => {
+    expect(mainThreadVerdict({ a: w({ total: 2, walRestart: 2 }), b: w({ total: 2, walRestart: 2 }) }, 3).join()).toMatch(/4 WAL-restart fsyncs on the MAIN thread, more than the 3 worker checkpoints/);
+  });
+  it("no worker count (its stop line absent, or two of them) is an INSTRUMENT FAULT, never a pass", () => {
+    expect(() => mainThreadVerdict({ a: w({}) }, null)).toThrow(/INSTRUMENT FAULT/);
+    const line = "2026-12-20T11:01:30.000Z [bot-relay] [info] [checkpoint-worker] stopped: 16 checkpoints (15 backfilled, 15 emptied the WAL), 0 skipped busy, 0 errors, 0 starved; 40 of 120 ticks idle";
+    expect(workerEmptiedFromLog(`x\n${line}\ny`)).toBe(15);
+    expect(workerEmptiedFromLog("no such line")).toBeNull();
+    expect(workerEmptiedFromLog(`${line}\n${line}`)).toBeNull();
   });
 });
 

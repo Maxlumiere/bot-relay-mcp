@@ -302,6 +302,33 @@ export function countVerdict(measured: Record<string, Counts>, baseline: Baselin
   return out;
 }
 
+/** The worker's stop line (src/checkpoint-worker.ts, on "closed"): its count of checkpoints that emptied the WAL. */
+export function workerEmptiedFromLog(stderr: string): number | null {
+  const all = [...stderr.matchAll(/\[checkpoint-worker\] stopped: \d+ checkpoints \(\d+ backfilled, (\d+) emptied the WAL\)/g)];
+  return all.length === 1 ? Number(all[0][1]) : null;
+}
+
+/**
+ * THE MAIN-THREAD ROW (ruling df893e97), pure. Over the measured windows, on the daemon's MAIN thread: 0 checkpoint
+ * write-back fsyncs (WAL or database), 0 barrier syncs, 0 other fsyncs, and WAL-restart fsyncs at most the worker's own
+ * count of checkpoints that emptied the WAL (each restart is the writer's header sync after one). A null count (the
+ * worker's stop line absent or ambiguous) is an INSTRUMENT FAULT, never a pass.
+ */
+export function mainThreadVerdict(measured: Record<string, Counts>, workerEmptied: number | null): string[] {
+  if (workerEmptied === null) throw new Error("INSTRUMENT FAULT (fsync-count): the checkpoint worker's stop line (its emptied-checkpoint count) is absent or not exactly one");
+  const out: string[] = [];
+  let restarts = 0;
+  for (const [name, c] of Object.entries(measured)) {
+    const m = c.mainThread;
+    if (m.checkpoint !== 0) out.push(`${name}: ${m.checkpoint} checkpoint write-back fsync(s) on the MAIN thread, must be 0 (a daemon-side checkpoint)`);
+    if (m.barrier !== 0) out.push(`${name}: ${m.barrier} barrier sync(s) on the MAIN thread, must be 0`);
+    if (m.nonCheckpoint !== 0) out.push(`${name}: ${m.nonCheckpoint} other fsync(s) on the MAIN thread, must be 0`);
+    restarts += m.walRestart;
+  }
+  if (restarts > workerEmptied) out.push(`${restarts} WAL-restart fsyncs on the MAIN thread, more than the ${workerEmptied} worker checkpoints that emptied the WAL`);
+  return out;
+}
+
 /** The band rule, pre-registered before the baseline runs: [min, max] of the runs, widened by 5% of the median, rounded out. */
 export function frameBand(runs: readonly number[]): { min: number; max: number } {
   if (runs.length === 0) throw new Error("frameBand: no runs");
@@ -355,6 +382,8 @@ export interface LiveRun {
   mainTid: number | null;
   /** Every relay-file event, labelled, in strace's order (a probe's detail). */
   labelled: Array<{ e: FsEvent; label: Label }>;
+  /** The checkpoint worker's count of checkpoints that emptied the WAL, from its stop line (null: absent). */
+  workerEmptied: number | null;
 }
 
 /** The distinct `-wal` paths written under `root` in a strace stream (writes only: any write call names it). */
@@ -463,7 +492,7 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
-  return { ...analysed, stop, mainTid };
+  return { ...analysed, stop, mainTid, workerEmptied: workerEmptiedFromLog(d.stderr()) };
 }
 
 /** A workload's window on the trace's clock (seconds since the epoch). */
@@ -477,7 +506,7 @@ export interface TraceWindow {
  * The trace → each window's counts. Pure (a row feeds it lines). `stop` is how the traced daemon ended (liveRun's
  * reading); `configured` is RELAY_DB_PATH, named in a fault only.
  */
-export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid"> {
+export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid" | "workerEmptied"> {
   const fault = (why: string): never => {
     throw new Error(`INSTRUMENT FAULT (fsync-count): ${why}`);
   };

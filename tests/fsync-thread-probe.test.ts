@@ -34,6 +34,15 @@ describe.skipIf(!on)("PROBE: fsyncs per thread under the checkpoint worker and t
         tids.set(e.pid, m);
       }
       for (const [tid, m] of tids) process.stderr.write(`PROBE run ${run} tid ${tid}${tid === main ? " (MAIN)" : ""}: ${[...m].map(([l, n]) => `${l} ${n}`).join(", ")}\n`);
+      // Each NON-CHECKPOINT fsync: the 6 events before it and 4 after it ON ITS OWN THREAD (what SQLite did around it).
+      const evs = r.labelled;
+      evs.forEach(({ e, label }, i) => {
+        if (label !== "non-checkpoint") return;
+        const own = evs.map((x, k) => ({ ...x, k })).filter((x) => x.e.pid === e.pid);
+        const at = own.findIndex((x) => x.k === i);
+        const ctx = own.slice(Math.max(0, at - 6), at + 5).map((x) => `${x.k === i ? ">>" : "  "} ${x.e.t.toFixed(6)} ${x.e.call} ${x.e.file}${x.e.len !== undefined ? ` len ${x.e.len}` : ""}${x.e.off !== undefined ? ` off ${x.e.off}` : ""} [${x.label}]`);
+        process.stderr.write(`PROBE run ${run} NON-CHECKPOINT fsync on tid ${e.pid}${e.pid === main ? " (MAIN)" : ""} at ${e.t.toFixed(6)}; its thread's events around it:\n${ctx.map((l) => `PROBE   ${l}`).join("\n")}\n`);
+      });
       // Each WAL restart: its thread, and the last checkpoint before it (its thread, and how long before).
       let lastCkpt: { tid: number; t: number } | null = null;
       for (const { e, label } of r.labelled) {
