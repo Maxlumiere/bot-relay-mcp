@@ -378,7 +378,7 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
  * The workload is DETERMINISTIC: each commit rewrites one row of a one-row table, ONE frame (calibrated in the row: the
  * WAL of 10 such commits, from empty, is exactly 10 frames). RESTARTS are counted by the test itself, independently of
  * the worker: with the limit at 0 each restart truncates the -wal at its first commit, so it shows as the file SHRINKING
- * between two polls (a poll follows every 8 frames, and a restart needs T frames since the last one). The worker's own
+ * at that commit (the driver stats the -wal after EVERY commit: ruling f87fab6c). The worker's own
  * counts are not the measure: MEASURED, a checkpoint that runs while the writer appends reports the WAL emptied when it
  * is not, and the next checkpoint backfills the rest, so `backfills` and `emptied` can exceed the restarts (they bound
  * them from above, which is what the count bar's main-thread row needs).
@@ -401,16 +401,26 @@ describe("SIZE-ONLY TRIGGER (ruling 764022c2): sparse loads checkpoint nothing, 
     return { db, file, commit };
   }
   /** `frames` one-frame commits in chunks of `chunk`, a pause after each: the largest -wal size seen, and the restarts (the file shrank). */
-  async function dense(file: string, commit: () => void, frames: number, chunk = 8, pauseMs = 30): Promise<{ maxWal: number; restarts: number }> {
+  /**
+   * The -wal is stat'ed after EVERY commit (ruling f87fab6c: a timer poll could miss a shrink that regrew past the old
+   * size, an under-count that would fail OPEN). With the limit at 0 the first commit after a restart truncates the file,
+   * so each restart is seen at its own commit. And no commit can hide one: each grows the file by at most ONE frame
+   * (asserted on every commit that did not shrink it), far below T pages.
+   */
+  async function dense(file: string, commit: () => void, frames: number, T: number, chunk = 8, pauseMs = 30): Promise<{ maxWal: number; restarts: number }> {
+    expect(1, "a commit (one frame) is smaller than T pages").toBeLessThan(T);
     let maxWal = 0;
     let restarts = 0;
     let prev = fs.statSync(`${file}-wal`).size;
     for (let done = 0; done < frames; ) {
-      for (let i = 0; i < chunk && done < frames; i++, done++) commit();
-      const size = fs.statSync(`${file}-wal`).size;
-      if (size < prev) restarts++;
-      prev = size;
-      maxWal = Math.max(maxWal, size);
+      for (let i = 0; i < chunk && done < frames; i++, done++) {
+        commit();
+        const size = fs.statSync(`${file}-wal`).size;
+        if (size < prev) restarts++;
+        else expect(size - prev, `commit ${done + 1} grew the -wal by more than one frame`).toBeLessThanOrEqual(PAGE_FRAME);
+        prev = size;
+        maxWal = Math.max(maxWal, size);
+      }
       await sleep(pauseMs);
     }
     return { maxWal, restarts };
@@ -444,7 +454,7 @@ describe("SIZE-ONLY TRIGGER (ruling 764022c2): sparse loads checkpoint nothing, 
     const { db, file, commit } = oneFrameDb();
     const w = started(db, { thresholdPages: T });
     await until(() => w.state() === "running");
-    const { restarts } = await dense(file, commit, 10 * T);
+    const { restarts } = await dense(file, commit, 10 * T, T);
     await sleep(200);
     const s = (await w.stats())!;
     expect(restarts, `${restarts} restarts for 10 T frames (+ the 10 calibration frames); ${JSON.stringify(s)}`).toBeLessThanOrEqual(10 + 1);
@@ -457,7 +467,7 @@ describe("SIZE-ONLY TRIGGER (ruling 764022c2): sparse loads checkpoint nothing, 
     const { db, file, commit } = oneFrameDb();
     const w = started(db, { thresholdPages: T });
     await until(() => w.state() === "running");
-    const { maxWal, restarts } = await dense(file, commit, 8 * T);
+    const { maxWal, restarts } = await dense(file, commit, 8 * T, T);
     const bound = 32 + (T + 32) * PAGE_FRAME; // a tick's growth (2 chunks of 8) and a margin of 16 frames
     const s = (await w.stats())!;
     expect(maxWal, `largest -wal ${maxWal} bytes, bound ${bound}; ${JSON.stringify(s)}`).toBeLessThanOrEqual(bound);
@@ -470,7 +480,7 @@ describe("SIZE-ONLY TRIGGER (ruling 764022c2): sparse loads checkpoint nothing, 
     const w = started(db, { thresholdPages: T, _journalSizeLimitForTests: null });
     await until(() => w.state() === "running");
     expect(jsl(db), "the known-bad leaves the daemon connection's limit unset").toBe(-1);
-    const { maxWal } = await dense(file, commit, 8 * T);
+    const { maxWal } = await dense(file, commit, 8 * T, T);
     await sleep(200);
     const s = (await w.stats())!;
     const grew = maxWal > 32 + (T + 32) * PAGE_FRAME;
