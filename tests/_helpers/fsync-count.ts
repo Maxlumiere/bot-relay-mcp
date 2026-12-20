@@ -329,6 +329,26 @@ export function mainThreadVerdict(measured: Record<string, Counts>, workerEmptie
   return out;
 }
 
+/**
+ * THE BARRIER ROW (ADR-0056 PR-A; the spec's re-baseline: barrier syncs off the main thread, at most 1/s plus 1 per
+ * coalesced batch), pure. The count bar's workloads make no effect wait on the barrier, so its only syncs are the
+ * 1/s catch-up: per window at most ceil(seconds) + 1, and none on the main thread.
+ */
+export function barrierVerdict(measured: Record<string, Counts>, windowSecs: Record<string, number>): string[] {
+  const out: string[] = [];
+  for (const [name, c] of Object.entries(measured)) {
+    const secs = windowSecs[name];
+    if (secs === undefined) {
+      out.push(`${name}: no window length`);
+      continue;
+    }
+    const ceiling = Math.ceil(secs) + 1;
+    if (c.fsyncs.barrier > ceiling) out.push(`${name}: ${c.fsyncs.barrier} barrier syncs in ${secs.toFixed(2)} s, over the catch-up ceiling ${ceiling} (1/s + 1)`);
+    if (c.mainThread.barrier !== 0) out.push(`${name}: ${c.mainThread.barrier} barrier sync(s) on the MAIN thread, must be 0`);
+  }
+  return out;
+}
+
 /** The band rule, pre-registered before the baseline runs: [min, max] of the runs, widened by 5% of the median, rounded out. */
 export function frameBand(runs: readonly number[]): { min: number; max: number } {
   if (runs.length === 0) throw new Error("frameBand: no runs");
@@ -384,6 +404,8 @@ export interface LiveRun {
   labelled: Array<{ e: FsEvent; label: Label }>;
   /** The checkpoint worker's count of checkpoints that emptied the WAL, from its stop line (null: absent). */
   workerEmptied: number | null;
+  /** Each workload window's length in seconds (the barrier row's ceiling). */
+  windowSecs: Record<string, number>;
 }
 
 /** The distinct `-wal` paths written under `root` in a strace stream (writes only: any write call names it). */
@@ -492,7 +514,8 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
-  return { ...analysed, stop, mainTid, workerEmptied: workerEmptiedFromLog(d.stderr()) };
+  const windowSecs = Object.fromEntries(windows.filter((w) => w.name !== "(idle)").map((w) => [w.name, w.to - w.from]));
+  return { ...analysed, stop, mainTid, workerEmptied: workerEmptiedFromLog(d.stderr()), windowSecs };
 }
 
 /** A workload's window on the trace's clock (seconds since the epoch). */
@@ -506,7 +529,7 @@ export interface TraceWindow {
  * The trace → each window's counts. Pure (a row feeds it lines). `stop` is how the traced daemon ended (liveRun's
  * reading); `configured` is RELAY_DB_PATH, named in a fault only.
  */
-export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid" | "workerEmptied"> {
+export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid" | "workerEmptied" | "windowSecs"> {
   const fault = (why: string): never => {
     throw new Error(`INSTRUMENT FAULT (fsync-count): ${why}`);
   };

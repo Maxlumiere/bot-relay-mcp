@@ -10,7 +10,12 @@
  * Runs only with RELAY_FSYNC_PROBE=1, on Linux with strace.
  */
 import { describe, expect, it } from "vitest";
-import { countLine, liveRun, straceUnavailable } from "./_helpers/fsync-count.js";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { barrierVerdict, countLine, countVerdict, liveRun, mainThreadVerdict, straceUnavailable, type Baseline } from "./_helpers/fsync-count.js";
+
+const BASELINE = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "fsync-count-baseline.json"), "utf8")) as Baseline;
 
 const RUNS = Number(process.env.RELAY_FSYNC_PROBE_RUNS ?? "3");
 const on = process.env.RELAY_FSYNC_PROBE === "1" && straceUnavailable() === null;
@@ -56,6 +61,18 @@ describe.skipIf(!on)("PROBE: fsyncs per thread under the checkpoint worker and t
       }
       expect(r.stop).toBe("exit 0");
       expect(main, "the main thread's tid was read").not.toBeNull();
+      // The three verdicts on this run: today's rule against the committed baseline, the main-thread row, the barrier row.
+      const v = (name: string, reasons: string[]) => process.stderr.write(`PROBE run ${run} VERDICT ${name}: ${reasons.length === 0 ? "PASS" : `FAIL\n${reasons.map((x) => `PROBE   - ${x}`).join("\n")}`}\n`);
+      v("today's count rule vs the committed baseline", countVerdict(r.counts, BASELINE));
+      let mt: string[];
+      try {
+        mt = mainThreadVerdict(r.counts, r.workerEmptied);
+      } catch (err) {
+        mt = [(err as Error).message];
+      }
+      v(`main-thread row (worker emptied ${r.workerEmptied})`, mt);
+      v("barrier row", barrierVerdict(r.counts, r.windowSecs));
+      process.stderr.write(`PROBE run ${run} window seconds: ${JSON.stringify(Object.fromEntries(Object.entries(r.windowSecs).map(([k, x]) => [k, Number(x.toFixed(2))])))}\n`);
     }
     process.stderr.write(`PROBE TOTAL: WAL-restart fsyncs on the MAIN thread ${restartsMain}, on other threads ${restartsOther}\n`);
   });

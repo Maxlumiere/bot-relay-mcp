@@ -39,5 +39,5 @@ jobs:
         timeout-minutes: 15
         env:
           RELAY_FSYNC_PROBE: '1'
-          RELAY_FSYNC_PROBE_RUNS: '3'
+          RELAY_FSYNC_PROBE_RUNS: '5'
         run: npx vitest run tests/fsync-thread-probe.test.ts

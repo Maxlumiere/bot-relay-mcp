@@ -32,6 +32,7 @@ import {
   labelEvents,
   mainThreadVerdict,
   workerEmptiedFromLog,
+  barrierVerdict,
   liveRun,
   parseStraceLine,
   straceUnavailable,
@@ -218,6 +219,21 @@ describe("THE MAIN-THREAD ROW (ruling df893e97; pure; always runs)", () => {
     expect(workerEmptiedFromLog(`x\n${line}\ny`)).toBe(15);
     expect(workerEmptiedFromLog("no such line")).toBeNull();
     expect(workerEmptiedFromLog(`${line}\n${line}`)).toBeNull();
+  });
+});
+
+describe("THE BARRIER ROW (ADR-0056 PR-A: off the main thread, at most 1/s + 1; pure; always runs)", () => {
+  const b = (n: number, main = 0): Counts => ({ ...emptyCounts(), fsyncs: { ...emptyCounts().fsyncs, barrier: n }, mainThread: { ...emptyCounts().mainThread, barrier: main, total: main } });
+  it("CONTROL: at the ceiling (ceil(seconds) + 1), off the main thread: PASS", () => {
+    expect(barrierVerdict({ w: b(4) }, { w: 2.2 })).toEqual([]);
+    expect(barrierVerdict({ w: b(0) }, { w: 2.0 })).toEqual([]);
+  });
+  it("KNOWN-BAD: one sync over the ceiling is red", () => {
+    expect(barrierVerdict({ w: b(5) }, { w: 2.2 }).join()).toMatch(/5 barrier syncs in 2\.20 s, over the catch-up ceiling 4/);
+  });
+  it("KNOWN-BAD: a barrier sync on the main thread is red; a window with no length is red", () => {
+    expect(barrierVerdict({ w: b(1, 1) }, { w: 2.0 }).join()).toMatch(/1 barrier sync\(s\) on the MAIN thread/);
+    expect(barrierVerdict({ w: b(0) }, {}).join()).toMatch(/w: no window length/);
   });
 });
 
