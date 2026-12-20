@@ -406,6 +406,8 @@ export interface LiveRun {
   workerEmptied: number | null;
   /** Each workload window's length in seconds (the barrier row's ceiling). */
   windowSecs: Record<string, number>;
+  /** Every window, the idle one included, on the trace's clock (a probe's detail). */
+  windowsAt: TraceWindow[];
 }
 
 /** The distinct `-wal` paths written under `root` in a strace stream (writes only: any write call names it). */
@@ -515,7 +517,7 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
     fs.rmSync(root, { recursive: true, force: true });
   }
   const windowSecs = Object.fromEntries(windows.filter((w) => w.name !== "(idle)").map((w) => [w.name, w.to - w.from]));
-  return { ...analysed, stop, mainTid, workerEmptied: workerEmptiedFromLog(d.stderr()), windowSecs };
+  return { ...analysed, stop, mainTid, workerEmptied: workerEmptiedFromLog(d.stderr()), windowSecs, windowsAt: windows };
 }
 
 /** A workload's window on the trace's clock (seconds since the epoch). */
@@ -529,7 +531,7 @@ export interface TraceWindow {
  * The trace → each window's counts. Pure (a row feeds it lines). `stop` is how the traced daemon ended (liveRun's
  * reading); `configured` is RELAY_DB_PATH, named in a fault only.
  */
-export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid" | "workerEmptied" | "windowSecs"> {
+export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid" | "workerEmptied" | "windowSecs" | "windowsAt"> {
   const fault = (why: string): never => {
     throw new Error(`INSTRUMENT FAULT (fsync-count): ${why}`);
   };

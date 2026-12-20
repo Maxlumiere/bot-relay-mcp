@@ -45,7 +45,7 @@ describe.skipIf(!on)("PROBE: fsyncs per thread under the checkpoint worker and t
         if (label !== "non-checkpoint") return;
         const own = evs.map((x, k) => ({ ...x, k })).filter((x) => x.e.pid === e.pid);
         const at = own.findIndex((x) => x.k === i);
-        const ctx = own.slice(Math.max(0, at - 6), at + 5).map((x) => `${x.k === i ? ">>" : "  "} ${x.e.t.toFixed(6)} ${x.e.call} ${x.e.file}${x.e.len !== undefined ? ` len ${x.e.len}` : ""}${x.e.off !== undefined ? ` off ${x.e.off}` : ""} [${x.label}]`);
+        const ctx = own.slice(Math.max(0, at - 6), at + 41).map((x) => `${x.k === i ? ">>" : "  "} ${x.e.t.toFixed(6)} ${x.e.call} ${x.e.file}${x.e.len !== undefined ? ` len ${x.e.len}` : ""}${x.e.off !== undefined ? ` off ${x.e.off}` : ""} [${x.label}]`);
         process.stderr.write(`PROBE run ${run} NON-CHECKPOINT fsync on tid ${e.pid}${e.pid === main ? " (MAIN)" : ""} at ${e.t.toFixed(6)}; its thread's events around it:\n${ctx.map((l) => `PROBE   ${l}`).join("\n")}\n`);
       });
       // Each WAL restart: its thread, and the last checkpoint before it (its thread, and how long before).
@@ -72,6 +72,7 @@ describe.skipIf(!on)("PROBE: fsyncs per thread under the checkpoint worker and t
       }
       v(`main-thread row (worker emptied ${r.workerEmptied})`, mt);
       v("barrier row", barrierVerdict(r.counts, r.windowSecs));
+      process.stderr.write(`PROBE run ${run} windows at: ${r.windowsAt.map((w) => `${w.name} ${w.from.toFixed(3)}-${w.to.toFixed(3)}`).join(" | ")}\n`);
       process.stderr.write(`PROBE run ${run} window seconds: ${JSON.stringify(Object.fromEntries(Object.entries(r.windowSecs).map(([k, x]) => [k, Number(x.toFixed(2))])))}\n`);
     }
     process.stderr.write(`PROBE TOTAL: WAL-restart fsyncs on the MAIN thread ${restartsMain}, on other threads ${restartsOther}\n`);
