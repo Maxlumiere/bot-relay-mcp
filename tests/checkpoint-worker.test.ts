@@ -56,6 +56,7 @@ function daemonDb(): { db: CompatDatabase; file: string } {
   return { db, file };
 }
 const autockpt = (db: CompatDatabase) => Number(db.pragma("wal_autocheckpoint", { simple: true }));
+const jsl = (db: CompatDatabase) => Number(db.pragma("journal_size_limit", { simple: true }));
 const write = (db: CompatDatabase, n: number) => {
   const ins = db.prepare("INSERT INTO t VALUES (?)");
   for (let i = 0; i < n; i++) ins.run(i);
@@ -109,6 +110,7 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     await until(() => w.state() === "running", 10_000, "the worker running");
     expect(w.workerPragmas()).toMatchObject({ checkpoint_fullfsync: 1, fullfsync: 1, busy_timeout: 0, wal_autocheckpoint: 0 });
     expect(autockpt(db), "the daemon connection checkpoints nothing itself while the worker is healthy").toBe(0);
+    expect(jsl(db), "ruling 764022c2: the daemon connection's -wal is truncated to its content after each restart").toBe(0);
     await w.stop();
     expect([w.state(), autockpt(db)]).toEqual(["stopped", 1000]);
   });
@@ -342,6 +344,107 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     await w.stop();
     db.close();
     expect(fs.existsSync(`${file}-wal`)).toBe(false);
+  });
+});
+
+/**
+ * RULING 764022c2: THE TRIGGER IS SIZE ONLY. A checkpoint runs when the WAL holds at least `thresholdPages` (T) pages, never
+ * on a period, so a sparse load pays no WAL restart (each restart is a header F_FULLFSYNC on the daemon's MAIN thread) and a
+ * dense one pays at most 1 per T frames. `journal_size_limit = 0` on the daemon connection makes the -wal file's size track
+ * its content after each restart, so the size signal stays true cycle after cycle.
+ *
+ * The workload is DETERMINISTIC: each commit rewrites one row of a one-row table, ONE frame (calibrated in the row: the
+ * WAL of 10 such commits, from empty, is exactly 10 frames). A restart needs a checkpoint that backfilled, so the rows
+ * bound `backfills` (an upper bound on restarts).
+ */
+describe("SIZE-ONLY TRIGGER (ruling 764022c2): sparse loads checkpoint nothing, dense loads at most once per T frames, the -wal file does not ratchet", { timeout: 60_000 }, () => {
+  const PAGE_FRAME = 4096 + 24;
+  /** A daemon connection with the one-row table, its WAL emptied, and the one-frame-per-commit premise MEASURED. */
+  function oneFrameDb(): { db: CompatDatabase; file: string; commit: () => void } {
+    const { db, file } = daemonDb();
+    expect(Number(db.pragma("page_size", { simple: true }))).toBe(4096);
+    db.exec("CREATE TABLE u (x INTEGER NOT NULL)");
+    db.prepare("INSERT INTO u VALUES (0)").run();
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    expect(fs.statSync(`${file}-wal`).size, "the WAL emptied before the calibration").toBe(0);
+    const upd = db.prepare("UPDATE u SET x = ? WHERE rowid = 1");
+    let n = 0;
+    const commit = () => void upd.run(++n);
+    for (let i = 0; i < 10; i++) commit();
+    expect(fs.statSync(`${file}-wal`).size, "CALIBRATION: 10 commits wrote exactly 10 frames").toBe(32 + 10 * PAGE_FRAME);
+    return { db, file, commit };
+  }
+  /** `frames` one-frame commits in chunks of `chunk`, a pause after each; the largest -wal file size seen. */
+  async function dense(file: string, commit: () => void, frames: number, chunk = 8, pauseMs = 30): Promise<number> {
+    let maxWal = 0;
+    for (let done = 0; done < frames; ) {
+      for (let i = 0; i < chunk && done < frames; i++, done++) commit();
+      maxWal = Math.max(maxWal, fs.statSync(`${file}-wal`).size);
+      await sleep(pauseMs);
+    }
+    return maxWal;
+  }
+
+  it("SPARSE: bursts of 1-5 frames, each followed by an idle of more than 3 old periods → NO checkpoint at all (no restart)", async () => {
+    const { db, commit } = oneFrameDb();
+    const w = started(db, { thresholdPages: 1000 });
+    await until(() => w.state() === "running");
+    for (const burst of [1, 5, 3, 2, 4, 1, 5]) {
+      for (let i = 0; i < burst; i++) commit();
+      await sleep(350); // 3 of the old 100 ms test periods, and a margin
+    }
+    const s = (await w.stats())!;
+    expect([s.checkpoints, s.backfills], JSON.stringify(s)).toEqual([0, 0]);
+  });
+
+  it("SPARSE KNOWN-BAD: the same load with a period trigger restored checkpoints (each such backfill lets the next write restart the WAL)", async () => {
+    const { db, commit } = oneFrameDb();
+    const w = started(db, { thresholdPages: 1000, _periodMsForTests: 100 });
+    await until(() => w.state() === "running");
+    for (const burst of [1, 5, 3, 2, 4, 1, 5]) {
+      for (let i = 0; i < burst; i++) commit();
+      await sleep(350);
+    }
+    expect((await w.stats())!.backfills).toBeGreaterThanOrEqual(1);
+  });
+
+  it("DENSE: 10 T frames written steadily → at most 1 backfilling checkpoint per T frames (+1)", async () => {
+    const T = 64;
+    const { db, file, commit } = oneFrameDb();
+    const w = started(db, { thresholdPages: T });
+    await until(() => w.state() === "running");
+    await dense(file, commit, 10 * T);
+    await sleep(200);
+    const s = (await w.stats())!;
+    expect(s.backfills, JSON.stringify(s)).toBeLessThanOrEqual(10 + 1);
+    expect(s.backfills, "the trigger fires on a dense load").toBeGreaterThanOrEqual(5);
+  });
+
+  it("RATCHET: across 8 dense cycles the -wal file stays within T pages plus one tick's growth and a margin", async () => {
+    const T = 64;
+    const { db, file, commit } = oneFrameDb();
+    const w = started(db, { thresholdPages: T });
+    await until(() => w.state() === "running");
+    const maxWal = await dense(file, commit, 8 * T);
+    const bound = 32 + (T + 32) * PAGE_FRAME; // a tick's growth (2 chunks of 8) and a margin of 16 frames
+    const s = (await w.stats())!;
+    expect(maxWal, `largest -wal ${maxWal} bytes, bound ${bound}; ${JSON.stringify(s)}`).toBeLessThanOrEqual(bound);
+    expect(s.backfills, "8 cycles ran").toBeGreaterThanOrEqual(6);
+  });
+
+  it("RATCHET KNOWN-BAD: journal_size_limit left unset → the file keeps its high-water size, so the size signal fails (the file grows past the bound, or the trigger fires far more than once per T frames)", async () => {
+    const T = 64;
+    const { db, file, commit } = oneFrameDb();
+    const w = started(db, { thresholdPages: T, _journalSizeLimitForTests: null });
+    await until(() => w.state() === "running");
+    expect(jsl(db), "the known-bad leaves the daemon connection's limit unset").toBe(-1);
+    const maxWal = await dense(file, commit, 8 * T);
+    await sleep(200);
+    const s = (await w.stats())!;
+    const grew = maxWal > 32 + (T + 32) * PAGE_FRAME;
+    const tooMany = s.backfills > 8 + 1;
+    process.stderr.write(`RATCHET KNOWN-BAD: largest -wal ${maxWal} bytes (bound ${32 + (T + 32) * PAGE_FRAME}), backfills ${s.backfills} for 8 T frames\n`);
+    expect(grew || tooMany, `largest -wal ${maxWal}, backfills ${s.backfills}`).toBe(true);
   });
 });
 
