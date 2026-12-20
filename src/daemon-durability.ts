@@ -21,7 +21,7 @@
 import { getDbPath, registerBeforeCloseDb } from "./db.js";
 import { driverOf, type CompatDatabase } from "./sqlite-compat.js";
 import { installCommitAccounting, type CommitAccounting } from "./commit-accounting.js";
-import { DurabilityBarrier, setProcessBarrier, walSyncPrimitive } from "./durable-barrier.js";
+import { DurabilityBarrier, setProcessBarrier, walSyncPrimitive, type WalPrimitiveOptions } from "./durable-barrier.js";
 import { log } from "./logger.js";
 
 export interface DaemonDurability {
@@ -29,14 +29,17 @@ export interface DaemonDurability {
   accounting: CommitAccounting | null;
   /** The read-back values (native), or null (wasm). */
   pragmas: { synchronous: number; fullfsync: number; checkpoint_fullfsync: number } | null;
-  /** Stop after the in-flight syncs, waiting at most `maxWaitMs` for them (the shutdown step). */
+  /**
+   * Stop after the in-flight sync, waiting at most `maxWaitMs` for it (the shutdown step). A sync still running past it:
+   * the before-close veto stays registered, so closeDb() waits its own bound and keeps the connection open if it must.
+   */
   stop(maxWaitMs: number): Promise<void>;
 }
 
 const readPragma = (db: CompatDatabase, name: "synchronous" | "fullfsync" | "checkpoint_fullfsync"): number =>
   Number((db as unknown as { prepare(s: string): { pluck(): { get(): unknown } } }).prepare(`PRAGMA ${name}`).pluck().get());
 
-export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean } = {}): DaemonDurability {
+export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean; primitive?: WalPrimitiveOptions } = {}): DaemonDurability {
   if (driverOf(db) !== "native") {
     const barrier = new DurabilityBarrier({ commitSeq: () => 0, inTransaction: () => false, primitive: null });
     setProcessBarrier(barrier);
@@ -61,27 +64,32 @@ export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean
     commitSeq: accounting.commitSeq,
     refresh: accounting.checkForeign,
     inTransaction: () => native.inTransaction,
-    primitive: walSyncPrimitive(getDbPath()),
+    primitive: walSyncPrimitive(getDbPath(), opts.primitive),
   });
   const offAdvance = accounting.onAdvance(() => barrier.noteCommit());
   barrier.noteCommit(); // the inherited state (seq 1) is not known durable yet
   setProcessBarrier(barrier);
-  const offClose = registerBeforeCloseDb(() => {
-    barrier.closeSync();
+  const detach = () => {
     offAdvance();
     accounting.uninstall();
     setProcessBarrier(null);
+  };
+  // Review R1 A2: the -wal handle closes BEFORE the connection on every close path; a hung sync vetoes the close.
+  const offClose = registerBeforeCloseDb(() => {
+    if (!barrier.closeSync()) return "keep-open";
+    detach();
   });
   return {
     barrier,
     accounting,
     pragmas,
     async stop(maxWaitMs: number) {
-      await barrier.close(maxWaitMs);
+      if (!(await barrier.close(maxWaitMs))) {
+        log.error(`[durable] the WAL sync is still running after ${maxWaitMs} ms: the handle stays open, and so will the daemon connection`);
+        return;
+      }
       offClose();
-      offAdvance();
-      accounting.uninstall();
-      setProcessBarrier(null);
+      detach();
     },
   };
 }
