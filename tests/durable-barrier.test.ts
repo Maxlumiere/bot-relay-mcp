@@ -614,19 +614,68 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
   const SETS = /\b(?:main\.)?(?:synchronous|fullfsync|checkpoint_fullfsync)\s*=/i;
   const code = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
 
-  it("only src/daemon-durability.ts sets these pragmas, in any call shape (no initializeDb, CLI, backup or conversion path does)", () => {
+  /**
+   * THE ONE ALLOWANCE besides the daemon connection (the landing order puts the checkpoint worker first): the worker's
+   * OWN connection sets exactly `checkpoint_fullfsync = 1` and `fullfsync = 1` (ADR-0056 §2.4: rev 3 §2.3 case 2 holds
+   * only when the checkpoint's own connection has them). Anchored like the guard's exception: the file is exactly
+   * src/checkpoint-worker-thread.ts; every line in it that sets one of these pragmas is one of exactly those two
+   * statements, each exactly once, on `db`; and every assignment of `db` in that file is the worker's own open of the
+   * daemon's database (`openNativeDb(cfg.dbPath, ...)`). Anything else (another file, another pragma, another value,
+   * another connection, another call shape) is a violation.
+   */
+  const WORKER_FILE = "src/checkpoint-worker-thread.ts";
+  const WORKER_SETS = ['db.pragma("checkpoint_fullfsync = 1");', 'db.pragma("fullfsync = 1");'];
+  const pragmaScope = (files: ReadonlyArray<{ rel: string; text: string }>): { hits: string[]; violations: string[] } => {
     const hits: string[] = [];
+    const violations: string[] = [];
+    for (const { rel, text } of files) {
+      const c = code(text);
+      if (!SETS.test(c)) continue;
+      hits.push(rel);
+      if (rel === "src/daemon-durability.ts") continue;
+      if (rel !== WORKER_FILE) {
+        violations.push(`${rel}: sets a durability pragma (only src/daemon-durability.ts and the worker's own connection may)`);
+        continue;
+      }
+      const lines = c.split("\n").map((l) => l.trim()).filter((l) => SETS.test(l));
+      for (const l of lines) if (!WORKER_SETS.includes(l)) violations.push(`${rel}: "${l}" is not one of the allowed statements`);
+      for (const w of WORKER_SETS) {
+        const n = lines.filter((l) => l === w).length;
+        if (n !== 1) violations.push(`${rel}: "${w}" appears ${n} times, exactly once is allowed`);
+      }
+      const assigns = [...c.matchAll(/\bdb\s*=(?!=)\s*([^;]*)/g)].map((m) => m[1].trim());
+      if (assigns.length === 0) violations.push(`${rel}: no assignment of db: the connection is not anchored`);
+      for (const a of assigns) if (!a.startsWith("openNativeDb(cfg.dbPath,")) violations.push(`${rel}: db is assigned from "${a.slice(0, 60)}", not the worker's own open`);
+    }
+    return { hits, violations };
+  };
+
+  it("only src/daemon-durability.ts sets these pragmas, plus the checkpoint worker's own connection (exactly checkpoint_fullfsync and fullfsync), in any call shape", () => {
+    const files: Array<{ rel: string; text: string }> = [];
     const walk = (d: string) => {
       for (const e of fs.readdirSync(d, { withFileTypes: true })) {
         const p = path.join(d, e.name);
         if (e.isDirectory()) walk(p);
-        else if (p.endsWith(".ts") && SETS.test(code(fs.readFileSync(p, "utf8")))) hits.push(path.relative(REPO, p).split(path.sep).join("/"));
+        else if (p.endsWith(".ts")) files.push({ rel: path.relative(REPO, p).split(path.sep).join("/"), text: fs.readFileSync(p, "utf8") });
       }
     };
     walk(path.join(REPO, "src"));
-    expect(hits).toEqual(["src/daemon-durability.ts"]);
+    const real = pragmaScope(files);
+    expect(real.violations).toEqual([]);
+    expect(real.hits.sort(), "both allowances are used (neither is stale)").toEqual(["src/checkpoint-worker-thread.ts", "src/daemon-durability.ts"]);
     expect(SETS.test(code(`db.exec("PRAGMA synchronous = NORMAL");`)), "KNOWN-BAD: an exec is seen").toBe(true);
     expect(SETS.test(code(`// db.exec("PRAGMA synchronous = NORMAL");`)), "a comment is not code").toBe(false);
+    // KNOWN-BADS, each from the real worker file with ONE change.
+    const worker = files.find((f) => f.rel === WORKER_FILE)!.text;
+    const bad = (rel: string, text: string) => pragmaScope([{ rel, text }]).violations;
+    expect(bad("src/other.ts", 'db.pragma("fullfsync = 1");'), "KNOWN-BAD: another file").not.toEqual([]);
+    expect(bad("src/checkpoint-worker.ts", worker), "KNOWN-BAD: the worker's statements in another file (the controller)").not.toEqual([]);
+    expect(bad(WORKER_FILE, worker.replace('db.pragma("fullfsync = 1");', 'db.pragma("fullfsync = 1");\n    db.pragma("synchronous = NORMAL");')), "KNOWN-BAD: another pragma").not.toEqual([]);
+    expect(bad(WORKER_FILE, worker.replace('db.pragma("fullfsync = 1");', 'db.pragma("fullfsync = 0");')), "KNOWN-BAD: another value").not.toEqual([]);
+    expect(bad(WORKER_FILE, worker.replace('db.pragma("fullfsync = 1");', 'db.pragma("fullfsync = 1");\n    idDb.pragma("fullfsync = 1");')), "KNOWN-BAD: another connection").not.toEqual([]);
+    expect(bad(WORKER_FILE, worker.replace('db.pragma("fullfsync = 1");', 'db.exec("PRAGMA fullfsync = 1");')), "KNOWN-BAD: another call shape").not.toEqual([]);
+    expect(bad(WORKER_FILE, worker.replace("db = openNativeDb(cfg.dbPath,", "db = openNativeDb(otherPath,")), "KNOWN-BAD: db is not the worker's own open").not.toEqual([]);
+    expect(bad(WORKER_FILE, worker), "CONTROL: the real worker file").toEqual([]);
   });
 
   it("initializeDb issues NO statement setting these pragmas, through any method (a runtime spy; KNOWN-BAD: a planted exec is seen)", async () => {
