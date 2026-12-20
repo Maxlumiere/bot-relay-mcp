@@ -48,7 +48,7 @@ describe("ADR-0056 PR-A: the foreign check's cost per effect on the bars' load (
     const d = startDaemonDurability(dbm.getDb(), { diag: true });
     const { startHttpServer } = await import("../src/transport/http.js");
     const server: HttpServer = startHttpServer(0, "127.0.0.1");
-    await new Promise((r) => setTimeout(r, 80));
+    if (!server.listening) await new Promise((r) => server.once("listening", r)); // readiness, not a fixed sleep (review R1 NIT)
     const port = (server.address() as { port: number }).port;
     const other = new Database(process.env.RELAY_DB_PATH);
     try {

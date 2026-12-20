@@ -13,6 +13,7 @@
  * Not covered (stated): child processes (each is its own process), and descriptors a native addon opens itself.
  */
 import fs from "node:fs";
+import path from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import { afterEach } from "vitest";
@@ -63,14 +64,20 @@ const noFd = (err: unknown) => (err as { code?: string } | null)?.code === "ENOE
 
 /**
  * THE ONE EXCEPTION (ruling b077d132, ADR-0056 PR-A): the durability barrier's -wal handle. SQLite holds no fcntl lock on
- * the -wal (MEASURED; pinned per OS in tests/durable-barrier-handle.test.ts), so its close drops nothing. Exact: the
- * IMMEDIATE caller is src/durable-barrier.ts (or its dist build), the ONE path opened is a held DB's -wal at its realpath,
- * and the flags are within O_RDONLY|O_NOFOLLOW (O_RDWR on Windows, where a read-only handle cannot be flushed). Any
- * other module, any other member of the family (the DB, the -shm), or any other flag is still a violation.
+ * the -wal (MEASURED; pinned per OS in tests/durable-barrier-handle.test.ts), so its close drops nothing. EXACT (review
+ * R1 C1): the IMMEDIATE caller is THIS repo's src/durable-barrier.ts (or its dist build), by absolute path; the ONE path
+ * opened is a held DB's -wal at its realpath; the flags are EXACTLY the ruled set: O_RDONLY|O_NOFOLLOW|O_CLOEXEC on
+ * Linux and macOS, O_RDWR on Windows (where a read-only handle cannot be flushed: MEASURED). Any other module (one merely
+ * named like it included), member of the family (the DB, the -shm) or flag set is still a violation.
  */
-const BARRIER_CALLER = /[\\/](?:src|dist)[\\/]durable-barrier\.(?:ts|js):\d+/;
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const BARRIER_FILES = [path.join(REPO_ROOT, "src", "durable-barrier.ts"), path.join(REPO_ROOT, "dist", "durable-barrier.js")];
+const O_CLOEXEC = process.platform === "linux" ? 0o2000000 : process.platform === "darwin" ? 0x1000000 : 0;
+const BARRIER_FLAGS =
+  process.platform === "win32" ? fs.constants.O_RDWR : fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? NaN) | O_CLOEXEC;
 function barrierWalOpen(args: unknown[], hits: string[], stack: string | undefined): boolean {
-  if (hits.length !== 1 || !BARRIER_CALLER.test(stack?.split("\n")[2] ?? "")) return false;
+  const caller = stack?.split("\n")[2] ?? "";
+  if (hits.length !== 1 || !BARRIER_FILES.some((f) => caller.includes(`(${f}:`) || caller.includes(` ${f}:`))) return false;
   const p = hits[0]!;
   if (!p.endsWith("-wal")) return false;
   let real: string;
@@ -80,9 +87,7 @@ function barrierWalOpen(args: unknown[], hits: string[], stack: string | undefin
     return false;
   }
   if (real !== p) return false;
-  const allowed = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (process.platform === "win32" ? fs.constants.O_RDWR : 0);
-  const flags = args[1];
-  return typeof flags === "number" && (flags & ~allowed) === 0;
+  return args[1] === BARRIER_FLAGS;
 }
 
 const anyFs = fs as unknown as Record<string, (...a: unknown[]) => unknown>;
