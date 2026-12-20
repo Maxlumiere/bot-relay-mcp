@@ -640,21 +640,29 @@ function migrateSchemaToV1_7(db: CompatDatabase): void {
  * ADR-0056 §2.4 (ruling d3c4beb2 (b)): what must happen BEFORE the daemon connection closes, on EVERY close path. The
  * checkpoint worker registers its synchronous stop here, so its connection never outlives the daemon's. Each runs once
  * per close, in registration order; a hook's throw is logged and never stops the close.
+ * ADR-0056 PR-A (review R1 A2): a hook that returns "keep-open" VETOES the connection's close (the durability barrier's
+ * -wal handle could not close in its bound: a hung sync). The connection then stays open and held, named in the log, so
+ * the handle never outlives it; a later closeDb() tries again, and process exit closes both.
  */
-const beforeCloseHooks = new Set<() => void>();
-export function registerBeforeCloseDb(hook: () => void): () => void {
+const beforeCloseHooks = new Set<() => void | "keep-open">();
+export function registerBeforeCloseDb(hook: () => void | "keep-open"): () => void {
   beforeCloseHooks.add(hook);
   return () => beforeCloseHooks.delete(hook);
 }
 
 export function closeDb(): void {
   const db = _db;
+  let keepOpen = false;
   for (const hook of [...beforeCloseHooks]) {
     try {
-      hook();
+      if (hook() === "keep-open") keepOpen = true;
     } catch (err) {
       log.warn(`[db] a before-close step failed (the close goes on): ${(err as Error).message}`);
     }
+  }
+  if (keepOpen && db) {
+    log.error("[db] the daemon connection is KEPT OPEN: a before-close step could not finish in its bound (a hung WAL sync); closing it now would invert the required order");
+    return;
   }
   try {
     // A close can throw: a refused final write-back under wasm (reported by name), whose handles are cleared
