@@ -1,0 +1,53 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * TEMPORARY PROBE (scratch branch, never reviewed): which THREAD runs each fsync of the relay database once the checkpoint
+ * worker (ADR-0056 PR-W) and the durability barrier (PR-A) run. The question: after the worker's checkpoint backfills the
+ * whole WAL, does the next writer's WAL restart (32-byte header at offset 0, then a -wal fsync) run on the MAIN thread?
+ * Runs only with RELAY_FSYNC_PROBE=1, on Linux with strace.
+ */
+import { describe, expect, it } from "vitest";
+import { countLine, liveRun, straceUnavailable } from "./_helpers/fsync-count.js";
+
+const RUNS = Number(process.env.RELAY_FSYNC_PROBE_RUNS ?? "3");
+const on = process.env.RELAY_FSYNC_PROBE === "1" && straceUnavailable() === null;
+
+describe.skipIf(!on)("PROBE: fsyncs per thread under the checkpoint worker and the barrier", () => {
+  it("measure", { timeout: 600_000 }, async () => {
+    let restartsMain = 0;
+    let restartsOther = 0;
+    for (let run = 1; run <= RUNS; run++) {
+      const r = await liveRun({ onWindow: (n) => process.stderr.write(`PROBE run ${run} window ${n}\n`) });
+      const main = r.mainTid;
+      process.stderr.write(`PROBE run ${run}: main tid ${main}, stop ${r.stop}, ${r.straceLines} strace lines, db ${r.dbFile}\n`);
+      process.stderr.write(`PROBE run ${run} ${countLine("(idle)", r.idleCounts)}\n`);
+      for (const [name, c] of Object.entries(r.counts)) process.stderr.write(`PROBE run ${run} ${countLine(name, c)}\n`);
+      // Every fsync-class event, with its thread and label (the role: main or another tid).
+      const tids = new Map<number, Map<string, number>>();
+      for (const { e, label } of r.labelled) {
+        if (!["fsync", "fdatasync", "sync_file_range"].includes(e.call)) continue;
+        const m = tids.get(e.pid) ?? new Map<string, number>();
+        m.set(label, (m.get(label) ?? 0) + 1);
+        tids.set(e.pid, m);
+      }
+      for (const [tid, m] of tids) process.stderr.write(`PROBE run ${run} tid ${tid}${tid === main ? " (MAIN)" : ""}: ${[...m].map(([l, n]) => `${l} ${n}`).join(", ")}\n`);
+      // Each WAL restart: its thread, and the last checkpoint before it (its thread, and how long before).
+      let lastCkpt: { tid: number; t: number } | null = null;
+      for (const { e, label } of r.labelled) {
+        if (label === "checkpoint-db") lastCkpt = { tid: e.pid, t: e.t };
+        if (label !== "wal-restart") continue;
+        if (e.pid === main) restartsMain++;
+        else restartsOther++;
+        process.stderr.write(
+          `PROBE run ${run} WAL-RESTART fsync at ${e.t.toFixed(6)} on tid ${e.pid}${e.pid === main ? " (MAIN)" : ""}; last checkpoint before it: ${lastCkpt ? `tid ${lastCkpt.tid}${lastCkpt.tid === main ? " (MAIN)" : ""}, ${((e.t - lastCkpt.t) * 1000).toFixed(1)} ms earlier` : "none"}\n`,
+        );
+      }
+      expect(r.stop).toBe("exit 0");
+      expect(main, "the main thread's tid was read").not.toBeNull();
+    }
+    process.stderr.write(`PROBE TOTAL: WAL-restart fsyncs on the MAIN thread ${restartsMain}, on other threads ${restartsOther}\n`);
+  });
+});

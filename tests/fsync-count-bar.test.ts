@@ -100,14 +100,25 @@ describe("the fsync-count instrument (pure; always runs): the strace parser and 
   it("frames and commits: a commit is a frame whose 'size after commit' field is non-zero", () => {
     const c = countAll([L.frame(1), L.page(), L.frame(2, 2), L.page(), L.frame(3, 3), L.page()]);
     expect([c.frames, c.commits]).toEqual([3, 2]);
-    expect(c.fsyncs).toEqual({ checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0 });
+    expect(c.fsyncs).toEqual({ checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0, barrier: 0 });
   });
 
   it("a checkpoint (fsync -wal, write back, fsync the db) and the next WAL restart are CHECKPOINT fsyncs, counted once", () => {
     const c = countAll([L.frame(2, 2), L.page(), L.fsyncWal(), L.dbWrite(), L.dbWrite(), L.fsyncDb(), L.walHeader(), L.fsyncWal(), L.frame(2, 2), L.page()]);
     expect(c.checkpoints).toBe(1);
-    expect(c.fsyncs).toEqual({ checkpointWal: 1, checkpointDb: 1, walRestart: 1, nonCheckpoint: 0 });
+    expect(c.fsyncs).toEqual({ checkpointWal: 1, checkpointDb: 1, walRestart: 1, nonCheckpoint: 0, barrier: 0 });
     expect(c.commits).toBe(2);
+  });
+
+  it("PER THREAD: another thread's events interleaved in a checkpoint's write-back do not break it; the main thread's fsyncs are counted by label", () => {
+    const other = (l: string) => l.replace(/^4321 /, "777 ");
+    // tid 777 (a worker) runs the checkpoint; tid 4321 (main) writes a frame in the middle of it, then restarts the WAL.
+    const ev = parse([other(L.fsyncWal()), L.frame(2, 2), other(L.dbWrite()), L.page(), other(L.fsyncDb()), L.walHeader(), L.fsyncWal()]);
+    const c = countWindow(ev, labelEvents(ev), 0, Number.MAX_SAFE_INTEGER, 4321);
+    expect([c.checkpoints, c.fsyncs.checkpointWal, c.fsyncs.walRestart, c.fsyncs.nonCheckpoint], JSON.stringify(c)).toEqual([1, 1, 1, 0]);
+    expect(c.mainThread, "the restart ran on the main thread; the checkpoint did not").toEqual({ total: 1, checkpoint: 0, walRestart: 1, nonCheckpoint: 0, barrier: 0 });
+    const flat = parse([L.fsyncWal(), L.frame(2, 2), L.dbWrite(), L.fsyncDb()]);
+    expect(countWindow(flat, labelEvents(flat), 0, Number.MAX_SAFE_INTEGER).checkpoints, "KNOWN-BAD: one thread's frame inside the write-back is no checkpoint").toBe(0);
   });
 
   it("KNOWN-BAD shape: an fsync of -wal after a commit, with no write-back after it (synchronous=FULL), is NON-checkpoint", () => {
@@ -196,6 +207,14 @@ describe("review R1 (#546) A1/A2: the trace analysis fails CLOSED (pure; always 
 
   it("CONTROL: a complete trace of one commit counts it", () => {
     expect(run(good()).counts.w.commits).toBe(1);
+  });
+  it("ADR-0056 PR-A: an fsync on the descriptor opened READ-ONLY on -wal is a BARRIER sync, not a non-checkpoint fsync; a read-write open is not", () => {
+    const open = (fd: number, flags: string) => `100  9.500000 openat(AT_FDCWD<${R}>, ${q(`${DBF}-wal`)}, ${flags}) = ${fd}<${DBF}-wal>`;
+    const sync = (fd: number) => `200  10.500000 fsync(${fd}<${DBF}-wal>) = 0`;
+    const ro = run([open(9, "O_RDONLY|O_NOFOLLOW|O_CLOEXEC"), frame("10.000000"), page("10.000100"), sync(9), EXIT], "exit 0");
+    expect([ro.counts.w.fsyncs.barrier, ro.counts.w.fsyncs.nonCheckpoint], JSON.stringify(ro.counts.w)).toEqual([1, 0]);
+    const rw = run([open(9, "O_RDWR|O_CREAT|O_CLOEXEC, 0644"), frame("10.000000"), page("10.000100"), sync(9), EXIT], "exit 0");
+    expect([rw.counts.w.fsyncs.barrier, rw.counts.w.fsyncs.nonCheckpoint], "KNOWN-BAD: SQLite's own read-write descriptor").toEqual([0, 1]);
   });
   it("A1: a rename of a database file during the run is an INSTRUMENT FAULT (later fsyncs would otherwise drop silently)", () => {
     const lines = [frame("10.000000"), `100  10.100000 renameat2(AT_FDCWD, ${q(`${DBF}-wal`)}, AT_FDCWD, ${q(`${DBF}-wal.old`)}, 0) = 0`, `100  10.200000 fsync(5<${DBF}-wal.old>) = 0`, EXIT];

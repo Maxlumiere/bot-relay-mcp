@@ -1,0 +1,43 @@
+name: fsync thread probe (temporary, scratch branch only)
+
+on:
+  push:
+    branches: [probe/fsync-thread]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: fsync thread probe (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Install strace only if missing
+        run: command -v strace || { sudo apt-get update && sudo apt-get install -y strace; }
+      - name: Tools
+        run: |
+          strace -V
+          cat /proc/sys/kernel/yama/ptrace_scope
+          node -v
+      - name: The count bar's pure rows (the per-thread labelling)
+        run: npx vitest run tests/fsync-count-bar.test.ts
+      - name: PROBE, which thread runs each fsync (3 runs of the count bar's workloads)
+        timeout-minutes: 15
+        env:
+          RELAY_FSYNC_PROBE: '1'
+          RELAY_FSYNC_PROBE_RUNS: '3'
+        run: npx vitest run tests/fsync-thread-probe.test.ts

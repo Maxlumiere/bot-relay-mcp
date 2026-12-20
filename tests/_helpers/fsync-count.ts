@@ -36,7 +36,12 @@ import { spawnDaemonReady } from "./spawn-daemon-ready.js";
 
 /** One syscall strace saw, on one of the relay database's files. */
 export interface FsEvent {
+  /** The calling THREAD's id (strace -f prints the tid); the daemon's main thread has tid == its pid. */
   pid: number;
+  /** The descriptor. */
+  fd?: number;
+  /** ADR-0056 PR-A: the call is on the durability barrier's own read-only -wal descriptor (an openat the trace saw). */
+  barrier?: boolean;
   /** Seconds since the epoch (strace -ttt). */
   t: number;
   call: "fsync" | "fdatasync" | "write" | "pwrite64" | "pwritev" | "pwritev2" | "sync_file_range";
@@ -56,7 +61,7 @@ const CALLS = new Set(["fsync", "fdatasync", "write", "pwrite64", "pwritev", "pw
 /** Calls that change which file a path names: one on a database file during a run is an INSTRUMENT FAULT. */
 const IDENTITY_CALLS = new Set(["rename", "renameat", "renameat2", "unlink", "unlinkat"]);
 /** What strace traces: the counted calls, the identity calls, and close (a descriptor's lifetime). */
-export const TRACED_CALLS: readonly string[] = [...CALLS, ...IDENTITY_CALLS, "close"];
+export const TRACED_CALLS: readonly string[] = [...CALLS, ...IDENTITY_CALLS, "close", "openat"];
 const SYNCS = new Set(["fsync", "fdatasync", "sync_file_range"]);
 export const WAL_FRAME_HEADER = 24;
 export const WAL_HEADER = 32;
@@ -111,7 +116,7 @@ export function parseStraceLine(line: string, dbPath: string): FsEvent | null {
   if (!m || !CALLS.has(m[3])) return null;
   const file = relayFile(decodeStracePath(m[5]), dbPath);
   if (file === null) return null;
-  const ev: FsEvent = { pid: Number(m[1]), t: Number(m[2]), call: m[3] as FsEvent["call"], file };
+  const ev: FsEvent = { pid: Number(m[1]), t: Number(m[2]), call: m[3] as FsEvent["call"], file, fd: Number(m[4]) };
   if (!SYNCS.has(ev.call)) {
     const w = /^, "((?:\\x[0-9a-f]{2})*)"(?:\.\.\.)?, (\d+)(?:, (\d+))?(?:\)| <unfinished \.\.\.>$)/.exec(m[6]);
     if (w) {
@@ -130,11 +135,19 @@ export interface Counts {
   commits: number;
   /** Checkpoints, each counted once by its database fsync. */
   checkpoints: number;
-  fsyncs: { checkpointWal: number; checkpointDb: number; walRestart: number; nonCheckpoint: number };
+  fsyncs: { checkpointWal: number; checkpointDb: number; walRestart: number; nonCheckpoint: number; barrier: number };
+  /** The fsyncs (any label) the daemon's MAIN thread ran, by label (counted only when the main thread's tid is known). */
+  mainThread: { total: number; checkpoint: number; walRestart: number; nonCheckpoint: number; barrier: number };
 }
-export type Label = "frame" | "commit-frame" | "wal-header" | "checkpoint-wal" | "checkpoint-db" | "wal-restart" | "non-checkpoint" | "write";
+export type Label = "frame" | "commit-frame" | "wal-header" | "checkpoint-wal" | "checkpoint-db" | "wal-restart" | "non-checkpoint" | "barrier-sync" | "write";
 
-export const emptyCounts = (): Counts => ({ frames: 0, commits: 0, checkpoints: 0, fsyncs: { checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0 } });
+export const emptyCounts = (): Counts => ({
+  frames: 0,
+  commits: 0,
+  checkpoints: 0,
+  fsyncs: { checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0, barrier: 0 },
+  mainThread: { total: 0, checkpoint: 0, walRestart: 0, nonCheckpoint: 0, barrier: 0 },
+});
 
 /**
  * Labels every event of the stream, in strace's order (the classification looks ahead to the next relay-file event,
@@ -146,6 +159,29 @@ function shortWrite(e: FsEvent): never {
 }
 
 export function labelEvents(events: readonly FsEvent[]): Label[] {
+  // Per THREAD: SQLite runs a checkpoint's write-back, and a WAL restart's header write and fsync, on ONE thread, so each
+  // sequence is read in its own thread's order; another thread's events interleaved in strace's stream cannot break it.
+  // The barrier's syncs (its own read-only -wal descriptor) are their own label, never part of a sequence.
+  const labels = new Array<Label>(events.length);
+  const byThread = new Map<number, number[]>();
+  events.forEach((e, i) => {
+    if (e.barrier) {
+      labels[i] = SYNCS.has(e.call) ? "barrier-sync" : "write";
+      return;
+    }
+    const list = byThread.get(e.pid) ?? [];
+    list.push(i);
+    byThread.set(e.pid, list);
+  });
+  for (const idx of byThread.values()) {
+    const own = labelSequence(idx.map((i) => events[i]));
+    idx.forEach((i, k) => (labels[i] = own[k]));
+  }
+  return labels;
+}
+
+/** One thread's events, in order: their labels. */
+function labelSequence(events: readonly FsEvent[]): Label[] {
   const labels: Label[] = [];
   let afterWalHeader = false;
   // Review R1 A3: a WAL fsync is a CHECKPOINT fsync only when it opens a validated write-back sequence: one or more
@@ -194,10 +230,18 @@ export function labelEvents(events: readonly FsEvent[]): Label[] {
 }
 
 /** Counts the labelled events whose stamp is inside [from, to] (seconds). */
-export function countWindow(events: readonly FsEvent[], labels: readonly Label[], from: number, to: number): Counts {
+export function countWindow(events: readonly FsEvent[], labels: readonly Label[], from: number, to: number, mainTid?: number): Counts {
   const c = emptyCounts();
   events.forEach((e, i) => {
     if (e.t < from || e.t > to) return;
+    if (mainTid !== undefined && e.pid === mainTid && SYNCS.has(e.call)) {
+      c.mainThread.total++;
+      const l = labels[i];
+      if (l === "checkpoint-wal" || l === "checkpoint-db") c.mainThread.checkpoint++;
+      else if (l === "wal-restart") c.mainThread.walRestart++;
+      else if (l === "barrier-sync") c.mainThread.barrier++;
+      else c.mainThread.nonCheckpoint++;
+    }
     switch (labels[i]) {
       case "commit-frame":
         c.commits++;
@@ -218,6 +262,9 @@ export function countWindow(events: readonly FsEvent[], labels: readonly Label[]
         break;
       case "non-checkpoint":
         c.fsyncs.nonCheckpoint++;
+        break;
+      case "barrier-sync":
+        c.fsyncs.barrier++;
         break;
       default:
         break;
@@ -265,7 +312,7 @@ export function frameBand(runs: readonly number[]): { min: number; max: number }
 }
 
 export function countLine(name: string, c: Counts): string {
-  return `FSYNC-COUNT ${name} | commits ${c.commits} | WAL frames ${c.frames} | checkpoints ${c.checkpoints} | fsyncs: checkpoint -wal ${c.fsyncs.checkpointWal}, checkpoint db ${c.fsyncs.checkpointDb}, WAL restart ${c.fsyncs.walRestart}, non-checkpoint ${c.fsyncs.nonCheckpoint}`;
+  return `FSYNC-COUNT ${name} | commits ${c.commits} | WAL frames ${c.frames} | checkpoints ${c.checkpoints} | fsyncs: checkpoint -wal ${c.fsyncs.checkpointWal}, checkpoint db ${c.fsyncs.checkpointDb}, WAL restart ${c.fsyncs.walRestart}, non-checkpoint ${c.fsyncs.nonCheckpoint}, barrier ${c.fsyncs.barrier} | main thread: ${c.mainThread.total} (checkpoint ${c.mainThread.checkpoint}, WAL restart ${c.mainThread.walRestart}, non-checkpoint ${c.mainThread.nonCheckpoint}, barrier ${c.mainThread.barrier})`;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -304,6 +351,10 @@ export interface LiveRun {
   stop: string;
   /** The database file the daemon wrote (strace's path for it). */
   dbFile: string;
+  /** The daemon's main thread (its pid, read from /proc while it ran), or null when it could not be read. */
+  mainTid: number | null;
+  /** Every relay-file event, labelled, in strace's order (a probe's detail). */
+  labelled: Array<{ e: FsEvent; label: Label }>;
 }
 
 /** The distinct `-wal` paths written under `root` in a strace stream (writes only: any write call names it). */
@@ -374,6 +425,7 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
     }).then((r) => r.text());
   const windows: Array<{ name: string; from: number; to: number }> = [];
   let stop = "";
+  const mainTid = tracedPid(d.child);
   try {
     await sleep(500);
     const idleFrom = Date.now() / 1000;
@@ -407,11 +459,11 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
   const lines = fs.readFileSync(trace, "utf8").split("\n");
   let analysed: Omit<LiveRun, "stop">;
   try {
-    analysed = analyzeTrace(lines, fs.realpathSync(root), windows, stop, dbPath);
+    analysed = analyzeTrace(lines, fs.realpathSync(root), windows, stop, dbPath, mainTid ?? undefined);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
-  return { ...analysed, stop };
+  return { ...analysed, stop, mainTid };
 }
 
 /** A workload's window on the trace's clock (seconds since the epoch). */
@@ -425,7 +477,7 @@ export interface TraceWindow {
  * The trace → each window's counts. Pure (a row feeds it lines). `stop` is how the traced daemon ended (liveRun's
  * reading); `configured` is RELAY_DB_PATH, named in a fault only.
  */
-export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = ""): Omit<LiveRun, "stop"> {
+export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid"> {
   const fault = (why: string): never => {
     throw new Error(`INSTRUMENT FAULT (fsync-count): ${why}`);
   };
@@ -458,7 +510,14 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
   // ASSUMED: one traced process (the daemon spawns nothing during the workloads), so a descriptor number names one
   // file until its close, whichever thread uses it.
   const fds = new Map<string, string>();
-  const pending = new Map<string, { call: string; path: string; ev?: FsEvent }>();
+  /** ADR-0056 PR-A: descriptors the barrier opened on -wal READ-ONLY (the only read-only open of a database file). */
+  const barrierFds = new Set<string>();
+  const pending = new Map<string, { call: string; path: string; ev?: FsEvent; readOnly?: boolean }>();
+  const opened = (fd: string, p: string, readOnly: boolean) => {
+    fds.set(fd, p);
+    if (readOnly && p === `${dbFile}-wal`) barrierFds.add(fd);
+    else barrierFds.delete(fd);
+  };
   // The measured span: SQLite itself creates and unlinks -journal at the database's creation, and removes -wal and -shm
   // at the last close (MEASURED, the calibration's trace), so identity changes are faults only between the first
   // window's start and the last window's end, where every counted event lies.
@@ -482,8 +541,13 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
       if (p === undefined) continue;
       const r = /^<\.\.\. ([a-z0-9_]+) resumed>.*\) = (-?\d+)/.exec(rest);
       if (!r || r[1] !== p.call) ambiguous(line);
+      if (p.call === "openat" && Number(r![2]) < 0) {
+        pending.delete(tid); // a failed open (e.g. the barrier finding no -wal) names no descriptor
+        continue;
+      }
       if (Number(r![2]) < 0) fault(`a failed ${p.call} on ${p.path}: ${line.slice(0, 200)}`);
       if (p.ev && !SYNCS.has(p.ev.call)) p.ev.ret = Number(r![2]); // a resumed write's result (review R2)
+      if (p.call === "openat") opened(r![2], p.path, p.readOnly === true);
       pending.delete(tid);
       continue;
     }
@@ -499,9 +563,25 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
       if (hit && inSpan(Number(head[2]))) fault(`${name} of ${hit} during the run: records on it would then name another path (review R1 A1)`);
       continue;
     }
+    if (name === "openat") {
+      const o = /^(?:AT_FDCWD|-?\d+)(?:<[^>]*>)?, "((?:\\x[0-9a-f]{2})*)", ([A-Z0-9_|]+)(?:, 0?[0-7]+)?(\) = (-?\d+)| <unfinished \.\.\.>$)/.exec(args);
+      if (!o) {
+        if (mentions(line)) ambiguous(line);
+        continue;
+      }
+      const target = decodeXx(o[1])?.toString("utf8") ?? "";
+      if (!family.has(target)) continue;
+      const readOnly = !/\bO_(RDWR|WRONLY)\b/.test(o[2]);
+      if (o[4] === undefined) pending.set(tid, { call: "openat", path: target, readOnly });
+      else if (Number(o[4]) >= 0) opened(o[4], target, readOnly);
+      continue;
+    }
     const fdm = /^(\d+)<(.*?)>/.exec(args);
     if (name === "close") {
-      if (fdm) fds.delete(fdm[1]);
+      if (fdm) {
+        fds.delete(fdm[1]);
+        barrierFds.delete(fdm[1]);
+      }
       continue;
     }
     if (!CALLS.has(name) || !fdm) {
@@ -520,6 +600,7 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
     if (ret && Number(ret[1]) < 0) fault(`a failed ${name} on ${p}: ${line.slice(0, 200)}`);
     const ev = parseStraceLine(line, dbFile);
     if (ev === null || (!SYNCS.has(name) && (ev.len === undefined || ev.head === undefined))) ambiguous(line);
+    if (barrierFds.has(fdm[1])) ev!.barrier = true;
     if (unfinished) pending.set(tid, { call: name, path: p, ev: ev! });
     events.push(ev!);
   }
@@ -528,10 +609,10 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
   const counts: Record<string, Counts> = {};
   let idleCounts = emptyCounts();
   for (const w of windows) {
-    const c = countWindow(events, labels, w.from, w.to);
+    const c = countWindow(events, labels, w.from, w.to, mainTid);
     if (w.name === "(idle)") idleCounts = c;
     else counts[w.name] = c;
   }
-  return { counts, straceLines: lines.length, idleCounts, dbFile };
+  return { counts, straceLines: lines.length, idleCounts, dbFile, labelled: events.map((e, i) => ({ e, label: labels[i] })) };
 }
 
