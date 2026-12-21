@@ -5,8 +5,8 @@
 // See LICENSE for full terms.
 
 /**
- * ci.yml's scope job: what this run must cover. Prints `docs_only=<bool>`, `full=<bool>` and `deps_changed=<bool>`
- * (GITHUB_OUTPUT lines).
+ * ci.yml's scope job: what this run must cover. Prints `docs_only=<bool>`, `full=<bool>`, `deps_changed=<bool>` and
+ * `draft_scoped=<bool>` (GITHUB_OUTPUT lines).
  *   docs_only     a PULL REQUEST whose every changed file is Markdown or under docs/ (base...head). Never on a push,
  *                 the nightly or a dispatch: main always runs the full scope. Unknown (a git error) is NOT docs-only.
  *   full          run the macOS, Windows and timing-bars jobs. False for a DRAFT pull request without the
@@ -20,7 +20,10 @@
  *                 or a `before` that is not an ancestor of the new head, a git error) is TRUE.
  *                 When false, the audits in checks and the smoke REPORT high+ findings instead of failing
  *                 (scripts/lib/audit-mode.sh); a real publish always blocks.
- * Fails SAFE: any doubt means docs_only=false, full=true and deps_changed=true.
+ *   draft_scoped  the run is reduced BECAUSE the pull request is a draft without `ci-full` (never for a docs-only
+ *                 change, whose skips stay valid once it is ready): ci-ok then refuses to be the merge verdict if
+ *                 the PR is ready by the time it runs. Push, the nightly and a dispatch are full-scope by construction.
+ * Fails SAFE: any doubt means docs_only=false, full=true, deps_changed=true and draft_scoped=false.
  * Inputs (env): EVENT, PR_BASE, PR_HEAD, PUSH_BEFORE, PUSH_SHA, PUSH_FORCED ("true"/"false"), DRAFT ("true"/"false"),
  * CI_FULL ("true"/"false").
  */
@@ -52,15 +55,21 @@ export function depsChanged(changed) {
   return changed.some(isDepsPath);
 }
 
-/** Pure: the scope for an event and its changed files (null = unknown). */
+/**
+ * Pure: the scope for an event and its changed files (null = unknown). `draftScoped`: the run is reduced BECAUSE the
+ * pull request is a draft without `ci-full` (never for a docs-only change, whose skips stay valid once it is ready);
+ * ci-ok then refuses to be the merge verdict if the PR is ready by the time it runs. Push, the nightly and a dispatch
+ * are full-scope by construction.
+ */
 export function scope({ event, draft, ciFull, changed }) {
   const docsOnly = event === "pull_request" && Array.isArray(changed) && changed.length > 0 && changed.every(isDocPath);
   let full = true;
-  if (event === "pull_request" && draft && !ciFull) full = false;
+  const draftReduced = event === "pull_request" && draft && !ciFull;
+  if (draftReduced) full = false;
   if (docsOnly) full = false;
   // The nightly reports; every other event without a known, deps-free range blocks.
   const deps = event === "schedule" ? false : event === "pull_request" || event === "push" ? depsChanged(changed) : true;
-  return { docsOnly, full, depsChanged: deps };
+  return { docsOnly, full, depsChanged: deps, draftScoped: draftReduced && !docsOnly };
 }
 
 /** The diff range for this event, or null when it cannot be computed. */
@@ -111,6 +120,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const env = process.env;
   const changed = changedFor(env);
   const s = scope({ event: env.EVENT, draft: env.DRAFT === "true", ciFull: env.CI_FULL === "true", changed });
-  process.stderr.write(`scope: event=${env.EVENT} draft=${env.DRAFT} ci-full=${env.CI_FULL} changed=${changed === null ? "unknown" : changed.length} -> docs_only=${s.docsOnly} full=${s.full} deps_changed=${s.depsChanged}\n`);
-  process.stdout.write(`docs_only=${s.docsOnly}\nfull=${s.full}\ndeps_changed=${s.depsChanged}\n`);
+  process.stderr.write(`scope: event=${env.EVENT} draft=${env.DRAFT} ci-full=${env.CI_FULL} changed=${changed === null ? "unknown" : changed.length} -> docs_only=${s.docsOnly} full=${s.full} deps_changed=${s.depsChanged} draft_scoped=${s.draftScoped}\n`);
+  process.stdout.write(`docs_only=${s.docsOnly}\nfull=${s.full}\ndeps_changed=${s.depsChanged}\ndraft_scoped=${s.draftScoped}\n`);
 }

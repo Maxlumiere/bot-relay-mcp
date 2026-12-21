@@ -85,7 +85,7 @@ function seedWasmDb(c: Case, message: string, cfg: Record<string, unknown> = {},
   const r = spawnSync(process.execPath, [script], { encoding: "utf-8", env: baseEnv(c) });
   expect(r.status, r.stderr).toBe(0);
   const out = JSON.parse(r.stdout) as { token: string; senderToken: string };
-  const conv = spawnSync(process.execPath, [RELAY, "convert-journal", "--to", "wasm"], { encoding: "utf-8", env: baseEnv(c) });
+  const conv = spawnSync(process.execPath, [RELAY, "convert-journal", "--to", "wasm", "--config", c.cfg], { encoding: "utf-8", env: baseEnv(c) }); // --config: ruling 16534a5a
   expect(conv.status, `${conv.stdout}\n${conv.stderr}`).toBe(0);
   fs.writeFileSync(c.cfg, JSON.stringify({ sqlite_driver: "wasm", ...cfg }), { mode: 0o600 });
   return out;

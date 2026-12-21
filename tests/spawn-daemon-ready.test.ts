@@ -303,6 +303,17 @@ describe("item 9 row 11: whole lines only, a listening line split across chunks"
   }, 20_000);
 });
 
+describe("the wrapper option (the fsync-count bar runs the daemon under strace)", () => {
+  it.skipIf(process.platform === "win32")("a WRAPPER that runs node (/usr/bin/env here) is spawned as `program ...args node ...args`, and is ready on the daemon's own line", async () => {
+    const r = await attempt({ args: [FAKE], env: fakeEnv("ok"), wrapper: { program: "/usr/bin/env", args: [] }, timeoutMs: 10_000 });
+    expect("err" in r ? `threw: ${r.err.message}` : "resolved").toBe("resolved");
+    if ("ok" in r) {
+      expect(r.ok.child.spawnargs.slice(0, 3)).toEqual(["/usr/bin/env", process.execPath, FAKE]);
+      expect(r.ok.stderr()).toContain(`HTTP server listening on http://127.0.0.1:${r.ok.port}\n`);
+    }
+  }, 20_000);
+});
+
 type Impl = (o: Parameters<typeof spawnDaemonReady>[0]) => ReturnType<typeof spawnDaemonReady>;
 
 type HelperTimers = { setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>; clearTimeout: (h: ReturnType<typeof setTimeout>) => void };
@@ -848,12 +859,7 @@ const UNMIGRATED = new Set([
  * a server another process binds, and leaves this list when it moves to spawnDaemonReady (or its own entry says why it
  * stays). EXACT both ways, like UNMIGRATED.
  */
-const UNMIGRATED_LOCAL = new Set([
-  "tests/adr-0047-deploy-check.test.ts",
-  "tests/adr-0048-deploy-gate.test.ts",
-  "tests/helpers/relay-http-harness.ts",
-  "tests/v2-5-mcp-subscriptions-http.test.ts",
-]);
+const UNMIGRATED_LOCAL = new Set<string>([]);
 
 function walk(dir: string, out: string[] = []): string[] {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {

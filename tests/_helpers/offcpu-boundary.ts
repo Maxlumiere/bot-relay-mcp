@@ -5,7 +5,9 @@
 
 /**
  * THE FAILURE BOUNDARY around the off-CPU watch (Codex #453 R2): its WHOLE lifecycle (the import, the start, the stop
- * and the report) can never change a bar. Any failure prints one "offcpu: unavailable (<reason>)" line, and the bar's
+ * and the report) can never change a bar's result or exception. Its records are handed over (onRecords) for the
+ * ceiling's host-I/O exemption, which may turn a freeze into NOT_EVALUATED, never into a pass
+ * (tests/_helpers/host-io-exemption.ts). Any failure prints one "offcpu: unavailable (<reason>)" line, and the bar's
  * own result, or its own exception, comes out EXACTLY as the bar produced it (a reporting throw can never replace it).
  * The watch module is loaded only when RELAY_TIMING_OFFCPU=1; `load` and `log` are seams for the rows.
  */
@@ -14,7 +16,7 @@ type WatchModule = typeof import("./offcpu-watch.js");
 export async function withOffCpuWatch<T>(
   label: string,
   bar: () => Promise<T>,
-  deps: { env?: NodeJS.ProcessEnv; load?: () => Promise<WatchModule>; log?: (line: string) => void } = {},
+  deps: { env?: NodeJS.ProcessEnv; load?: () => Promise<WatchModule>; log?: (line: string) => void; onRecords?: (e: { supported: boolean; why?: string; records: import("./offcpu-watch.js").StallRecord[] }) => void } = {},
 ): Promise<T> {
   const env = deps.env ?? process.env;
   if (env.RELAY_TIMING_OFFCPU !== "1") return bar();
@@ -43,7 +45,10 @@ export async function withOffCpuWatch<T>(
   }
   if (mod !== null && watch !== null) {
     try {
-      for (const line of mod.offCpuLines(label, watch, await watch.stop())) log(line);
+      const records = await watch.stop();
+      for (const line of mod.offCpuLines(label, watch, records)) log(line);
+      // The host-I/O exemption's evidence (tests/_helpers/host-io-exemption.ts): handed over, never a verdict here.
+      deps.onRecords?.({ supported: watch.supported, why: watch.why, records });
     } catch (err) {
       log(`offcpu: unavailable (${why(err)})`);
     }

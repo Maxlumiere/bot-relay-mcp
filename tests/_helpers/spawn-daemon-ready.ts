@@ -54,7 +54,7 @@ export const SPAWN_READY_KILL_WAIT_MS = 5_000;
 export const SPAWN_READY_WORST_MS = SPAWN_READY_TIMEOUT_MS * SPAWN_READY_MAX_ATTEMPTS + SPAWN_READY_KILL_WAIT_MS;
 
 export interface SpawnDaemonReadyOptions {
-  /** The arguments after node (e.g. [dist/index.js]). The program is always process.execPath. */
+  /** The arguments after node (e.g. [dist/index.js]). The program is process.execPath (behind `wrapper`, if given). */
   args: string[];
   /** The child's environment; the helper sets RELAY_HTTP_PORT and RELAY_HTTP_HOST on top of it. */
   env: NodeJS.ProcessEnv;
@@ -66,6 +66,12 @@ export interface SpawnDaemonReadyOptions {
   maxAttempts?: number;
   /** Where a port comes from, default getFreePort (a test injects a decoy-held port). */
   pickPort?: () => Promise<number>;
+  /**
+   * A program that RUNS node (e.g. strace): spawned as `program ...args process.execPath ...opts.args`. Readiness,
+   * EADDRINUSE and the deadline are judged on the wrapper's stderr and exit, so it must pass the daemon's stderr through
+   * and exit with its status, and a kill of the wrapper must end the daemon (strace: --kill-on-exit). Default: none.
+   */
+  wrapper?: { program: string; args: string[] };
 }
 
 export interface ReadyDaemon {
@@ -233,7 +239,8 @@ type Outcome = { kind: "ready"; child: ChildProcess; tail: () => string } | { ki
 /** One attempt on one port: ready, the main listener's EADDRINUSE (the child has exited), or a throw. */
 function attemptOnce(opts: SpawnDaemonReadyOptions, host: string, port: number, timeoutMs: number, ctx: { n: number; ports: number[] }): Promise<Outcome> {
   return new Promise<Outcome>((resolve, reject) => {
-    const child = spawn(process.execPath, opts.args, {
+    const [program, args] = opts.wrapper ? [opts.wrapper.program, [...opts.wrapper.args, process.execPath, ...opts.args]] : [process.execPath, opts.args];
+    const child = spawn(program, args, {
       env: { ...opts.env, RELAY_HTTP_PORT: String(port), RELAY_HTTP_HOST: host },
       stdio: ["ignore", "pipe", "pipe"],
     });
