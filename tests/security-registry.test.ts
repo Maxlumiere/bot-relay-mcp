@@ -20,6 +20,7 @@
  * (Whether every security RULING names an invariant is a fleet-governance check, run outside this public repo.)
  */
 import { describe, it, expect, beforeAll } from "vitest";
+import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { CHECKS, collectPools, hiddenTests, loadRegistry, smokesNotRun, validateRegistry } from "../scripts/release-registry.mjs";
@@ -41,6 +42,18 @@ describe("the security invariant registry (the real one)", () => {
       expect(faults).toEqual([]);
     });
   }
+});
+
+describe("when the gate runs (.github/workflows/release-gate.yml)", () => {
+  it("a pull request that changes what an install resolves runs it: package.json and package-lock.json are trigger paths", () => {
+    const lines = fs.readFileSync(path.join(REPO, ".github", "workflows", "release-gate.yml"), "utf-8").split(/\r?\n/);
+    const from = lines.indexOf("    paths:", lines.indexOf("  pull_request:")) + 1;
+    const entry = /^ {6}- '([^']+)'$/;
+    const paths: string[] = [];
+    for (let i = from; entry.test(lines[i] ?? ""); i++) paths.push(entry.exec(lines[i])![1]);
+    expect(paths, "TWIN: the list was read").toContain("tests/release/**");
+    expect(paths).toEqual(expect.arrayContaining(["package.json", "package-lock.json"]));
+  });
 });
 
 describe("each registry rule CATCHES its violation (a fixture per rule, on a copy of the real registry)", () => {
