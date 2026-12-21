@@ -8,7 +8,7 @@
  * PLANTED here, and must be refused; an empty folder must pass. And the suite's own install step must refuse a planted folder
  * BEFORE npm runs: a fake npm records whether it was called. Last, a smoke step that gets no answer must END what it started.
  */
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -76,19 +76,26 @@ describe("the release install's clean room", () => {
 });
 
 describe("a smoke step is bounded", () => {
-  it("KNOWN-BAD: a door that never answers fails the step at its bound, and its request is ended, not left running", async () => {
-    let open = 0;
+  // The REQUESTS are watched, not the connections: Node 22's fetch keeps an aborted request's connection for its keep-alive time
+  // (MEASURED: 22.24.0 closes it 4.0 s after the abort, 24.13.0 at once).
+  it("KNOWN-BAD: a door that never answers fails the step at its bound, and its requests are ended, not left running", async () => {
     const server = http.createServer(() => {}); // accepts, never answers
-    server.on("connection", (s) => {
-      open++;
-      s.on("close", () => open--);
-    });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const real = globalThis.fetch;
+    const requests: Array<Promise<string>> = [];
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation((...a: Parameters<typeof fetch>) => {
+      const p = real(...a);
+      requests.push(p.then(() => "answered", (e: Error) => e.name));
+      return p;
+    });
     try {
       await expect(smokeLegacy({ baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}` }, 300)).rejects.toThrow(/^smoke: the legacy \/mcp door: no answer within 300 ms$/);
-      for (const end = Date.now() + 3_000; Date.now() < end && open > 0; ) await new Promise((r) => setTimeout(r, 20));
-      expect(open, "connections left open after the step ended").toBe(0);
+      await new Promise((r) => setTimeout(r, 200)); // whatever the step's own cleanup still sends
+      expect(requests.length, "precondition: the step sent a request").toBeGreaterThan(0);
+      const ended = await Promise.race([Promise.all(requests), new Promise<string>((r) => setTimeout(() => r("still running"), 2_000))]);
+      expect(ended, "every request ended by the abort").toEqual(requests.map(() => "AbortError"));
     } finally {
+      spy.mockRestore();
       server.closeAllConnections();
       await new Promise<void>((r) => server.close(() => r()));
     }
