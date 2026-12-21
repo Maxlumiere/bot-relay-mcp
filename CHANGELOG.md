@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### A daemon that says it is listening is ready for the hooks
+
+- **Fixed:** the daemon logged `HTTP server listening on ...` before it wrote its owner record, which the hooks need to
+  register an agent. A session that started in between was not registered. It now binds, writes the record, then logs the
+  line. When 127.0.0.1 cannot reach the listener, the line waits for the record of the local listener opened for the hooks.
+- **Changed:** if the record cannot be written, the relay still serves, and the line ends with
+  `; owner record NOT written: <reason>`.
+- **Fixed:** when the session-start hook skips a registration because there is no owner record, its verdict says so
+  (`registration skipped: no owner record`, or that the daemon is unreachable). For a new agent it used to blame a wrong
+  instance's database; for an agent already registered it gave no reason for the skip.
+
 ### `@hono/node-server` 1.19.20
 
 - **Security:** the `@hono/node-server` override floor rises to `^1.19.20` in both manifests. 1.19.20 fixes six advisories.
