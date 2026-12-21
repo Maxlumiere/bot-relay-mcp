@@ -845,7 +845,6 @@ const UNMIGRATED = new Set([
   "tests/f1-286-codex-r1.test.ts",
   "tests/inv-db-01-single-owner-blackbox.test.ts", // 2d: its racers are MEANT to exit (losers), which spawnDaemonReady treats as a failure
   "tests/sec-20-revoked-cannot-send.test.ts",
-  "tests/v2-16-0-fresh-install-smoke.test.ts",
   "tests/v2-24-2-relay-send-operator-auth.test.ts",
   "tests/v2-6-2-recovery-flow.test.ts",
 ]);
