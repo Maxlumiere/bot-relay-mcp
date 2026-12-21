@@ -1,0 +1,393 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * THE FSYNC-COUNT BAR (ruling 6c3afb3e; the instrument and the rule: tests/_helpers/fsync-count.ts).
+ *
+ * - The pure rows (the strace parser, the classification, the rule) run everywhere, always.
+ * - The COUNT BAR rows run the daemon under strace. They run only with RELAY_FSYNC_COUNT=1 (the Linux timing-bars job,
+ *   through scripts/run-timing-bars.mjs, which asserts the exact set ran); with the flag set where the instrument is
+ *   unavailable they FAIL, naming why. They never pass unmeasured.
+ * - RELAY_FSYNC_COUNT_MEASURE=1 prints one FSYNC-COUNT line per workload (for the baseline runs) and judges nothing.
+ * - RELAY_FSYNC_COUNT_VERDICT=<file>: the baseline row writes its verdict there (the latency bars' host-I/O exemption
+ *   reads it: a green count bar in the same job is one of its three conditions).
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { describe, it, expect } from "vitest";
+import {
+  AUTOCHECKPOINT_FRAMES,
+  countLine,
+  countVerdict,
+  countWindow,
+  decodeStracePath,
+  decodeXx,
+  emptyCounts,
+  frameBand,
+  labelEvents,
+  liveRun,
+  parseStraceLine,
+  straceUnavailable,
+  walPaths,
+  WORKLOADS,
+  analyzeTrace,
+  type Baseline,
+  type Counts,
+  type FsEvent,
+} from "./_helpers/fsync-count.js";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DB = "/tmp/fsync-count-x/relay.db";
+const hex = (bytes: number[]) => bytes.map((b) => `\\x${b.toString(16).padStart(2, "0")}`).join("");
+const frameHeader = (page: number, commitSize: number) => [0, 0, 0, page, 0, 0, 0, commitSize, ...Array(16).fill(0xab)];
+let t = 1797679387.0;
+const at = () => (t += 0.001).toFixed(6);
+const L = {
+  frame: (page: number, commit = 0) => `4321  ${at()} pwrite64(23<${DB}-wal>, "${hex(frameHeader(page, commit))}", 24, 4152) = 24`,
+  page: () => `4321  ${at()} pwrite64(23<${DB}-wal>, "${hex(Array(32).fill(0))}"..., 4096, 4176) = 4096`,
+  walHeader: () => `4321  ${at()} pwrite64(23<${DB}-wal>, "${hex(Array(32).fill(0x37))}", 32, 0) = 32`,
+  fsyncWal: () => `4321  ${at()} fsync(23<${DB}-wal>) = 0`,
+  dbWrite: () => `4321  ${at()} pwrite64(21<${DB}>, "${hex(Array(32).fill(0x53))}"..., 4096, 0) = 4096`,
+  fsyncDb: () => `4321  ${at()} fsync(21<${DB}>) = 0`,
+};
+const parse = (lines: string[]) => lines.map((l) => parseStraceLine(l, DB)).filter((e): e is FsEvent => e !== null);
+const countAll = (lines: string[]): Counts => {
+  const ev = parse(lines);
+  return countWindow(ev, labelEvents(ev), 0, Number.MAX_SAFE_INTEGER);
+};
+
+describe("the fsync-count instrument (pure; always runs): the strace parser and the classification", () => {
+  it("a -xx line on the WAL is a write with its bytes, length and offset; other files, the -shm and continuations are not events", () => {
+    const e = parseStraceLine(L.frame(2, 2), DB);
+    expect(e).toMatchObject({ pid: 4321, call: "pwrite64", file: "wal", len: 24, off: 4152 });
+    expect(e!.head!.readUInt32BE(4)).toBe(2);
+    expect(parseStraceLine(`4321  ${at()} fsync(23<${DB}-wal>) = 0`, DB)).toMatchObject({ call: "fsync", file: "wal" });
+    expect(parseStraceLine(`4321  ${at()} fsync(23<${DB}-wal> <unfinished ...>`, DB), "an unfinished call counts at its start").toMatchObject({ call: "fsync", file: "wal" });
+    expect(parseStraceLine(`4321  ${at()} <... fsync resumed>) = 0`, DB), "a resumed continuation is not a second event").toBeNull();
+    expect(parseStraceLine(`4321  ${at()} pwrite64(24<${DB}-shm>, "\\x00", 1, 4095) = 1`, DB), "-shm").toBeNull();
+    expect(parseStraceLine(`4321  ${at()} fsync(9</tmp/other.db-wal>) = 0`, DB), "another database").toBeNull();
+    expect(parseStraceLine(`4321  ${at()} write(2<pipe:[123]>, "\\x6f\\x6b", 2) = 2`, DB), "stderr").toBeNull();
+  });
+
+  it("the database is the ONE -wal written under the run's root, read from the trace (never assumed from RELAY_DB_PATH)", () => {
+    const root = "/tmp/fsync-count-abc";
+    const lines = [
+      `1  1.000000 pwrite64(5</tmp/fsync-count-abc/instances/x1/relay.db-wal>, "\\x00", 1, 0) = 1`,
+      `1  1.100000 fsync(5</tmp/fsync-count-abc/instances/x1/relay.db-wal>) = 0`,
+      `1  1.200000 pwrite64(6</tmp/elsewhere/relay.db-wal>, "\\x00", 1, 0) = 1`,
+      `1  1.300000 pwrite64(7</tmp/fsync-count-abcd/relay.db-wal>, "\\x00", 1, 0) = 1`,
+    ];
+    expect(walPaths(lines, root)).toEqual(["/tmp/fsync-count-abc/instances/x1/relay.db-wal"]);
+    expect(walPaths([], root)).toEqual([]);
+    // -xx prints the -y path hex-escaped too (MEASURED): it is decoded before any match
+    const hexPath = [...Buffer.from("/tmp/fsync-count-abc/relay.db-wal")].map((b) => `\\x${b.toString(16).padStart(2, "0")}`).join("");
+    expect(walPaths([`1  1.000000 pwrite64(5<${hexPath}>, "\\x00", 1, 0) = 1`], root)).toEqual(["/tmp/fsync-count-abc/relay.db-wal"]);
+    expect(parseStraceLine(`1  1.000000 fsync(5<${hexPath}>) = 0`, "/tmp/fsync-count-abc/relay.db")).toMatchObject({ call: "fsync", file: "wal" });
+    expect(decodeStracePath("/plain/path")).toBe("/plain/path");
+  });
+
+  it("decodeXx decodes -xx bytes and refuses anything else (never a guess)", () => {
+    expect([...decodeXx("\\x00\\xff\\x10")!]).toEqual([0, 255, 16]);
+    expect(decodeXx("ab")).toBeNull();
+    expect(decodeXx("\\x0g")).toBeNull();
+  });
+
+  it("frames and commits: a commit is a frame whose 'size after commit' field is non-zero", () => {
+    const c = countAll([L.frame(1), L.page(), L.frame(2, 2), L.page(), L.frame(3, 3), L.page()]);
+    expect([c.frames, c.commits]).toEqual([3, 2]);
+    expect(c.fsyncs).toEqual({ checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0 });
+  });
+
+  it("a checkpoint (fsync -wal, write back, fsync the db) and the next WAL restart are CHECKPOINT fsyncs, counted once", () => {
+    const c = countAll([L.frame(2, 2), L.page(), L.fsyncWal(), L.dbWrite(), L.dbWrite(), L.fsyncDb(), L.walHeader(), L.fsyncWal(), L.frame(2, 2), L.page()]);
+    expect(c.checkpoints).toBe(1);
+    expect(c.fsyncs).toEqual({ checkpointWal: 1, checkpointDb: 1, walRestart: 1, nonCheckpoint: 0 });
+    expect(c.commits).toBe(2);
+  });
+
+  it("KNOWN-BAD shape: an fsync of -wal after a commit, with no write-back after it (synchronous=FULL), is NON-checkpoint", () => {
+    const c = countAll([L.frame(2, 2), L.page(), L.fsyncWal(), L.frame(2, 2), L.page(), L.fsyncWal()]);
+    expect(c.fsyncs.nonCheckpoint).toBe(2);
+    expect(c.checkpoints).toBe(0);
+  });
+
+  it("review R1 A3: a WAL fsync followed by a DB fsync with NO write-back between is not a checkpoint: both NON-checkpoint", () => {
+    const c = countAll([L.frame(2, 2), L.page(), L.fsyncWal(), L.fsyncDb()]);
+    expect([c.checkpoints, c.fsyncs.nonCheckpoint], JSON.stringify(c)).toEqual([0, 2]);
+  });
+
+  it("review R1 A3: a WAL fsync, write-back, then a NEW WAL frame before the DB fsync is not a checkpoint either", () => {
+    const c = countAll([L.fsyncWal(), L.dbWrite(), L.frame(3, 3), L.fsyncDb()]);
+    expect([c.checkpoints, c.fsyncs.nonCheckpoint], JSON.stringify(c)).toEqual([0, 2]);
+  });
+
+  it("a database fsync outside a checkpoint is NON-checkpoint too", () => {
+    expect(countAll([L.fsyncDb()]).fsyncs.nonCheckpoint).toBe(1);
+  });
+
+  it("events are counted in the window their stamp falls in, the classification having seen the whole stream", () => {
+    const ev = parse([`1  10.000000 pwrite64(3<${DB}-wal>, "${hex(frameHeader(2, 2))}", 24, 32) = 24`, `1  20.000000 fsync(3<${DB}-wal>) = 0`, `1  20.050000 pwrite64(4<${DB}>, "${hex(Array(32).fill(0x53))}"..., 4096, 0) = 4096`, `1  20.100000 fsync(4<${DB}>) = 0`]);
+    const labels = labelEvents(ev);
+    expect(countWindow(ev, labels, 9, 11).commits).toBe(1);
+    expect(countWindow(ev, labels, 19, 21).checkpoints, "the -wal fsync's look-ahead crossed no window edge").toBe(1);
+    expect(countWindow(ev, labels, 11, 19)).toEqual(emptyCounts());
+  });
+});
+
+describe("the fsync-count rule (pure; always runs): two-sided against the baseline, the set exact", () => {
+  const base: Baseline = { workloads: { w: { commits: 20, frames: { min: 98, max: 109 } } } };
+  const ok = (): Counts => ({ ...emptyCounts(), commits: 20, frames: 103 });
+  it("the baseline itself: PASS (no reason)", () => expect(countVerdict({ w: ok() }, base)).toEqual([]));
+  it("one MORE commit, and one FEWER: each red", () => {
+    expect(countVerdict({ w: { ...ok(), commits: 21 } }, base).join()).toMatch(/21 commits, the baseline is exactly 20 \(MORE\)/);
+    expect(countVerdict({ w: { ...ok(), commits: 19 } }, base).join()).toMatch(/\(FEWER\)/);
+  });
+  it("frames outside the band, either side: red; at its edges: PASS", () => {
+    expect(countVerdict({ w: { ...ok(), frames: 110 } }, base).join()).toMatch(/110 WAL frames, outside .*\(MORE\)/);
+    expect(countVerdict({ w: { ...ok(), frames: 97 } }, base).join()).toMatch(/\(FEWER\)/);
+    expect(countVerdict({ w: { ...ok(), frames: 98 } }, base)).toEqual([]);
+    expect(countVerdict({ w: { ...ok(), frames: 109 } }, base)).toEqual([]);
+  });
+  it("ONE non-checkpoint fsync: red", () => {
+    const c = ok();
+    c.fsyncs.nonCheckpoint = 1;
+    expect(countVerdict({ w: c }, base).join()).toMatch(/1 non-checkpoint fsync\(s\), must be exactly 0/);
+  });
+  it("checkpoints inconsistent with frames/1000 (more than one off): red", () => {
+    const many = { ...ok(), frames: 103, checkpoints: 2 };
+    expect(countVerdict({ w: many }, base).join()).toMatch(/2 checkpoint\(s\) for 103 WAL frames, inconsistent/);
+    expect(countVerdict({ w: { ...ok(), checkpoints: 1 } }, base), "one checkpoint for 103 frames is within 1").toEqual([]);
+    expect(AUTOCHECKPOINT_FRAMES).toBe(1000);
+  });
+  it("the set is exact: a workload missing from either side is red", () => {
+    expect(countVerdict({}, base).join()).toMatch(/w: in the baseline but not measured/);
+    expect(countVerdict({ w: ok(), x: ok() }, base).join()).toMatch(/x: measured but not in the baseline/);
+  });
+  it("the band rule, pre-registered: [min, max] widened by 5% of the median, rounded outward", () => {
+    expect(frameBand([103, 104, 103])).toEqual({ min: Math.floor(103 - 5.15), max: Math.ceil(104 + 5.15) });
+    expect(frameBand([1051])).toEqual({ min: 998, max: 1104 });
+  });
+  it("the committed baseline holds every workload the bar runs, and only those", () => {
+    const b = JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "fsync-count-baseline.json"), "utf8")) as Baseline;
+    expect(Object.keys(b.workloads).sort()).toEqual(WORKLOADS.map((w) => w.name).sort());
+    for (const [name, e] of Object.entries(b.workloads) as Array<[string, Baseline["workloads"][string] & { measured: number[] }]>) {
+      expect(Number.isInteger(e.commits) && e.commits >= 0, `${name} commits`).toBe(true);
+      expect(e.measured.length, `${name}: the band comes from 10 baseline runs`).toBe(10);
+      expect(e.frames, `${name}: the band is the pre-registered rule applied to its own runs`).toEqual(frameBand(e.measured));
+    }
+  });
+});
+
+describe("review R1 (#546) A1/A2: the trace analysis fails CLOSED (pure; always runs)", () => {
+  const R = "/tmp/fc-root";
+  const DBF = `${R}/relay.db`;
+  const q = (p: string) => `"${hex([...Buffer.from(p)])}"`;
+  const frame = (t: string, fd = 5) => `100  ${t} pwrite64(${fd}<${DBF}-wal>, "${hex(frameHeader(2, 2))}", 24, 32) = 24`;
+  const page = (t: string, fd = 5) => `100  ${t} pwrite64(${fd}<${DBF}-wal>, "${hex(Array(32).fill(0))}"..., 4096, 56) = 4096`;
+  const EXIT = "100  19.000000 +++ exited with 0 +++";
+  const good = () => [frame("10.000000"), page("10.000100"), EXIT];
+  const WIN = [{ name: "w", from: 9, to: 11 }];
+  const run = (lines: string[], stop = "exit 0") => analyzeTrace(lines, R, WIN, stop, DBF);
+
+  it("CONTROL: a complete trace of one commit counts it", () => {
+    expect(run(good()).counts.w.commits).toBe(1);
+  });
+  it("A1: a rename of a database file during the run is an INSTRUMENT FAULT (later fsyncs would otherwise drop silently)", () => {
+    const lines = [frame("10.000000"), `100  10.100000 renameat2(AT_FDCWD, ${q(`${DBF}-wal`)}, AT_FDCWD, ${q(`${DBF}-wal.old`)}, 0) = 0`, `100  10.200000 fsync(5<${DBF}-wal.old>) = 0`, EXIT];
+    expect(() => run(lines)).toThrow(/INSTRUMENT FAULT.*renameat2.*relay\.db-wal/);
+  });
+  it("A1 control: SQLite's own unlinks OUTSIDE the measured windows (the -journal at creation, the -wal and -shm at the last close) are not faults", () => {
+    const lines = [`100  5.000000 unlinkat(AT_FDCWD, ${q(`${DBF}-journal`)}, 0) = 0`, frame("10.000000"), `100  18.000000 unlinkat(AT_FDCWD, ${q(`${DBF}-wal`)}, 0) = 0`, EXIT];
+    expect(run(lines).counts.w.commits).toBe(1);
+  });
+  it("A1: an unlink of a database file during the run is an INSTRUMENT FAULT", () => {
+    expect(() => run([frame("10.000000"), `100  10.100000 unlinkat(AT_FDCWD, ${q(`${DBF}-wal`)}, 0) = 0`, EXIT])).toThrow(/INSTRUMENT FAULT.*unlinkat.*relay\.db-wal/);
+  });
+  it("A1: a descriptor that named a database file and later names another path, with no close between, is an INSTRUMENT FAULT", () => {
+    expect(() => run([frame("10.000000"), `100  10.200000 fsync(5<${R}/moved-away>) = 0`, EXIT])).toThrow(/INSTRUMENT FAULT.*fd 5.*relay\.db-wal.*moved-away/);
+  });
+  it("A1 control: the same descriptor number reused AFTER a close names another file harmlessly", () => {
+    expect(() => run([frame("10.000000"), `100  10.100000 close(5<${DBF}-wal>) = 0`, `100  10.200000 fsync(5<${R}/config.json>) = 0`, EXIT])).not.toThrow();
+  });
+  it("A2: a trace that did not END cleanly (a timeout, a forced kill, still running) is an INSTRUMENT FAULT", () => {
+    for (const stop of ["TIMEOUT, killed: exit null SIGKILL", "TIMEOUT, killed: still running", "exit 1"]) expect(() => run(good(), stop), stop).toThrow(/INSTRUMENT FAULT.*did not exit cleanly/);
+  });
+  it("A2: no exit record for the traced daemon in the trace (the trace is cut) is an INSTRUMENT FAULT", () => {
+    expect(() => run([frame("10.000000"), page("10.000100")])).toThrow(/INSTRUMENT FAULT.*no exit record/);
+  });
+  it("A2: a relevant record that does not parse (an fsync or a write on a database file) is an INSTRUMENT FAULT, never a skipped line", () => {
+    expect(() => run([frame("10.000000"), `100  10.100000 pwrite64(5<${DBF}-wal>, 0x7ffd1234, 24, 32) = 24`, EXIT])).toThrow(/INSTRUMENT FAULT.*ambiguous/);
+    expect(() => run([frame("10.000000"), `100  10.100000 fsyn(5<${DBF}-wal>) = 0`, EXIT])).toThrow(/INSTRUMENT FAULT.*ambiguous/);
+    expect(() => run([frame("10.000000"), `100  10.100000 pwritev(5<${DBF}-wal>, [{iov_base="", iov_len=24}], 1, 32) = 24`, EXIT])).toThrow(/INSTRUMENT FAULT.*ambiguous/);
+  });
+  it("an UNFINISHED write on the WAL (another thread's call interleaved: INFERRED as the shape of job 155815785334's fault, whose printed line was cut) still counts its frame once it resumes", () => {
+    const unfinished = `100  10.100000 pwrite64(5<${DBF}-wal>, "${hex(frameHeader(3, 3))}", 24, 4152 <unfinished ...>`;
+    const r = run([frame("10.000000"), unfinished, "101  10.100100 futex(0x7f, FUTEX_WAKE_PRIVATE, 1) = 0", "100  10.100200 <... pwrite64 resumed>) = 24", EXIT]);
+    expect([r.counts.w.frames, r.counts.w.commits]).toEqual([2, 2]);
+    expect(() => run([frame("10.000000"), unfinished, "100  10.100200 <... pwrite64 resumed>) = -1 ENOSPC (No space left on device)", EXIT])).toThrow(/INSTRUMENT FAULT.*failed pwrite64/);
+  });
+  const fsyncW = (t: string) => `100  ${t} fsync(5<${DBF}-wal>) = 0`;
+  const dbW = (t: string, ret = 4096) => `100  ${t} pwrite64(6<${DBF}>, "${hex(Array(32).fill(0x53))}"..., 4096, 0) = ${ret}`;
+  const fsyncD = (t: string) => `100  ${t} fsync(6<${DBF}>) = 0`;
+  it("review R2: a ZERO-byte write-back between the WAL fsync and the DB fsync validates nothing: an INSTRUMENT FAULT (direct call)", () => {
+    expect(() => run([frame("10.000000"), page("10.000100"), fsyncW("10.100000"), dbW("10.100100", 0), fsyncD("10.100200"), EXIT])).toThrow(/INSTRUMENT FAULT.*short write.*returned 0 of 4096/);
+  });
+  it("review R2: a SHORT write-back through a RESUMED call is an INSTRUMENT FAULT (both parse sites pinned)", () => {
+    const lines = [frame("10.000000"), page("10.000100"), fsyncW("10.100000"),
+      `100  10.100100 pwrite64(6<${DBF}>, "${hex(Array(32).fill(0x53))}"..., 4096, 0 <unfinished ...>`,
+      "101  10.100150 futex(0x7f, FUTEX_WAKE_PRIVATE, 1) = 0",
+      "100  10.100160 <... pwrite64 resumed>) = 1024",
+      fsyncD("10.100200"), EXIT];
+    expect(() => run(lines)).toThrow(/INSTRUMENT FAULT.*short write.*returned 1024 of 4096/);
+  });
+  it("review R2: a SHORT counted frame-header write is an INSTRUMENT FAULT", () => {
+    const short = `100  10.000000 pwrite64(5<${DBF}-wal>, "${hex(frameHeader(2, 2))}", 24, 32) = 12`;
+    expect(() => run([short, page("10.000100"), EXIT])).toThrow(/INSTRUMENT FAULT.*short write.*returned 12 of 24/);
+  });
+  it("review R2 KNOWN-GOOD: a FULL-length write-back between the WAL fsync and the DB fsync still classes as a checkpoint (direct and resumed)", () => {
+    const direct = run([frame("10.000000"), page("10.000100"), fsyncW("10.100000"), dbW("10.100100"), fsyncD("10.100200"), EXIT]).counts.w;
+    expect([direct.checkpoints, direct.fsyncs.checkpointWal, direct.fsyncs.checkpointDb, direct.fsyncs.nonCheckpoint]).toEqual([1, 1, 1, 0]);
+    const resumed = run([frame("10.000000"), page("10.000100"), fsyncW("10.100000"),
+      `100  10.100100 pwrite64(6<${DBF}>, "${hex(Array(32).fill(0x53))}"..., 4096, 0 <unfinished ...>`,
+      "100  10.100160 <... pwrite64 resumed>) = 4096",
+      fsyncD("10.100200"), EXIT]).counts.w;
+    expect([resumed.checkpoints, resumed.fsyncs.nonCheckpoint]).toEqual([1, 0]);
+  });
+  it("A2: a FAILED fsync or write on a database file is an INSTRUMENT FAULT", () => {
+    expect(() => run([frame("10.000000"), `100  10.100000 fsync(5<${DBF}-wal>) = -1 EIO (Input/output error)`, EXIT])).toThrow(/INSTRUMENT FAULT.*failed/);
+  });
+  it("A2: an unfinished call never resumed is an INSTRUMENT FAULT; resumed with success, it counts once", () => {
+    expect(() => run([frame("10.000000"), `100  10.100000 fsync(5<${DBF}-wal> <unfinished ...>`, EXIT])).toThrow(/INSTRUMENT FAULT.*never resumed/);
+    const ok = run([frame("10.000000"), `100  10.100000 fsync(5<${DBF}-wal> <unfinished ...>`, "100  10.200000 <... fsync resumed>) = 0", EXIT]);
+    expect(ok.counts.w.fsyncs.nonCheckpoint).toBe(1);
+    expect(() => run([frame("10.000000"), `100  10.100000 fsync(5<${DBF}-wal> <unfinished ...>`, "100  10.200000 <... fsync resumed>) = -1 EIO (Input/output error)", EXIT])).toThrow(/INSTRUMENT FAULT.*failed/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// THE COUNT BAR: live, under strace.
+
+const LIVE = process.env.RELAY_FSYNC_COUNT === "1";
+const MEASURE = process.env.RELAY_FSYNC_COUNT_MEASURE === "1";
+const baseline = (): Baseline => JSON.parse(fs.readFileSync(path.join(HERE, "fixtures", "fsync-count-baseline.json"), "utf8")) as Baseline;
+const needInstrument = () => {
+  const why = straceUnavailable();
+  if (why !== null) throw new Error(`COUNT BAR NOT RUN: ${why}. RELAY_FSYNC_COUNT=1 requires the instrument; the bar never passes unmeasured.`);
+};
+const report = (counts: Record<string, Counts>) => {
+  for (const [name, c] of Object.entries(counts)) console.log(countLine(name, c));
+};
+const LIVE_TIMEOUT = 180_000;
+
+describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)", () => {
+  it.runIf(MEASURE)("COUNT BAR MEASURE: one FSYNC-COUNT line per workload (baseline runs; judges nothing)", async () => {
+    needInstrument();
+    const pressure = process.env.RELAY_FSYNC_COUNT_MEASURE_PRESSURE === "1" ? startIoPressure() : null;
+    let r: Awaited<ReturnType<typeof liveRun>>;
+    try {
+      r = await liveRun();
+    } finally {
+      await pressure?.stop();
+    }
+    if (pressure) console.log(`FSYNC-COUNT io pressure: some avg10 max ${pressure.maxAvg10().toFixed(2)} over ${pressure.samples()} readings`);
+    report(r.counts);
+    console.log(countLine("(idle)", r.idleCounts));
+    console.log(`FSYNC-COUNT stop: ${r.stop}; strace lines ${r.straceLines}; the database written: ${r.dbFile}`);
+  }, LIVE_TIMEOUT);
+
+  it.runIf(LIVE)("COUNT BAR: the latency bars' workloads hold the committed baseline (two-sided)", async () => {
+    needInstrument();
+    let reasons: string[] = ["not measured"];
+    try {
+      const r = await liveRun();
+      report(r.counts);
+      expect(r.idleCounts, "an idle daemon writes nothing").toEqual(emptyCounts());
+      reasons = countVerdict(r.counts, baseline());
+      expect(reasons, reasons.join("\n")).toEqual([]);
+    } finally {
+      const out = process.env.RELAY_FSYNC_COUNT_VERDICT;
+      // Bound to this invocation (review R1 B3): the latency bars accept it only with the runner's own nonce and head.
+      if (out) fs.writeFileSync(out, JSON.stringify({ verdict: reasons.length === 0 ? "PASS" : "FAIL", reasons, nonce: process.env.RELAY_FSYNC_COUNT_NONCE ?? "", head: process.env.RELAY_FSYNC_COUNT_HEAD ?? "", at: new Date().toISOString() }));
+    }
+  }, LIVE_TIMEOUT);
+
+  it.runIf(LIVE)("COUNT BAR KNOWN-BAD: one extra commit per operation is red on any disk", async () => {
+    needInstrument();
+    const r = await liveRun({ knownBad: "extra-commit" });
+    report(r.counts);
+    const reasons = countVerdict(r.counts, baseline());
+    expect(reasons.join("\n"), "the extra commit must be seen as MORE commits on the control windows").toMatch(/control x20 serial: \d+ commits, the baseline is exactly \d+ \(MORE\)/);
+  }, LIVE_TIMEOUT);
+
+  it.runIf(LIVE)("COUNT BAR KNOWN-BAD: synchronous=FULL (an fsync per commit) is red", async () => {
+    needInstrument();
+    const r = await liveRun({ knownBad: "full" });
+    report(r.counts);
+    expect(countVerdict(r.counts, baseline()).join("\n")).toMatch(/control x20 serial: \d+ non-checkpoint fsync\(s\), must be exactly 0/);
+  }, LIVE_TIMEOUT);
+
+  it.runIf(LIVE)("COUNT BAR KNOWN-BAD: wal_autocheckpoint lowered to 100 is red", async () => {
+    needInstrument();
+    const r = await liveRun({ knownBad: "autocheckpoint-100" });
+    report(r.counts);
+    expect(countVerdict(r.counts, baseline()).join("\n")).toMatch(/control x200 serial: \d+ checkpoint\(s\) for \d+ WAL frames, inconsistent/);
+  }, LIVE_TIMEOUT);
+
+  it.runIf(LIVE)("COUNT BAR KNOWN-GOOD: the same workloads under injected io pressure give the baseline's counts", async () => {
+    needInstrument();
+    const p = startIoPressure();
+    let r: Awaited<ReturnType<typeof liveRun>>;
+    try {
+      r = await liveRun();
+    } finally {
+      await p.stop();
+    }
+    report(r.counts);
+    console.log(`FSYNC-COUNT io pressure: some avg10 max ${p.maxAvg10().toFixed(2)} over ${p.samples()} readings`);
+    if (p.maxAvg10() < IO_PRESSURE_LANDED) throw new Error(`FIXTURE_FAULT (io pressure): the injected writer never raised io "some avg10" to ${IO_PRESSURE_LANDED} (max ${p.maxAvg10().toFixed(2)}): the known-good was not under pressure, so it shows nothing`);
+    const reasons = countVerdict(r.counts, baseline());
+    expect(reasons, reasons.join("\n")).toEqual([]);
+  }, LIVE_TIMEOUT);
+});
+
+/** The pressure the known-good must reach for its claim to mean anything: the exemption's own T (pre-registered). */
+const IO_PRESSURE_LANDED = 5.0;
+
+/**
+ * An io-pressure writer: a child that rewrites a 1 GiB file in 8 MiB writes, fsyncing every 64 MiB, until it is
+ * stopped; and a sampler of /proc/pressure/io "some avg10" every 250 ms. The file is removed on stop.
+ */
+function startIoPressure() {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "fsync-pressure-")), "load.bin");
+  const src = `const fs=require("fs");const fd=fs.openSync(${JSON.stringify(file)},"w");const b=Buffer.alloc(8<<20,7);let off=0,n=0;for(;;){fs.writeSync(fd,b,0,b.length,off);off=(off+b.length)%(1<<30);if(++n%8===0)fs.fsyncSync(fd);}`;
+  const child = spawn(process.execPath, ["-e", src], { stdio: "ignore" });
+  let max = 0;
+  let n = 0;
+  const timer = setInterval(() => {
+    try {
+      const m = /^some avg10=(\S+)/m.exec(fs.readFileSync("/proc/pressure/io", "utf8"));
+      if (m) {
+        max = Math.max(max, Number(m[1]));
+        n++;
+      }
+    } catch {
+      /* unreadable: the reading count says so */
+    }
+  }, 250);
+  return {
+    maxAvg10: () => max,
+    samples: () => n,
+    stop: async () => {
+      clearInterval(timer);
+      const gone = new Promise((r) => child.once("exit", r));
+      child.kill("SIGKILL");
+      await Promise.race([gone, new Promise((r) => setTimeout(r, 5_000))]);
+      fs.rmSync(path.dirname(file), { recursive: true, force: true });
+    },
+  };
+}

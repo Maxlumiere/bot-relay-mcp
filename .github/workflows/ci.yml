@@ -48,6 +48,7 @@ jobs:
       # or the audit gate's own files). Only an exact `false` from a SUCCESSFUL scope lets the audits report instead
       # of block (scripts/lib/audit-mode.sh).
       deps_changed: ${{ steps.scope.outputs.deps_changed }}
+      draft_scoped: ${{ steps.scope.outputs.draft_scoped }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -408,8 +409,12 @@ jobs:
         # can name a wait (a fsync behind writeback, a lock). GATED on the pre-registered A/A of exactly this step, sampler
         # OFF vs ON, N = 20 per arm on Node 22 and 24.13.0: PASS on both (run 49301726398). WATCH: 40 or more consecutive green
         # main runs opens a review (does the sampler mask the freeze?); nobody switches it off quietly.
+        # RELAY_FSYNC_COUNT: the fsync-count bar runs FIRST (Linux, strace; tests/fsync-count-bar.test.ts), and its green
+        # verdict, with the sampler's evidence, is what the ceiling's host-I/O exemption needs (tests/_helpers/host-io-exemption.ts).
+        # The sampler is thereby a verdict INPUT, in one direction only: it can turn a freeze into NOT_EVALUATED, never a pass.
         env:
           RELAY_TIMING_OFFCPU: '1'
+          RELAY_FSYNC_COUNT: '1'
         run: node scripts/run-timing-bars.mjs
 
   # The FLOATING latest 24's timing bars: the NIGHTLY only, NOT required (a breach is a named ticket).
@@ -797,11 +802,40 @@ jobs:
     needs: [changes, shard, checks, timing-bars, test, test-windows, test-macos, smoke, secrets, lint]
     if: always()
     runs-on: ubuntu-latest
+    # The workflow's contents: read, plus pull-requests: read for the live draft state (the only added permission).
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+      # A draft-scoped run (a draft without ci-full) is the merge verdict only while the PR is still a draft: read its
+      # LIVE draft state, ONLY for a draft-scoped pull_request run (a full-scope verdict never depends on this read;
+      # push, the nightly and a dispatch are full-scope by construction). A failed read names its cause as an error
+      # class (the HTTP status or the exit code), never the response or a token; the step itself never fails (Actions
+      # runs it under `bash -e -o pipefail`, so the extraction must not end it).
+      - name: The pull request's live draft state (draft-scoped pull_request runs only)
+        id: live
+        if: github.event_name == 'pull_request' && needs.changes.outputs.draft_scoped == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if d=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .draft 2>gh-err.txt); then
+            echo "draft=$d" >> "$GITHUB_OUTPUT"
+          else
+            rc=$?
+            # No pipe (tests/shell-pipe-mask-scan.test.ts): -m1 stops at the first matching line; the expansion keeps
+            # its first match only, so the output stays one line.
+            code=$(grep -m1 -oE 'HTTP [0-9]{3}' gh-err.txt || true)
+            code=${code%%$'\n'*}
+            echo "draft=" >> "$GITHUB_OUTPUT"
+            echo "error=gh api ${code:-exit $rc}" >> "$GITHUB_OUTPUT"
+          fi
       # A skip is accepted only for a job the Scope excluded; the smoke and the Linux jobs must always succeed.
       - name: Every job succeeded, or was skipped because the Scope excluded it
         env:
           NEEDS: ${{ toJSON(needs) }}
+          LIVE_DRAFT: ${{ steps.live.outputs.draft }}
+          LIVE_DRAFT_ERROR: ${{ steps.live.outputs.error }}
         run: printf '%s' "$NEEDS" | node scripts/ci-verdict.mjs all

@@ -405,3 +405,41 @@ describe("R2: the failure BOUNDARY: the watch's whole lifecycle never changes th
   });
 });
 
+
+describe("the host-I/O exemption's (b): every stall logs io pressure at its FIRST sample (every OS, a fake /proc)", () => {
+  it("a stall records /proc/pressure/io 'some avg10' at its first sample, and its OFFCPU line prints it", async () => {
+    const root = fakeProc();
+    fs.mkdirSync(path.join(root, "pressure"));
+    fs.writeFileSync(path.join(root, "pressure", "io"), "some avg10=7.25 avg60=3.00 avg300=1.00 total=123\nfull avg10=6.00 avg60=2.00 avg300=0.50 total=99\n");
+    const w = startOffCpuWatch({ ...LINUX_SEAM, procRoot: root })!;
+    await wait(50);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+    await wait(50);
+    const rs = await w.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+    const st = stalls(rs);
+    expect(st.length, JSON.stringify(rs)).toBeGreaterThanOrEqual(1);
+    for (const r of st) expect(r.ioSomeAvg10, JSON.stringify(r)).toBe(7.25);
+    expect(offCpuLines("x", w, st).join("\n")).toMatch(/\| io some avg10 at the first sample 7\.25 \|/);
+  });
+  it("an unreadable pressure file → null, printed 'unavailable' (never a zero)", async () => {
+    const root = fakeProc();
+    const w = startOffCpuWatch({ ...LINUX_SEAM, procRoot: root })!;
+    await wait(50);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+    await wait(50);
+    const rs = await w.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+    const st = stalls(rs);
+    expect(st.length, JSON.stringify(rs)).toBeGreaterThanOrEqual(1);
+    for (const r of st) expect(r.ioSomeAvg10, JSON.stringify(r)).toBeNull();
+    expect(offCpuLines("x", w, st).join("\n")).toMatch(/io some avg10 at the first sample unavailable/);
+  });
+  it("the boundary hands the records over (onRecords), and its result is still the bar's own", async () => {
+    const got: unknown[] = [];
+    const fakeMod = { startOffCpuWatch: () => ({ supported: true, stop: async () => [{ startedAtMs: 1, durationMs: 200, samples: [], ioSomeAvg10: 6 }] }), offCpuLines: () => [] };
+    const r = await withOffCpuWatch("x", async () => 42, { env: ON, load: async () => fakeMod as never, log: () => undefined, onRecords: (e) => got.push(e) });
+    expect(r).toBe(42);
+    expect(got).toEqual([{ supported: true, why: undefined, records: [{ startedAtMs: 1, durationMs: 200, samples: [], ioSomeAvg10: 6 }] }]);
+  });
+});

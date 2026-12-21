@@ -303,6 +303,17 @@ describe("item 9 row 11: whole lines only, a listening line split across chunks"
   }, 20_000);
 });
 
+describe("the wrapper option (the fsync-count bar runs the daemon under strace)", () => {
+  it.skipIf(process.platform === "win32")("a WRAPPER that runs node (/usr/bin/env here) is spawned as `program ...args node ...args`, and is ready on the daemon's own line", async () => {
+    const r = await attempt({ args: [FAKE], env: fakeEnv("ok"), wrapper: { program: "/usr/bin/env", args: [] }, timeoutMs: 10_000 });
+    expect("err" in r ? `threw: ${r.err.message}` : "resolved").toBe("resolved");
+    if ("ok" in r) {
+      expect(r.ok.child.spawnargs.slice(0, 3)).toEqual(["/usr/bin/env", process.execPath, FAKE]);
+      expect(r.ok.stderr()).toContain(`HTTP server listening on http://127.0.0.1:${r.ok.port}\n`);
+    }
+  }, 20_000);
+});
+
 type Impl = (o: Parameters<typeof spawnDaemonReady>[0]) => ReturnType<typeof spawnDaemonReady>;
 
 type HelperTimers = { setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>; clearTimeout: (h: ReturnType<typeof setTimeout>) => void };
@@ -809,34 +820,34 @@ const STAYS = new Map<string, Stays>([
       why: "three DEAD ports, on purpose: the rows where no relay daemon may answer (DEGRADED naming \"daemon unreachable\", twice, and MUTE when a louder dead config path is present). Its daemon rows start through spawnDaemonReady. A foreign listener that took a dead port does NOT always make these rows fail. One that accepts and never answers is, to the hook, an unreachable daemon, so the two DEGRADED rows then test the same path. The MUTE row asserts only MUTE, which the dead config path decides whatever answers on the port, so with any listener there it passes without its \"daemon down\" half being exercised: a NAMED LIMIT, not a guarantee. Review R1 (#542) corrected an earlier claim that a listener could only make these rows fail.",
     },
   ],
+  [
+    "tests/v2-16-4-codex-coldstart-launch-register.test.ts",
+    {
+      calls: 1,
+      sites: [
+        {
+          test: "(T1) daemon DOWN → wrapper still exec's Codex promptly, inherited marker cleared, none exported",
+          call: "const deadPort = await getFreePort(); // nothing listening",
+          next: "await pointRecordAt(h, deadPort);",
+        },
+      ],
+      why: "a DEAD port on purpose: row T1 points the Codex launcher at a port where no daemon listens and asserts it still execs promptly with no session marker. Its daemon starts through spawnDaemonReady; T2 and T3 bind their own servers on port 0. A foreign listener that took the dead port can make T1 FAIL (a relay that registers exports a marker) or pass by another path (a hung or non-relay listener exercises the bounded-timeout path that T2 covers, not connection-refused): a NAMED LIMIT, not a guarantee.",
+    },
+  ],
 ]);
 
 /**
  * Not migrated yet: PR-2 (as ruled, 270a2988: after item 8 has landed), split by file group (2a: the owner-door files;
- * 2b: the three that proceeded past their readiness deadline; 2c: the hooks files). The tether and autowake files and
- * the rest follow. Each entry leaves this list when its group migrates.
+ * 2b: the three that proceeded past their readiness deadline; 2c: the hooks files; 2d: the tether and autowake files).
+ * The rest follow. Each entry leaves this list when its group migrates.
  */
 const UNMIGRATED = new Set([
-  "tests/chaos.test.ts",
   "tests/f1-286-codex-r1.test.ts",
   "tests/inv-db-01-single-owner-blackbox.test.ts", // 2d: its racers are MEANT to exit (losers), which spawnDaemonReady treats as a failure
   "tests/sec-20-revoked-cannot-send.test.ts",
-  "tests/transport-http-config-warn.test.ts",
-  "tests/v0-4-1-tether-auto-reconnect.test.ts",
   "tests/v2-16-0-fresh-install-smoke.test.ts",
-  "tests/v2-16-1-autowake-token-reconnect.test.ts",
-  "tests/v2-16-3-codex-tether-handshake.test.ts",
-  "tests/v2-16-4-codex-coldstart-launch-register.test.ts",
   "tests/v2-24-2-relay-send-operator-auth.test.ts",
-  "tests/v2-4-2-tty-guard.test.ts",
   "tests/v2-6-2-recovery-flow.test.ts",
-  "tests/v2-6-tether-broadcast-trace.test.ts",
-  "tests/v2-7-tether-cross-process-notification.test.ts",
-  "tests/v2-7-tether-reaper-idle-sse.test.ts",
-  "tests/v2-7-tether-sse-keepalive-integration.test.ts",
-  "tests/v2-9-0-autowake-headless-push-smoke.test.ts",
-  "tests/v2-9-1-autowake-server-close-recursion.test.ts",
-  "tests/webhook-delivery-busy.test.ts",
 ]);
 
 /**
@@ -844,12 +855,7 @@ const UNMIGRATED = new Set([
  * a server another process binds, and leaves this list when it moves to spawnDaemonReady (or its own entry says why it
  * stays). EXACT both ways, like UNMIGRATED.
  */
-const UNMIGRATED_LOCAL = new Set([
-  "tests/adr-0047-deploy-check.test.ts",
-  "tests/adr-0048-deploy-gate.test.ts",
-  "tests/helpers/relay-http-harness.ts",
-  "tests/v2-5-mcp-subscriptions-http.test.ts",
-]);
+const UNMIGRATED_LOCAL = new Set<string>([]);
 
 function walk(dir: string, out: string[] = []): string[] {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
