@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### `@hono/node-server` 1.19.20
+
+- **Security:** the `@hono/node-server` override floor rises to `^1.19.20` in both manifests. 1.19.20 fixes six advisories.
+  Four are in the request listener that serves the legacy `/mcp` door: GHSA-fc93-c74h-77mv (when writing a response
+  fails, the internal error's text is sent to the client), GHSA-2vv2-chgx-hvvc, GHSA-9p9w-j23h-x3px and
+  GHSA-2qhq-466j-6xf6. No client-side trigger was found for any of them in the relay. The other two,
+  GHSA-v2xw-v38h-4hcm and GHSA-vpwj-rpc9-pr89, concern `serveStatic`, which nothing here loads.
+- **Who gets it:** the override applies to this repository and to a relay run from it. An npm install of the package
+  resolves `@hono/node-server` through the MCP SDK's own range instead, which takes the newest 2.x.
+
 ### `relay convert-journal` writes only the database's own config, or one you name
 
 - **Fixed (HIGH):** for a database outside every instance directory, `relay convert-journal` fell back to the config
