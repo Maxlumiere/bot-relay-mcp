@@ -8,7 +8,8 @@
  * not a rule (the release security gate, R1):
  *   - an ACTIVE invariant names at least one test, and every test id it names RESOLVES (vitest's own `list --json`,
  *     never a regex over source);
- *   - every release test (tests/release/*.release.ts) belongs to an invariant: no orphan that the gate never reports;
+ *   - every release test (tests/release/*.release.ts) belongs to an invariant: no orphan that the gate never reports. The
+ *     one exemption is a SMOKE (tests/release/smoke-*.release.ts): it is no security rule, so it must not be listed here;
  *   - an active invariant with no test against the INSTALLED package carries a waiver { reason, ruling_id,
  *     revisit_when } (ruled 13 Oct), and the gate prints every waiver on every run;
  *   - a PENDING invariant names its reason, owner and what blocks it;
@@ -21,11 +22,11 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import path from "path";
 import { fileURLToPath } from "url";
-import { CHECKS, collectPools, loadRegistry, validateRegistry } from "../scripts/release-registry.mjs";
+import { CHECKS, collectPools, hiddenTests, loadRegistry, validateRegistry } from "../scripts/release-registry.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."); // never URL.pathname: it keeps %20
 
-type Pools = { releaseTests: Set<string>; inProcessTests: Set<string> };
+type Pools = { releaseTests: Set<string>; inProcessTests: Set<string>; releaseHidden?: string[] };
 type Fault = { check: string; msg: string };
 const { invariants, knownBad } = loadRegistry(REPO);
 let pools: Pools;
@@ -73,6 +74,47 @@ describe("each registry rule CATCHES its violation (a fixture per rule, on a cop
   it("CAUGHT a release test that belongs to no invariant (an orphan)", () => {
     const inv = copy().filter((i) => i.id !== "SEC-11");
     expect(faultsOf(inv).some((f) => f.startsWith("orphans: release test tests/release/sec-11.release.ts::"))).toBe(true);
+  });
+  // MEASURED 21 Dec, vitest 5.0.3: `vitest list` drops every test under skipIf, runIf or skip (on describe or on it), whatever
+  // the condition. Such a test would belong to no invariant and no check would see it.
+  describe("a release test the listing cannot see is refused", () => {
+    const F = "tests/release/sec-99.release.ts";
+    it.each(["describe.skipIf(C)(", "describe.runIf(C)(", "describe.skip(", "describe.todo(", "it.skipIf(C)(", "it.runIf(C)(", "it.skip(", "it.only(", "test.skipIf (C)("])("CAUGHT %s", (form) => {
+      expect(hiddenTests(F, `import { describe } from "vitest";\n${form}"g", () => {});\n`)).toEqual([expect.stringContaining(`${F}:2 `)]);
+    });
+    it("TWIN a runtime skip, and a comment that names the form, are fine", () => {
+      expect(hiddenTests(F, `// never describe.skipIf: the listing drops it\nit("a", (ctx) => { if (C) ctx.skip(); });\n`)).toEqual([]);
+    });
+    it("CAUGHT by the check itself, and so is a release file no test was collected from", () => {
+      const hidden = [`${F}:2 it.skip`, "tests/release/sec-98.release.ts: no test was collected from it"];
+      const faults = (validateRegistry(copy(), knownBad, { ...pools, releaseHidden: hidden }) as Fault[]).map((f) => `${f.check}: ${f.msg}`);
+      for (const h of hidden) expect(faults.filter((f) => f.startsWith(`orphans: ${h}`)), h).toHaveLength(1);
+    });
+  });
+  describe("the smoke exemption is one file-name pattern, and nothing else", () => {
+    const withTests = (...ids: string[]) => ({ releaseTests: new Set([...pools.releaseTests, ...ids]), inProcessTests: pools.inProcessTests });
+    const orphans = (inv: unknown, p: Pools) => (validateRegistry(inv, knownBad, p) as Fault[]).filter((f) => f.check === "orphans").map((f) => f.msg);
+    it("TWIN a smoke file's tests need no invariant", () => {
+      expect(orphans(copy(), withTests("tests/release/smoke-anything.release.ts::SMOKE it works"))).toEqual([]);
+    });
+    it("CAUGHT an unregistered sec- file, still", () => {
+      const id = "tests/release/sec-99.release.ts::SEC-99.T1 HARM something";
+      expect(orphans(copy(), withTests(id))).toEqual([`release test ${id} belongs to no invariant`]);
+    });
+    it("CAUGHT a name that only looks like a smoke", () => {
+      const ids = ["tests/release/sec-99-smoke-x.release.ts::a", "tests/release/sub/smoke-x.release.ts::a", "tests/release/smoke-.release.ts::a", "tests/release/smoke-x.release.ts.release.ts::a", "tests/release/xsmoke-x.release.ts::a", "tests/other/smoke-x.release.ts::a"];
+      expect(orphans(copy(), withTests(...ids))).toEqual(ids.map((id) => `release test ${id} belongs to no invariant`));
+    });
+    it("CAUGHT a security test hiding in a smoke file: a SEC- title is never exempt", () => {
+      const id = "tests/release/smoke-x.release.ts::SEC-99.T1 HARM something";
+      expect(orphans(copy(), withTests(id))).toEqual([`release test ${id} belongs to no invariant`]);
+    });
+    it("CAUGHT a smoke listed as a security invariant's test", () => {
+      const id = "tests/release/smoke-x.release.ts::SMOKE it works";
+      const inv = copy();
+      byId(inv, "SEC-11").tests.push({ id, mode: "installed" });
+      expect(orphans(inv, withTests(id))).toEqual([`SEC-11: ${id} is a smoke, not a security rule: it must not be in the registry`]);
+    });
   });
   it("CAUGHT an active invariant with only in-process tests and NO waiver (it would print WAIVED)", () => {
     const inv = copy();
