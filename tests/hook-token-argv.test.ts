@@ -98,10 +98,31 @@ const TEST_TMP = path.join(TEST_DIR, "tmp");
 // One record file PER PROCESS (named by its pid): concurrent processes never interleave a record.
 const ARGV_DIR = path.join(TEST_DIR, "argv");
 
-/** One wrapper per executable name on the real PATH (first one wins, as a PATH lookup would). */
+function startsWithShebang(file: string): boolean {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, "r");
+  } catch {
+    return false; // executable but not readable: not a script a shell could run either
+  }
+  try {
+    const b = Buffer.alloc(2);
+    return fs.readSync(fd, b, 0, 2, 0) === 2 && b.toString("latin1") === "#!";
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+const shQuote = (v: string) => `'${v.replaceAll("'", `'\\''`)}'`;
+/**
+ * One wrapper per executable name on the real PATH (first one wins, as a PATH lookup would).
+ *
+ * A name's first file can be a SCRIPT in front of another file of that name, which it finds through PATH. It gets the
+ * real PATH back: on the harness's, the next one is the wrapper again, for ever. What such a script starts is therefore
+ * not recorded; the script's own argv is.
+ */
 function buildShims(searchPath = process.env.PATH ?? "", shimDir = SHIM_DIR): number {
   fs.mkdirSync(shimDir, { recursive: true });
-  const seen = new Set<string>();
+  const found = new Map<string, Array<{ file: string; id: string }>>();
   for (const dir of searchPath.split(path.delimiter)) {
     let names: string[];
     try {
@@ -110,25 +131,32 @@ function buildShims(searchPath = process.env.PATH ?? "", shimDir = SHIM_DIR): nu
       continue;
     }
     for (const name of names) {
-      if (seen.has(name) || !/^[A-Za-z0-9_.+-]+$/.test(name)) continue;
-      const real = path.join(dir, name);
+      if (!/^[A-Za-z0-9_.+-]+$/.test(name)) continue;
+      const file = path.join(dir, name);
+      let id: string;
       try {
-        const st = fs.statSync(real);
+        const st = fs.statSync(file);
         if (!st.isFile() || (st.mode & 0o111) === 0) continue;
+        id = `${st.dev}:${st.ino}`;
       } catch {
         continue;
       }
-      seen.add(name);
-      // printf is a /bin/sh builtin, so the wrapper never re-enters the shim. Octal separators (US between
-      // fields, RS after a record), not NUL: portable across every /bin/sh printf (dash, bash, zsh-as-sh).
-      fs.writeFileSync(
-        path.join(shimDir, name),
-        `#!/bin/sh\nprintf '%s\\037' "${name}" "$@" >> '${ARGV_DIR}/'$$\nprintf '\\036' >> '${ARGV_DIR}/'$$\nexec '${real}' "$@"\n`,
-        { mode: 0o755 },
-      );
+      // One file reached twice (a directory listed twice, or /bin and /usr/bin being one) is no second file.
+      const files = found.get(name) ?? [];
+      if (!files.some((f) => f.id === id)) found.set(name, [...files, { file, id }]);
     }
   }
-  return seen.size;
+  for (const [name, [{ file: real }, next]] of found) {
+    const front = next !== undefined && startsWithShebang(real);
+    // printf is a /bin/sh builtin, so the wrapper never re-enters the shim. Octal separators (US between
+    // fields, RS after a record), not NUL: portable across every /bin/sh printf (dash, bash, zsh-as-sh).
+    fs.writeFileSync(
+      path.join(shimDir, name),
+      `#!/bin/sh\nprintf '%s\\037' "${name}" "$@" >> '${ARGV_DIR}/'$$\nprintf '\\036' >> '${ARGV_DIR}/'$$\n${front ? `PATH=${shQuote(searchPath)}\nexport PATH\n` : ""}exec '${real}' "$@"\n`,
+      { mode: 0o755 },
+    );
+  }
+  return found.size;
 }
 
 /** Each logged process: [name, ...argv]. (A reused pid appends after the earlier process exited.) */
@@ -522,6 +550,14 @@ describe("the harness's wrappers", () => {
     expect(r, "it ended by itself, at the tool").toEqual({ signal: null, stdout: "the tool got: a b" });
     expect(loggedProcs(), "the wrapper recorded one call").toEqual([["zz-tool", "a", "b"]]);
   }, 15_000);
+  it("TWIN: a script that is only reached twice keeps the harness's PATH, so what it starts is still recorded", () => {
+    const [once, link, shims] = ["once", "once-link", "once-shims"].map((d) => path.join(TEST_DIR, d));
+    fs.mkdirSync(once);
+    fs.symlinkSync(once, link);
+    fs.writeFileSync(path.join(once, "zz-script"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    expect(buildShims([once, link, once].join(path.delimiter), shims)).toBe(1);
+    expect(fs.readFileSync(path.join(shims, "zz-script"), "utf-8")).not.toMatch(/^PATH=/m);
+  });
 });
 
 describe("the harness warm-up", () => {
