@@ -28,8 +28,9 @@ import type BetterSqlite3 from "better-sqlite3";
 import { readDriverHeader, nativeDriverLoads, RELAY_APP_ID_NATIVE, RELAY_APP_ID_WASM, JOURNAL_BYTES_DELETE, JOURNAL_BYTES_WAL } from "./db-header.js";
 import { holdOwnerForMaintenance, checkpointBeforeRestoreSwap, loadSqlJs, INVARIANT_PRAGMAS } from "./sqlite-compat.js";
 import { lockKey, type OwnerLock } from "./db-owner-lock.js";
-import { readSqliteDriverAt, configPathOverride, getConfigPath } from "./config.js";
+import { readSqliteDriverAt, configPathOverride } from "./config.js";
 import { colocatedConfigPathFor } from "./instance.js";
+import { assertNotRealUserConfigWrite } from "./cli/config-merge.js";
 import { getDbPath, assertStillContained } from "./db.js";
 
 export type ConvertTarget = "wasm" | "native";
@@ -52,6 +53,13 @@ type Step = "journal" | "stamp" | "config";
 export interface ConvertOptions {
   to: ConvertTarget;
   dbPath?: string;
+  /**
+   * The config to declare the driver in (`relay convert-journal --config`), for a DB outside every instance: the
+   * operator's deliberate choice, accepted as given (rulings 866bd2e6, 16534a5a). A DB inside an instance directory (or
+   * the relay home) always uses that location's own config.json, and this must then name that same file. Given with
+   * RELAY_CONFIG_PATH, the two must name the same file.
+   */
+  configPath?: string;
   /** Test-only: throw right after this step (the crash-consistency rows). */
   _failAfterForTests?: Step;
   /** Test-only (sql.js converter): run after the image is read, before the final pre-patch check. */
@@ -165,12 +173,22 @@ function busyRefusal(err: unknown, target: string): never {
 }
 
 /**
- * The config file convert-journal writes: the DB's own instance config (its directory's config.json) when the DB has
- * an instance, else the caller's config. RELAY_CONFIG_PATH naming a DIFFERENT file from the DB's own is refused (the
- * two would then disagree).
+ * The config file convert-journal writes (rulings 866bd2e6, 16534a5a), chosen and judged here, BEFORE any change:
+ * - a DB inside an instance directory (or the relay home): that location's own config.json. The configPath argument or
+ *   RELAY_CONFIG_PATH naming a different file is refused;
+ * - a DB outside every instance: ONLY the configPath argument (`--config`), the operator's deliberate choice, accepted
+ *   as given (a daemon run with RELAY_DB_PATH outside every instance reads its driver from the config it resolves, which
+ *   the operator names here). RELAY_CONFIG_PATH alone is REFUSED: an environment variable is inherited silently by every
+ *   child process, the same class as the implicit fallback this replaces. Neither: refused.
+ * Never the getConfigPath() fallback: for a DB outside every instance it resolves to the ACTIVE instance's config,
+ * which does not describe this DB (MEASURED 20 Dec: a conversion of a temporary DB declared "wasm" in the live
+ * instance's config). And inside a test harness, a target that may land on the account's real config is refused
+ * (assertNotRealUserConfigWrite), here and again at the write.
  */
-function targetConfigPath(dbPath: string): string {
-  const chosen = chooseConfigPath(dbPath);
+function targetConfigPath(dbPath: string, argument: string | undefined): string {
+  const chosen = chooseConfigPath(dbPath, argument);
+  assertNotRealUserConfigWrite(chosen);
+  preflightConfig(chosen);
   // Codex #401 R1 P2-7: a DANGLING symlink config is refused BEFORE anything changes (its link is never replaced by a
   // regular file, and its intended referent is not guessed at).
   let st: fs.Stats | null = null;
@@ -187,19 +205,57 @@ function targetConfigPath(dbPath: string): string {
   }
   return chosen;
 }
-function chooseConfigPath(dbPath: string): string {
+/**
+ * Review R1 (#555): the target config is READ before any change. An existing one that cannot be read, is not valid
+ * JSON, or is not a JSON object is refused here, never by the writer after the journal and the stamp have changed the
+ * DB. The refusal names the path and the reason, never the parser's text (it can quote the config's bytes).
+ */
+function preflightConfig(chosen: string): void {
+  if (!fs.existsSync(chosen)) return; // a missing config is created by the write (a dangling link was refused above)
+  const real = fs.realpathSync.native(chosen);
+  const read = readSqliteDriverAt(real);
+  if (read.unreadable !== undefined) {
+    throw new ConvertRefusal(`the config ${real} is unreadable (${read.unreadable}). Fix or remove it, then retry. Nothing was changed.`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(real, "utf-8"));
+  } catch {
+    throw new ConvertRefusal(`the config ${real} is unreadable (not valid JSON). Fix or remove it, then retry. Nothing was changed.`);
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ConvertRefusal(`the config ${real} is not a JSON object. Fix or remove it, then retry. Nothing was changed.`);
+  }
+}
+function chooseConfigPath(dbPath: string, argument: string | undefined): string {
   const own = colocatedConfigPathFor(dbPath);
   const pinned = configPathOverride();
+  if (argument !== undefined && pinned !== undefined && realOrResolved(argument) !== realOrResolved(pinned)) {
+    throw new ConvertRefusal(
+      `RELAY_CONFIG_PATH (${pinned}) and the configPath argument (${argument}) name different files. Give one of them, ` +
+        `or make them agree, then retry. Nothing was changed.`
+    );
+  }
+  const explicit = argument ?? pinned;
+  const named = argument !== undefined ? `the configPath argument (${explicit})` : `RELAY_CONFIG_PATH (${explicit})`;
   if (own !== null) {
-    if (pinned !== undefined && realOrResolved(pinned) !== realOrResolved(own)) {
+    if (explicit !== undefined && realOrResolved(explicit) !== realOrResolved(own)) {
       throw new ConvertRefusal(
-        `RELAY_CONFIG_PATH (${pinned}) names a different file from the DB's own instance config (${own}). Unset ` +
-          `RELAY_CONFIG_PATH, or point it at that file, then retry. Nothing was changed.`
+        `${named} names a different file from the DB's own instance config (${own}). Leave it unset, or ` +
+          `point it at that file, then retry. Nothing was changed.`
       );
     }
     return own;
   }
-  return getConfigPath();
+  if (argument === undefined) {
+    const named = pinned === undefined ? "and no config was named" : `and RELAY_CONFIG_PATH (${pinned}) alone does not confirm one: an environment variable is inherited silently by every child process`;
+    throw new ConvertRefusal(
+      `the DB at ${dbPath} is outside every instance directory and the relay home, so it has no instance config of its ` +
+        `own, ${named}. Pass --config <path> to confirm the config that declares this DB's driver, then retry. ` +
+        `Nothing was changed.`
+    );
+  }
+  return path.resolve(argument); // a relative --config is the cwd's; the result names the absolute path written
 }
 /** The canonical spelling of `p`: its realpath, or (an absent leaf) its EXISTING parent's realpath + its name (Codex #401 R1 P2-7). */
 const realOrResolved = (p: string): string => {
@@ -221,13 +277,24 @@ const realOrResolved = (p: string): string => {
  */
 function writeDriverDeclaration(configPath: string, to: ConvertTarget): void {
   const target = fs.existsSync(configPath) ? fs.realpathSync.native(configPath) : configPath;
+  assertNotRealUserConfigWrite(target); // ruling 16534a5a: the write itself is guarded too (a test harness only)
   let obj: Record<string, unknown> = {};
   if (fs.existsSync(target)) {
+    // The preflight read it before any change; read again here, a change since is refused by name (never quoted).
     const read = readSqliteDriverAt(target);
     if (read.unreadable !== undefined) {
-      throw new ConvertRefusal(`the instance config ${target} could not be read (${read.unreadable}). Fix or remove that config.json, then retry.`);
+      throw new ConvertRefusal(`the config ${target} became unreadable (${read.unreadable}) after the preflight read it. Fix or remove it, then retry.`);
     }
-    obj = JSON.parse(fs.readFileSync(target, "utf-8")) as Record<string, unknown>;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(target, "utf-8"));
+    } catch {
+      throw new ConvertRefusal(`the config ${target} became unreadable (not valid JSON) after the preflight read it. Fix or remove it, then retry.`);
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new ConvertRefusal(`the config ${target} is no longer a JSON object. Fix or remove it, then retry.`);
+    }
+    obj = parsed as Record<string, unknown>;
   }
   obj.sqlite_driver = to;
   const tmp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.convert.tmp`);
@@ -246,7 +313,7 @@ export async function convertJournal(opts: ConvertOptions): Promise<ConvertRepor
   if (to !== "wasm" && to !== "native") throw new ConvertRefusal(`--to must be "wasm" or "native" (got ${JSON.stringify(to)}).`);
   const dbPath = opts.dbPath ?? getDbPath();
   if (!fs.existsSync(dbPath)) throw new ConvertRefusal(`there is no relay database at ${dbPath}. Nothing to convert.`);
-  const configPath = targetConfigPath(dbPath);
+  const configPath = targetConfigPath(dbPath, opts.configPath);
   const fail = (step: Step) => {
     if (opts._failAfterForTests === step) throw new Error(`injected failure after the ${step} step`);
   };

@@ -83,14 +83,15 @@
     "fast-check": "^4.7.0",
     "typescript": "^7.0.2",
     "typescript-legacy": "npm:typescript@^6.0.0",
-    "vitest": "^5.0.3"
+    "vitest": "^5.0.3",
+    "yaml": "2.9.1"
   },
   "optionalDependencies": {
     "sql.js": "^1.14.1"
   },
   "overrides": {
     "hono": "^4.13.16",
-    "@hono/node-server": "^1.19.18",
+    "@hono/node-server": "^1.19.20",
     "fast-uri": "^4.2.3",
     "ip-address": "^10.7.4"
   }
