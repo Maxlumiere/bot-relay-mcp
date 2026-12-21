@@ -14,25 +14,38 @@ import path from "node:path";
 
 export const SHARED_PEER = "@modelcontextprotocol/server";
 
-/** Every installed copy of `name` under `root`/node_modules, nested ones included: "<path> <version>", sorted. */
+/**
+ * Every installed copy of `name` under `root`/node_modules: "<path> <version>", sorted. A copy is a FOLDER: links are resolved,
+ * so two paths to one folder count once and a link loop ends. Nested trees and a package store (.pnpm) are read.
+ */
 export function installedCopies(root: string, name = SHARED_PEER): string[] {
-  const out: string[] = [];
-  const walk = (dir: string): void => {
-    const nm = path.join(dir, "node_modules");
+  const seen = new Set<string>();
+  const copies = new Map<string, string>();
+  const real = fs.realpathSync(root);
+  const visit = (dir: string): void => {
+    const at = fs.realpathSync(dir);
+    if (seen.has(at)) return;
+    seen.add(at);
+    const nm = path.join(at, "node_modules");
     if (!fs.existsSync(nm)) return;
     for (const e of fs.readdirSync(nm)) {
+      // A store holds "<name>@<version>" folders, each with its own node_modules; the other dot-folders hold no package.
+      if (e === ".pnpm") for (const s of fs.readdirSync(path.join(nm, e))) visit(path.join(nm, e, s));
       if (e.startsWith(".")) continue;
-      const pkgs = e.startsWith("@") ? fs.readdirSync(path.join(nm, e)).map((s) => `${e}/${s}`) : [e];
-      for (const p of pkgs) {
-        const at = path.join(nm, p);
-        if (!fs.existsSync(path.join(at, "package.json"))) continue;
-        if (p === name) out.push(`${path.relative(root, at).split(path.sep).join("/")} ${(JSON.parse(fs.readFileSync(path.join(at, "package.json"), "utf-8")) as { version: string }).version}`);
-        walk(at);
+      for (const p of e.startsWith("@") ? fs.readdirSync(path.join(nm, e)).map((s) => `${e}/${s}`) : [e]) {
+        const pkg = path.join(nm, p);
+        const manifest = path.join(pkg, "package.json");
+        if (!fs.existsSync(manifest)) continue;
+        if (p === name) {
+          const folder = fs.realpathSync(pkg);
+          copies.set(folder, `${path.relative(real, folder).split(path.sep).join("/")} ${(JSON.parse(fs.readFileSync(manifest, "utf-8")) as { version: string }).version}`);
+        }
+        visit(pkg);
       }
     }
   };
-  walk(root);
-  return out.sort();
+  if (fs.existsSync(root)) visit(root);
+  return [...copies.values()].sort();
 }
 
 /** Every copy of `name` a lockfile (v2 or v3) would install. */
