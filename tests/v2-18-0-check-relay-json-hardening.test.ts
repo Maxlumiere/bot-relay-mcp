@@ -118,8 +118,10 @@ function runHook(name: string, opts: { caps?: string; title?: string } = {}): Ho
 const registered = (name: string): boolean =>
   sql(h.dbPath, `SELECT COUNT(*) FROM agents WHERE name='${name}';`) === "1";
 
-function expectRegistered(name: string, _run: HookRun, harm: string): void {
-  expect(registered(name), harm).toBe(true);
+/** `harm` is what the row is about; the hook's own account says whether it was that, or a run that never got to register. */
+function expectRegistered(name: string, run: HookRun, harm: string): void {
+  const account = `status ${run.status}, signal ${run.signal}, ${run.ms} ms\n--- stdout ---\n${run.stdout.slice(-3000)}\n--- stderr ---\n${run.stderr.slice(-3000)}`;
+  expect(registered(name), `${harm}, or the hook never registered it: ${account}`).toBe(true);
 }
 
 describe("v2.18.0 — check-relay.sh JSON hardening (end-to-end vs a real daemon)", () => {
