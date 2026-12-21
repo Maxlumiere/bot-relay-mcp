@@ -163,14 +163,17 @@ export function readSqliteDriverAt(configPath: string): { value: unknown; config
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOENT") return { value: undefined, configPath };
-    return { value: undefined, configPath, unreadable: code ?? (err as Error).message };
+    return { value: undefined, configPath, unreadable: code ?? "it could not be opened" };
   }
   try {
     if (!fs.fstatSync(fd).isFile()) return { value: undefined, configPath, unreadable: "not a regular file, so it was not read" };
     const parsed = JSON.parse(fs.readFileSync(fd, "utf-8")) as Record<string, unknown> | null;
     return { value: parsed?.sqlite_driver, configPath };
   } catch (err) {
-    return { value: undefined, configPath, unreadable: (err as NodeJS.ErrnoException).code ?? (err as Error).message };
+    // Review R1 (#555): never the parser's text. Node's JSON.parse messages quote the input (MEASURED: `Unexpected token
+    // 's', "{"k": sk-PLANTED"... is not valid JSON`), and a config holds secrets. A read error names its code only.
+    if (err instanceof SyntaxError) return { value: undefined, configPath, unreadable: "not valid JSON" };
+    return { value: undefined, configPath, unreadable: (err as NodeJS.ErrnoException).code ?? "it could not be read" };
   } finally {
     fs.closeSync(fd);
   }

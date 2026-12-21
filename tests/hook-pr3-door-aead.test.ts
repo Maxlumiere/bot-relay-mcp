@@ -73,7 +73,7 @@ function seedWasmDb(c: Case, message = "hello over http"): string {
   );
   expect(r.status, r.stderr).toBe(0);
   const token = r.stdout.trim();
-  const conv = spawnSync(process.execPath, [RELAY, "convert-journal", "--to", "wasm"], { encoding: "utf-8", env: baseEnv(c) });
+  const conv = spawnSync(process.execPath, [RELAY, "convert-journal", "--to", "wasm", "--config", c.cfg], { encoding: "utf-8", env: baseEnv(c) }); // --config: ruling 16534a5a
   expect(conv.status, `${conv.stdout}\n${conv.stderr}`).toBe(0);
   return token;
 }

@@ -63,6 +63,7 @@ type ConvertMod = {
   convertJournal: (opts: {
     to: "wasm" | "native";
     dbPath?: string;
+    configPath?: string;
     _failAfterForTests?: "journal" | "stamp" | "config";
     /** sql.js converter: run after the image is read and before the identity re-check (another writer meanwhile). */
     _beforeReplaceForTests?: () => void;
@@ -73,8 +74,25 @@ type ConvertMod = {
   }) => Promise<ConvertReport>;
 };
 /** The module this slice adds (absent on the base: every row that needs it fails there, by name). */
+/**
+ * The converter, as these rows' operator runs it. Ruling 16534a5a: RELAY_CONFIG_PATH ALONE no longer names the config of
+ * a DB outside every instance (an environment variable is inherited silently); the operator confirms it, as
+ * `relay convert-journal --config` does. So a row whose DB has no config of its own passes its RELAY_CONFIG_PATH as the
+ * configPath argument. A DB inside an instance gets nothing added (its own config decides, and the mismatch rule is
+ * this file's Q1 (2) row). The env-alone refusal itself is tests/convert-journal-config-target.test.ts.
+ */
 async function convertMod(): Promise<ConvertMod> {
-  return (await import("../src/convert-journal.js")) as unknown as ConvertMod;
+  const m = (await import("../src/convert-journal.js")) as unknown as ConvertMod;
+  const { colocatedConfigPathFor } = await import("../src/instance.js");
+  return {
+    ...m,
+    convertJournal: (opts) => {
+      const target = opts.dbPath ?? process.env.RELAY_DB_PATH;
+      const pinned = process.env.RELAY_CONFIG_PATH;
+      const confirm = pinned !== undefined && opts.configPath === undefined && target !== undefined && colocatedConfigPathFor(target) === null;
+      return m.convertJournal(confirm ? { ...opts, configPath: pinned } : opts);
+    },
+  };
 }
 
 beforeEach(() => {
@@ -329,7 +347,7 @@ describe("INV-DB-01 slice 4: `relay convert-journal` (Q1, Q2)", () => {
     makeDb(dbPath, NATIVE);
     writeCfg({ sqlite_driver: "native" });
     const env = { PATH: process.env.PATH ?? "", HOME: caseDir, USERPROFILE: caseDir, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: cfgPath, ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}) };
-    const ok = spawnSync(process.execPath, [RELAY_BIN, "convert-journal", "--to", "wasm"], { encoding: "utf-8", env });
+    const ok = spawnSync(process.execPath, [RELAY_BIN, "convert-journal", "--to", "wasm", "--config", cfgPath], { encoding: "utf-8", env }); // --config: ruling 16534a5a
     expect(ok.status, ok.stdout + ok.stderr).toBe(0);
     expect(ok.stdout + ok.stderr).toMatch(/close every (terminal|relay process)/i);
     expect(header(dbPath).id).toBe(WASM);

@@ -13,12 +13,13 @@ import { convertJournal, CLOSE_EVERYTHING_FIRST, type ConvertTarget } from "../c
 interface Args {
   to: string | null;
   dbPath: string | null;
+  config: string | null;
   json: boolean;
   help: boolean;
 }
 
 function parseArgs(argv: string[]): Args | string {
-  const out: Args = { to: null, dbPath: null, json: false, help: false };
+  const out: Args = { to: null, dbPath: null, config: null, json: false, help: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--help" || a === "-h") out.help = true;
@@ -31,6 +32,10 @@ function parseArgs(argv: string[]): Args | string {
       const v = argv[++i];
       if (!v) return "--db-path requires a path";
       out.dbPath = v;
+    } else if (a === "--config") {
+      const v = argv[++i];
+      if (!v) return "--config requires a path";
+      out.config = v;
     } else return `unknown argument: ${a}`;
   }
   return out;
@@ -38,9 +43,11 @@ function parseArgs(argv: string[]): Args | string {
 
 function usage(requested: boolean): void {
   const text =
-    "Usage: relay convert-journal --to wasm|native [--db-path PATH] [--json]\n" +
+    "Usage: relay convert-journal --to wasm|native [--db-path PATH] [--config PATH] [--json]\n" +
     "Converts this instance's database between the native and the wasm driver, offline, and sets the instance's\n" +
-    "sqlite_driver. " + CLOSE_EVERYTHING_FIRST + "\n";
+    "sqlite_driver. " + CLOSE_EVERYTHING_FIRST + "\n" +
+    "--config names the config that declares the driver for a DB outside every instance directory (a DB inside one\n" +
+    "always uses its own config.json).\n";
   (requested ? process.stdout : process.stderr).write(text);
 }
 
@@ -63,7 +70,7 @@ export async function run(argv: string[]): Promise<number> {
   if (args.dbPath) process.env.RELAY_DB_PATH = args.dbPath;
   process.stderr.write(`relay convert-journal: ${CLOSE_EVERYTHING_FIRST}\n`);
   try {
-    const r = await convertJournal({ to: args.to as ConvertTarget, ...(args.dbPath ? { dbPath: args.dbPath } : {}) });
+    const r = await convertJournal({ to: args.to as ConvertTarget, ...(args.dbPath ? { dbPath: args.dbPath } : {}), ...(args.config ? { configPath: args.config } : {}) });
     if (args.json) process.stdout.write(JSON.stringify(r) + "\n");
     else {
       process.stdout.write(
