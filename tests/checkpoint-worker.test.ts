@@ -227,7 +227,7 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     // since the last checkpoint that ran) or BELOW T (changed, under the threshold: MEASURED in a full-suite run, the
     // commit after an emptying checkpoint truncates the -wal, so later ticks see it changed and small). None unaccounted.
     const ticks = after.ticks - before.ticks;
-    expect((after.idle - before.idle) + ((after as { belowT?: number }).belowT! - (before as { belowT?: number }).belowT!), `${ticks} ticks: idle + below T`).toBe(ticks);
+    expect(after.idle - before.idle + (after.belowT - before.belowT), `${ticks} ticks: idle + below T`).toBe(ticks);
     expect([after.errors, after.starved]).toEqual([0, 0]);
   });
 

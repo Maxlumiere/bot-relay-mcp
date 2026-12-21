@@ -87,6 +87,12 @@ export interface WorkerStats {
   ticks: number;
   /** Ticks that ran nothing because the WAL had not changed since the last checkpoint. */
   idle: number;
+  /**
+   * Ticks that ran nothing because the WAL, though changed, was below T (no PASSIVE, no sync): e.g. the commit after an
+   * emptying checkpoint truncates the -wal, so later ticks see it changed and small (ruling fd2f1ff6: with idle, every
+   * tick that ran nothing is accounted).
+   */
+  belowT: number;
   checkpoints: number;
   /** Checkpoints that backfilled at least one frame. */
   backfills: number;
@@ -112,7 +118,7 @@ export const REPORT_WINDOW_MS = 10 * 60_000;
 
 function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
   const post = (m: WorkerMessage) => port.postMessage(m);
-  const stats: WorkerStats = { ticks: 0, idle: 0, checkpoints: 0, backfills: 0, emptied: 0, skippedBusy: 0, errors: 0, starved: 0 };
+  const stats: WorkerStats = { ticks: 0, idle: 0, belowT: 0, checkpoints: 0, backfills: 0, emptied: 0, skippedBusy: 0, errors: 0, starved: 0 };
   const flag = new Int32Array(cfg.closedFlag);
   const closed = () => {
     Atomics.store(flag, 0, 1);
@@ -274,6 +280,7 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
       }
       const period = cfg.periodMsForTests !== undefined && Date.now() - last.at >= cfg.periodMsForTests;
       if (now.size >= threshold || period) checkpoint(now);
+      else stats.belowT++; // changed, but under T: nothing run (no PASSIVE, no sync)
     }, cfg.tickMs);
     return {
       stop: () => {

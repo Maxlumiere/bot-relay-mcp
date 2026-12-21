@@ -342,7 +342,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
       } else if (m.type === "closed") {
         const s = m.stats;
         // Ruling df893e97: the count bar reads this line (the worker's own count of checkpoints that emptied the WAL).
-        log.info(`[checkpoint-worker] stopped: ${s.checkpoints} checkpoints (${s.backfills} backfilled, ${s.emptied} emptied the WAL), ${s.skippedBusy} skipped busy, ${s.errors} errors, ${s.starved} starved; ${s.idle} of ${s.ticks} ticks idle`);
+        log.info(`[checkpoint-worker] stopped: ${s.checkpoints} checkpoints (${s.backfills} backfilled, ${s.emptied} emptied the WAL), ${s.skippedBusy} skipped busy, ${s.errors} errors, ${s.starved} starved; ${s.idle} of ${s.ticks} ticks idle, ${s.belowT} below T`);
         end("closed");
       } else if (m.type === "close-failed") {
         log.warn(`[checkpoint-worker] its connection's close failed (${m.why}): the thread ends, and its exit closes it`);
