@@ -10,7 +10,7 @@ name: Release security gate
 # Every other pull request gets the ubuntu candidate through ci.yml's smoke job (scripts/pre-publish-check.sh).
 # Every mode first validates the registry (scripts/release-registry.mjs). The registry's in-process tests run here too.
 # The KNOWN-BAD control (the registry's latest must still fail its pinned harms, or the suite went blind) runs on
-# ubuntu for main pushes, tags and manual runs; a pull request touching the gate runs it too.
+# ubuntu for main pushes, tags, nightly and manual runs; a pull request touching the gate runs it too.
 on:
   push:
     branches: [main]
@@ -64,7 +64,7 @@ jobs:
         run: node scripts/release-invariants.mjs candidate --pack
 
       # The registry's IN-PROCESS tests that apply to this OS, each required to PASS (an id the registry names is not
-      # taken on trust that some other job runs it). Runs wherever this workflow does: gate PRs, main pushes, tags.
+      # taken on trust that some other job runs it). Runs wherever this workflow does: gate PRs, main pushes, tags, nightly.
       - name: In-process invariants (registry-driven)
         shell: bash
         run: node scripts/release-invariants.mjs in-process

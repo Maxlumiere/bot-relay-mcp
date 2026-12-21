@@ -45,3 +45,16 @@ export function installInCleanRoom(prefix: string, tgz: string, npm: (args: stri
   const r = npm(["install", "--prefix", prefix, "--no-audit", "--no-fund", "--loglevel=error", tgz]);
   if (r.status !== 0) throw new Error(`release suite: npm install of ${tgz} failed (exit ${r.status}): ${(r.stderr || r.stdout || "").slice(-1500)}`);
 }
+
+/**
+ * The environment npm runs in: `base` without any npm setting (npm reads every `npm_config_*` variable, in any case; one can
+ * name a config file, a date, a registry or a peer rule), a private HOME and cache, and empty user and global config files.
+ * With `--prefix`, npm's project config is the prefix's own .npmrc, which the room check refuses. NAMED LIMIT: what is not an
+ * npm setting (PATH, so the npm that runs; a proxy) is the machine's.
+ */
+export function cleanNpmEnv(base: NodeJS.ProcessEnv, home: string): NodeJS.ProcessEnv {
+  const env = Object.fromEntries(Object.entries(base).filter(([k]) => !/^npm_config_/i.test(k)));
+  const [user, global] = ["user.npmrc", "global.npmrc"].map((f) => path.join(home, f)) as [string, string];
+  for (const f of [user, global]) fs.writeFileSync(f, "");
+  return { ...env, HOME: home, USERPROFILE: home, npm_config_cache: path.join(home, "npm-cache"), npm_config_userconfig: user, npm_config_globalconfig: global };
+}

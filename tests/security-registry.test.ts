@@ -22,7 +22,7 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import path from "path";
 import { fileURLToPath } from "url";
-import { CHECKS, collectPools, hiddenTests, loadRegistry, validateRegistry } from "../scripts/release-registry.mjs";
+import { CHECKS, collectPools, hiddenTests, loadRegistry, smokesNotRun, validateRegistry } from "../scripts/release-registry.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."); // never URL.pathname: it keeps %20
 
@@ -76,14 +76,32 @@ describe("each registry rule CATCHES its violation (a fixture per rule, on a cop
     expect(faultsOf(inv).some((f) => f.startsWith("orphans: release test tests/release/sec-11.release.ts::"))).toBe(true);
   });
   // MEASURED 21 Dec, vitest 5.0.3: `vitest list` drops every test under skipIf, runIf or skip (on describe or on it), whatever
-  // the condition. Such a test would belong to no invariant and no check would see it.
+  // the condition. Such a test would belong to no invariant and no check would see it. So a release file may use describe, it,
+  // test and suite in ONE way only, a direct call; every other use is refused, whatever it is.
   describe("a release test the listing cannot see is refused", () => {
     const F = "tests/release/sec-99.release.ts";
-    it.each(["describe.skipIf(C)(", "describe.runIf(C)(", "describe.skip(", "describe.todo(", "it.skipIf(C)(", "it.runIf(C)(", "it.skip(", "it.only(", "test.skipIf (C)("])("CAUGHT %s", (form) => {
-      expect(hiddenTests(F, `import { describe } from "vitest";\n${form}"g", () => {});\n`)).toEqual([expect.stringContaining(`${F}:2 `)]);
+    const hidden = (body: string) => hiddenTests(F, `import { describe, it, test } from "vitest";\n${body}`);
+    it.each([
+      ['describe.skipIf(C)("g", () => {});'],
+      ['describe.runIf(C)("g", () => {});'],
+      ['describe.skip("g", () => {});'],
+      ['it.skipIf(C)("a", () => {});'],
+      ['it.only("a", () => {});'],
+      ['it.todo("a");'],
+      ['describe\n  .skip("g", () => {});'],
+      ['describe["skip"]("g", () => {});'],
+      ['const later = it; later("a", () => {});'],
+      ['const { skip } = test; skip("a", () => {});'],
+      ['run(it);'],
+    ])("CAUGHT %s", (body) => {
+      expect(hidden(body)).toEqual([expect.stringMatching(new RegExp(`^${F}:2 `))]);
     });
-    it("TWIN a runtime skip, and a comment that names the form, are fine", () => {
-      expect(hiddenTests(F, `// never describe.skipIf: the listing drops it\nit("a", (ctx) => { if (C) ctx.skip(); });\n`)).toEqual([]);
+    it("CAUGHT an import under another name, and the whole of vitest", () => {
+      expect(hiddenTests(F, 'import { it as later } from "vitest";\n')).toHaveLength(1);
+      expect(hiddenTests(F, 'import * as v from "vitest";\n')).toHaveLength(1);
+    });
+    it("TWIN direct calls, a runtime skip, and a comment or a string that names a form, are fine", () => {
+      expect(hidden('// never describe.skipIf: the listing drops it\ndescribe("it.skip", () => { it("a", (ctx) => { if (C) ctx.skip(); }); test("b", () => {}); });\n')).toEqual([]);
     });
     it("CAUGHT by the check itself, and so is a release file no test was collected from", () => {
       const hidden = [`${F}:2 it.skip`, "tests/release/sec-98.release.ts: no test was collected from it"];
@@ -114,6 +132,25 @@ describe("each registry rule CATCHES its violation (a fixture per rule, on a cop
       const inv = copy();
       byId(inv, "SEC-11").tests.push({ id, mode: "installed" });
       expect(orphans(inv, withTests(id))).toEqual([`SEC-11: ${id} is a smoke, not a security rule: it must not be in the registry`]);
+    });
+  });
+  describe("every smoke must have RUN: one that passes does not speak for the others", () => {
+    const ids = ["a", "b"].map((t) => `tests/release/smoke-x.release.ts::SMOKE ${t}`);
+    const self = "tests/release/smoke-x.release.ts::SMOKE-SELFTEST broken";
+    const sec = "tests/release/sec-1.release.ts::SEC-1.T1 HARM x";
+    const run = (r: Record<string, string>, selftest = false) => smokesNotRun(new Set([...ids, self, sec]), new Map(Object.entries(r).map(([k, status]) => [k, { status }])), selftest);
+    it("TWIN all ran, one of them red: nothing is missing (the red is the suite's own)", () => {
+      expect(run({ [ids[0]!]: "passed", [ids[1]!]: "failed", [self]: "skipped" })).toEqual([]);
+    });
+    it("CAUGHT a skipped smoke, and one with no result, beside a green one", () => {
+      expect(run({ [ids[0]!]: "passed", [ids[1]!]: "skipped" })).toEqual([ids[1]]);
+      expect(run({ [ids[0]!]: "passed" })).toEqual([ids[1]]);
+    });
+    it("CAUGHT a self-test that was asked for and did not run", () => {
+      expect(run({ [ids[0]!]: "passed", [ids[1]!]: "passed", [self]: "skipped" }, true)).toEqual([self]);
+    });
+    it("CAUGHT a listing with no smoke at all", () => {
+      expect(smokesNotRun(new Set([sec]), new Map(), false)).toEqual(["(the release suite lists no smoke)"]);
     });
   });
   it("CAUGHT an active invariant with only in-process tests and NO waiver (it would print WAIVED)", () => {

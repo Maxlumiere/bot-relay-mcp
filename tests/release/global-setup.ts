@@ -14,8 +14,8 @@
  * - The install runs with its install scripts ON (the shipped user path; with them off the native SQLite driver is
  *   missing) into a scratch prefix, with HOME set to a scratch dir. Its resolved dependency tree is digested
  *   (`npm ls --json --all`): two runs on the same integrity can still resolve different dependencies.
- * - That prefix is a CLEAN ROOM (_clean-room.ts), checked before the install: no lockfile, no overrides, nothing that would
- *   steer the versions. The versions a user's install resolves are then printed for the packages both /mcp doors run on.
+ * - That prefix is a CLEAN ROOM (_clean-room.ts), checked before the install: no lockfile, no overrides, no manifest entry that
+ *   steers a version; and npm runs with none of this machine's npm settings. The versions a user's install resolves are then printed for the packages both /mcp doors run on.
  * - The operator's relay config is hashed before the run and checked after it (SEC-11): a change fails the run.
  */
 import fs from "node:fs";

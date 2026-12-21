@@ -36,7 +36,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { collectPools, isSmoke, loadRegistry, mustFailIds, validateRegistry } from "./release-registry.mjs";
+import { collectPools, isSmoke, loadRegistry, mustFailIds, smokesNotRun, validateRegistry } from "./release-registry.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const [mode, target] = process.argv.slice(2);
@@ -198,12 +198,13 @@ out(`  waivers: ${waivers.length}${waivers.length ? `\n    ${waivers.join("\n   
 let code;
 if (mode === "candidate") {
   // The smokes: no invariant, but the candidate must WORK. Each is shown; one that failed fails the run (vitest's exit), and
-  // a run in which no smoke executed is a harness fault, never a silent pass.
+  // one that did not run is a harness fault, never a silent pass.
   const smokes = [...status].filter(([id]) => isSmoke(id));
   for (const [id, r] of smokes) out(`  ${r.status === "passed" ? "WORKS   " : r.status === "failed" ? "BROKEN  " : "not run "}  ${id.split("::").slice(1).join("::")}`);
-  if (!smokes.some(([, r]) => r.status === "passed" || r.status === "failed")) {
+  const notRun = smokesNotRun(pools.releaseTests, status, process.env.RELAY_RELEASE_SELFTEST === "1");
+  if (notRun.length) {
     flush();
-    fault("no smoke of the installed package ran");
+    fault(`a smoke of the installed package did not run:\n  ${notRun.join("\n  ")}`);
   }
   code = violated === 0 && vitest.status === 0 ? 0 : 1;
   out(`VERDICT: ${code === 0 ? "PASS" : "FAIL"} (${violated} invariant(s) violated${vitest.status !== 0 && violated === 0 ? "; the suite itself failed" : ""})`);

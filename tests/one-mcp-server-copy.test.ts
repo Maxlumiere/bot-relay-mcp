@@ -16,7 +16,8 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { SHARED_PEER, assertOneCopy, installedCopies, lockedCopies } from "./release/_one-copy.js";
-import { NPM, installAsUser, npmEnvIn } from "./release/_install.js";
+import { cleanNpmEnv } from "./release/_clean-room.js";
+import { NPM, installAsUser } from "./release/_install.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const lock = () => JSON.parse(fs.readFileSync(path.join(REPO, "package-lock.json"), "utf-8")) as { packages: Record<string, { version?: string }> };
@@ -85,7 +86,7 @@ describe("the release gate's own install step, with the real npm", () => {
     }
     const top = Object.keys(bundled).filter((p) => p.split("node_modules/").length === 2);
     fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "bot-relay-mcp", version: "0.0.1", dependencies: Object.fromEntries(top.map((p) => [name(p), bundled[p]])), bundleDependencies: top.map(name) }));
-    const r = spawnSync(NPM, ["pack", "--ignore-scripts", "--json"], { cwd: root, encoding: "utf-8", env: npmEnvIn(tree({})), timeout: 60_000, shell: process.platform === "win32" });
+    const r = spawnSync(NPM, ["pack", "--ignore-scripts", "--json"], { cwd: root, encoding: "utf-8", env: cleanNpmEnv(process.env, tree({})), timeout: 60_000, shell: process.platform === "win32" });
     expect(r.status, r.stderr).toBe(0);
     return path.join(root, (JSON.parse(r.stdout) as Array<{ filename: string }>)[0]!.filename);
   };

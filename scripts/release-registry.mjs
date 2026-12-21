@@ -14,6 +14,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import ts from "typescript-legacy";
 
 export const STATUSES = ["active", "pending"];
 export const MODES = ["installed", "in-process"];
@@ -52,19 +53,47 @@ export function inProcessFiles(invariants) {
   return [...new Set(invariants.flatMap((i) => (Array.isArray(i.tests) ? i.tests : []).filter((t) => t.mode === "in-process").map((t) => String(t.id).split("::")[0])))];
 }
 
+/** vitest's test-defining functions. In a release file each may only be CALLED, directly. */
+const DEFINERS = new Set(["describe", "it", "test", "suite"]);
 /**
- * "<file>:<line> <form>" for each use of a form whose tests `vitest list` DROPS (MEASURED, vitest 5.0.3: skipIf, runIf and
- * skip, on describe or it, whatever the condition), or that hides other tests (only, todo). A test nobody lists can
- * belong to no invariant unseen. A test that must not run here skips at RUN time (ctx.skip()). NAMED LIMIT: this reads the
- * text, so an aliased describe or it is not seen; a file with no collected test at all is (collectPools).
+ * "<file>:<line> <use>" for each use of describe, it, test or suite in a release file that is not a direct call. `vitest
+ * list`, which the registry check reads, DROPS the tests under skipIf, runIf and skip whatever the condition (MEASURED,
+ * vitest 5.0.3), and `only` hides the others; such a test could belong to no invariant, unseen. An ALLOW-list, on the parsed
+ * file: a member (in any spelling), an alias, a destructuring, a renamed or a whole import are all refused. A test that must
+ * not run here skips at RUN time (ctx.skip()).
  */
 export function hiddenTests(file, source) {
+  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
   const out = [];
-  source.split("\n").forEach((line, i) => {
-    const code = line.replace(/^\s*(?:\/\/|\*).*$/, "");
-    for (const m of code.matchAll(/\b(?:describe|it|test|suite)\s*\.\s*(?:skipIf|runIf|skip|only|todo)\b(?=[\s.(])/g)) out.push(`${file}:${i + 1} ${m[0].replace(/\s/g, "")}`);
-  });
+  const refuse = (node) => out.push(`${file}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1} ${node.getText(sf).split("\n")[0].slice(0, 80)}`);
+  const visit = (n) => {
+    if (ts.isImportDeclaration(n)) {
+      if (n.moduleSpecifier.text === "vitest" && n.importClause) {
+        const b = n.importClause.namedBindings;
+        if (n.importClause.name || (b && ts.isNamespaceImport(b))) refuse(n);
+        else for (const e of b?.elements ?? []) if (e.propertyName && DEFINERS.has(e.propertyName.text)) refuse(e);
+      }
+      return;
+    }
+    if (ts.isIdentifier(n) && DEFINERS.has(n.text)) {
+      const p = n.parent;
+      const isName = (ts.isPropertyAccessExpression(p) && p.name === n) || (ts.isPropertyAssignment(p) && p.name === n); // `x.test`, `{ test: … }`
+      if (!isName && !(ts.isCallExpression(p) && p.expression === n)) refuse(p);
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
   return out;
+}
+
+/**
+ * The smokes that must have run and did not (no result, or skipped), by id. Every listed smoke counts, so one that passes
+ * never speaks for the others; the self-test counts only when it was asked for. An empty list of smokes is a fault too.
+ */
+export function smokesNotRun(releaseTests, status, selftest) {
+  const all = [...releaseTests].filter(isSmoke);
+  if (all.length === 0) return ["(the release suite lists no smoke)"];
+  return all.filter((id) => selftest || !/::SMOKE-SELFTEST /.test(id)).filter((id) => !["passed", "failed"].includes(status.get(id)?.status));
 }
 
 /** Both test pools, listed by vitest itself: the release suite, and the main suite's files the registry names; and what
