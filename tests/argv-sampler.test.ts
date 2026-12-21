@@ -831,6 +831,32 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       expect(s.stop(), "every call returns the ONE stop (the cleanup joins it, never starts a second)").toBe(s.stop());
     }, 30_000);
 
+    it("(review R1) a stop() that REJECTS and one that NEVER settles: the cleanup still ends EVERY run, and reports both", async () => {
+      const make = (tag: string) => {
+        const f = fake("stuck", tag);
+        const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 20_000, framed: f.framed });
+        return { f, s, realStop: s.stop.bind(s) };
+      };
+      const [rejects, stalls] = [make("join-rejects"), make("join-stalls")];
+      rejects.s.stop = () => Promise.reject(new Error("injected: this stop() failed"));
+      stalls.s.stop = () => new Promise<void>(() => {});
+      try {
+        for (const end = Date.now() + 5_000; Date.now() < end && [rejects, stalls].some((x) => pids(x.f.pidFile).length === 0); ) await sleep(20);
+        const first = [rejects, stalls].map((x) => pids(x.f.pidFile)[0]);
+        expect(first.every((pid) => pid !== undefined && alive(pid)), `precondition: both observers are alive: ${JSON.stringify(first)}`).toBe(true);
+        // The row races its own wait, so a cleanup that waits for ever fails HERE, named.
+        const err = await settle(within(afterRow(), 15_000, "the cleanup"));
+        for (const x of [rejects, stalls]) expect(fs.existsSync(`${x.f.pidFile}.stop`), `${path.basename(x.f.pidFile)} was ended (its kill switch): ${shown(err)}`).toBe(true);
+        await Promise.all(first.map((pid) => expectGoneWithin(pid!, 5_000, "an observer of a run whose stop() failed")));
+        expect(shown(err), "the stop() that rejected is reported").toContain("injected: this stop() failed");
+        expect(shown(err), "the stop() that never settled is reported").toMatch(/a sampler's stop\(\) did not settle within \d+ ms/);
+        expect(shown(await settle(within(afterRow(), 15_000, "the next cleanup"))), "a failed stop() is reported ONCE: the next row's cleanup is clean").toBe("null");
+      } finally {
+        for (const x of [rejects, stalls]) x.s.stop = x.realStop;
+        await Promise.all([rejects.realStop(), stalls.realStop()]);
+      }
+    }, 40_000);
+
     it("COMPLETE: s.observerPids holds an observer that stop() ended before it published its pid", async () => {
       const f = fake("late-pid", "late-publisher");
       const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 5_000, framed: f.framed });
