@@ -34,6 +34,8 @@ import {
   workerEmptiedFromLog,
   cadenceReasons,
   checkpointOwed,
+  barrierVerdict,
+  antiSpinVerdict,
   liveRun,
   parseStraceLine,
   straceUnavailable,
@@ -105,13 +107,13 @@ describe("the fsync-count instrument (pure; always runs): the strace parser and 
   it("frames and commits: a commit is a frame whose 'size after commit' field is non-zero", () => {
     const c = countAll([L.frame(1), L.page(), L.frame(2, 2), L.page(), L.frame(3, 3), L.page()]);
     expect([c.frames, c.commits]).toEqual([3, 2]);
-    expect(c.fsyncs).toEqual({ checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0, partialCheckpoint: 0 });
+    expect(c.fsyncs).toEqual({ checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0, barrier: 0, partialCheckpoint: 0 });
   });
 
   it("a checkpoint (fsync -wal, write back, fsync the db) and the next WAL restart are CHECKPOINT fsyncs, counted once", () => {
     const c = countAll([L.frame(2, 2), L.page(), L.fsyncWal(), L.dbWrite(), L.dbWrite(), L.fsyncDb(), L.walHeader(), L.fsyncWal(), L.frame(2, 2), L.page()]);
     expect(c.checkpoints).toBe(1);
-    expect(c.fsyncs).toEqual({ checkpointWal: 1, checkpointDb: 1, walRestart: 1, nonCheckpoint: 0, partialCheckpoint: 0 });
+    expect(c.fsyncs).toEqual({ checkpointWal: 1, checkpointDb: 1, walRestart: 1, nonCheckpoint: 0, barrier: 0, partialCheckpoint: 0 });
     expect(c.commits).toBe(2);
   });
 
@@ -121,7 +123,7 @@ describe("the fsync-count instrument (pure; always runs): the strace parser and 
     const ev = parse([other(L.fsyncWal()), L.frame(2, 2), other(L.dbWrite()), L.page(), other(L.fsyncDb()), L.walHeader(), L.fsyncWal()]);
     const c = countWindow(ev, labelEvents(ev), 0, Number.MAX_SAFE_INTEGER, 4321);
     expect([c.checkpoints, c.fsyncs.checkpointWal, c.fsyncs.walRestart, c.fsyncs.nonCheckpoint], JSON.stringify(c)).toEqual([1, 1, 1, 0]);
-    expect(c.mainThread, "the restart ran on the main thread; the checkpoint did not").toEqual({ total: 1, checkpoint: 0, walRestart: 1, nonCheckpoint: 0 });
+    expect(c.mainThread, "the restart ran on the main thread; the checkpoint did not").toEqual({ total: 1, checkpoint: 0, walRestart: 1, nonCheckpoint: 0, barrier: 0 });
     const flat = parse([L.fsyncWal(), L.frame(2, 2), L.dbWrite(), L.fsyncDb()]);
     expect(countWindow(flat, labelEvents(flat), 0, Number.MAX_SAFE_INTEGER).checkpoints, "KNOWN-BAD: one thread's frame inside the write-back is no checkpoint").toBe(0);
   });
@@ -208,7 +210,8 @@ describe("THE MAIN-THREAD ROW (ruling df893e97; pure; always runs)", () => {
   it("KNOWN-BAD: a daemon-side checkpoint (its write-back fsyncs on main) is red", () => {
     expect(mainThreadVerdict({ a: w({ total: 2, checkpoint: 2 }) }, 5, 4321).join()).toMatch(/2 checkpoint write-back fsync\(s\) on the MAIN thread, must be 0/);
   });
-  it("KNOWN-BAD: any other fsync on main is red", () => {
+  it("KNOWN-BAD: a barrier sync, or any other fsync, on main is red", () => {
+    expect(mainThreadVerdict({ a: w({ total: 1, barrier: 1 }) }, 5, 4321).join()).toMatch(/1 barrier sync\(s\) on the MAIN thread/);
     expect(mainThreadVerdict({ a: w({ total: 1, nonCheckpoint: 1 }) }, 5, 4321).join()).toMatch(/1 other fsync\(s\) on the MAIN thread/);
   });
   it("KNOWN-BAD: more restarts than the worker's emptied checkpoints, summed over the windows, is red", () => {
@@ -322,6 +325,35 @@ describe("a checkpoint still OWED at a window's end (ruling 60f7cb65; pure; alwa
   });
 });
 
+describe("THE ANTI-SPIN ROW (ruling 1a9ce28a; pure; always runs)", () => {
+  const W = { name: "(boot-idle)", from: 100, to: 105 };
+  const sync = (t: number, pid = 777) => ({ e: { pid, t, call: "fsync" as const, file: "wal" as const }, label: "barrier-sync" as const });
+  it("CONTROL: none, or ONE in the span's first 1.2 s off the main thread: PASS", () => {
+    expect(antiSpinVerdict([], W, 4321)).toEqual([]);
+    expect(antiSpinVerdict([sync(101.0)], W, 4321)).toEqual([]);
+  });
+  it("KNOWN-BAD: two syncs (a barrier with nothing to do that still syncs), a late one, or one on main: each red", () => {
+    expect(antiSpinVerdict([sync(100.5), sync(101.0)], W, 4321).join()).toMatch(/2 barrier syncs in 5\.00 s .* at most 1/);
+    expect(antiSpinVerdict([sync(102.0)], W, 4321).join()).toMatch(/2\.00 s into the idle span, after its first 1\.2 s/);
+    expect(antiSpinVerdict([sync(100.5, 4321)], W, 4321).join()).toMatch(/on the MAIN thread/);
+  });
+});
+
+describe("THE BARRIER ROW (ADR-0056 PR-A: off the main thread, at most 1/s + 1; pure; always runs)", () => {
+  const b = (n: number, main = 0): Counts => ({ ...emptyCounts(), fsyncs: { ...emptyCounts().fsyncs, barrier: n }, mainThread: { ...emptyCounts().mainThread, barrier: main, total: main } });
+  it("CONTROL: at the ceiling (ceil(seconds) + 1), off the main thread: PASS", () => {
+    expect(barrierVerdict({ w: b(4) }, { w: 2.2 })).toEqual([]);
+    expect(barrierVerdict({ w: b(0) }, { w: 2.0 })).toEqual([]);
+  });
+  it("KNOWN-BAD: one sync over the ceiling is red", () => {
+    expect(barrierVerdict({ w: b(5) }, { w: 2.2 }).join()).toMatch(/5 barrier syncs in 2\.20 s, over the catch-up ceiling 4/);
+  });
+  it("KNOWN-BAD: a barrier sync on the main thread is red; a window with no length is red", () => {
+    expect(barrierVerdict({ w: b(1, 1) }, { w: 2.0 }).join()).toMatch(/1 barrier sync\(s\) on the MAIN thread/);
+    expect(barrierVerdict({ w: b(0) }, {}).join()).toMatch(/w: no window length/);
+  });
+});
+
 describe("review R1 (#546) A1/A2: the trace analysis fails CLOSED (pure; always runs)", () => {
   const R = "/tmp/fc-root";
   const DBF = `${R}/relay.db`;
@@ -335,6 +367,14 @@ describe("review R1 (#546) A1/A2: the trace analysis fails CLOSED (pure; always 
 
   it("CONTROL: a complete trace of one commit counts it", () => {
     expect(run(good()).counts.w.commits).toBe(1);
+  });
+  it("ADR-0056 PR-A: an fsync on the descriptor opened READ-ONLY on -wal is a BARRIER sync, not a non-checkpoint fsync; a read-write open is not", () => {
+    const open = (fd: number, flags: string) => `100  9.500000 openat(AT_FDCWD<${R}>, ${q(`${DBF}-wal`)}, ${flags}) = ${fd}<${DBF}-wal>`;
+    const sync = (fd: number) => `200  10.500000 fsync(${fd}<${DBF}-wal>) = 0`;
+    const ro = run([open(9, "O_RDONLY|O_NOFOLLOW|O_CLOEXEC"), frame("10.000000"), page("10.000100"), sync(9), EXIT], "exit 0");
+    expect([ro.counts.w.fsyncs.barrier, ro.counts.w.fsyncs.nonCheckpoint], JSON.stringify(ro.counts.w)).toEqual([1, 0]);
+    const rw = run([open(9, "O_RDWR|O_CREAT|O_CLOEXEC, 0644"), frame("10.000000"), page("10.000100"), sync(9), EXIT], "exit 0");
+    expect([rw.counts.w.fsyncs.barrier, rw.counts.w.fsyncs.nonCheckpoint], "KNOWN-BAD: SQLite's own read-write descriptor").toEqual([0, 1]);
   });
   it("A1: a rename of a database file during the run is an INSTRUMENT FAULT (later fsyncs would otherwise drop silently)", () => {
     const lines = [frame("10.000000"), `100  10.100000 renameat2(AT_FDCWD, ${q(`${DBF}-wal`)}, AT_FDCWD, ${q(`${DBF}-wal.old`)}, 0) = 0`, `100  10.200000 fsync(5<${DBF}-wal.old>) = 0`, EXIT];
@@ -448,8 +488,9 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
       const r = await liveRun();
       report(r.counts);
       expect(r.idleCounts, "an idle daemon writes nothing").toEqual(emptyCounts());
-      // The two rules (rulings df893e97, b23e8ac3): the counts against the baseline, and the main thread's fsyncs.
-      reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid)];
+      // The three rules (rulings df893e97, b23e8ac3, and PR-A's barrier ceiling): the counts against the baseline, the
+      // main thread's fsyncs, the barrier's syncs.
+      reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid), ...barrierVerdict(r.counts, r.windowSecs)];
       expect(reasons, reasons.join("\n")).toEqual([]);
     } finally {
       const out = process.env.RELAY_FSYNC_COUNT_VERDICT;
@@ -489,7 +530,7 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     const r = await liveRun({ knownBad: "period-50" });
     report(r.counts);
     expect(r.daemonStderr, "the injection landed on the worker's thread").toContain("KNOWN-BAD period-50 APPLIED to the checkpoint worker's thread");
-    const all = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid)];
+    const all = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid), ...barrierVerdict(r.counts, r.windowSecs)];
     const cadence = cadenceReasons(all);
     console.log(`FSYNC-COUNT period-50 caught by:\n${all.join("\n") || "(nothing)"}\nFSYNC-COUNT period-50 cadence rule(s): ${cadence.map((c) => c.rule).join(", ") || "(none)"}`);
     // Ruling 11e9fcb4 (amended d54b3dad): at least ONE of the two cadence rules, never only a commits/frames reason.
@@ -503,8 +544,26 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     const r = await liveRun({ fsyncDelayMs: FSYNC_DELAY_MS });
     report(r.counts);
     expect(r.idleCounts, "the start-up's own writes are over before the first window").toEqual(emptyCounts());
-    const reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid)];
+    const reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid), ...barrierVerdict(r.counts, r.windowSecs)];
     expect(reasons, reasons.join("\n")).toEqual([]);
+  }, LIVE_TIMEOUT);
+
+  it.runIf(LIVE)("COUNT BAR ANTI-SPIN KNOWN-GOOD: over 5 s idle right after boot, at most ONE barrier sync, in the first 1.2 s, none on main (ruling 1a9ce28a)", async () => {
+    needInstrument();
+    const r = await liveRun({ bootIdleMs: 5_000 });
+    const w = r.windowsAt.find((x) => x.name === "(boot-idle)")!;
+    const syncs = r.labelled.filter((x) => x.label === "barrier-sync" && x.e.t >= w.from && x.e.t <= w.to).map((x) => (x.e.t - w.from).toFixed(2));
+    console.log(`FSYNC-COUNT anti-spin: barrier syncs at ${JSON.stringify(syncs)} s into the ${(w.to - w.from).toFixed(2)} s span`);
+    const reasons = antiSpinVerdict(r.labelled, w, r.mainTid);
+    expect(reasons, reasons.join("\n")).toEqual([]);
+  }, LIVE_TIMEOUT);
+
+  it.runIf(LIVE)("COUNT BAR ANTI-SPIN KNOWN-BAD: a barrier made to sync on every tick is red", async () => {
+    needInstrument();
+    const r = await liveRun({ bootIdleMs: 5_000, knownBad: "barrier-spin" });
+    expect(r.daemonStderr, "the injection landed on the daemon's barrier").toContain("KNOWN-BAD barrier-spin APPLIED to the daemon's barrier");
+    const w = r.windowsAt.find((x) => x.name === "(boot-idle)")!;
+    expect(antiSpinVerdict(r.labelled, w, r.mainTid).join("\n")).toMatch(/barrier syncs in .* at most 1 \(anti-spin\)/);
   }, LIVE_TIMEOUT);
 
   it.runIf(LIVE)("COUNT BAR KNOWN-GOOD: the same workloads under injected io pressure give the baseline's counts", async () => {
@@ -519,7 +578,7 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     report(r.counts);
     console.log(`FSYNC-COUNT io pressure: some avg10 max ${p.maxAvg10().toFixed(2)} over ${p.samples()} readings`);
     if (p.maxAvg10() < IO_PRESSURE_LANDED) throw new Error(`FIXTURE_FAULT (io pressure): the injected writer never raised io "some avg10" to ${IO_PRESSURE_LANDED} (max ${p.maxAvg10().toFixed(2)}): the known-good was not under pressure, so it shows nothing`);
-    const reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid)];
+    const reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid), ...barrierVerdict(r.counts, r.windowSecs)];
     expect(reasons, reasons.join("\n")).toEqual([]);
   }, LIVE_TIMEOUT);
 });
