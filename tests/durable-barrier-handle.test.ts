@@ -134,6 +134,24 @@ describe("identity (condition 3)", () => {
     expect(e?.code, "the completion re-checks the identity").toBe("wal-replaced");
   });
 
+  // A PIN (MEASURED: the sync thread's identity check reads an absent path as not the same file, so this held on the
+  // code already). The restore case: a closing connection to a deleted DB removes the side files at the path by name.
+  it.skipIf(!UNIX)("a -wal that VANISHES by name while the daemon runs (with its -shm): durable() REJECTS, nothing marked durable; KNOWN-GOOD before it: the same barrier resolves", async () => {
+    held();
+    let seq = 2;
+    const b = new DurabilityBarrier({ commitSeq: () => seq, inTransaction: () => false, primitive: walSyncPrimitive(DB), catchUpMs: 60_000 });
+    cleanups.push(() => b.closeSync());
+    await b.durable(2); // KNOWN-GOOD: the -wal at its path, the handle's own inode
+    expect(b.durableSeq()).toBe(2);
+    const r = spawnSync(process.execPath, [path.join(FIX, "remove-wal.cjs"), DB], { encoding: "utf8" });
+    expect(r.stdout, r.stderr).toContain("REMOVED");
+    expect([fs.existsSync(`${DB}-wal`), fs.existsSync(`${DB}-shm`)], "the plant: both gone from the path").toEqual([false, false]);
+    seq = 3;
+    const failed = await b.durable(3).then(() => null, (e) => e);
+    expect(failed?.code, "a vanished -wal certifies nothing").toMatch(/^wal-(replaced|absent)$/);
+    expect(b.durableSeq(), "nothing marked durable after the -wal vanished").toBe(2);
+  });
+
   it("an ABSENT -wal: the sync fails 'wal-absent' and the file is NEVER created", async () => {
     const plain = path.join(DIR, "plain.db");
     fs.writeFileSync(plain, "");
