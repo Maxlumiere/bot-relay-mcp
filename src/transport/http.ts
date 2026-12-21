@@ -2646,8 +2646,9 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       } else {
         log.info(`[owner-endpoint] 127.0.0.1 does not reach this listener (${host}): opening the loopback owner-peek listener for the hooks' mail.`);
         try {
-          // Its bind is asynchronous: this listener's line waits for the record that one writes.
-          const peek = startHttpServer(0, OWNER_PEEK_HOST, { ownerPeek: true, ownerTransport: "http", onOwnerRecord: ready });
+          // Its bind is asynchronous: this listener's line waits for the record that one writes. Closed in the meantime,
+          // this listener is not ready and never says so (its close ends the other's bind, whose callback may never run).
+          const peek = startHttpServer(0, OWNER_PEEK_HOST, { ownerPeek: true, ownerTransport: "http", onOwnerRecord: (failure) => { if (server.listening) ready(failure); } });
           server.once("close", () => peek.close());
           return;
         } catch (err) {

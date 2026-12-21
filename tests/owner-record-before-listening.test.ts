@@ -95,8 +95,10 @@ describe("the daemon's listening line comes after its owner record", () => {
     expect(linesAtWrite).toEqual([0]);
     const main = lines.find((l) => !l.text.includes("owner-peek"))!;
     expect(main.text).toBe(`HTTP server listening on http://127.0.0.1:${port}`);
-    expect(main.recordPort, "the record was there").not.toBeNull();
-    expect(main.recordPort, "it names the owner-peek listener").not.toBe(port);
+    const peek = lines.find((l) => l.text.includes("owner-peek"))!;
+    const peekPort = Number(/^HTTP server listening on http:\/\/127\.0\.0\.1:(\d+) /.exec(peek.text)![1]);
+    expect(peekPort).not.toBe(port);
+    expect(main.recordPort, "the record was there, and names the owner-peek listener").toBe(peekPort);
   });
 
   it("... and says so when THAT listener's record cannot be written", async () => {
@@ -105,6 +107,52 @@ describe("the daemon's listening line comes after its owner record", () => {
       throw new Error("planted");
     });
     expect(lines.find((l) => !l.text.includes("owner-peek"))!.text).toBe(`HTTP server listening on http://127.0.0.1:${port}; owner record NOT written: planted`);
+  });
+});
+
+describe("a listener closed before it was ready", () => {
+  // The owner-peek listener binds asynchronously. The main one is closed as it begins to open the other: bound, its record
+  // not written yet. Its 'close' event then ends the other's bind; or comes later (a connection is still open), and the
+  // other completes its bind first. Either way, a closed listener never says that it is listening.
+  it.each([
+    ["its close event comes at once", false],
+    ["its close event comes after the other has bound", true],
+  ])("logs no listening line, then or later: %s", async (_when, late) => {
+    getDb();
+    process.env.RELAY_HTTP_ALLOWED_HOSTS = "relay.example.internal";
+    const main: string[] = [];
+    let peekUp = false;
+    let onClose: (() => void) | null = null;
+    let opening = false;
+    let server: Server | null = null;
+    const closed = new Promise<void>((resolve) => {
+      vi.spyOn(log, "info").mockImplementation((...a: unknown[]) => {
+        const text = a.map(String).join(" ");
+        if (/^HTTP server listening on /.test(text)) {
+          if (text.includes("owner-peek")) peekUp = true;
+          else main.push(text);
+        }
+        if (/opening the loopback owner-peek listener/.test(text)) {
+          opening = true;
+          server!.close(() => resolve());
+          // The late case: what the daemon attaches to this listener's 'close' (it closes the other) is held until the end.
+          if (late) vi.spyOn(server!, "once").mockImplementationOnce((_event, listener) => ((onClose = listener as () => void), server!));
+        }
+      });
+      vi.spyOn(log, "warn").mockImplementation(() => undefined);
+      server = startHttpServer(0, "127.0.0.1");
+    });
+    try {
+      await closed;
+      if (late) await vi.waitFor(() => expect(peekUp, "precondition: the owner-peek listener bound").toBe(true), { timeout: 5_000 });
+      await new Promise((r) => setTimeout(r, 200));
+    } finally {
+      (onClose as (() => void) | null)?.();
+      vi.restoreAllMocks();
+      delete process.env.RELAY_HTTP_ALLOWED_HOSTS;
+    }
+    expect(opening, "precondition: it was opening the owner-peek listener").toBe(true);
+    expect(main).toEqual([]);
   });
 });
 
