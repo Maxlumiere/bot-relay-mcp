@@ -14,7 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { startArgvSampler, argvVerdict, sanitizeDiagnostic, witnesses, argvSamplerProbe, killObserverTree } from "./_helpers/argv-sampler.js";
+import { startArgvSampler, argvVerdict, sanitizeDiagnostic, witnesses, argvSamplerProbe, killObserverTree, drainSamplers, helperRunner, STOP_BUDGET_MS, STOP_GRACE_MS, type RunHelper, type LiveHelpers } from "./_helpers/argv-sampler.js";
 
 const WIN = process.platform === "win32";
 const W = "the-witness-marker"; // the target's non-secret argv marker
@@ -170,10 +170,24 @@ async function endRun(pidFile: string, boundMs = 5_000): Promise<string[]> {
   }
   return problems;
 }
-afterEach(async () => {
-  const problems = (await Promise.all([...runs].map((pidFile) => endRun(pidFile)))).flat();
+/**
+ * After every row: FIRST every sampler's stop() (THE JOIN: no run is ended, and no pid read, while a stop() is still
+ * retiring observers or running helpers), THEN every run's kill switch and the read of its pids. `onStep` is a seam:
+ * the JOIN row records the order.
+ */
+async function afterRow(onStep: (what: string) => void = () => {}): Promise<void> {
+  await drainSamplers?.();
+  const problems = (
+    await Promise.all(
+      [...runs].map((pidFile) => {
+        onStep(`end run ${path.basename(pidFile)}`);
+        return endRun(pidFile);
+      }),
+    )
+  ).flat();
   if (problems.length > 0) throw new Error(`cleanup: ${problems.join("; ")}`);
-}, 15_000);
+}
+afterEach(() => afterRow(), 21_000); // the join (at most the stop() budget plus its grace, 6 s) + the 15 s the reads had
 
 describe("the witness and the diagnostics (pure)", () => {
   it("a table WITNESSES the target only with a line holding a pid AND the marker", () => {
@@ -317,7 +331,8 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       "import readline from \"node:readline\";",
       "import { spawn } from \"node:child_process\";",
       "const [mode, pidFile, W] = process.argv.slice(2);",
-      "fs.appendFileSync(pidFile, process.pid + \"\\n\");",
+      // late-pid: an observer that publishes its pid only after 3 s (one stopped before it publishes).
+      "const publish = () => fs.appendFileSync(pidFile, process.pid + \"\\n\"); if (mode === \"late-pid\") setTimeout(publish, 3000); else publish();",
       // Review R2: the run's kill switch, and a 120 s lifetime (see `runs`). A grandchild carries both too.
       "const STOP = pidFile + \".stop\"; if (fs.existsSync(STOP)) process.exit(0); setInterval(() => { if (fs.existsSync(STOP)) process.exit(0); }, 50).unref(); setTimeout(() => process.exit(0), 120000).unref();",
       "const GRAND = \"const fs = require('fs'); const f = process.argv[1]; if (fs.existsSync(f)) process.exit(0); setInterval(() => { if (fs.existsSync(f)) process.exit(0); }, 50); setTimeout(() => process.exit(0), 120000);\";",
@@ -329,7 +344,7 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       "const w = (t) => process.stdout.write(t);",
       "readline.createInterface({ input: process.stdin }).on(\"line\", async (line) => {",
       "  const seq = line.trim();",
-      "  if (mode === \"stuck\" || mode === \"stuck-child\" || mode === \"stuck-child-late\") return;",
+      "  if (mode === \"stuck\" || mode === \"stuck-child\" || mode === \"stuck-child-late\" || mode === \"late-pid\") return;",
       "  if (mode === \"slow\") await new Promise((r) => setTimeout(r, 700));",
       "  if (mode === \"slow1500\") await new Promise((r) => setTimeout(r, 1500));",
       "  if (mode === \"slow200\") await new Promise((r) => setTimeout(r, 200));",
@@ -751,6 +766,162 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     expect(s.sampled, "the frames did complete").toBeGreaterThanOrEqual(2);
     expect(s.heldSamples, "a frame completing after the release is not held").toBe(0);
   }, 20_000);
+
+  // stop() is BOUNDED by ONE pre-registered deadline (STOP_BUDGET_MS) plus ONE named grace (STOP_GRACE_MS), the same on
+  // every OS; whatever is not confirmed gone by then is NAMED in `failures`, never silent. Every run prints stop()'s ms.
+  // The fake observers end by their run's kill switch; a one-shot observer or a helper has none, so its row ends it
+  // through the sampler's own handle (killIfStillOurs), and it also exits by itself.
+  describe("stop() is bounded by one deadline, and names what it could not confirm", () => {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const BUDGET = STOP_BUDGET_MS ?? 5_000;
+    const GRACE = STOP_GRACE_MS ?? 1_000;
+    const LIMIT = BUDGET + GRACE;
+    const survivorLine = (pid: number) => `possible surviving observer process: ${pid}`;
+    /** stop(), raced against `barMs`: an overrun is an outcome the row can name, never a bare vitest timeout. */
+    const stopWithin = async (s: { stop(): Promise<void> }, barMs: number, what: string): Promise<{ outcome: string; ms: number }> => {
+      const t0 = Date.now();
+      let timer: NodeJS.Timeout | undefined;
+      const outcome = await Promise.race([s.stop().then(() => "stopped"), new Promise<string>((res) => (timer = setTimeout(() => res("overran"), barMs)))]);
+      clearTimeout(timer);
+      const ms = Date.now() - t0;
+      console.log(`[argv-sampler] stop() ${outcome === "stopped" ? "took" : "was still running at"} ${ms} ms (${what})`);
+      return { outcome, ms };
+    };
+
+    it("BOUNDED: a killer that never settles cannot hold stop() past the budget plus the grace, and every unconfirmed observer is NAMED", async () => {
+      const f = fake("stuck", "never-settles");
+      const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, framed: f.framed, killer: () => new Promise(() => {}) });
+      await sleep(700);
+      const r = await stopWithin(s, LIMIT, "a killer that never settles");
+      expect(r.outcome, `stop() did not resolve within ${LIMIT} ms (still running at ${r.ms} ms)`).toBe("stopped");
+      const observers = [...(s.observerPids ?? [])];
+      expect(observers.length, "precondition: an observer started").toBeGreaterThan(0);
+      for (const pid of observers) expect(s.failures, `the unconfirmed observer ${pid} is named`).toContain(survivorLine(pid));
+    }, 30_000);
+
+    // Windows ends a process unconditionally (TerminateProcess), so a helper that ignores its kill cannot be made there.
+    it.skipIf(WIN)("HELPER: a helper still running after its own timeout's kill plus the grace does not hold stop() open: it is NAMED", async () => {
+      const f = fake("stuck", "helper-survives");
+      const helpers: number[] = [];
+      const s = startArgvSampler("SECRET", W, {
+        gapMs: 10,
+        sampleTimeoutMs: 300,
+        framed: f.framed,
+        killer: async (p: ChildProcess, _attempt: number, run?: RunHelper) => {
+          if (typeof run !== "function") return false; // no helper runner: the row then fails, named
+          const r = await run(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 60000)"], { timeoutMs: 1_000, killSignal: "SIGTERM" });
+          if (r.pid) helpers.push(r.pid);
+          return killObserverTree(p);
+        },
+      });
+      try {
+        await sleep(700);
+        const r = await stopWithin(s, LIMIT, "a helper that ignores its kill");
+        expect(s.failures.some((x) => /^possible surviving helper process: \d+$/.test(x)), JSON.stringify(s.failures)).toBe(true);
+        expect(r.outcome, `stop() did not resolve within ${LIMIT} ms (still running at ${r.ms} ms)`).toBe("stopped");
+      } finally {
+        for (const pid of helpers) s.killIfStillOurs(pid);
+      }
+    }, 30_000);
+
+    it("THE JOIN: the cleanup awaits every sampler's stop() BEFORE it ends any run (a recorded order)", async () => {
+      const order: string[] = [];
+      const f = fake("stuck", "join");
+      const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, framed: f.framed, killer: async (p: ChildProcess) => (await sleep(300), killObserverTree(p)) });
+      await sleep(500);
+      void s.stop().then(() => order.push("stop resolved")); // a row that never awaited its stop()
+      await afterRow((what) => order.push(what));
+      expect(order, `the cleanup ended a run while a stop() was still working: ${JSON.stringify(order)}`).toEqual(["stop resolved", "end run join.pids"]);
+    }, 30_000);
+
+    it("COMPLETE: s.observerPids holds an observer that stop() ended before it published its pid", async () => {
+      const f = fake("late-pid", "late-publisher");
+      const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 5_000, framed: f.framed });
+      await sleep(150);
+      const published = pids(f.pidFile);
+      await s.stop();
+      expect(published, "precondition: the observer had NOT published its pid when stop() landed").toEqual([]);
+      expect(s.observerPids, "the sampler exposes every observer pid it spawned").toBeDefined();
+      expect([...s.observerPids], "the unpublished observer is in observerPids").toHaveLength(1);
+      await expectGoneWithin(s.observerPids[0]!, 5_000, "the unpublished observer");
+    }, 20_000);
+
+    // Attempt 4 "succeeds" and its CONFIRMATION never resolves (the opts.confirm seam, used only by rows): it is raced
+    // against the deadline. The bar is the budget plus 1.5 graces: it separates one grace from two.
+    it("ONE GRACE: a last confirmation that never resolves cannot extend stop() past the deadline plus one grace", async () => {
+      const f = fake("stuck", "one-grace");
+      const s = startArgvSampler("SECRET", W, {
+        gapMs: 10,
+        sampleTimeoutMs: 300,
+        framed: f.framed,
+        killer: (_p: ChildProcess, attempt: number) => attempt >= 4, // attempts 1-3 fail at once; attempt 4 "succeeds"
+        confirm: () => new Promise<boolean>(() => {}),
+      });
+      await sleep(500);
+      const bar = BUDGET + 1.5 * GRACE;
+      const r = await stopWithin(s, bar, "a last confirmation that never resolves");
+      expect(r.outcome, `stop() did not resolve within ${bar} ms (still running at ${r.ms} ms)`).toBe("stopped");
+      const observers = [...(s.observerPids ?? [])];
+      expect(observers.length, "precondition: an observer started").toBeGreaterThan(0);
+      for (const pid of observers) expect(s.failures, `the unconfirmed observer ${pid} is named`).toContain(survivorLine(pid));
+    }, 30_000);
+
+    // SIGKILL cannot be ignored, so the survivor is made by a kill seam that does nothing (opts.oneShotKill).
+    it.skipIf(WIN)("ONE-SHOT: a one-shot observer that survives its kill is NAMED by stop(), then ended through its own handle", async () => {
+      const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 300, ps: sh("exec sleep 30"), oneShotKill: () => {} });
+      await sleep(500);
+      const r = await stopWithin(s, LIMIT, "a one-shot observer that survives its kill");
+      const named = s.failures.map((x) => /^possible surviving observer process: (\d+)$/.exec(x)?.[1]).filter(Boolean).map(Number);
+      try {
+        expect(r.outcome, `stop() did not resolve within ${LIMIT} ms (still running at ${r.ms} ms)`).toBe("stopped");
+        expect(named, `the surviving one-shot observer is named: ${JSON.stringify(s.failures)}`).toHaveLength(1);
+        expect(s.killIfStillOurs(process.pid), "a pid the sampler did not spawn is never killed").toBe("not ours");
+      } finally {
+        for (const pid of named) expect(s.killIfStillOurs(pid), "ended through the sampler's own handle").toBe("killed");
+      }
+      await expectGoneWithin(named[0]!, 5_000, "the one-shot observer, ended through its handle");
+    }, 30_000);
+
+    it("REFUSED: a helper asked for after stop()'s deadline is never spawned, and the refusal is recorded", async () => {
+      const f = fake("stuck", "refused");
+      let late: { pid?: number; error?: string } | null = null;
+      const s = startArgvSampler("SECRET", W, {
+        gapMs: 10,
+        sampleTimeoutMs: 300,
+        framed: f.framed,
+        killer: async (_p: ChildProcess, _attempt: number, run?: RunHelper) => {
+          if (typeof run !== "function") return false; // no helper runner: the row then fails, named
+          await sleep(LIMIT + 1_500);
+          late = await run(process.execPath, ["-e", "setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 60000)"], { timeoutMs: 2_000 });
+          return true;
+        },
+      });
+      await sleep(500);
+      await s.stop();
+      for (const end = Date.now() + 10_000; late === null && Date.now() < end; ) await sleep(50);
+      const got = late as { pid?: number; error?: string } | null;
+      expect(got, "precondition: the late killer asked for its helper").not.toBeNull();
+      expect(got!.pid, `a helper was spawned after the deadline: ${JSON.stringify(got)}`).toBeUndefined();
+      expect(s.failures, JSON.stringify(s.failures)).toContain("helper refused: stop()'s deadline had passed");
+    }, 30_000);
+
+    it("TRACKED: an error on a living helper (a failed kill) keeps it tracked until its actual exit", async () => {
+      const live: LiveHelpers = new Map();
+      const pending = helperRunner(live)(process.execPath, ["-e", "setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 60000)"], { timeoutMs: 15_000 });
+      for (const end = Date.now() + 5_000; live.size === 0 && Date.now() < end; ) await sleep(20);
+      const [p] = [...live.keys()];
+      expect(p, "precondition: the helper is tracked").toBeDefined();
+      try {
+        p!.emit("error", new Error("simulated EPERM on a kill"));
+        expect(live.has(p!), "still alive, still tracked, after an error").toBe(true);
+      } finally {
+        p!.kill("SIGKILL");
+      }
+      const r = await pending;
+      expect(live.has(p!), "untracked only at its actual exit").toBe(false);
+      expect(r.error, "the error is reported").toContain("simulated EPERM");
+    }, 20_000);
+  });
 });
 
 describe.skipIf(!WIN)("the WINDOWS observer (PowerShell, Win32_Process CommandLine), measured on the runner", () => {
