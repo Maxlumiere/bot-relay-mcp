@@ -11,6 +11,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { toolCallResult } from "./_helpers/mcp-tool-call.js";
 import { spawnDaemon, tearDownDaemon, type DaemonHandle } from "./helpers/relay-http-harness.js";
+import { SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 
 const JSON_CT = "application/json";
@@ -122,7 +123,7 @@ describe.skipIf(process.platform === "win32")("the relay's refusals, PINNED agai
   let d: DaemonHandle;
   beforeAll(async () => {
     d = await spawnDaemon();
-  }, 30_000);
+  }, 30_000 + SPAWN_READY_WORST_MS);
   afterAll(async () => {
     if (d) await tearDownDaemon(d);
   });

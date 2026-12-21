@@ -2,6 +2,51 @@
 
 ## Unreleased
 
+### `@hono/node-server` 1.19.20
+
+- **Security:** the `@hono/node-server` override floor rises to `^1.19.20` in both manifests. 1.19.20 fixes six advisories.
+  Four are in the request listener that serves the legacy `/mcp` door: GHSA-fc93-c74h-77mv (when writing a response
+  fails, the internal error's text is sent to the client), GHSA-2vv2-chgx-hvvc, GHSA-9p9w-j23h-x3px and
+  GHSA-2qhq-466j-6xf6. No client-side trigger was found for any of them in the relay. The other two,
+  GHSA-v2xw-v38h-4hcm and GHSA-vpwj-rpc9-pr89, concern `serveStatic`, which nothing here loads.
+- **Who gets it:** the override applies to this repository and to a relay run from it. An npm install of the package
+  resolves `@hono/node-server` through the MCP SDK's own range instead, which takes the newest 2.x.
+
+### `relay convert-journal` writes only the database's own config, or one you name
+
+- **Fixed (HIGH):** for a database outside every instance directory, `relay convert-journal` fell back to the config
+  the CALLER resolves (the active instance's) and declared the new driver there, in a config that does not describe
+  the converted database. It now writes the database's own config (the `config.json` of the instance directory, or the
+  relay home, that holds it), or the config you name with the new `--config PATH`. This target rule covers every
+  caller, the CLI and any program that calls the converter.
+- **Fixed:** the target config is read before any change. One that cannot be read, is not valid JSON, or is not a
+  JSON object is refused with nothing changed (it was found only after the database had been converted). The refusal
+  names the file and the reason, never the JSON parser's message (it can quote the file's contents, secrets included).
+  This is about the parser's text only: a refusal of an invalid `sqlite_driver` value still names that value.
+- **What "before any change" covers:** every precondition (the config target, the config's readability, the database's
+  locks and side files) refuses before anything is written. Two later refusals come after the database has been
+  written, and neither is rolled back:
+  - **the config changed under the conversion:** the config is read again just before it is written. If someone made
+    it unreadable, not valid JSON, or not a JSON object after the first read, the conversion refuses there. The
+    database is then already converted and the config still declares the OLD driver. Fix the config, then run the
+    command again: it finishes the conversion. (Pinned by a row for exactly that state, a converted database whose
+    config is not yet updated: tests/inv-db-01-s4-convert.test.ts, "Q1 crash consistency ... after the stamp step".)
+  - **the verification after the conversion** (header, journal mode, integrity, the declared driver) runs once every
+    write is done. A failure there is reported: the database is converted as far as it got, the config may already
+    declare the new driver, and the sql.js path has kept a byte-for-byte safety copy in the `backups` directory. What a
+    rerun does then depends on what failed, and no row pins it: run the command again as the message says, and if the
+    failure repeats, restore the safety copy.
+- **Not guarded against:** a concurrent edit of the config file while a conversion writes it (between its last read and
+  its rename) is lost; and a config swapped for a symlink in that window redirects the write. Close every relay process
+  and do not edit the config while converting.
+- **Test harness only:** inside a test run, a conversion aimed at the account's real config is also refused. That
+  guard is active only under the test runner; outside it, the target rule above is what protects your config.
+- **Changed:** for a database outside every instance, `RELAY_CONFIG_PATH` alone no longer names the config to write:
+  it is refused, with the remedy `--config PATH` (an environment variable is inherited silently by every child
+  process). A database inside an instance is unchanged: its own config is written, and `--config` or
+  `RELAY_CONFIG_PATH` naming a different file is refused.
+- **Added:** `relay convert-journal --config PATH`. The result names both the database and the config written.
+
 ### Another agent's words say so: `relay_mail_notice`
 
 - **Added (non-breaking):** every response that can return free text another agent wrote carries a new top-level

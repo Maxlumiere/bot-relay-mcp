@@ -36,6 +36,7 @@ import http from "http";
 import { spawn, spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
@@ -47,19 +48,6 @@ const HOOK = path.join(REPO_ROOT, "hooks", "codex", "codex-session-start.sh");
 const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
 const RANDOM_UUID = "00000000-dead-beef-0000-000000000000";
 
-async function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/health`);
-      if (r.ok) return;
-    } catch {
-      /* not up yet */
-    }
-    await new Promise((res) => setTimeout(res, 100));
-  }
-  throw new Error(`HTTP daemon at :${port} did not become healthy within ${timeoutMs}ms`);
-}
 
 function sql(dbPath: string, query: string): string {
   const r = spawnSync("sqlite3", [dbPath, query], { encoding: "utf-8", timeout: 5000 });
@@ -75,27 +63,30 @@ interface Harness {
 }
 
 async function startHarness(label: string): Promise<Harness> {
-  const port = await getFreePort();
-  const root = path.join(os.tmpdir(), `v2-16-4-${label}-${process.pid}-${port}`);
+  const root = path.join(os.tmpdir(), `v2-16-4-${label}-${process.pid}-${Date.now()}`);
   if (fs.existsSync(root)) fs.rmSync(root, { recursive: true, force: true });
   fs.mkdirSync(path.join(root, "agents"), { recursive: true, mode: 0o700 });
   expect(fs.existsSync(DIST_INDEX), "dist/index.js missing — run npm run build first").toBe(true);
   const dbPath = path.join(root, "relay.db");
-  const daemon = spawn("node", [DIST_INDEX], {
+  // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+  // a daemon that never comes up fails here with its stderr (the helper already killed it).
+  const started = await spawnDaemonReady({
+    args: [DIST_INDEX],
     env: {
       ...process.env,
       RELAY_TRANSPORT: "http",
-      RELAY_HTTP_PORT: String(port),
-      RELAY_HTTP_HOST: "127.0.0.1",
       RELAY_HOME: root,
       RELAY_DB_PATH: dbPath,
       RELAY_CONFIG_PATH: path.join(root, "config.json"),
       RELAY_AGENT_TOKEN: "",
       RELAY_AGENT_NAME: "",
     },
-    stdio: ["ignore", "pipe", "pipe"],
+  }).catch((err: unknown) => {
+    fs.rmSync(root, { recursive: true, force: true });
+    throw err;
   });
-  await waitForHealth(port, 6000);
+  const daemon = started.child;
+  const port = started.port;
   return { port, root, dbPath, daemon };
 }
 
@@ -235,7 +226,7 @@ describe("v2.16.4 — cold-start launcher + wrapper→hook handoff", () => {
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(H1) marker-MATCH → hook SKIPS its register (session_id unchanged, host_shell_pids preserved)", async () => {
     const h = await startHarness("h1");
@@ -252,7 +243,7 @@ describe("v2.16.4 — cold-start launcher + wrapper→hook handoff", () => {
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(H2) marker-MISMATCH → hook REGISTERS (never skips on someone else's session — duplicate-live safety)", async () => {
     const h = await startHarness("h2");
@@ -270,7 +261,7 @@ describe("v2.16.4 — cold-start launcher + wrapper→hook handoff", () => {
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(H3) NO marker (plain codex / failed wrapper) → hook registers WITH host_shell_pids (fallback ordering)", async () => {
     const h = await startHarness("h3");
@@ -283,7 +274,7 @@ describe("v2.16.4 — cold-start launcher + wrapper→hook handoff", () => {
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(H4) cross-agent leakage guard: a marker that is ANOTHER agent's session_id never makes this hook skip", async () => {
     const h = await startHarness("h4");
@@ -300,7 +291,7 @@ describe("v2.16.4 — cold-start launcher + wrapper→hook handoff", () => {
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(H5) inherited/supplied marker is CLEARED on a failed LIVE-collision register (no cross-terminal skip)", async () => {
     const h = await startHarness("h5");
@@ -323,7 +314,7 @@ describe("v2.16.4 — cold-start launcher + wrapper→hook handoff", () => {
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(T1) daemon DOWN → wrapper still exec's Codex promptly, inherited marker cleared, none exported", async () => {
     const h = await startHarness("t1");
@@ -346,14 +337,15 @@ describe("v2.16.4 — cold-start launcher + wrapper→hook handoff", () => {
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(T2) daemon HUNG (accepts, never responds) → wrapper exec's within the bounded timeout, no marker", async () => {
     const h = await startHarness("t2");
     const hung = net.createServer(() => { /* accept, never respond */ });
     try {
-      const hungPort = await getFreePort();
-      await new Promise<void>((r) => hung.listen(hungPort, "127.0.0.1", () => r()));
+      // Port 0: the OS gives this server a port it holds from the start (no pick-then-close window).
+      await new Promise<void>((r) => hung.listen(0, "127.0.0.1", () => r()));
+      const hungPort = (hung.address() as net.AddressInfo).port;
       await pointRecordAt(h, hungPort);
       const name = "codex-t2";
       const start = Date.now();
@@ -371,7 +363,7 @@ describe("v2.16.4 — cold-start launcher + wrapper→hook handoff", () => {
       hung.close();
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(T3) /health OK but /mcp register HANGS → wrapper exec's after the bounded register timeout, no marker", async () => {
     const h = await startHarness("t3");
@@ -385,8 +377,9 @@ describe("v2.16.4 — cold-start launcher + wrapper→hook handoff", () => {
       // /mcp → hang (never respond) — exercises the register --max-time bound.
     });
     try {
-      const port = await getFreePort();
-      await new Promise<void>((r) => srv.listen(port, "127.0.0.1", () => r()));
+      // Port 0: the OS gives this server a port it holds from the start (no pick-then-close window).
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+      const port = (srv.address() as net.AddressInfo).port;
       await pointRecordAt(h, port); // its /health answers; the door's POST hangs
       const start = Date.now();
       const { res, argvFile, envFile } = runLauncher(h, "codex-t3", {
@@ -403,7 +396,7 @@ describe("v2.16.4 — cold-start launcher + wrapper→hook handoff", () => {
       srv.close();
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("(X1) wrapper exec's the launcher with the per-agent -c identity override + forwards extra args", async () => {
     const h = await startHarness("x1");
@@ -420,5 +413,5 @@ describe("v2.16.4 — cold-start launcher + wrapper→hook handoff", () => {
     } finally {
       await stopHarness(h);
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 });

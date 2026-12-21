@@ -23,11 +23,11 @@ import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import net from "net";
-import { spawn, spawnSync } from "child_process";
+import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import { runGate, defaultGateDeps, formatGate, parseLaunchctlPrint, parseLsofF, type GateDeps, type OpenFile } from "../src/deploy-gate.js";
 import { RESOLVER_ENV_KEYS } from "../src/instance.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "adr0048g-")));
@@ -537,13 +537,6 @@ describe("RESOLVER_ENV_KEYS — the exported set covers every env read of the re
 });
 
 describe("deploy gate — a REAL daemon: real listener pid, real open files, real resolver (only launchctl/plutil faked)", () => {
-  const freePort = () =>
-    new Promise<number>((res) => {
-      const s = net.createServer().listen(0, "127.0.0.1", () => {
-        const p = (s.address() as net.AddressInfo).port;
-        s.close(() => res(p));
-      });
-    });
   const hasLsof = spawnSync("sh", ["-c", "command -v lsof"]).status === 0;
   it.skipIf(!hasLsof || process.platform !== "darwin")("PASS on the live daemon, then FAIL once the marker is re-pointed", async () => {
     fs.symlinkSync("a", path.join(RH, "active-instance"));
@@ -552,28 +545,22 @@ describe("deploy gate — a REAL daemon: real listener pid, real open files, rea
     // Both stay PROVISIONED instances (instance.json, as `relay init --instance-id` writes): with neither a DB nor
     // instance.json, an instance is non-existent and the daemon refuses to start on it (instance-no-autocreate.test.ts).
     for (const db of [dbA(), dbB()]) fs.writeFileSync(path.join(path.dirname(db), "instance.json"), "{}");
-    const port = await freePort();
-    const daemonEnv: Env = {
+    const baseEnv: Env = {
       PATH: process.env.PATH ?? "",
       HOME: H,
       RELAY_TRANSPORT: "http",
-      RELAY_HTTP_PORT: String(port),
-      RELAY_HTTP_HOST: "127.0.0.1",
       RELAY_CONFIG_PATH: path.join(ROOT, "gate-config.json"),
       RELAY_WAKE_COVERAGE_STATUS_PATH: path.join(ROOT, "wc.json"),
     };
-    const daemon = spawn(process.execPath, [path.join(REPO_ROOT, "dist", "index.js")], { env: daemonEnv, stdio: ["ignore", "ignore", "ignore"] });
+    // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE; a
+    // daemon that never comes up fails here with its stderr (the helper killed it; afterAll removes ROOT).
+    const d = await spawnDaemonReady({ args: [path.join(REPO_ROOT, "dist", "index.js")], env: baseEnv });
+    const daemon = d.child;
+    const port = d.port;
+    // The environment the daemon actually got (the helper sets the port and host on top): what the faked launchctl
+    // and plutil report.
+    const daemonEnv: Env = { ...baseEnv, RELAY_HTTP_PORT: String(port), RELAY_HTTP_HOST: d.host };
     try {
-      const t0 = Date.now();
-      let up = false;
-      while (!up && Date.now() - t0 < 10_000) {
-        try {
-          up = (await fetch(`http://127.0.0.1:${port}/health`)).ok;
-        } catch {
-          await new Promise((r) => setTimeout(r, 100));
-        }
-      }
-      expect(up, "precondition: the daemon is up").toBe(true);
       const real = defaultGateDeps();
       const d: GateDeps = {
         ...real,
@@ -591,5 +578,5 @@ describe("deploy gate — a REAL daemon: real listener pid, real open files, rea
     } finally {
       daemon.kill("SIGKILL");
     }
-  }, 60_000);
+  }, 60_000 + SPAWN_READY_WORST_MS);
 });
