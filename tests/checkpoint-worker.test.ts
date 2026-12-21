@@ -154,8 +154,23 @@ async function convertTempDb(file: string): Promise<{ converted: boolean } | { r
     process.env.RELAY_CONFIG_PATH = prev;
   }
 }
+/**
+ * The BUSY holder (fixtures/checkpoint-worker/hold-checkpoint-lock.mjs) holding the lock. Ruling cf2539e2: an expired
+ * wait is a FIXTURE_FAULT that names the holder's last step (its STARTED / STEP markers), never a bare timeout.
+ */
+async function holderHolding(file: string, waitMs: string): Promise<ReturnType<typeof child>> {
+  const holder = child([path.join(FIX, "hold-checkpoint-lock.mjs"), file, waitMs]);
+  try {
+    await holder.waitFor("HOLDING", 15_000);
+  } catch {
+    const out = holder.output();
+    const steps = out.split("\n").filter((l) => /^(STARTED|STEP |FAULT |NEVER-HELD)/.test(l));
+    throw new Error(`FIXTURE_FAULT (the BUSY holder): no HOLDING within 15 s; it stopped after: ${steps.length ? steps[steps.length - 1] : "(nothing: it never printed STARTED)"}; its markers: ${steps.join(" | ") || "(none)"}`);
+  }
+  return holder;
+}
 /** A child process; killed and AWAITED after the row (never an rm under a running process). */
-function child(args: string[]): { proc: ChildProcess; waitFor: (s: string, ms?: number) => Promise<void> } {
+function child(args: string[]): { proc: ChildProcess; waitFor: (s: string, ms?: number) => Promise<void>; output: () => string } {
   const proc = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "inherit"] });
   let out = "";
   proc.stdout!.on("data", (d) => (out += d));
@@ -166,7 +181,7 @@ function child(args: string[]): { proc: ChildProcess; waitFor: (s: string, ms?: 
       await gone;
     }
   });
-  return { proc, waitFor: (s, ms = 15_000) => until(() => out.includes(s), ms, `the child to print ${s} (it printed: ${out})`) };
+  return { proc, waitFor: (s, ms = 15_000) => until(() => out.includes(s), ms, `the child to print ${s} (it printed: ${out})`), output: () => out };
 }
 
 describe("the checkpoint worker: its connection, the daemon connection, and the in-process count (ADR-0056 §2.4)", { timeout: 30_000 }, () => {
@@ -270,8 +285,7 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
    */
   it("A1 BUSY is a SKIP (ruling (1)): another process holding the checkpointer lock makes the worker skip, never an error or starvation", async () => {
     const { db, file } = daemonDb();
-    const holder = child([path.join(FIX, "hold-checkpoint-lock.mjs"), file, "3000"]);
-    await holder.waitFor("HOLDING"); // printed only once the holder's own probe SAW the checkpointer lock held
+    const holder = await holderHolding(file, "3000"); // HOLDING: the holder's own probe SAW the checkpointer lock held
     const w = started(db);
     await until(() => w.state() === "running");
     await until(async () => ((await w.stats())?.skippedBusy ?? 0) >= 1, 10_000, "a BUSY skip");
@@ -954,8 +968,7 @@ describe("REVIEW R2 (ruling 11e9fcb4): the -wal's stat and the trigger (4, 5)", 
 
   it("after a BUSY skip, the next tick RETRIES with no new write; N busy skips in a row past T give ONE warning (not starvation, not health)", async () => {
     const { db, file } = daemonDb();
-    const holder = child([path.join(FIX, "hold-checkpoint-lock.mjs"), file, "1500"]);
-    await holder.waitFor("HOLDING"); // the holder's frames put the WAL past T; its RESTART holds the lock (and the writers)
+    const holder = await holderHolding(file, "1500"); // the holder's frames put the WAL past T; its RESTART holds the lock (and the writers)
     const warns = spyLog("warn");
     const w = started(db, { starveAttempts: 3 });
     await until(() => w.state() === "running");
