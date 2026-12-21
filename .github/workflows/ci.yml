@@ -409,8 +409,12 @@ jobs:
         # can name a wait (a fsync behind writeback, a lock). GATED on the pre-registered A/A of exactly this step, sampler
         # OFF vs ON, N = 20 per arm on Node 22 and 24.13.0: PASS on both (run 49301726398). WATCH: 40 or more consecutive green
         # main runs opens a review (does the sampler mask the freeze?); nobody switches it off quietly.
+        # RELAY_FSYNC_COUNT: the fsync-count bar runs FIRST (Linux, strace; tests/fsync-count-bar.test.ts), and its green
+        # verdict, with the sampler's evidence, is what the ceiling's host-I/O exemption needs (tests/_helpers/host-io-exemption.ts).
+        # The sampler is thereby a verdict INPUT, in one direction only: it can turn a freeze into NOT_EVALUATED, never a pass.
         env:
           RELAY_TIMING_OFFCPU: '1'
+          RELAY_FSYNC_COUNT: '1'
         run: node scripts/run-timing-bars.mjs
 
   # The FLOATING latest 24's timing bars: the NIGHTLY only, NOT required (a breach is a named ticket).
