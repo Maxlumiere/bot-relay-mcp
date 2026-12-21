@@ -2,11 +2,13 @@
 
 ## Unreleased
 
-### The versions an install gets are the versions we test: `@hono/node-server` 2.x
+### The versions an install gets are the versions we test: `@hono/node-server` 2.x, MCP SDK 1.32.3
 
 - **Changed:** the `@hono/node-server` override is gone from both manifests, and both lockfiles have 2.1.13. An override
   applies only in this repository, so the relay was tested on 1.x while an install already resolved 2.x. For an install
   nothing changes. 2.x needs node 20 or later; the relay requires 22.
+- **Changed:** the `@modelcontextprotocol/sdk` floor is `~1.32.3`, the version an install already resolved. A request
+  whose list has many bad entries now gets an error that names at most 10 of them.
 - **Security:** the two accepted `serveStatic` advisories are retired: GHSA-frvp-7c67-39w9 (fixed in 2.0.5) and
   GHSA-rmxm-3fg6-px4f (fixed in 2.1.3).
 
