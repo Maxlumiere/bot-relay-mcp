@@ -21,6 +21,16 @@
 - **New in the tree:** `@opentelemetry/api`, a dependency of server 2.6. The SDK uses it only when a server asks for
   telemetry; the relay does not.
 
+### Malformed Host headers are refused cleanly
+
+- **Fixed:** every door with the Host check (all HTTP routes except `/health`, and the dashboard WebSocket) answers a
+  malformed Host with the relay's own 421. The shape is a name or a bracketed IPv6 literal, then optionally a colon and a
+  port of digits, at most 65535 (the limit is ours; the RFC grammar has none). The shape is checked before the allowlist.
+- **Unchanged:** an accepted name or bracketed IPv6 literal, alone, with a port up to 65535, or with an empty port
+  (`localhost:`). A name you list in `RELAY_HTTP_ALLOWED_HOSTS` is matched exactly as you wrote it; its characters are not
+  checked.
+- **Newly refused:** an IPv6 literal without brackets followed by a port, which is not a valid Host. Write `[::1]:3777`.
+
 ### `relay convert-journal` writes only the database's own config, or one you name
 
 - **Fixed (HIGH):** for a database outside every instance directory, `relay convert-journal` fell back to the config

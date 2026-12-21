@@ -38,14 +38,16 @@ export const DEFAULT_LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Strip the port from a Host header value for hostname-only comparison.
- * Handles both `host:port` and bracketed IPv6 `[::1]:port`.
+ * The name of a Host header value without its port, or null when the value does not have a Host's SHAPE: a name or a
+ * bracketed IPv6 literal, then optionally a colon and a port of digits, possibly empty (RFC 9110 §7.2, RFC 3986 §3.2).
+ * The 65535 limit is this relay's: the RFC grammar has none, and no such port exists. An IPv6 literal without brackets
+ * has no Host's shape: its last group cannot be told from a port. The name's own characters are not checked here; the
+ * caller matches it exactly against its list.
  */
-function hostnameOnly(hostHeader: string): string {
-  const bracket = hostHeader.match(/^\[([^\]]+)\](?::\d+)?$/);
-  if (bracket) return `[${bracket[1]}]`;
-  const idx = hostHeader.lastIndexOf(":");
-  return idx === -1 ? hostHeader : hostHeader.slice(0, idx);
+function hostnameOnly(hostHeader: string): string | null {
+  const m = /^(\[[^[\]]+\]|[^:[\]]+)(?::(\d*))?$/.exec(hostHeader);
+  if (!m || Number(m[2] ?? 0) > 65535) return null;
+  return m[1]!;
 }
 
 export interface HostCheckResult {
@@ -88,10 +90,11 @@ export function checkHostHeader(
   override: Set<string> | null
 ): HostCheckResult {
   const hostHeader = (hostHeaderRaw ?? "").toLowerCase();
+  // The shape first, before any list.
+  const hname = hostnameOnly(hostHeader);
+  if (hname === null) return { ok: false, host: hostHeader, reason: "Host is missing or malformed (expected name[:port] or [ipv6][:port])" };
   if (override) {
-    if (override.has(hostHeader)) return { ok: true, host: hostHeader };
-    const hname = hostnameOnly(hostHeader);
-    if (override.has(hname)) return { ok: true, host: hostHeader };
+    if (override.has(hostHeader) || override.has(hname)) return { ok: true, host: hostHeader };
     return {
       ok: false,
       host: hostHeader,
@@ -99,8 +102,7 @@ export function checkHostHeader(
         "Host not in RELAY_HTTP_ALLOWED_HOSTS (or legacy alias RELAY_DASHBOARD_HOSTS)",
     };
   }
-  // Default: strip port, accept if hostname is a loopback literal.
-  const hname = hostnameOnly(hostHeader);
+  // Default: accept if the name (its port stripped) is a loopback literal.
   if (DEFAULT_LOOPBACK_HOSTNAMES.has(hname)) return { ok: true, host: hostHeader };
   return {
     ok: false,
