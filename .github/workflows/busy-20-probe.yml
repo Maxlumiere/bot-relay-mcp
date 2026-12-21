@@ -1,0 +1,45 @@
+name: A1 BUSY x20 probe (temporary, scratch branch only)
+
+# Ruling cf2539e2: 20 runs of A1 BUSY on Node 24.13.0 with the instrumented holder. A failure must name the holder's
+# step (FIXTURE_FAULT ... stopped after: STEP <name>). Each run's verdict is printed; the summary gives the count.
+on:
+  push:
+    branches: [probe/busy-20]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: A1 BUSY x20 (Node 24.13.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24.13.0'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: A1 BUSY, 20 runs
+        timeout-minutes: 30
+        run: |
+          ok=0
+          for i in $(seq 1 20); do
+            echo "=== BUSY RUN $i"
+            if npx vitest run tests/checkpoint-worker.test.ts -t "A1 BUSY is a SKIP" --silent=false --reporter=verbose; then
+              ok=$((ok + 1))
+              echo "BUSY RUN $i: PASS"
+            else
+              echo "BUSY RUN $i: FAIL"
+            fi
+          done
+          echo "BUSY SUMMARY: ${ok}/20 passed"
+          test "$ok" -eq 20
