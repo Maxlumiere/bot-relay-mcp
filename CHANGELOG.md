@@ -2,7 +2,15 @@
 
 ## Unreleased
 
-### `@hono/node-server` 1.19.20
+### The versions an install gets are the versions we test: `@hono/node-server` 2.x
+
+- **Changed:** the `@hono/node-server` override is gone from both manifests, and both lockfiles have 2.1.13. An override
+  applies only in this repository, so the relay was tested on 1.x while an install already resolved 2.x. For an install
+  nothing changes. 2.x needs node 20 or later; the relay requires 22.
+- **Security:** the two accepted `serveStatic` advisories are retired: GHSA-frvp-7c67-39w9 (fixed in 2.0.5) and
+  GHSA-rmxm-3fg6-px4f (fixed in 2.1.3).
+
+### `@hono/node-server` 1.19.20 (then 2.x, above)
 
 - **Security:** the `@hono/node-server` override floor rises to `^1.19.20` in both manifests. 1.19.20 fixes six advisories.
   Four are in the request listener that serves the legacy `/mcp` door: GHSA-fc93-c74h-77mv (when writing a response
