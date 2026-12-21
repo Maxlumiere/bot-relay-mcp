@@ -67,6 +67,11 @@ export interface SyncPrimitive {
   close(waitMs?: number): boolean;
   /** Whether no sync is running (close(0) would succeed). Absent: always idle. */
   idle?(): boolean;
+  /**
+   * After a close that returned false (nothing was closed): accept syncs again. A new sync queues behind the running one
+   * and runs once it settles. Absent: the primitive cannot return to service.
+   */
+  reopen?(): void;
 }
 
 export interface BarrierOptions {
@@ -239,9 +244,20 @@ export class DurabilityBarrier {
     return this.opts.primitive ? this.opts.primitive.close(waitMs) : true;
   }
 
-  /** Back to service after a close that returned false (RED-first stub: not yet). Whether it serves again. */
+  /**
+   * Ruling fd2f1ff6 (2): back to SERVICE after a close that returned false (a hung sync; the close was refused, so the
+   * daemon runs on). The waiters on the hung sync were rejected at the close (they stay rejected); new durable() calls
+   * are served again, their sync running once the hung one settles. Whether it serves again.
+   */
   reopen(): boolean {
-    return false;
+    if (!this.closed) return true;
+    const p = this.opts.primitive;
+    if (!p || !p.reopen) return false;
+    p.reopen();
+    this.closed = false;
+    this.armCatchUp();
+    this.pump();
+    return true;
   }
 
   /** Stop, wait (at most `maxWaitMs`, without blocking the loop) for an in-flight sync, then close. As closeSync. */
@@ -473,6 +489,13 @@ export function walSyncPrimitive(dbPath: string, opts: WalPrimitiveOptions = {})
     },
     idle(): boolean {
       return Atomics.load(ctl, 0) === 0;
+    },
+    reopen(): void {
+      // After a close past its bound (nothing was closed: the handle and the thread are as they were): accept syncs
+      // again. The thread reads CLOSED before each sync, so a sync sent now runs once the hung one has settled.
+      if (!closed) return;
+      closed = false;
+      Atomics.store(ctl, 1, 0);
     },
     close(waitMs = closeWaitMs): boolean {
       if (!closed) {

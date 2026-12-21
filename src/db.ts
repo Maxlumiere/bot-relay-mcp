@@ -642,7 +642,8 @@ function migrateSchemaToV1_7(db: CompatDatabase): void {
  * Each runs once per close, in registration order, and says whether it is READY: `false` (or a throw) means a
  * connection it owns may still be open.
  */
-export type BeforeCloseHook = () => boolean | void;
+/** `forExit`: this close is the shutdown's, for the process exit (a step must then not return to service). */
+export type BeforeCloseHook = (ctx: { forExit: boolean }) => boolean | void;
 /** Each step and the name a refusal (or the exit's WARN) gives it when it is not ready. */
 const beforeCloseHooks = new Map<BeforeCloseHook, string>();
 export function registerBeforeCloseDb(hook: BeforeCloseHook, name = "a before-close step (a connection it owns is still open)"): () => void {
@@ -659,12 +660,17 @@ export function registerBeforeCloseDb(hook: BeforeCloseHook, name = "a before-cl
 export function closeDb(opts: { forExit?: boolean } = {}): void {
   const db = _db;
   const notReady: string[] = [];
+  const forExit = opts.forExit === true;
   for (const [hook, name] of [...beforeCloseHooks]) {
     try {
-      if (hook() === false) notReady.push(`${name} is not ready`);
+      if (hook({ forExit }) === false) notReady.push(`${name} is not ready`);
     } catch (err) {
       notReady.push(`${name} failed (${(err as Error).message})`);
     }
+    // Ruling fd2f1ff6 (2): without forExit, the FIRST step that is not ready stops the close, so no later step tears
+    // itself down for a close that is refused anyway (the durability barrier stays in service). For the exit, every
+    // step runs.
+    if (notReady.length > 0 && !forExit) break;
   }
   if (notReady.length > 0) {
     if (!opts.forExit) {
