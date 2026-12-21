@@ -643,9 +643,10 @@ function migrateSchemaToV1_7(db: CompatDatabase): void {
  * connection it owns may still be open.
  */
 export type BeforeCloseHook = () => boolean | void;
-const beforeCloseHooks = new Set<BeforeCloseHook>();
-export function registerBeforeCloseDb(hook: BeforeCloseHook): () => void {
-  beforeCloseHooks.add(hook);
+/** Each step and the name a refusal (or the exit's WARN) gives it when it is not ready. */
+const beforeCloseHooks = new Map<BeforeCloseHook, string>();
+export function registerBeforeCloseDb(hook: BeforeCloseHook, name = "a before-close step (a connection it owns is still open)"): () => void {
+  beforeCloseHooks.set(hook, name);
   return () => beforeCloseHooks.delete(hook);
 }
 
@@ -658,16 +659,16 @@ export function registerBeforeCloseDb(hook: BeforeCloseHook): () => void {
 export function closeDb(opts: { forExit?: boolean } = {}): void {
   const db = _db;
   const notReady: string[] = [];
-  for (const hook of [...beforeCloseHooks]) {
+  for (const [hook, name] of [...beforeCloseHooks]) {
     try {
-      if (hook() === false) notReady.push("a before-close step reports a connection still open (the checkpoint worker's connection did not close)");
+      if (hook() === false) notReady.push(`${name} is not ready`);
     } catch (err) {
-      notReady.push(`a before-close step failed (${(err as Error).message})`);
+      notReady.push(`${name} failed (${(err as Error).message})`);
     }
   }
   if (notReady.length > 0) {
     if (!opts.forExit) {
-      throw Object.assign(new Error(`DB_CLOSE_REFUSED: the daemon connection was NOT closed: ${notReady.join("; ")}. It stays open and usable; retry once the checkpoint worker's thread is gone.`), { code: "DB_CLOSE_REFUSED" });
+      throw Object.assign(new Error(`DB_CLOSE_REFUSED: the daemon connection was NOT closed: ${notReady.join("; ")}. It stays open and usable; retry once it is ready.`), { code: "DB_CLOSE_REFUSED" });
     }
     log.warn(`[db] closing for the process exit although ${notReady.join("; ")}: the exit closes what is left`);
   }

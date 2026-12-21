@@ -279,7 +279,7 @@ async function main(): Promise<void> {
   // Ruling d3c4beb2 (b): EVERY path that closes the daemon connection (closeDb) stops the worker first, synchronously.
   // Ruling 11e9fcb4 (1b): its answer is whether the worker's connection is CONFIRMED closed; when not, closeDb refuses
   // (a restore, say), except the shutdown's own close for exit below.
-  registerBeforeCloseDb(() => checkpointWorker.stopSync());
+  registerBeforeCloseDb(() => checkpointWorker.stopSync(), "the checkpoint worker (its connection did not close)");
   onShutdown(SHUTDOWN_PHASE.LISTENERS, "checkpoint worker stopped", () => checkpointWorker.stop());
   // ADR-0056 PR-A: the daemon connection's durability pragmas (read back and logged), its commit accounting and the WAL
   // barrier (its catch-up only: no effect waits on it yet). Closed before the connection closes, on every close path.

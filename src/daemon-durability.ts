@@ -81,7 +81,7 @@ export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean
     if (!barrier.closeSync()) return false;
     detach();
     return true;
-  });
+  }, "the durability barrier (a WAL sync still running: its -wal handle stays open)");
   return {
     barrier,
     accounting,

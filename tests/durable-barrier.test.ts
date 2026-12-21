@@ -648,6 +648,17 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
         if (lim.filter((l) => l === LIMIT_STATEMENT).length !== 1) violations.push(`${rel}: the allowed journal_size_limit statement must appear exactly once`);
         if (!/export function startCheckpointWorker\(daemonDb: CompatDatabase\b/.test(c)) violations.push(`${rel}: daemonDb is not startCheckpointWorker's daemon connection`);
         if (/\bdaemonDb\s*=(?!=)/.test(c)) violations.push(`${rel}: daemonDb is reassigned`);
+        // Review R2 of #553 (the slice-3 scan's same rule): daemonDb BOUND exactly once, as startCheckpointWorker's
+        // parameter; a shadowing binding (a nested typed or arrow parameter, a declaration, a catch, a destructured name)
+        // could carry the exact statement on another connection. A call argument is a use, never a binding.
+        const bindings = [
+          ...c.matchAll(/\b(?:const|let|var|function|class)\s+daemonDb\b/g),
+          ...c.matchAll(/[(,]\s*daemonDb\s*\??\s*:/g),
+          ...c.matchAll(/(?:\(\s*daemonDb\s*\)|\bdaemonDb)\s*=>/g),
+          ...c.matchAll(/\bcatch\s*\(\s*daemonDb\s*\)/g),
+          ...c.matchAll(/[{[,]\s*daemonDb\s*[,}\]]/g),
+        ];
+        if (bindings.length !== 1) violations.push(`${rel}: daemonDb is bound ${bindings.length} times (exactly once, as startCheckpointWorker's parameter)`);
         continue;
       }
       if (rel !== WORKER_FILE) {
