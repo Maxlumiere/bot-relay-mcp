@@ -6,8 +6,8 @@
 /**
  * A malformed Host header is refused cleanly: the relay's own 421, on every door that has the Host check.
  *
- * A Host is a name or a bracketed IPv6 literal, then optionally a colon and a port (RFC 9110 §7.2). The check is in
- * src/transport/boundary-checks.ts.
+ * A Host's shape is a name or a bracketed IPv6 literal, then optionally a colon and a port of digits, possibly empty
+ * (RFC 9110 §7.2), and at most 65535 (this relay's own limit). The check is in src/transport/boundary-checks.ts.
  */
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import crypto from "node:crypto";
@@ -38,7 +38,11 @@ describe("the Host check (pure)", () => {
     expect(checkHostHeader(h, null).ok).toBe(true);
   });
   it.each(MALFORMED)("%s is refused by default", (h) => {
-    expect(checkHostHeader(h, null).ok).toBe(false);
+    // The reason tells a malformed value from a well-formed name that is not on the list.
+    expect(checkHostHeader(h, null)).toMatchObject({ ok: false, reason: expect.stringMatching(/malformed/) });
+  });
+  it("a well-formed name that is not on the list is refused for that, not as malformed", () => {
+    expect(checkHostHeader("other.example.com:3777", null)).toMatchObject({ ok: false, reason: expect.stringMatching(/not a loopback literal/) });
   });
   it("a missing or empty Host is refused, as before", () => {
     expect([checkHostHeader(undefined, null).ok, checkHostHeader("", null).ok]).toEqual([false, false]);
@@ -48,8 +52,12 @@ describe("the Host check (pure)", () => {
   it.each(["relay.example.com", "Relay.Example.com:443", "relay.example.com:", "box.example.com:9000", "[fd00::1]", "[fd00::1]:3777"])("KNOWN-GOOD: with an allowlist, %s is accepted", (h) => {
     expect(checkHostHeader(h, allow).ok).toBe(true);
   });
-  it.each(["relay.example.com:x", "relay.example.com:65536", "box.example.com:9000:1", "[fd00::1]:x"])("with an allowlist, %s is refused: no entry can admit a malformed Host", (h) => {
-    expect(checkHostHeader(h, allow).ok).toBe(false);
+  it.each(["relay.example.com:x", "relay.example.com:65536", "box.example.com:9000:1", "[fd00::1]:x"])("with an allowlist, %s is refused as malformed", (h) => {
+    expect(checkHostHeader(h, allow)).toMatchObject({ ok: false, reason: expect.stringMatching(/malformed/) });
+  });
+  it("an entry that itself lacks a Host's shape admits nothing: the shape is checked before the list", () => {
+    const odd = parseHostAllowlist({ RELAY_HTTP_ALLOWED_HOSTS: "relay.example.com:x" });
+    expect(checkHostHeader("relay.example.com:x", odd).ok).toBe(false);
   });
   it.each(["localhost", "box.example.com", "box.example.com:9001", "other.example.com"])("with an allowlist, %s (well formed, not listed) is still refused", (h) => {
     expect(checkHostHeader(h, allow).ok).toBe(false);
@@ -104,17 +112,28 @@ describe("every door with the Host check answers a malformed Host with the relay
   for (const [name, door] of DOORS) {
     it(`${name}: CONTROL, a well-formed Host reaches the door`, async () => {
       const got: Record<string, number> = {};
-      for (const h of [`127.0.0.1:${port}`, "localhost", "[::1]:3777"]) got[h] = (await ask(door, h)).status;
-      expect(got).toEqual({ [`127.0.0.1:${port}`]: door.good, localhost: door.good, "[::1]:3777": door.good });
+      const hosts = [`127.0.0.1:${port}`, "localhost", "localhost:65535", "[::1]:3777"];
+      for (const h of hosts) got[h] = (await ask(door, h)).status;
+      expect(got).toEqual(Object.fromEntries(hosts.map((h) => [h, door.good])));
     });
     it(`${name}: a malformed Host is refused with 421`, async () => {
       const got: Record<string, number> = {};
-      for (const h of ["localhost:x", "127.0.0.1:65536", "[::1]:x", "::1:3777"]) {
+      const hosts = ["localhost:x", "localhost:65536", "127.0.0.1:65536", "[::1]:x", "::1:3777"];
+      for (const h of hosts) {
         const r = await ask(door, h);
         got[h] = r.status;
         if (r.status === 421) expect(JSON.parse(r.text)).toMatchObject({ error: "Misdirected Request" });
       }
-      expect(got).toEqual({ "localhost:x": 421, "127.0.0.1:65536": 421, "[::1]:x": 421, "::1:3777": 421 });
+      expect(got).toEqual(Object.fromEntries(hosts.map((h) => [h, 421])));
+    });
+    // Valid by the grammar, so the check does not refuse it. The listener behind the legacy POST /mcp answers it 400 by
+    // itself (measured on @hono/node-server 1.19.19 and 1.19.20); every other door serves it.
+    it(`${name}: an EMPTY port is not refused by the check, and never ends in a 5xx`, async () => {
+      for (const h of ["localhost:", "[::1]:"]) {
+        const r = await ask(door, h);
+        expect(r.status, `${h} was refused as malformed`).not.toBe(421);
+        expect(r.status, `${h}: ${r.text}`).toBeLessThan(500);
+      }
     });
   }
 });
