@@ -702,6 +702,10 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     expect(bad(LIMIT_FILE, `${ctl}\nconst y = Number(other.pragma("journal_size_limit = 0", { simple: true }));`), "KNOWN-BAD: journal_size_limit on another connection").not.toEqual([]);
     expect(bad(LIMIT_FILE, ctl.replace("const now = Number(daemonDb.pragma(\"journal_size_limit", "daemonDb = other;\n      const now = Number(daemonDb.pragma(\"journal_size_limit")), "KNOWN-BAD: daemonDb reassigned").not.toEqual([]);
     expect(bad(LIMIT_FILE, `${ctl}\nconst z = Number(daemonDb.pragma("fullfsync = 1", { simple: true }));`), "KNOWN-BAD: the controller setting another pragma of the set").not.toEqual([]);
+    // A SHADOWED connection: the exact statement inside a nested scope that rebinds daemonDb.
+    expect(bad(LIMIT_FILE, ctl.replace(LIMIT_STATEMENT, `const set = (daemonDb: CompatDatabase) => {\n${LIMIT_STATEMENT}\n};`)), "KNOWN-BAD: a shadowing parameter").not.toEqual([]);
+    expect(bad(LIMIT_FILE, ctl.replace(LIMIT_STATEMENT, `const f = ({ daemonDb }: { daemonDb: CompatDatabase }) => {\n${LIMIT_STATEMENT}\n};`)), "KNOWN-BAD: a shadowing destructured name").not.toEqual([]);
+    expect(bad(LIMIT_FILE, ctl.replace(LIMIT_STATEMENT, `try { x(); } catch (daemonDb) {\n${LIMIT_STATEMENT}\n}`)), "KNOWN-BAD: a shadowing catch binding").not.toEqual([]);
     expect(bad(LIMIT_FILE, ctl), "CONTROL: the real controller file").toEqual([]);
   });
 
@@ -777,21 +781,88 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     expect(order).toEqual(["wal handle closed", "connection closed"]);
   });
 
-  it("A HUNG SYNC (review R1 A2): past the close bound, the -wal handle stays open AND so does the connection (never inverted), named in the log", { timeout: 15_000 }, async () => {
-    const errors = vi.spyOn(log, "error").mockImplementation(() => undefined);
-    cleanups.push(() => errors.mockRestore());
-    const db = dbm.getDb() as any;
+  /** Counts closeSync calls on the -wal's descriptor (its inode, by fstat: an fstat opens nothing). */
+  function walCloseCounter(): { count: () => number } {
+    const wal = fs.statSync(`${process.env.RELAY_DB_PATH}-wal`);
+    const realClose = fs.closeSync.bind(fs);
+    let n = 0;
+    const spy = vi.spyOn(fs, "closeSync").mockImplementation(((fd: number) => {
+      try {
+        const st = fs.fstatSync(fd);
+        if (st.ino === wal.ino && st.dev === wal.dev) n++;
+      } catch {
+        /* not an open descriptor */
+      }
+      realClose(fd);
+    }) as typeof fs.closeSync);
+    cleanups.push(() => spy.mockRestore());
+    return { count: () => n };
+  }
+  /** A barrier whose sync hangs 2.5 s past its fsync, its close bound 200 ms; one waiter on that sync, and its gated effect. */
+  async function hungBarrier(db: any): Promise<{ d: ReturnType<typeof startDaemonDurability>; waiter: Promise<"resolved" | "rejected">; fired: () => boolean }> {
     const d = startDaemonDurability(db, { primitive: { _pauseAfterFsyncMsForTests: 2_500, closeWaitMs: 200 } } as never);
-    db.prepare("CREATE TABLE hung (x)").run();
-    const pending = d.barrier.durable(d.accounting!.commitSeq()).catch(() => undefined);
+    cleanups.push(() => d.stop(5_000)); // after the hung sync ends: the barrier closes and its before-close step goes
+    db.prepare(`CREATE TABLE hung_${Math.random().toString(36).slice(2, 8)} (x)`).run();
+    let effect = false;
+    const waiter = d.barrier.durable(d.accounting!.commitSeq()).then(
+      () => {
+        effect = true; // the GATED effect: it runs only once the barrier claims the commit durable
+        return "resolved" as const;
+      },
+      () => "rejected" as const,
+    );
     await sleep(300); // the thread is inside its sync's pause
-    dbm.closeDb();
-    expect(dbm.peekDb(), "the connection is KEPT open").not.toBeNull();
-    expect(errors.mock.calls.some((c) => String(c[0]).includes("KEPT OPEN"))).toBe(true);
-    await pending;
-    await sleep(2_600);
-    dbm.closeDb(); // the sync ended: the handle closes, then the connection
+    return { d, waiter, fired: () => effect };
+  }
+
+  it("A HUNG SYNC at closeDb() WITHOUT forExit (ruling on #554 at close, 3): REFUSED by name (the barrier named), the connection AND the -wal handle stay open; once the sync ends, the retry closes both", { timeout: 15_000 }, async () => {
+    const db = dbm.getDb() as any;
+    const h = await hungBarrier(db);
+    const walCloses = walCloseCounter();
+    expect(() => dbm.closeDb()).toThrow(/DB_CLOSE_REFUSED.*durability barrier/);
+    expect(dbm.peekDb(), "the connection stays open").not.toBeNull();
+    expect(walCloses.count(), "the -wal handle stays open").toBe(0);
+    // FAIL CLOSED (MEASURED): a barrier asked to close claims nothing more, even when the close is refused; the waiter on
+    // the hung sync is rejected and its gated effect never fires (the daemon's durable effects reject until a restart).
+    expect(await h.waiter, "the claim fails closed").toBe("rejected");
+    expect(h.fired(), "no gated effect").toBe(false);
+    // The retry: refused while the sync still runs (it is hung for 2.5 s), and it closes both once the sync has ended.
+    let closedAt = -1;
+    const t0 = Date.now();
+    while (Date.now() - t0 < 5_000) {
+      try {
+        dbm.closeDb();
+        closedAt = Date.now() - t0;
+        break;
+      } catch (err) {
+        expect(String(err)).toMatch(/DB_CLOSE_REFUSED.*durability barrier/);
+        await sleep(100);
+      }
+    }
+    expect(closedAt, "the retry closed once the sync ended (within 5 s)").toBeGreaterThanOrEqual(0);
     expect(dbm.peekDb()).toBeNull();
+  });
+
+  it("A HUNG SYNC at closeDb({ forExit: true }) (ruling on #554 at close, 2): the close goes on with a WARN; (a) the waiter on that sync is REJECTED, never resolved, and its gated effect never fires; (b) our code closes no -wal descriptor before the daemon connection's close returns", { timeout: 15_000 }, async () => {
+    const warns = vi.spyOn(log, "warn");
+    cleanups.push(() => warns.mockRestore());
+    const db = dbm.getDb() as any;
+    const h = await hungBarrier(db);
+    const walCloses = walCloseCounter();
+    let atDaemonClose = -1;
+    const close = db.close.bind(db);
+    db.close = () => {
+      atDaemonClose = walCloses.count();
+      return close();
+    };
+    expect(() => dbm.closeDb({ forExit: true })).not.toThrow();
+    expect(dbm.peekDb(), "closed for the exit").toBeNull();
+    expect(atDaemonClose, "(b) no -wal descriptor closed by our code before the daemon connection's close").toBe(0);
+    expect(walCloses.count(), "(b) nor during it: the exit closes the handle").toBe(0);
+    expect(await h.waiter, "(a) the claim fails closed").toBe("rejected");
+    await sleep(2_600); // past the hung sync's end
+    expect(h.fired(), "(a) no gated effect, ever, on that barrier's account").toBe(false);
+    expect(warns.mock.calls.map((c) => c.map(String).join(" ")).join("\n"), "the WARN names the barrier").toMatch(/durability barrier/);
   });
 
   it("ORDER: closeDb() closes the barrier (and its -wal handle) BEFORE the daemon connection closes", async () => {
