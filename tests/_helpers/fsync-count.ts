@@ -38,6 +38,10 @@ import { spawnDaemonReady } from "./spawn-daemon-ready.js";
 export interface FsEvent {
   /** The calling THREAD's id (strace -f prints the tid); the daemon's main thread has tid == its pid. */
   pid: number;
+  /** The descriptor. */
+  fd?: number;
+  /** ADR-0056 PR-A: the call is on the durability barrier's own read-only -wal descriptor (an openat the trace saw). */
+  barrier?: boolean;
   /** Seconds since the epoch (strace -ttt). */
   t: number;
   call: "fsync" | "fdatasync" | "write" | "pwrite64" | "pwritev" | "pwritev2" | "sync_file_range";
@@ -57,7 +61,7 @@ const CALLS = new Set(["fsync", "fdatasync", "write", "pwrite64", "pwritev", "pw
 /** Calls that change which file a path names: one on a database file during a run is an INSTRUMENT FAULT. */
 const IDENTITY_CALLS = new Set(["rename", "renameat", "renameat2", "unlink", "unlinkat"]);
 /** What strace traces: the counted calls, the identity calls, and close (a descriptor's lifetime). */
-export const TRACED_CALLS: readonly string[] = [...CALLS, ...IDENTITY_CALLS, "close"];
+export const TRACED_CALLS: readonly string[] = [...CALLS, ...IDENTITY_CALLS, "close", "openat"];
 const SYNCS = new Set(["fsync", "fdatasync", "sync_file_range"]);
 export const WAL_FRAME_HEADER = 24;
 export const WAL_HEADER = 32;
@@ -112,7 +116,7 @@ export function parseStraceLine(line: string, dbPath: string): FsEvent | null {
   if (!m || !CALLS.has(m[3])) return null;
   const file = relayFile(decodeStracePath(m[5]), dbPath);
   if (file === null) return null;
-  const ev: FsEvent = { pid: Number(m[1]), t: Number(m[2]), call: m[3] as FsEvent["call"], file };
+  const ev: FsEvent = { pid: Number(m[1]), t: Number(m[2]), call: m[3] as FsEvent["call"], file, fd: Number(m[4]) };
   if (!SYNCS.has(ev.call)) {
     const w = /^, "((?:\\x[0-9a-f]{2})*)"(?:\.\.\.)?, (\d+)(?:, (\d+))?(?:\)| <unfinished \.\.\.>$)/.exec(m[6]);
     if (w) {
@@ -131,18 +135,18 @@ export interface Counts {
   commits: number;
   /** Checkpoints, each counted once by its database fsync. */
   checkpoints: number;
-  fsyncs: { checkpointWal: number; checkpointDb: number; walRestart: number; nonCheckpoint: number; partialCheckpoint: number };
+  fsyncs: { checkpointWal: number; checkpointDb: number; walRestart: number; nonCheckpoint: number; barrier: number; partialCheckpoint: number };
   /** The fsyncs (any label) the daemon's MAIN thread ran, by label (counted only when the main thread's tid is known). */
-  mainThread: { total: number; checkpoint: number; walRestart: number; nonCheckpoint: number };
+  mainThread: { total: number; checkpoint: number; walRestart: number; nonCheckpoint: number; barrier: number };
 }
-export type Label = "frame" | "commit-frame" | "wal-header" | "checkpoint-wal" | "checkpoint-db" | "wal-restart" | "non-checkpoint" | "partial-checkpoint" | "write";
+export type Label = "frame" | "commit-frame" | "wal-header" | "checkpoint-wal" | "checkpoint-db" | "wal-restart" | "non-checkpoint" | "barrier-sync" | "partial-checkpoint" | "write";
 
 export const emptyCounts = (): Counts => ({
   frames: 0,
   commits: 0,
   checkpoints: 0,
-  fsyncs: { checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0, partialCheckpoint: 0 },
-  mainThread: { total: 0, checkpoint: 0, walRestart: 0, nonCheckpoint: 0 },
+  fsyncs: { checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0, barrier: 0, partialCheckpoint: 0 },
+  mainThread: { total: 0, checkpoint: 0, walRestart: 0, nonCheckpoint: 0, barrier: 0 },
 });
 
 /**
@@ -165,9 +169,14 @@ function shortWrite(e: FsEvent): never {
 export function labelEvents(events: readonly FsEvent[], mainTid?: number): Label[] {
   // Per THREAD: SQLite runs a checkpoint's write-back, and a WAL restart's header write and fsync, on ONE thread, so each
   // sequence is read in its own thread's order; another thread's events interleaved in strace's stream cannot break it.
+  // The barrier's syncs (its own read-only -wal descriptor) are their own label, never part of a sequence.
   const labels = new Array<Label>(events.length);
   const byThread = new Map<number, number[]>();
   events.forEach((e, i) => {
+    if (e.barrier) {
+      labels[i] = SYNCS.has(e.call) ? "barrier-sync" : "write";
+      return;
+    }
     const list = byThread.get(e.pid) ?? [];
     list.push(i);
     byThread.set(e.pid, list);
@@ -238,6 +247,7 @@ export function countWindow(events: readonly FsEvent[], labels: readonly Label[]
       const l = labels[i];
       if (l === "checkpoint-wal" || l === "checkpoint-db") c.mainThread.checkpoint++;
       else if (l === "wal-restart") c.mainThread.walRestart++;
+      else if (l === "barrier-sync") c.mainThread.barrier++;
       else c.mainThread.nonCheckpoint++;
     }
     switch (labels[i]) {
@@ -260,6 +270,9 @@ export function countWindow(events: readonly FsEvent[], labels: readonly Label[]
         break;
       case "non-checkpoint":
         c.fsyncs.nonCheckpoint++;
+        break;
+      case "barrier-sync":
+        c.fsyncs.barrier++;
         break;
       case "partial-checkpoint":
         c.fsyncs.partialCheckpoint++;
@@ -324,7 +337,7 @@ export function workerEmptiedFromLog(stderr: string): number | null {
 
 /**
  * THE MAIN-THREAD ROW (ruling df893e97), pure. Over the measured windows, on the daemon's MAIN thread: 0 checkpoint
- * write-back fsyncs (WAL or database), 0 other fsyncs, and WAL-restart fsyncs at most the worker's own
+ * write-back fsyncs (WAL or database), 0 barrier syncs, 0 other fsyncs, and WAL-restart fsyncs at most the worker's own
  * count of checkpoints that emptied the WAL (each restart is the writer's header sync after one). A null count (the
  * worker's stop line absent or ambiguous) is an INSTRUMENT FAULT, never a pass; so is a null MAIN THREAD id (review
  * R2): without it no fsync is counted as the main thread's, and the row would read zero.
@@ -337,10 +350,48 @@ export function mainThreadVerdict(measured: Record<string, Counts>, workerEmptie
   for (const [name, c] of Object.entries(measured)) {
     const m = c.mainThread;
     if (m.checkpoint !== 0) out.push(`${name}: ${m.checkpoint} checkpoint write-back fsync(s) on the MAIN thread, must be 0 (a daemon-side checkpoint)`);
+    if (m.barrier !== 0) out.push(`${name}: ${m.barrier} barrier sync(s) on the MAIN thread, must be 0`);
     if (m.nonCheckpoint !== 0) out.push(`${name}: ${m.nonCheckpoint} other fsync(s) on the MAIN thread, must be 0`);
     restarts += m.walRestart;
   }
   if (restarts > workerEmptied) out.push(`${restarts} WAL-restart fsyncs on the MAIN thread, more than the ${workerEmptied} worker checkpoints that emptied the WAL`);
+  return out;
+}
+
+/**
+ * THE BARRIER ROW (ADR-0056 PR-A; the spec's re-baseline: barrier syncs off the main thread, at most 1/s plus 1 per
+ * coalesced batch), pure. The count bar's workloads make no effect wait on the barrier, so its only syncs are the
+ * 1/s catch-up: per window at most ceil(seconds) + 1, and none on the main thread.
+ */
+export function barrierVerdict(measured: Record<string, Counts>, windowSecs: Record<string, number>): string[] {
+  const out: string[] = [];
+  for (const [name, c] of Object.entries(measured)) {
+    const secs = windowSecs[name];
+    if (secs === undefined) {
+      out.push(`${name}: no window length`);
+      continue;
+    }
+    const ceiling = Math.ceil(secs) + 1;
+    if (c.fsyncs.barrier > ceiling) out.push(`${name}: ${c.fsyncs.barrier} barrier syncs in ${secs.toFixed(2)} s, over the catch-up ceiling ${ceiling} (1/s + 1)`);
+    if (c.mainThread.barrier !== 0) out.push(`${name}: ${c.mainThread.barrier} barrier sync(s) on the MAIN thread, must be 0`);
+  }
+  return out;
+}
+
+/**
+ * THE ANTI-SPIN ROW (ruling 1a9ce28a), pure: over an idle span starting right after boot, the barrier syncs at most
+ * ONCE in total (its catch-up of the boot's commits), within the span's first ANTI_SPIN_FIRST_S seconds, and never on
+ * the main thread. A barrier that syncs with nothing to do (every tick, every second) is red.
+ */
+export const ANTI_SPIN_FIRST_S = 1.2;
+export function antiSpinVerdict(labelled: ReadonlyArray<{ e: FsEvent; label: Label }>, w: TraceWindow, mainTid: number | null): string[] {
+  const syncs = labelled.filter((x) => x.label === "barrier-sync" && x.e.t >= w.from && x.e.t <= w.to);
+  const out: string[] = [];
+  if (syncs.length > 1) out.push(`${syncs.length} barrier syncs in ${(w.to - w.from).toFixed(2)} s of an idle daemon right after boot, at most 1 (anti-spin)`);
+  for (const x of syncs) {
+    if (x.e.t - w.from > ANTI_SPIN_FIRST_S) out.push(`a barrier sync ${(x.e.t - w.from).toFixed(2)} s into the idle span, after its first ${ANTI_SPIN_FIRST_S} s`);
+    if (mainTid !== null && x.e.pid === mainTid) out.push("a barrier sync on the MAIN thread");
+  }
   return out;
 }
 
@@ -354,7 +405,7 @@ export function frameBand(runs: readonly number[]): { min: number; max: number }
 }
 
 export function countLine(name: string, c: Counts): string {
-  return `FSYNC-COUNT ${name} | commits ${c.commits} | WAL frames ${c.frames} | checkpoints ${c.checkpoints} | fsyncs: checkpoint -wal ${c.fsyncs.checkpointWal}, checkpoint db ${c.fsyncs.checkpointDb}, WAL restart ${c.fsyncs.walRestart}, partial ${c.fsyncs.partialCheckpoint}, non-checkpoint ${c.fsyncs.nonCheckpoint} | main thread: ${c.mainThread.total} (checkpoint ${c.mainThread.checkpoint}, WAL restart ${c.mainThread.walRestart}, non-checkpoint ${c.mainThread.nonCheckpoint})`;
+  return `FSYNC-COUNT ${name} | commits ${c.commits} | WAL frames ${c.frames} | checkpoints ${c.checkpoints} | fsyncs: checkpoint -wal ${c.fsyncs.checkpointWal}, checkpoint db ${c.fsyncs.checkpointDb}, WAL restart ${c.fsyncs.walRestart}, partial ${c.fsyncs.partialCheckpoint}, non-checkpoint ${c.fsyncs.nonCheckpoint}, barrier ${c.fsyncs.barrier} | main thread: ${c.mainThread.total} (checkpoint ${c.mainThread.checkpoint}, WAL restart ${c.mainThread.walRestart}, non-checkpoint ${c.mainThread.nonCheckpoint}, barrier ${c.mainThread.barrier})`;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -372,6 +423,11 @@ export interface Workload {
 }
 /** The write-behind audit flushes AUTH_REJECTION_FLUSH_MS (1 s) after a refusal: the settle covers it with a margin. */
 export const SETTLE_MS = 2_000;
+/**
+ * Ruling 1a9ce28a: the strict idle window opens only after at least 2 of the barrier's catch-up intervals (2.5 s) past
+ * the daemon's last boot commit, so the catch-up of the boot's commits runs OUTSIDE it (no hook into the daemon).
+ */
+export const IDLE_SETTLE_MS = 3_000;
 
 /** The latency bars' own loads (tests/pr-b-failed-auth.test.ts), at their N = 20, plus a long control window. */
 export const WORKLOADS: readonly Workload[] = [
@@ -383,7 +439,7 @@ export const WORKLOADS: readonly Workload[] = [
 ];
 
 /** The known-bad injections (tests/_helpers/fsync-count-preload.mjs), into the daemon's OWN connection. */
-export type KnownBad = "extra-commit" | "full" | "autocheckpoint-100" | "period-50";
+export type KnownBad = "extra-commit" | "full" | "autocheckpoint-100" | "period-50" | "barrier-spin";
 
 export interface LiveRun {
   counts: Record<string, Counts>;
@@ -395,8 +451,14 @@ export interface LiveRun {
   dbFile: string;
   /** The daemon's main thread (its pid, read from /proc while it ran), or null when it could not be read. */
   mainTid: number | null;
+  /** Every relay-file event, labelled, in strace's order (a probe's detail). */
+  labelled: Array<{ e: FsEvent; label: Label }>;
   /** The checkpoint worker's count of checkpoints that emptied the WAL, from its stop line (null: absent). */
   workerEmptied: number | null;
+  /** Each workload window's length in seconds (the barrier row's ceiling). */
+  windowSecs: Record<string, number>;
+  /** Every window, the idle one included, on the trace's clock (a probe's detail). */
+  windowsAt: TraceWindow[];
   /** The daemon's stderr (its last STDERR_TAIL bytes): a known-bad row's proof that its injection landed. */
   daemonStderr: string;
 }
@@ -438,7 +500,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * Runs the workloads against a fresh daemon under strace, one window each, and counts each window. The daemon is
  * stopped with SIGTERM (its own graceful stop), and strace's --kill-on-exit ends it if strace itself must be killed.
  */
-export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly Workload[]; onWindow?: (name: string) => void } = {}): Promise<LiveRun> {
+export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly Workload[]; onWindow?: (name: string) => void; bootIdleMs?: number } = {}): Promise<LiveRun> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "fsync-count-"));
   const dbPath = path.join(root, "relay.db");
   const trace = path.join(root, "strace.out");
@@ -471,11 +533,18 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
   let stop = "";
   const mainTid = tracedPid(d.child);
   try {
-    await sleep(500);
-    const idleFrom = Date.now() / 1000;
-    await sleep(SETTLE_MS);
-    windows.push({ name: "(idle)", from: idleFrom, to: Date.now() / 1000 });
-    for (const w of opts.workloads ?? WORKLOADS) {
+    if (opts.bootIdleMs !== undefined) {
+      // THE ANTI-SPIN SPAN (ruling 1a9ce28a): idle, from the daemon's readiness, no workload at all.
+      const from = Date.now() / 1000;
+      await sleep(opts.bootIdleMs);
+      windows.push({ name: "(boot-idle)", from, to: Date.now() / 1000 });
+    } else {
+      await sleep(IDLE_SETTLE_MS);
+      const idleFrom = Date.now() / 1000;
+      await sleep(SETTLE_MS);
+      windows.push({ name: "(idle)", from: idleFrom, to: Date.now() / 1000 });
+    }
+    for (const w of opts.bootIdleMs !== undefined ? [] : (opts.workloads ?? WORKLOADS)) {
       opts.onWindow?.(w.name);
       const from = Date.now() / 1000;
       const tok = (i: number) => (w.wrongToken ? `wrong-${i}-${Math.random().toString(36).slice(2)}` : undefined);
@@ -507,7 +576,8 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
-  return { ...analysed, stop, mainTid, workerEmptied: workerEmptiedFromLog(d.stderr()), daemonStderr: d.stderr() };
+  const windowSecs = Object.fromEntries(windows.filter((w) => w.name !== "(idle)").map((w) => [w.name, w.to - w.from]));
+  return { ...analysed, stop, mainTid, workerEmptied: workerEmptiedFromLog(d.stderr()), windowSecs, windowsAt: windows, daemonStderr: d.stderr() };
 }
 
 /** A workload's window on the trace's clock (seconds since the epoch). */
@@ -521,7 +591,7 @@ export interface TraceWindow {
  * The trace → each window's counts. Pure (a row feeds it lines). `stop` is how the traced daemon ended (liveRun's
  * reading); `configured` is RELAY_DB_PATH, named in a fault only.
  */
-export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid" | "workerEmptied" | "daemonStderr"> {
+export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid" | "workerEmptied" | "windowSecs" | "windowsAt" | "daemonStderr"> {
   const fault = (why: string): never => {
     throw new Error(`INSTRUMENT FAULT (fsync-count): ${why}`);
   };
@@ -554,7 +624,14 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
   // ASSUMED: one traced process (the daemon spawns nothing during the workloads), so a descriptor number names one
   // file until its close, whichever thread uses it.
   const fds = new Map<string, string>();
-  const pending = new Map<string, { call: string; path: string; ev?: FsEvent }>();
+  /** ADR-0056 PR-A: descriptors the barrier opened on -wal READ-ONLY (the only read-only open of a database file). */
+  const barrierFds = new Set<string>();
+  const pending = new Map<string, { call: string; path: string; ev?: FsEvent; readOnly?: boolean }>();
+  const opened = (fd: string, p: string, readOnly: boolean) => {
+    fds.set(fd, p);
+    if (readOnly && p === `${dbFile}-wal`) barrierFds.add(fd);
+    else barrierFds.delete(fd);
+  };
   // The measured span: SQLite itself creates and unlinks -journal at the database's creation, and removes -wal and -shm
   // at the last close (MEASURED, the calibration's trace), so identity changes are faults only between the first
   // window's start and the last window's end, where every counted event lies.
@@ -578,8 +655,13 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
       if (p === undefined) continue;
       const r = /^<\.\.\. ([a-z0-9_]+) resumed>.*\) = (-?\d+)/.exec(rest);
       if (!r || r[1] !== p.call) ambiguous(line);
+      if (p.call === "openat" && Number(r![2]) < 0) {
+        pending.delete(tid); // a failed open (e.g. the barrier finding no -wal) names no descriptor
+        continue;
+      }
       if (Number(r![2]) < 0) fault(`a failed ${p.call} on ${p.path}: ${line.slice(0, 200)}`);
       if (p.ev && !SYNCS.has(p.ev.call)) p.ev.ret = Number(r![2]); // a resumed write's result (review R2)
+      if (p.call === "openat") opened(r![2], p.path, p.readOnly === true);
       pending.delete(tid);
       continue;
     }
@@ -595,9 +677,25 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
       if (hit && inSpan(Number(head[2]))) fault(`${name} of ${hit} during the run: records on it would then name another path (review R1 A1)`);
       continue;
     }
+    if (name === "openat") {
+      const o = /^(?:AT_FDCWD|-?\d+)(?:<[^>]*>)?, "((?:\\x[0-9a-f]{2})*)", ([A-Z0-9_|]+)(?:, 0?[0-7]+)?(\) = (-?\d+)| <unfinished \.\.\.>$)/.exec(args);
+      if (!o) {
+        if (mentions(line)) ambiguous(line);
+        continue;
+      }
+      const target = decodeXx(o[1])?.toString("utf8") ?? "";
+      if (!family.has(target)) continue;
+      const readOnly = !/\bO_(RDWR|WRONLY)\b/.test(o[2]);
+      if (o[4] === undefined) pending.set(tid, { call: "openat", path: target, readOnly });
+      else if (Number(o[4]) >= 0) opened(o[4], target, readOnly);
+      continue;
+    }
     const fdm = /^(\d+)<(.*?)>/.exec(args);
     if (name === "close") {
-      if (fdm) fds.delete(fdm[1]);
+      if (fdm) {
+        fds.delete(fdm[1]);
+        barrierFds.delete(fdm[1]);
+      }
       continue;
     }
     if (!CALLS.has(name) || !fdm) {
@@ -616,6 +714,7 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
     if (ret && Number(ret[1]) < 0) fault(`a failed ${name} on ${p}: ${line.slice(0, 200)}`);
     const ev = parseStraceLine(line, dbFile);
     if (ev === null || (!SYNCS.has(name) && (ev.len === undefined || ev.head === undefined))) ambiguous(line);
+    if (barrierFds.has(fdm[1])) ev!.barrier = true;
     if (unfinished) pending.set(tid, { call: name, path: p, ev: ev! });
     events.push(ev!);
   }
@@ -628,6 +727,6 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
     if (w.name === "(idle)") idleCounts = c;
     else counts[w.name] = c;
   }
-  return { counts, straceLines: lines.length, idleCounts, dbFile };
+  return { counts, straceLines: lines.length, idleCounts, dbFile, labelled: events.map((e, i) => ({ e, label: labels[i] })) };
 }
 
