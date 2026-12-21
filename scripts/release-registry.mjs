@@ -61,6 +61,8 @@ const DEFINERS = new Set(["describe", "it", "test", "suite"]);
  * vitest 5.0.3), and `only` hides the others; such a test could belong to no invariant, unseen. An ALLOW-list, on the parsed
  * file: a member (in any spelling), an alias, a destructuring, a renamed or a whole import are all refused. A test that must
  * not run here skips at RUN time (ctx.skip()).
+ * LIMITS: it reads the release file alone, so a test defined in a helper that the file imports, or in an eval'd string, is
+ * not seen. And it goes by NAME, so a local that happens to be called `test` (`const test = /x/`) is refused: rename it.
  */
 export function hiddenTests(file, source) {
   const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
