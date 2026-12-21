@@ -77,8 +77,14 @@ export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean
   // Review R1 A2: the -wal handle closes BEFORE the connection on every close path. A hung sync reports NOT READY
   // (db.ts closeDb's contract, #553 ruling 11e9fcb4 (1b)): the close is refused by name, except the shutdown's close
   // for exit.
-  const offClose = registerBeforeCloseDb(() => {
-    if (!barrier.closeSync()) return false;
+  const offClose = registerBeforeCloseDb(({ forExit }) => {
+    if (!barrier.closeSync()) {
+      // Ruling fd2f1ff6 (2): a REFUSED close (not for the exit) leaves the daemon running, so the barrier returns to
+      // service (the waiters on the hung sync were rejected; new ones are served once it settles). For the exit it
+      // stays closed: no effect is released on its account after the daemon connection's close.
+      if (!forExit) barrier.reopen();
+      return false;
+    }
     detach();
     return true;
   }, "the durability barrier (a WAL sync still running: its -wal handle stays open)");
