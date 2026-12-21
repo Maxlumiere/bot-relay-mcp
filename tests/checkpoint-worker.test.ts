@@ -69,16 +69,16 @@ function started(db: CompatDatabase, opts = {}): CheckpointWorker {
   return w;
 }
 /**
- * A conversion of a temp DB whose config write lands in the DB's OWN temp dir. MEASURED 20 Dec: convert-journal writes the
- * CALLER's config for a DB that is not an instance's (it wrote "sqlite_driver": "wasm" into the run's hermetic config,
- * and once, from a standalone probe, into a live one). A product bug, sent for a ruling; not fixed in this PR.
+ * A conversion of a temp DB whose config write lands in the DB's OWN temp dir. Since #555 a DB outside every instance
+ * declares its driver only in the config named by the configPath argument (RELAY_CONFIG_PATH alone is refused), so the
+ * row passes it; RELAY_CONFIG_PATH names the same file, so nothing in this process reads another config.
  */
 async function convertTempDb(file: string): Promise<{ converted: boolean } | { refused: string }> {
   const { convertJournal } = await import("../src/convert-journal.js");
   const prev = process.env.RELAY_CONFIG_PATH;
   process.env.RELAY_CONFIG_PATH = path.join(path.dirname(file), "config.json");
   try {
-    return { converted: (await convertJournal({ to: "wasm", dbPath: file })).converted === true };
+    return { converted: (await convertJournal({ to: "wasm", dbPath: file, configPath: process.env.RELAY_CONFIG_PATH })).converted === true };
   } catch (err) {
     return { refused: (err as Error).message };
   } finally {
