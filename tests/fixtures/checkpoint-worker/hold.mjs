@@ -37,10 +37,17 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     // frames for the worker to checkpoint, its checkpoint, then the daemon connection closes FIRST
     const ins = db.prepare("INSERT INTO t VALUES (?)");
     for (let i = 0; i < 50; i++) ins.run(i);
-    for (let i = 0; i < 200; i++) {
+    let backfilled = false;
+    for (let i = 0; i < 500 && !backfilled; i++) {
       const s = await w.stats();
-      if (s && s.backfills >= 1) break;
-      await new Promise((r) => setTimeout(r, 20));
+      backfilled = s !== null && s.backfills >= 1;
+      if (!backfilled) await new Promise((r) => setTimeout(r, 20));
+    }
+    // Review R2: the row's premise is a checkpoint BEFORE the daemon's close. None within the bound is a fault, never a
+    // close that goes ahead anyway (the row would then measure another window).
+    if (!backfilled) {
+      process.stdout.write("FAULT: no checkpoint backfilled within 10 s; the daemon connection was NOT closed\n");
+      process.exit(1);
     }
     db.close();
     process.stdout.write("DAEMON-CLOSED\n");

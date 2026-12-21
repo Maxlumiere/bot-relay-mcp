@@ -302,6 +302,20 @@ export function countVerdict(measured: Record<string, Counts>, baseline: Baselin
   return out;
 }
 
+/**
+ * The two CADENCE rules of countVerdict (ruling 11e9fcb4, amended d54b3dad/c6883a9c): the partial-checkpoint bound and
+ * the checkpoint-consistency rule. A period trigger is caught by one or the other, never reliably by the same one
+ * (MEASURED over 4 live runs), so the period-50 known-bad requires at least ONE of them, never a commits/frames reason
+ * alone. Each is guarded by its own unit rows, so the OR cannot hide a dead rule.
+ */
+export const CADENCE_RULES: ReadonlyArray<{ name: string; re: RegExp }> = [
+  { name: "the partial-checkpoint bound", re: /: \d+ partial checkpoint\(s\), more than the \d+ complete one\(s\) \+ 1$/ },
+  { name: "checkpoint consistency", re: /: \d+ checkpoint\(s\) for \d+ WAL frames, inconsistent with one per \d+ frames/ },
+];
+export function cadenceReasons(reasons: readonly string[]): Array<{ rule: string; reason: string }> {
+  return reasons.flatMap((reason) => CADENCE_RULES.filter((r) => r.re.test(reason)).map((r) => ({ rule: r.name, reason })));
+}
+
 /** The worker's stop line (src/checkpoint-worker.ts, on "closed"): its count of checkpoints that emptied the WAL. */
 export function workerEmptiedFromLog(stderr: string): number | null {
   const all = [...stderr.matchAll(/\[checkpoint-worker\] stopped: \d+ checkpoints \(\d+ backfilled, (\d+) emptied the WAL\)/g)];

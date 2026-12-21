@@ -91,6 +91,16 @@ export interface CheckpointWorker {
   lastStarvedAt(): number | null;
   /** When each worker was launched (ms since the epoch): the backoff, observable. */
   launches(): readonly number[];
+  /** Each restart delay scheduled after a death, in order (ms): the backoff as decided, not as the scheduler ran it. */
+  backoffs(): readonly number[];
+  /** The options in effect (the defaults, then the caller's): pins the defaults that reach a started worker. */
+  config(): Readonly<CheckpointWorkerConfig>;
+  /**
+   * Whether the daemon connection's wal_autocheckpoint is CONFIRMED: the last call that set it to a non-zero value
+   * succeeded, or the last confirmed value stands. False when a restore failed: nothing confirms that anything
+   * checkpoints.
+   */
+  autocheckpointConfirmed(): boolean;
   /** Is the daemon connection checkpointing on the main thread right now (its wal_autocheckpoint is not 0)? */
   mainThreadCheckpoints(): boolean;
   /** The last heartbeat (ms since the epoch), or null. */
@@ -108,7 +118,19 @@ export interface CheckpointWorker {
   _killForTests(): Promise<void>;
 }
 
-const DEFAULTS = { tickMs: 250, thresholdPages: 1_000, starveBytes: 16 * 1024 * 1024, starveAttempts: 10, backoffMs: 1_000, backoffCapMs: 60_000, hangMs: 10_000, syncStopMs: 2_000 };
+/** The defaults (rulings afb2520b, 764022c2): pinned by a row. */
+export interface CheckpointWorkerConfig {
+  tickMs: number;
+  thresholdPages: number;
+  starveBytes: number;
+  starveAttempts: number;
+  backoffMs: number;
+  backoffCapMs: number;
+  hangMs: number;
+  syncStopMs: number;
+}
+export const CHECKPOINT_WORKER_DEFAULTS: Readonly<CheckpointWorkerConfig> = Object.freeze({ tickMs: 250, thresholdPages: 1_000, starveBytes: 16 * 1024 * 1024, starveAttempts: 10, backoffMs: 1_000, backoffCapMs: 60_000, hangMs: 10_000, syncStopMs: 2_000 });
+const DEFAULTS = CHECKPOINT_WORKER_DEFAULTS;
 
 /** The stand-in the main registry holds for the worker's connection: it never answers a statement here. */
 const standIn = {
@@ -145,6 +167,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
   let mainCheckpoints = true;
   const reports: StarvationReport[] = [];
   const launched: number[] = [];
+  const scheduled: number[] = [];
   const statsWaiters: Array<(s: WorkerStats | null) => void> = [];
   let endWaiters: Array<() => void> = [];
   let closedFlag: Int32Array | null = null;
@@ -297,6 +320,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
     why = restored ? reason : `${reason}; and wal_autocheckpoint could not be restored to ${AUTOCHECKPOINT_DEFAULT}: NOTHING checkpoints this database until the worker restarts`;
     log.warn(`[checkpoint-worker] ${why}. ${restored ? `Checkpoints are on the main thread again (wal_autocheckpoint ${AUTOCHECKPOINT_DEFAULT})` : "UNPROTECTED"}; a restart in ${backoff} ms`);
     if (stopping || isShuttingDown()) return;
+    scheduled.push(backoff);
     restartTimer = setTimeout(launch, backoff);
     restartTimer.unref();
     backoff = Math.min(backoff * 2, cfg.backoffCapMs);
@@ -313,6 +337,9 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
       starvationReports: () => reports,
       lastStarvedAt: () => (reports.length ? reports[reports.length - 1].at : null),
       launches: () => launched,
+      backoffs: () => scheduled,
+      config: () => ({ tickMs: cfg.tickMs, thresholdPages: cfg.thresholdPages, starveBytes: cfg.starveBytes, starveAttempts: cfg.starveAttempts, backoffMs: cfg.backoffMs, backoffCapMs: cfg.backoffCapMs, hangMs: cfg.hangMs, syncStopMs: cfg.syncStopMs }),
+      autocheckpointConfirmed: () => true,
       mainThreadCheckpoints: () => mainCheckpoints,
       lastBeatAt: () => lastBeat,
       hangMs: () => cfg.hangMs,

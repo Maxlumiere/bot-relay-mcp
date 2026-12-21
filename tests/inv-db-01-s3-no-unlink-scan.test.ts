@@ -158,6 +158,11 @@ describe("INV-DB-01 slice 3: src never selects a journal mode that leaves side f
     ["journal_size_limit with another value", LIMIT_FILE, `export function startCheckpointWorker(daemonDb: CompatDatabase) {\nconst now = Number(daemonDb.pragma("journal_size_limit = 1048576", { simple: true }));\n}`],
     ["journal_size_limit on another connection", LIMIT_FILE, `export function startCheckpointWorker(daemonDb: CompatDatabase) {\n${LIMIT_STATEMENT}\nconst m = Number(other.pragma("journal_size_limit = 0", { simple: true }));\n}`],
     ["journal_size_limit with daemonDb reassigned", LIMIT_FILE, `export function startCheckpointWorker(daemonDb: CompatDatabase) {\ndaemonDb = other;\n${LIMIT_STATEMENT}\n}`],
+    // Review R2: a nested scope that SHADOWS daemonDb holds the exact statement on another connection.
+    ["journal_size_limit on a SHADOWING parameter", LIMIT_FILE, `export function startCheckpointWorker(daemonDb: CompatDatabase) {\nconst set = (daemonDb: CompatDatabase) => {\n${LIMIT_STATEMENT}\n};\nset(other);\n}`],
+    ["journal_size_limit on a SHADOWING declaration", LIMIT_FILE, `export function startCheckpointWorker(daemonDb: CompatDatabase) {\n{\nconst daemonDb = other;\n${LIMIT_STATEMENT}\n}\n}`],
+    ["journal_size_limit on a SHADOWING destructured name", LIMIT_FILE, `export function startCheckpointWorker(daemonDb: CompatDatabase) {\nconst f = ({ daemonDb }: { daemonDb: CompatDatabase }) => {\n${LIMIT_STATEMENT}\n};\n}`],
+    ["journal_size_limit on a SHADOWING catch binding", LIMIT_FILE, `export function startCheckpointWorker(daemonDb: CompatDatabase) {\ntry { x(); } catch (daemonDb) {\n${LIMIT_STATEMENT}\n}\n}`],
   ] as const)("planted: %s is caught", (_label, file, text) => {
     expect(journalViolations(file, text).hits).not.toEqual([]);
   });

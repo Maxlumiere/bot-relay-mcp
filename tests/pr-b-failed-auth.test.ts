@@ -235,7 +235,7 @@ const CHECKPOINT_WORKER_START_MS = 5_000;
  * registers it). The bars then time the shape that ships. A worker that is not RUNNING before the load is a FIXTURE
  * FAULT, never a bar run on the old shape.
  */
-async function startBarCheckpointWorker(): Promise<() => Promise<void>> {
+async function startBarCheckpointWorker(): Promise<{ stop: () => Promise<void>; check: () => void }> {
   const { startCheckpointWorker, setProcessCheckpointWorker } = await import("../src/checkpoint-worker.js");
   const w = startCheckpointWorker(db.getDb(), { workerUrl: DIST_CHECKPOINT_WORKER });
   setProcessCheckpointWorker(w);
@@ -252,16 +252,23 @@ async function startBarCheckpointWorker(): Promise<() => Promise<void>> {
     await done();
     throw new Error(`FIXTURE_FAULT (withDaemon): the checkpoint worker is not running (${why}): the bars would time a daemon that is not the shipped one`);
   }
-  return done;
+  // Review R2: AFTER the measured load, the same worker still runs, was never restarted, and the
+  // daemon connection still checkpoints nothing itself: the load ran on the shipped shape throughout.
+  const check = (): void => {
+    if (w.state() !== "running" || w.launches().length !== 1 || w.mainThreadCheckpoints()) {
+      throw new Error(`FIXTURE_FAULT (withDaemon): after the load the checkpoint worker is ${w.state()}${w.why() ? ` (${w.why()})` : ""}, launched ${w.launches().length} time(s)${w.mainThreadCheckpoints() ? ", the daemon connection checkpointing on the main thread" : ""}: the bars did not time the shipped shape throughout`);
+    }
+  };
+  return { stop: done, check };
 }
 async function withDaemon(fn: (port: number) => Promise<void>): Promise<void> {
   const { startHttpServer } = await import("../src/transport/http.js");
-  const stopWorker = await startBarCheckpointWorker();
+  const worker = await startBarCheckpointWorker();
   let server: HttpServer;
   try {
     server = startHttpServer(0, "127.0.0.1");
   } catch (err) {
-    await stopWorker();
+    await worker.stop();
     throw err;
   }
   liveServers.add(server);
@@ -269,9 +276,10 @@ async function withDaemon(fn: (port: number) => Promise<void>): Promise<void> {
   const port = (server.address() as { port: number }).port;
   try {
     await fn(port);
+    worker.check();
   } finally {
     if (liveServers.delete(server)) await closeServerBounded(server);
-    await stopWorker();
+    await worker.stop();
   }
 }
 const rpc = (port: number, tool: string, args: Record<string, unknown>, token?: string) =>
