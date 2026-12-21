@@ -22,6 +22,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import type { TestProject } from "vitest/node";
+import { NPM, installAsUser } from "./_install.js";
 
 export interface ReleaseInstall {
   /** The tarball under test, absolute. */
@@ -69,19 +70,12 @@ export default function setup(project: TestProject): () => void {
   const integrity = `sha512-${sha("sha512", fs.readFileSync(tgz)).toString("base64")}`;
   const operatorBefore = fileHash(OPERATOR_RELAY_CONFIG);
   const work = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "relay-release-")));
-  const prefix = path.join(work, "prefix");
-  const installHome = path.join(work, "install-home");
-  fs.mkdirSync(prefix, { recursive: true });
-  fs.mkdirSync(installHome, { recursive: true });
-  const npm = process.platform === "win32" ? "npm.cmd" : "npm";
-  const npmEnv = { ...process.env, HOME: installHome, USERPROFILE: installHome, npm_config_cache: path.join(work, "npm-cache") };
-  const inst = spawnSync(npm, ["install", "--prefix", prefix, "--no-audit", "--no-fund", "--loglevel=error", tgz], { encoding: "utf-8", env: npmEnv, shell: process.platform === "win32" });
-  if (inst.status !== 0) throw new Error(`release suite: npm install of ${tgz} failed (exit ${inst.status}): ${(inst.stderr || inst.stdout || "").slice(-1500)}`);
+  const { prefix, npmEnv } = installAsUser(tgz, work);
   const pkg = path.join(prefix, "node_modules", "bot-relay-mcp");
   const version = (JSON.parse(fs.readFileSync(path.join(pkg, "package.json"), "utf-8")) as { version: string }).version;
   // The dependency inventory is MEASURED or the run stops: a failed, non-zero or malformed `npm ls` is never hashed
   // (the hash of `{}` is not a dependency tree), and the inventory must hold the package just installed, at its version.
-  const ls = spawnSync(npm, ["ls", "--json", "--all", "--prefix", prefix], { encoding: "utf-8", env: npmEnv, maxBuffer: 64 * 1024 * 1024, shell: process.platform === "win32" });
+  const ls = spawnSync(NPM, ["ls", "--json", "--all", "--prefix", prefix], { encoding: "utf-8", env: npmEnv, maxBuffer: 64 * 1024 * 1024, shell: process.platform === "win32" });
   if (ls.error || ls.status !== 0) {
     throw new Error(`release suite: npm ls --json --all failed (exit ${ls.status}${ls.error ? `; ${ls.error.message}` : ""}): the dependency inventory is not measured. ${(ls.stderr || "").slice(-1500)}`);
   }
