@@ -52,14 +52,49 @@ export function inProcessFiles(invariants) {
   return [...new Set(invariants.flatMap((i) => (Array.isArray(i.tests) ? i.tests : []).filter((t) => t.mode === "in-process").map((t) => String(t.id).split("::")[0])))];
 }
 
-/** Both test pools, listed by vitest itself: the release suite, and the main suite's files the registry names. */
+/**
+ * "<file>:<line> <form>" for each use of a form whose tests `vitest list` DROPS (MEASURED, vitest 5.0.3: skipIf, runIf and
+ * skip, on describe or it, whatever the condition), or that hides other tests (only, todo). A test nobody lists can
+ * belong to no invariant unseen. A test that must not run here skips at RUN time (ctx.skip()). NAMED LIMIT: this reads the
+ * text, so an aliased describe or it is not seen; a file with no collected test at all is (collectPools).
+ */
+export function hiddenTests(file, source) {
+  const out = [];
+  source.split("\n").forEach((line, i) => {
+    const code = line.replace(/^\s*(?:\/\/|\*).*$/, "");
+    for (const m of code.matchAll(/\b(?:describe|it|test|suite)\s*\.\s*(?:skipIf|runIf|skip|only|todo)\b(?=[\s.(])/g)) out.push(`${file}:${i + 1} ${m[0].replace(/\s/g, "")}`);
+  });
+  return out;
+}
+
+/** Both test pools, listed by vitest itself: the release suite, and the main suite's files the registry names; and what
+ *  the listing cannot see in the release suite. */
 export function collectPools(root, invariants) {
   const files = inProcessFiles(invariants);
+  const releaseTests = listTests(root, "vitest.release.config.ts");
+  const listed = new Set([...releaseTests].map((id) => id.split("::")[0]));
+  const releaseHidden = [];
+  for (const f of fs.readdirSync(path.join(root, "tests", "release"), { recursive: true }).map(String).filter((x) => x.endsWith(".release.ts")).sort()) {
+    const rel = `tests/release/${f.split(path.sep).join("/")}`;
+    releaseHidden.push(...hiddenTests(rel, fs.readFileSync(path.join(root, rel), "utf-8")));
+    if (!listed.has(rel)) releaseHidden.push(`${rel}: no test was collected from it`);
+  }
   return {
-    releaseTests: listTests(root, "vitest.release.config.ts"),
+    releaseTests,
     inProcessTests: files.length ? listTests(root, "vitest.config.ts", files) : new Set(),
+    releaseHidden,
   };
 }
+
+/**
+ * The ONE exemption from "every release test belongs to an invariant": a SMOKE says that the installed package works, which
+ * is no security rule. Exempt by its FILE NAME alone, directly in tests/release/, and never for a SEC- title.
+ */
+export const SMOKE_FILE = /^tests\/release\/smoke-[a-z0-9]+(?:-[a-z0-9]+)*\.release\.ts$/;
+export const isSmoke = (id) => {
+  const [file, ...title] = String(id).split("::");
+  return SMOKE_FILE.test(file) && !/^SEC-/.test(title.join("::"));
+};
 
 const filled = (v) => typeof v === "string" && v.trim().length > 0;
 /**
@@ -111,10 +146,12 @@ export function validateRegistry(invariants, knownBad, pools) {
   // Every release test belongs to an invariant (no orphan the gate would never report).
   const named = new Set(invariants.flatMap((i) => testsOf(i).map((t) => t.id)));
   if (pools.releaseTests.size === 0) fault("orphans", "the release suite collected no tests");
+  for (const h of pools.releaseHidden ?? []) fault("orphans", `${h} (the registry check cannot see its tests: skip at run time instead, with ctx.skip())`);
   for (const t of pools.releaseTests) {
     if (dynamicTitle(t)) fault("orphans", `release test ${t}: ${STATIC_TITLE_HINT}`);
-    else if (!named.has(t)) fault("orphans", `release test ${t} belongs to no invariant`);
+    else if (!named.has(t) && !isSmoke(t)) fault("orphans", `release test ${t} belongs to no invariant`);
   }
+  for (const i of invariants) for (const t of testsOf(i)) if (isSmoke(t.id)) fault("orphans", `${i.id}: ${t.id} is a smoke, not a security rule: it must not be in the registry`);
 
   // An active invariant with no INSTALLED test carries a complete waiver; every waiver is complete.
   for (const i of invariants) {

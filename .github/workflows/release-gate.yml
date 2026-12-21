@@ -4,7 +4,9 @@ name: Release security gate
 # invariants, on ubuntu, macOS and Windows. Its own workflow, because a `paths:` filter applies to a whole workflow:
 #   - pull requests that change the GATE ITSELF (its tests, config, runner, registry rules and data, the tripwire it
 #     runs under, or this file) prove it on all three OSes before merge;
-#   - every main push (post-merge drift) and every `v*` tag (a tag is a publish) run it too.
+#   - every main push (post-merge drift) and every `v*` tag (a tag is a publish) run it too;
+#   - every night on main: an install resolves the newest versions its ranges allow, so it can break with no commit here.
+# It also runs the SMOKE of the installed package (tests/release/smoke-*.release.ts): it starts, and both /mcp doors serve.
 # Every other pull request gets the ubuntu candidate through ci.yml's smoke job (scripts/pre-publish-check.sh).
 # Every mode first validates the registry (scripts/release-registry.mjs). The registry's in-process tests run here too.
 # The KNOWN-BAD control (the registry's latest must still fail its pinned harms, or the suite went blind) runs on
@@ -22,8 +24,11 @@ on:
       - 'scripts/release-registry.mjs'
       - 'security/**'
       - 'tests/security-registry.test.ts'
+      - 'tests/release-clean-room.test.ts'
       - 'tests/_setup/**'
       - '.github/workflows/release-gate.yml'
+  schedule:
+    - cron: '23 4 * * *'
   workflow_dispatch:
 
 jobs:
@@ -53,6 +58,9 @@ jobs:
 
       - name: Candidate (this tree, packed and installed)
         shell: bash
+        env:
+          # The smoke's known-bad (a broken copy of the install must turn it red): one OS is enough.
+          RELAY_RELEASE_SELFTEST: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
         run: node scripts/release-invariants.mjs candidate --pack
 
       # The registry's IN-PROCESS tests that apply to this OS, each required to PASS (an id the registry names is not
