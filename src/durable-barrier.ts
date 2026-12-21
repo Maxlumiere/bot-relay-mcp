@@ -239,6 +239,11 @@ export class DurabilityBarrier {
     return this.opts.primitive ? this.opts.primitive.close(waitMs) : true;
   }
 
+  /** Back to service after a close that returned false (RED-first stub: not yet). Whether it serves again. */
+  reopen(): boolean {
+    return false;
+  }
+
   /** Stop, wait (at most `maxWaitMs`, without blocking the loop) for an in-flight sync, then close. As closeSync. */
   async close(maxWaitMs = this.deadline): Promise<boolean> {
     this.stopAccepting();
