@@ -13,7 +13,9 @@
  *   - full: `synchronous = FULL` (then every commit fsyncs the WAL);
  *   - autocheckpoint-100: `wal_autocheckpoint = 100` (a checkpoint every 100 frames instead of 1000);
  *   - period-50: the checkpoint worker started with a 50 ms PERIOD trigger restored (its test seam periodMsForTests,
- *     added to the workerData of the thread body checkpoint-worker-thread.js when the daemon constructs it).
+ *     added to the workerData of the thread body checkpoint-worker-thread.js when the daemon constructs it), AND its tick
+ *     at 50 ms: MEASURED (7 live runs), with the daemon's 250 ms tick the "50 ms period" was a 250 ms one, 1 to 3
+ *     checkpoints per window, which the cadence rules caught only by chance (one run, nothing).
  * A mode it cannot apply (no connection found when the first response finishes) is printed loudly on stderr, so the
  * row's own assertion that the injection landed fails, never a silent pass.
  */
@@ -36,7 +38,7 @@ if (mode === "period-50") {
     constructor(file, opts) {
       const target = String(file instanceof URL ? file.pathname : file);
       if (target.endsWith("checkpoint-worker-thread.js") && opts && opts.workerData) {
-        opts = { ...opts, workerData: { ...opts.workerData, periodMsForTests: 50 } };
+        opts = { ...opts, workerData: { ...opts.workerData, periodMsForTests: 50, tickMs: 50 } };
         process.stderr.write("[fsync-count-preload] KNOWN-BAD period-50 APPLIED to the checkpoint worker's thread\n");
       }
       super(file, opts);
