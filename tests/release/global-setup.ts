@@ -22,6 +22,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import type { TestProject } from "vitest/node";
+import { assertOneCopy, installedCopies } from "./_one-copy.js";
 
 export interface ReleaseInstall {
   /** The tarball under test, absolute. */
@@ -94,6 +95,8 @@ export default function setup(project: TestProject): () => void {
   if (inventory?.dependencies?.["bot-relay-mcp"]?.version !== version) {
     throw new Error(`release suite: the npm ls inventory does not hold bot-relay-mcp@${version} (the package just installed): ${(ls.stdout || "").slice(0, 500)}`);
   }
+  // Two copies of a package the modern door and its Node bridge must share: npm installs them without a word.
+  assertOneCopy(installedCopies(prefix), "release suite: the package as a user installs it");
   const depsDigest = sha("sha256", JSON.stringify(canonical(inventory))).toString("hex");
   // The stamp is READ, never imported: it is generated as `export const BUILD_INFO = Object.freeze(<json>);`, so its JSON
   // is parsed from the text (and a guard refuses a computed import specifier). Absent or another shape (a build that
