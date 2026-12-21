@@ -212,7 +212,7 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     }
   });
 
-  it("A1 IDLE: once the writes stop and their checkpoint ran, further ticks run NO checkpoint at all (no PASSIVE, so no sync)", async () => {
+  it("A1 IDLE: once the writes stop and their checkpoint ran, further ticks run NO checkpoint at all (no PASSIVE, so no sync), each accounted as idle or below T", async () => {
     const { db } = daemonDb();
     const w = started(db);
     await until(() => w.state() === "running");
@@ -221,8 +221,13 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     const before = (await w.stats())!;
     await until(async () => ((await w.stats())?.ticks ?? 0) >= before.ticks + 15, 10_000, "15 more ticks");
     const after = (await w.stats())!;
-    expect(after.checkpoints, "no checkpoint ran while nothing was written").toBe(before.checkpoints);
-    expect(after.idle - before.idle, "every one of those ticks was idle").toBeGreaterThanOrEqual(15);
+    // (a) THE PROPERTY: no checkpoint attempted at all (no PASSIVE, so no sync) while nothing was written.
+    expect([after.checkpoints, after.skippedBusy, after.errors], "no checkpoint ran or was attempted while nothing was written").toEqual([before.checkpoints, before.skippedBusy, before.errors]);
+    // (b) THE ACCOUNTING (ruling fd2f1ff6): every one of those ticks ran nothing, and says why: IDLE (the -wal unchanged
+    // since the last checkpoint that ran) or BELOW T (changed, under the threshold: MEASURED in a full-suite run, the
+    // commit after an emptying checkpoint truncates the -wal, so later ticks see it changed and small). None unaccounted.
+    const ticks = after.ticks - before.ticks;
+    expect((after.idle - before.idle) + ((after as { belowT?: number }).belowT! - (before as { belowT?: number }).belowT!), `${ticks} ticks: idle + below T`).toBe(ticks);
     expect([after.errors, after.starved]).toEqual([0, 0]);
   });
 
