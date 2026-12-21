@@ -36,6 +36,7 @@ import { spawnDaemonReady } from "./spawn-daemon-ready.js";
 
 /** One syscall strace saw, on one of the relay database's files. */
 export interface FsEvent {
+  /** The calling THREAD's id (strace -f prints the tid); the daemon's main thread has tid == its pid. */
   pid: number;
   /** Seconds since the epoch (strace -ttt). */
   t: number;
@@ -130,11 +131,19 @@ export interface Counts {
   commits: number;
   /** Checkpoints, each counted once by its database fsync. */
   checkpoints: number;
-  fsyncs: { checkpointWal: number; checkpointDb: number; walRestart: number; nonCheckpoint: number };
+  fsyncs: { checkpointWal: number; checkpointDb: number; walRestart: number; nonCheckpoint: number; partialCheckpoint: number };
+  /** The fsyncs (any label) the daemon's MAIN thread ran, by label (counted only when the main thread's tid is known). */
+  mainThread: { total: number; checkpoint: number; walRestart: number; nonCheckpoint: number };
 }
-export type Label = "frame" | "commit-frame" | "wal-header" | "checkpoint-wal" | "checkpoint-db" | "wal-restart" | "non-checkpoint" | "write";
+export type Label = "frame" | "commit-frame" | "wal-header" | "checkpoint-wal" | "checkpoint-db" | "wal-restart" | "non-checkpoint" | "partial-checkpoint" | "write";
 
-export const emptyCounts = (): Counts => ({ frames: 0, commits: 0, checkpoints: 0, fsyncs: { checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0 } });
+export const emptyCounts = (): Counts => ({
+  frames: 0,
+  commits: 0,
+  checkpoints: 0,
+  fsyncs: { checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0, partialCheckpoint: 0 },
+  mainThread: { total: 0, checkpoint: 0, walRestart: 0, nonCheckpoint: 0 },
+});
 
 /**
  * Labels every event of the stream, in strace's order (the classification looks ahead to the next relay-file event,
@@ -145,7 +154,33 @@ function shortWrite(e: FsEvent): never {
   throw new Error(`INSTRUMENT FAULT (fsync-count): a short write: ${e.call} on the ${e.file === "db" ? "database file" : "WAL"} returned ${e.ret ?? "nothing"} of ${e.len ?? "?"} bytes`);
 }
 
-export function labelEvents(events: readonly FsEvent[]): Label[] {
+/**
+ * `mainTid` (the daemon's main thread, when known) enables the PARTIAL-CHECKPOINT label (ruling b23e8ac3) on every
+ * OTHER thread: a -wal fsync followed by >= 1 database write-back on that thread, ended by that thread's next event that
+ * is not a database write, with NO database fsync. READ (wal.c walCheckpoint): SQLite syncs the database only when the
+ * checkpoint backfilled to the end of the WAL (mxSafeFrame == mxFrame); the worker runs while the writer appends, so a
+ * PASSIVE can stop short. On the main thread this stays non-checkpoint (red), and a bare -wal fsync with no write-back
+ * stays non-checkpoint everywhere (synchronous=FULL's commit fsync).
+ */
+export function labelEvents(events: readonly FsEvent[], mainTid?: number): Label[] {
+  // Per THREAD: SQLite runs a checkpoint's write-back, and a WAL restart's header write and fsync, on ONE thread, so each
+  // sequence is read in its own thread's order; another thread's events interleaved in strace's stream cannot break it.
+  const labels = new Array<Label>(events.length);
+  const byThread = new Map<number, number[]>();
+  events.forEach((e, i) => {
+    const list = byThread.get(e.pid) ?? [];
+    list.push(i);
+    byThread.set(e.pid, list);
+  });
+  for (const [tid, idx] of byThread) {
+    const own = labelSequence(idx.map((i) => events[i]), mainTid !== undefined && tid !== mainTid);
+    idx.forEach((i, k) => (labels[i] = own[k]));
+  }
+  return labels;
+}
+
+/** One thread's events, in order: their labels. `partials`: this thread may run a partial checkpoint (not main). */
+function labelSequence(events: readonly FsEvent[], partials: boolean): Label[] {
   const labels: Label[] = [];
   let afterWalHeader = false;
   // Review R1 A3: a WAL fsync is a CHECKPOINT fsync only when it opens a validated write-back sequence: one or more
@@ -184,7 +219,7 @@ export function labelEvents(events: readonly FsEvent[]): Label[] {
         checkpointDb.add(k);
         return;
       }
-      labels.push("non-checkpoint");
+      labels.push(writeBack > 0 && partials ? "partial-checkpoint" : "non-checkpoint");
       return;
     }
     // the database file
@@ -194,10 +229,17 @@ export function labelEvents(events: readonly FsEvent[]): Label[] {
 }
 
 /** Counts the labelled events whose stamp is inside [from, to] (seconds). */
-export function countWindow(events: readonly FsEvent[], labels: readonly Label[], from: number, to: number): Counts {
+export function countWindow(events: readonly FsEvent[], labels: readonly Label[], from: number, to: number, mainTid?: number): Counts {
   const c = emptyCounts();
   events.forEach((e, i) => {
     if (e.t < from || e.t > to) return;
+    if (mainTid !== undefined && e.pid === mainTid && SYNCS.has(e.call)) {
+      c.mainThread.total++;
+      const l = labels[i];
+      if (l === "checkpoint-wal" || l === "checkpoint-db") c.mainThread.checkpoint++;
+      else if (l === "wal-restart") c.mainThread.walRestart++;
+      else c.mainThread.nonCheckpoint++;
+    }
     switch (labels[i]) {
       case "commit-frame":
         c.commits++;
@@ -218,6 +260,9 @@ export function countWindow(events: readonly FsEvent[], labels: readonly Label[]
         break;
       case "non-checkpoint":
         c.fsyncs.nonCheckpoint++;
+        break;
+      case "partial-checkpoint":
+        c.fsyncs.partialCheckpoint++;
         break;
       default:
         break;
@@ -247,11 +292,39 @@ export function countVerdict(measured: Record<string, Counts>, baseline: Baselin
     }
     if (c.commits !== b.commits) out.push(`${name}: ${c.commits} commits, the baseline is exactly ${b.commits} (${c.commits > b.commits ? "MORE" : "FEWER"})`);
     if (c.frames < b.frames.min || c.frames > b.frames.max) out.push(`${name}: ${c.frames} WAL frames, outside the baseline band [${b.frames.min}, ${b.frames.max}] (${c.frames > b.frames.max ? "MORE" : "FEWER"})`);
+    // Ruling b23e8ac3: partial checkpoints (the worker's PASSIVE stopped short) at most one more than the complete ones.
+    if (c.fsyncs.partialCheckpoint > c.checkpoints + 1) out.push(`${name}: ${c.fsyncs.partialCheckpoint} partial checkpoint(s), more than the ${c.checkpoints} complete one(s) + 1`);
     if (c.fsyncs.nonCheckpoint !== 0) out.push(`${name}: ${c.fsyncs.nonCheckpoint} non-checkpoint fsync(s), must be exactly 0 (an fsync outside a checkpoint: e.g. synchronous=FULL)`);
     if (Math.abs(c.checkpoints - c.frames / AUTOCHECKPOINT_FRAMES) > 1) {
       out.push(`${name}: ${c.checkpoints} checkpoint(s) for ${c.frames} WAL frames, inconsistent with one per ${AUTOCHECKPOINT_FRAMES} frames (|${c.checkpoints} - ${(c.frames / AUTOCHECKPOINT_FRAMES).toFixed(2)}| > 1)`);
     }
   }
+  return out;
+}
+
+/** The worker's stop line (src/checkpoint-worker.ts, on "closed"): its count of checkpoints that emptied the WAL. */
+export function workerEmptiedFromLog(stderr: string): number | null {
+  const all = [...stderr.matchAll(/\[checkpoint-worker\] stopped: \d+ checkpoints \(\d+ backfilled, (\d+) emptied the WAL\)/g)];
+  return all.length === 1 ? Number(all[0][1]) : null;
+}
+
+/**
+ * THE MAIN-THREAD ROW (ruling df893e97), pure. Over the measured windows, on the daemon's MAIN thread: 0 checkpoint
+ * write-back fsyncs (WAL or database), 0 other fsyncs, and WAL-restart fsyncs at most the worker's own
+ * count of checkpoints that emptied the WAL (each restart is the writer's header sync after one). A null count (the
+ * worker's stop line absent or ambiguous) is an INSTRUMENT FAULT, never a pass.
+ */
+export function mainThreadVerdict(measured: Record<string, Counts>, workerEmptied: number | null): string[] {
+  if (workerEmptied === null) throw new Error("INSTRUMENT FAULT (fsync-count): the checkpoint worker's stop line (its emptied-checkpoint count) is absent or not exactly one");
+  const out: string[] = [];
+  let restarts = 0;
+  for (const [name, c] of Object.entries(measured)) {
+    const m = c.mainThread;
+    if (m.checkpoint !== 0) out.push(`${name}: ${m.checkpoint} checkpoint write-back fsync(s) on the MAIN thread, must be 0 (a daemon-side checkpoint)`);
+    if (m.nonCheckpoint !== 0) out.push(`${name}: ${m.nonCheckpoint} other fsync(s) on the MAIN thread, must be 0`);
+    restarts += m.walRestart;
+  }
+  if (restarts > workerEmptied) out.push(`${restarts} WAL-restart fsyncs on the MAIN thread, more than the ${workerEmptied} worker checkpoints that emptied the WAL`);
   return out;
 }
 
@@ -265,7 +338,7 @@ export function frameBand(runs: readonly number[]): { min: number; max: number }
 }
 
 export function countLine(name: string, c: Counts): string {
-  return `FSYNC-COUNT ${name} | commits ${c.commits} | WAL frames ${c.frames} | checkpoints ${c.checkpoints} | fsyncs: checkpoint -wal ${c.fsyncs.checkpointWal}, checkpoint db ${c.fsyncs.checkpointDb}, WAL restart ${c.fsyncs.walRestart}, non-checkpoint ${c.fsyncs.nonCheckpoint}`;
+  return `FSYNC-COUNT ${name} | commits ${c.commits} | WAL frames ${c.frames} | checkpoints ${c.checkpoints} | fsyncs: checkpoint -wal ${c.fsyncs.checkpointWal}, checkpoint db ${c.fsyncs.checkpointDb}, WAL restart ${c.fsyncs.walRestart}, partial ${c.fsyncs.partialCheckpoint}, non-checkpoint ${c.fsyncs.nonCheckpoint} | main thread: ${c.mainThread.total} (checkpoint ${c.mainThread.checkpoint}, WAL restart ${c.mainThread.walRestart}, non-checkpoint ${c.mainThread.nonCheckpoint})`;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -294,7 +367,7 @@ export const WORKLOADS: readonly Workload[] = [
 ];
 
 /** The known-bad injections (tests/_helpers/fsync-count-preload.mjs), into the daemon's OWN connection. */
-export type KnownBad = "extra-commit" | "full" | "autocheckpoint-100";
+export type KnownBad = "extra-commit" | "full" | "autocheckpoint-100" | "period-50";
 
 export interface LiveRun {
   counts: Record<string, Counts>;
@@ -304,6 +377,12 @@ export interface LiveRun {
   stop: string;
   /** The database file the daemon wrote (strace's path for it). */
   dbFile: string;
+  /** The daemon's main thread (its pid, read from /proc while it ran), or null when it could not be read. */
+  mainTid: number | null;
+  /** The checkpoint worker's count of checkpoints that emptied the WAL, from its stop line (null: absent). */
+  workerEmptied: number | null;
+  /** The daemon's stderr (its last STDERR_TAIL bytes): a known-bad row's proof that its injection landed. */
+  daemonStderr: string;
 }
 
 /** The distinct `-wal` paths written under `root` in a strace stream (writes only: any write call names it). */
@@ -374,6 +453,7 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
     }).then((r) => r.text());
   const windows: Array<{ name: string; from: number; to: number }> = [];
   let stop = "";
+  const mainTid = tracedPid(d.child);
   try {
     await sleep(500);
     const idleFrom = Date.now() / 1000;
@@ -405,13 +485,13 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
     }
   }
   const lines = fs.readFileSync(trace, "utf8").split("\n");
-  let analysed: Omit<LiveRun, "stop">;
+  let analysed: ReturnType<typeof analyzeTrace>;
   try {
-    analysed = analyzeTrace(lines, fs.realpathSync(root), windows, stop, dbPath);
+    analysed = analyzeTrace(lines, fs.realpathSync(root), windows, stop, dbPath, mainTid ?? undefined);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
-  return { ...analysed, stop };
+  return { ...analysed, stop, mainTid, workerEmptied: workerEmptiedFromLog(d.stderr()), daemonStderr: d.stderr() };
 }
 
 /** A workload's window on the trace's clock (seconds since the epoch). */
@@ -425,7 +505,7 @@ export interface TraceWindow {
  * The trace → each window's counts. Pure (a row feeds it lines). `stop` is how the traced daemon ended (liveRun's
  * reading); `configured` is RELAY_DB_PATH, named in a fault only.
  */
-export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = ""): Omit<LiveRun, "stop"> {
+export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid" | "workerEmptied" | "daemonStderr"> {
   const fault = (why: string): never => {
     throw new Error(`INSTRUMENT FAULT (fsync-count): ${why}`);
   };
@@ -524,11 +604,11 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
     events.push(ev!);
   }
   if (pending.size) fault(`${pending.size} call(s) on a database file never resumed (${[...pending.values()].map((x) => `${x.call} ${x.path}`).join(", ")}): the trace is cut`);
-  const labels = labelEvents(events);
+  const labels = labelEvents(events, mainTid);
   const counts: Record<string, Counts> = {};
   let idleCounts = emptyCounts();
   for (const w of windows) {
-    const c = countWindow(events, labels, w.from, w.to);
+    const c = countWindow(events, labels, w.from, w.to, mainTid);
     if (w.name === "(idle)") idleCounts = c;
     else counts[w.name] = c;
   }
