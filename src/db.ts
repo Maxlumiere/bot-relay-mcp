@@ -637,24 +637,39 @@ function migrateSchemaToV1_7(db: CompatDatabase): void {
 }
 
 /**
- * ADR-0056 §2.4 (ruling d3c4beb2 (b)): what must happen BEFORE the daemon connection closes, on EVERY close path. The
- * checkpoint worker registers its synchronous stop here, so its connection never outlives the daemon's. Each runs once
- * per close, in registration order; a hook's throw is logged and never stops the close.
+ * ADR-0056 §2.4 (rulings d3c4beb2 (b), 11e9fcb4 (1b)): what must happen BEFORE the daemon connection closes, on EVERY
+ * close path. The checkpoint worker registers its synchronous stop here, so its connection never outlives the daemon's.
+ * Each runs once per close, in registration order, and says whether it is READY: `false` (or a throw) means a
+ * connection it owns may still be open.
  */
-const beforeCloseHooks = new Set<() => void>();
-export function registerBeforeCloseDb(hook: () => void): () => void {
+export type BeforeCloseHook = () => boolean | void;
+const beforeCloseHooks = new Set<BeforeCloseHook>();
+export function registerBeforeCloseDb(hook: BeforeCloseHook): () => void {
   beforeCloseHooks.add(hook);
   return () => beforeCloseHooks.delete(hook);
 }
 
-export function closeDb(): void {
+/**
+ * Closes the daemon connection. Ruling 11e9fcb4 (1b): a before-close step that is not ready REFUSES the close by
+ * default (DB_CLOSE_REFUSED, thrown BEFORE the daemon connection closes, which stays open and usable; a restore is then
+ * refused before its swap, and a retry is the remedy). Only `{ forExit: true }`, which the shutdown's DB phase alone
+ * passes, closes anyway, with a WARN: the process exit then closes what is left.
+ */
+export function closeDb(opts: { forExit?: boolean } = {}): void {
   const db = _db;
+  const notReady: string[] = [];
   for (const hook of [...beforeCloseHooks]) {
     try {
-      hook();
+      if (hook() === false) notReady.push("a before-close step reports a connection still open (the checkpoint worker's connection did not close)");
     } catch (err) {
-      log.warn(`[db] a before-close step failed (the close goes on): ${(err as Error).message}`);
+      notReady.push(`a before-close step failed (${(err as Error).message})`);
     }
+  }
+  if (notReady.length > 0) {
+    if (!opts.forExit) {
+      throw Object.assign(new Error(`DB_CLOSE_REFUSED: the daemon connection was NOT closed: ${notReady.join("; ")}. It stays open and usable; retry once the checkpoint worker's thread is gone.`), { code: "DB_CLOSE_REFUSED" });
+    }
+    log.warn(`[db] closing for the process exit although ${notReady.join("; ")}: the exit closes what is left`);
   }
   try {
     // A close can throw: a refused final write-back under wasm (reported by name), whose handles are cleared

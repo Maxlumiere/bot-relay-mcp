@@ -69,6 +69,10 @@ export interface CheckpointWorkerOptions {
   _periodMsForTests?: number;
   /** TESTS ONLY: null leaves the daemon connection's journal_size_limit unset (the RATCHET row's KNOWN-BAD). */
   _journalSizeLimitForTests?: null;
+  /** TESTS ONLY: every stat of the -wal in the thread fails with this code (ruling 11e9fcb4 (4) rows). */
+  _walStatFaultForTests?: string;
+  /** TESTS ONLY, a KNOWN-BAD: stopSync releases the reservation and reports ready at once (the reviewed behaviour). */
+  _releaseBeforeExitForTests?: boolean;
 }
 export interface StarvationReport {
   at: number;
@@ -141,14 +145,24 @@ const standIn = {
   },
 };
 
-/** The better-sqlite3 binary this process has loaded (the main thread's), or null when none can be named. */
-export function loadedSqliteBinary(): string | null {
+/**
+ * The better-sqlite3 native objects this PROCESS maps (every thread's: the loaded-object list is process-wide), by the
+ * loaded-object enumeration (process.report's sharedObjects); `also` counts a path given to a worker under another name.
+ * Null when the process cannot enumerate them: then no worker starts (it could load a second SQLite unseen).
+ */
+export function loadedSqliteBinaries(also?: string | null): string[] | null {
   try {
-    const libs = ((process.report.getReport() as { sharedObjects?: string[] }).sharedObjects ?? []).filter((p) => /better[-_]sqlite3.*\.node$/i.test(p));
-    return libs.length === 1 ? libs[0] : null;
+    const objects = (process.report.getReport() as { sharedObjects?: string[] }).sharedObjects;
+    if (!Array.isArray(objects)) return null;
+    return objects.filter((p) => /better[-_]sqlite3.*\.node$/i.test(p) || (also !== undefined && also !== null && p === also));
   } catch {
     return null;
   }
+}
+/** The better-sqlite3 binary this process has loaded (the main thread's), or null when none can be named. */
+export function loadedSqliteBinary(): string | null {
+  const libs = loadedSqliteBinaries();
+  return libs !== null && libs.length === 1 ? libs[0] : null;
 }
 
 export function startCheckpointWorker(daemonDb: CompatDatabase, opts: CheckpointWorkerOptions = {}): CheckpointWorker {
@@ -164,13 +178,21 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
   let restartTimer: NodeJS.Timeout | null = null;
   let watchdog: NodeJS.Timeout | null = null;
   let lastBeat: number | null = null;
+  /** The daemon connection checkpoints itself (its wal_autocheckpoint is not 0), as last CONFIRMED. */
   let mainCheckpoints = true;
+  /** False once a call that set it to a non-zero value FAILED: nothing then confirms that anything checkpoints. */
+  let confirmed = true;
+  /** Ruling 11e9fcb4 (7): journal_size_limit = 0 is set ONCE per daemon connection; its failure is kept for why(). */
+  let limitSet = false;
+  let limitWhy: string | null = null;
   const reports: StarvationReport[] = [];
   const launched: number[] = [];
   const scheduled: number[] = [];
   const statsWaiters: Array<(s: WorkerStats | null) => void> = [];
   let endWaiters: Array<() => void> = [];
   let closedFlag: Int32Array | null = null;
+  /** The current worker's end (its "closed", or its exit): the ONLY place its reservation is released (ruling 11e9fcb4 (1a)). */
+  let endCurrent: ((reason: string) => void) | null = null;
 
   /** Set the daemon connection's autocheckpoint; whether it took effect, read back. */
   const autocheckpoint = (n: number): boolean => {
@@ -180,19 +202,29 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
       const now = Number(daemonDb.pragma(`wal_autocheckpoint = ${n}`, { simple: true }));
       if (now !== n) throw new Error(`it reads ${now}`);
       mainCheckpoints = n !== 0;
+      confirmed = true;
       return true;
     } catch (err) {
       log.warn(`[checkpoint-worker] could not set wal_autocheckpoint = ${n} on the daemon connection: ${(err as Error).message}`);
+      // Ruling 11e9fcb4 (2): a failed RESTORE confirms nothing (the setting may still be 0); a failed 0 leaves the
+      // daemon connection checkpointing as it was (ruling 11e9fcb4 (7): honest).
+      if (n !== 0) {
+        confirmed = false;
+        mainCheckpoints = false;
+      }
       return false;
     }
   };
   /** journal_size_limit = 0 on the daemon connection (ruling 764022c2), read back by the assignment's own answer. */
-  const sizeLimit = (): void => {
+  const sizeLimit = (): string | null => {
     try {
       const now = Number(daemonDb.pragma("journal_size_limit = 0", { simple: true }));
       if (now !== 0) throw new Error(`it reads ${now}`);
+      return null;
     } catch (err) {
-      log.warn(`[checkpoint-worker] could not set the daemon connection's WAL size limit to 0 (the -wal keeps its high-water size, so the size trigger may fire on every tick): ${(err as Error).message}`);
+      const reason = `the daemon connection's WAL size limit could not be set to 0 (${(err as Error).message}): the -wal keeps its high-water size, so the size trigger may fire on every changed tick (more fsyncs, not less safety); the worker keeps running`;
+      log.warn(`[checkpoint-worker] ${reason}`);
+      return reason;
     }
   };
   const release = () => {
@@ -238,7 +270,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
     token = noteNativeHandleOpened(dbPath, standIn); // RESERVE before the worker can open (ruling (2))
     const sab = new SharedArrayBuffer(4);
     closedFlag = new Int32Array(sab);
-    const data: WorkerConfig = { dbPath, header, nativeBinding: binary, tickMs: cfg.tickMs, thresholdPages: cfg.thresholdPages, starveBytes: cfg.starveBytes, starveAttempts: cfg.starveAttempts, closedFlag: sab, skipReadAtOpen: opts._skipReadAtOpenForTests === true, ...(opts._periodMsForTests !== undefined ? { periodMsForTests: opts._periodMsForTests } : {}) };
+    const data: WorkerConfig = { dbPath, header, nativeBinding: binary, tickMs: cfg.tickMs, thresholdPages: cfg.thresholdPages, starveBytes: cfg.starveBytes, starveAttempts: cfg.starveAttempts, closedFlag: sab, skipReadAtOpen: opts._skipReadAtOpenForTests === true, ...(opts._periodMsForTests !== undefined ? { periodMsForTests: opts._periodMsForTests } : {}), ...(opts._walStatFaultForTests !== undefined ? { walStatFaultForTests: opts._walStatFaultForTests } : {}) };
     let w: Worker;
     try {
       w = new Worker(typeof url === "string" ? path.resolve(url) : fileURLToPath(url), { workerData: data });
@@ -260,6 +292,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
       if (stopping) return;
       died(reason);
     };
+    endCurrent = end;
     const exited = () => {
       end("the worker exited");
       const waiters = endWaiters;
@@ -268,20 +301,31 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
     };
     w.on("message", (m: WorkerMessage) => {
       if (m.type === "beat") lastBeat = Date.now();
-      else if (m.type === "open") {
-        if (m.sourceId !== sourceId) {
-          log.warn(`[checkpoint-worker] the worker's SQLite (${m.sourceId}) is not the daemon's (${sourceId}): stopped, refused`);
+      else if (m.type === "identity") {
+        // Ruling 11e9fcb4 (8): the worker has loaded its binding and opened ONLY an in-memory connection. PROOF before
+        // any database open: this process still maps exactly ONE better-sqlite3 (one code copy, whatever its path: two
+        // SQLite copies do not share POSIX lock state), and its SQLite is the daemon's (the source id, a second check).
+        const refuseIdentity = (reason: string) => {
+          log.warn(`[checkpoint-worker] ${reason}: refused, the database never opened`);
           stopping = true;
           state = "refused";
-          why = "the worker loaded another SQLite than the daemon's";
+          why = reason;
           w.postMessage("stop");
-          return;
-        }
+        };
+        const maps = loadedSqliteBinaries(binary);
+        if (maps === null) return refuseIdentity("this process's loaded objects could not be enumerated after the worker loaded its SQLite binary, so one SQLite in the process cannot be proved");
+        if (maps.length !== 1) return refuseIdentity(`this process maps ${maps.length} better-sqlite3 binaries after the worker loaded its own (exactly one is required: two SQLite copies do not share POSIX lock state): ${maps.join(", ")}`);
+        if (m.sourceId !== sourceId) return refuseIdentity(`the worker loaded another SQLite than the daemon's (source id ${m.sourceId}, the daemon's ${sourceId})`);
+        w.postMessage("go");
+      } else if (m.type === "open") {
         pragmas = m.pragmas;
         if (!autocheckpoint(0)) log.warn("[checkpoint-worker] the daemon connection keeps checkpointing on the main thread (its wal_autocheckpoint could not be set to 0)");
-        if (opts._journalSizeLimitForTests !== null) sizeLimit();
+        if (!limitSet && opts._journalSizeLimitForTests !== null) {
+          limitSet = true; // once per daemon connection (ruling 11e9fcb4 (7)), never again on a restart
+          limitWhy = sizeLimit();
+        }
         state = "running";
-        why = null;
+        why = limitWhy;
         backoff = cfg.backoffMs;
         log.info(`[checkpoint-worker] running: checkpoints are off the main thread (wal_autocheckpoint ${mainCheckpoints ? "unchanged" : "0"} on the daemon connection)`);
       } else if (m.type === "failed") {
@@ -292,7 +336,9 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
         reports.push({ at: Date.now(), unbackfilledBytes: m.unbackfilledBytes, attempts: m.attempts, restart: m.restart });
         log.warn(`[checkpoint-worker] STARVED: ${m.unbackfilledBytes} bytes of WAL stayed unbackfilled across ${m.attempts} checkpoints (a reader pins them); RESTART checkpoint: ${m.restart}. The daemon is not blocked.`);
       } else if (m.type === "error") {
-        log.warn(`[checkpoint-worker] a checkpoint failed (retried next tick): ${m.why}`);
+        log.warn(`[checkpoint-worker] ${m.why}`);
+      } else if (m.type === "lock-held") {
+        log.warn(`[checkpoint-worker] the checkpoint lock is held elsewhere: ${m.skips} checkpoints in a row skipped busy past the size threshold (another process checkpoints or restarts this WAL). Not starvation; retried every tick.`);
       } else if (m.type === "closed") {
         const s = m.stats;
         // Ruling df893e97: the count bar reads this line (the worker's own count of checkpoints that emptied the WAL).
@@ -309,10 +355,33 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
         log.warn(`[checkpoint-worker] no heartbeat for ${cfg.hangMs} ms: the worker is hung; it is terminated`);
         if (watchdog !== null) clearInterval(watchdog);
         watchdog = null;
+        // Ruling 11e9fcb4 (2): the daemon connection checkpoints again AT ONCE, without waiting for the exit (a worker
+        // stuck in a native fsync may not exit for a long time; SQLite serialises checkpointers).
+        const restored = autocheckpoint(AUTOCHECKPOINT_DEFAULT);
+        state = restored ? "restarting" : "unprotected";
+        why = restored ? "the worker is hung (no heartbeat): terminated" : `the worker is hung (no heartbeat), and wal_autocheckpoint could not be restored to ${AUTOCHECKPOINT_DEFAULT}: NOTHING checkpoints this database`;
         void w.terminate();
       }
     }, Math.max(50, Math.floor(cfg.hangMs / 4)));
     watchdog.unref();
+  };
+  /**
+   * A stop's last step (ruling 11e9fcb4 (6), the rule died() follows): wal_autocheckpoint 1000 again on the daemon
+   * connection; restored → "stopped", else "unprotected" with a WARN (nothing checkpoints). A daemon connection already
+   * closed has nothing left to protect.
+   */
+  const settle = (how: string): void => {
+    if (!isOpenNative(daemonDb)) {
+      state = "stopped";
+      return;
+    }
+    if (autocheckpoint(AUTOCHECKPOINT_DEFAULT)) {
+      state = "stopped";
+      return;
+    }
+    state = "unprotected";
+    why = `wal_autocheckpoint could not be restored to ${AUTOCHECKPOINT_DEFAULT} on ${how}: NOTHING checkpoints this database`;
+    log.warn(`[checkpoint-worker] ${why} (UNPROTECTED)`);
   };
   const died = (reason: string) => {
     const restored = autocheckpoint(AUTOCHECKPOINT_DEFAULT);
@@ -339,7 +408,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
       launches: () => launched,
       backoffs: () => scheduled,
       config: () => ({ tickMs: cfg.tickMs, thresholdPages: cfg.thresholdPages, starveBytes: cfg.starveBytes, starveAttempts: cfg.starveAttempts, backoffMs: cfg.backoffMs, backoffCapMs: cfg.backoffCapMs, hangMs: cfg.hangMs, syncStopMs: cfg.syncStopMs }),
-      autocheckpointConfirmed: () => true,
+      autocheckpointConfirmed: () => confirmed,
       mainThreadCheckpoints: () => mainCheckpoints,
       lastBeatAt: () => lastBeat,
       hangMs: () => cfg.hangMs,
@@ -350,44 +419,57 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
           worker.postMessage("stats");
         }),
       stop: async () => {
-        if (state === "stopped") return;
-        const refused = state === "refused" && worker === null;
+        const wasRefused = state === "refused"; // a refusal never set anything on the daemon connection
         stopping = true;
         if (restartTimer !== null) clearTimeout(restartTimer);
         restartTimer = null;
         const w = worker;
         if (w !== null) {
           const gone = new Promise<void>((r) => endWaiters.push(r));
+          const bound = () => new Promise((r) => setTimeout(r, 5_000).unref());
           w.postMessage("stop");
-          await Promise.race([gone, new Promise((r) => setTimeout(r, 5_000).unref())]);
-          if (worker !== null) {
-            await w.terminate(); // never ended: ended by force; its exit releases the count
+          await Promise.race([gone, bound()]);
+          if (worker === w) {
+            // Never ended: ended by force. Its EXIT releases the reservation (ruling 11e9fcb4 (1a)), never this method: a
+            // thread stuck in a native call keeps its connection, and its reservation says so, until it is gone.
+            void w.terminate();
+            await Promise.race([gone, bound()]);
           }
         }
-        release();
-        if (!refused) autocheckpoint(AUTOCHECKPOINT_DEFAULT);
-        state = refused ? "refused" : "stopped";
+        if (!wasRefused) settle("stop");
       },
       stopSync: () => {
-        if (state === "stopped" || (state === "refused" && worker === null)) return true;
+        const wasRefused = state === "refused";
+        if (worker === null && (state === "stopped" || wasRefused)) return true;
         stopping = true;
         if (restartTimer !== null) clearTimeout(restartTimer);
         restartTimer = null;
         const w = worker;
-        let closed = true;
-        if (w !== null && closedFlag !== null) {
-          w.postMessage("stop");
-          Atomics.wait(closedFlag, 0, 0, cfg.syncStopMs); // the worker's own loop closes and notifies
-          closed = Atomics.load(closedFlag, 0) === 1;
-          if (!closed) {
-            log.warn(`[checkpoint-worker] its connection did not close within ${cfg.syncStopMs} ms before the daemon connection's close: terminated`);
+        let ready = true;
+        if (w !== null) {
+          if (opts._releaseBeforeExitForTests) {
+            // KNOWN-BAD (a test seam): the reviewed behaviour, the reservation released before the thread is gone.
+            w.postMessage("stop");
+            void w.terminate();
+            release();
+            if (!wasRefused) settle("stop");
+            return true;
+          }
+          const flag = closedFlag;
+          if (flag !== null && Atomics.load(flag, 0) !== 1) {
+            w.postMessage("stop");
+            Atomics.wait(flag, 0, 0, cfg.syncStopMs); // the worker's own loop closes and notifies
+          }
+          ready = flag !== null && Atomics.load(flag, 0) === 1;
+          if (ready) endCurrent?.("closed"); // CONFIRMED by the worker's own flag (its "closed" message may not be delivered yet)
+          else {
+            log.warn(`[checkpoint-worker] its connection did not close within ${cfg.syncStopMs} ms (the thread does not answer): it is terminated, and its reservation stays until the thread is gone`);
             void w.terminate();
           }
         }
-        release();
-        autocheckpoint(AUTOCHECKPOINT_DEFAULT);
-        state = "stopped";
-        return closed;
+        // Ruling 11e9fcb4 (1c): whatever happens, the daemon connection checkpoints again before this returns.
+        if (!wasRefused) settle("stop");
+        return ready;
       },
       _killForTests: async () => {
         if (worker !== null) await worker.terminate();
@@ -404,15 +486,20 @@ export function setProcessCheckpointWorker(w: CheckpointWorker | null): void {
   processWorker = w;
 }
 /**
- * Where this process's checkpoints run (the public health field `checkpoints`): "worker" (a running worker that beats,
- * the daemon connection's own autocheckpoint off), "starved" (that, with a starvation report in the window),
- * "main-thread" (no worker: SQLite's own autocheckpoint on the loop), "none" (nothing checkpoints: unprotected).
+ * Where this process's checkpoints run (the public health field `checkpoints`), from the CONFIRMED pragma state:
+ * "worker" (the daemon connection's own autocheckpoint confirmed off, and a running worker that beats), "starved"
+ * (that, with a starvation report in the window), "main-thread" (the daemon connection's autocheckpoint confirmed on:
+ * SQLite's own checkpoints on the loop), "none" (anything else: nothing confirms that anything checkpoints).
  */
 export function checkpointHealth(now: number = Date.now()): "worker" | "starved" | "main-thread" | "none" {
-  if (processWorker === null) return "main-thread";
-  if (processWorker.state() === "unprotected") return "none";
-  const beat = processWorker.lastBeatAt();
-  if (processWorker.state() !== "running" || processWorker.mainThreadCheckpoints() || beat === null || now - beat > processWorker.hangMs()) return "main-thread";
-  const at = processWorker.lastStarvedAt();
+  const w = processWorker;
+  if (w === null) return "main-thread";
+  // Ruling 11e9fcb4 (2): from the CONFIRMED pragma state. main-thread only when the daemon connection's autocheckpoint
+  // is confirmed on; worker (or starved) only when it is confirmed off AND a running worker beats; else none.
+  if (!w.autocheckpointConfirmed()) return "none";
+  if (w.mainThreadCheckpoints()) return "main-thread";
+  const beat = w.lastBeatAt();
+  if (w.state() !== "running" || beat === null || now - beat > w.hangMs()) return "none";
+  const at = w.lastStarvedAt();
   return at !== null && now - at < STARVED_WINDOW_MS ? "starved" : "worker";
 }

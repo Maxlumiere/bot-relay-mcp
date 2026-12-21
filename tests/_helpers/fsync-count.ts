@@ -326,9 +326,11 @@ export function workerEmptiedFromLog(stderr: string): number | null {
  * THE MAIN-THREAD ROW (ruling df893e97), pure. Over the measured windows, on the daemon's MAIN thread: 0 checkpoint
  * write-back fsyncs (WAL or database), 0 other fsyncs, and WAL-restart fsyncs at most the worker's own
  * count of checkpoints that emptied the WAL (each restart is the writer's header sync after one). A null count (the
- * worker's stop line absent or ambiguous) is an INSTRUMENT FAULT, never a pass.
+ * worker's stop line absent or ambiguous) is an INSTRUMENT FAULT, never a pass; so is a null MAIN THREAD id (review
+ * R2): without it no fsync is counted as the main thread's, and the row would read zero.
  */
-export function mainThreadVerdict(measured: Record<string, Counts>, workerEmptied: number | null): string[] {
+export function mainThreadVerdict(measured: Record<string, Counts>, workerEmptied: number | null, mainTid: number | null): string[] {
+  if (mainTid === null) throw new Error("INSTRUMENT FAULT (fsync-count): the daemon's main thread id could not be read, so no fsync can be counted as the main thread's");
   if (workerEmptied === null) throw new Error("INSTRUMENT FAULT (fsync-count): the checkpoint worker's stop line (its emptied-checkpoint count) is absent or not exactly one");
   const out: string[] = [];
   let restarts = 0;

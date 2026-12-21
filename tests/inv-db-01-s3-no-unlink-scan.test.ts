@@ -127,6 +127,18 @@ function journalViolations(relPath: string, text: string): { modes: number; hits
       if (lines.filter((l) => l === LIMIT_STATEMENT).length !== 1) hits.push(`${relPath}: the allowed statement must appear exactly once`);
       if (!/export function startCheckpointWorker\(daemonDb: CompatDatabase\b/.test(code)) hits.push(`${relPath}: daemonDb is not startCheckpointWorker's daemon connection`);
       if (/\bdaemonDb\s*=(?!=)/.test(code)) hits.push(`${relPath}: daemonDb is reassigned`);
+      // Review R2: daemonDb is BOUND exactly once, as startCheckpointWorker's parameter. Any other binding (a nested
+      // parameter, a declaration, a destructured name, a catch binding) could shadow it around the exact statement.
+      // The binding forms: a declaration; a TYPED parameter (src's parameters are typed); an untyped arrow parameter; a
+      // catch binding; a destructured name. A call argument (`isOpenNative(daemonDb)`) is a use, never a binding.
+      const bindings = [
+        ...code.matchAll(/\b(?:const|let|var|function|class)\s+daemonDb\b/g),
+        ...code.matchAll(/[(,]\s*daemonDb\s*\??\s*:/g),
+        ...code.matchAll(/(?:\(\s*daemonDb\s*\)|\bdaemonDb)\s*=>/g),
+        ...code.matchAll(/\bcatch\s*\(\s*daemonDb\s*\)/g),
+        ...code.matchAll(/[{[,]\s*daemonDb\s*[,}\]]/g),
+      ];
+      if (bindings.length !== 1) hits.push(`${relPath}: daemonDb is bound ${bindings.length} times (exactly once, as startCheckpointWorker's parameter): a shadowing binding could carry the statement`);
     }
   }
   return { modes: modes.length, hits };

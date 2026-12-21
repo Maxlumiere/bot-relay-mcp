@@ -276,7 +276,9 @@ async function main(): Promise<void> {
   const checkpointWorker = startCheckpointWorker(getDb());
   setProcessCheckpointWorker(checkpointWorker);
   // Ruling d3c4beb2 (b): EVERY path that closes the daemon connection (closeDb) stops the worker first, synchronously.
-  registerBeforeCloseDb(() => void checkpointWorker.stopSync());
+  // Ruling 11e9fcb4 (1b): its answer is whether the worker's connection is CONFIRMED closed; when not, closeDb refuses
+  // (a restore, say), except the shutdown's own close for exit below.
+  registerBeforeCloseDb(() => checkpointWorker.stopSync());
   onShutdown(SHUTDOWN_PHASE.LISTENERS, "checkpoint worker stopped", () => checkpointWorker.stop());
 
   let httpServer: HttpServer | null = null;
@@ -365,7 +367,7 @@ async function main(): Promise<void> {
   // arrive after it, and before the DB closes.
   // Review R2 P2-d: its synchronous SQLite wait is capped (AFTER_FLUSH_RESERVE_MS above).
   onShutdown(SHUTDOWN_PHASE.LISTENERS, "auth-rejection audit flushed", (ctx) => flushAuthRejectionAudit({ final: true, budgetMs: ctx.deadlineAt - Date.now() - AFTER_FLUSH_RESERVE_MS }));
-  onShutdown(SHUTDOWN_PHASE.DB, "database closed", () => closeDb());
+  onShutdown(SHUTDOWN_PHASE.DB, "database closed", () => closeDb({ forExit: true }));
   // The exit codes are each transport's, unchanged: a process with a stdio session (stdio, both) exits 130 / 143 / 129
   // (its auto-unregister's POSIX convention, v2.8); an HTTP-only daemon exits 0 on SIGINT / SIGTERM (a graceful stop)
   // and keeps the default action for SIGHUP (it installs no handler for it).
@@ -394,6 +396,6 @@ process.on("uncaughtException", (err) => {
 main().catch((err) => {
   log.error("Fatal error:", err);
   // the one shutdown: its DB step closes the DB if it was opened (and a no-op otherwise)
-  onShutdown(SHUTDOWN_PHASE.DB, "database closed", () => closeDb());
+  onShutdown(SHUTDOWN_PHASE.DB, "database closed", () => closeDb({ forExit: true }));
   void shutdown(1, "startup-failure");
 });

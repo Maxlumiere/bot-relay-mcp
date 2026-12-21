@@ -239,7 +239,7 @@ async function startBarCheckpointWorker(): Promise<{ stop: () => Promise<void>; 
   const { startCheckpointWorker, setProcessCheckpointWorker } = await import("../src/checkpoint-worker.js");
   const w = startCheckpointWorker(db.getDb(), { workerUrl: DIST_CHECKPOINT_WORKER });
   setProcessCheckpointWorker(w);
-  const unhook = db.registerBeforeCloseDb(() => void w.stopSync());
+  const unhook = db.registerBeforeCloseDb(() => w.stopSync());
   const done = async (): Promise<void> => {
     unhook();
     setProcessCheckpointWorker(null);

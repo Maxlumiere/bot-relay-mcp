@@ -1015,9 +1015,11 @@ describe("REVIEW R2 (ruling 11e9fcb4): ONE SQLite in the process, proved before 
     const line = out.trim().split("\n").pop() ?? "";
     expect(code, `${out}\n${err.slice(-1500)}`).toBe(0);
     const r = JSON.parse(line) as { state: string; why: string | null; pragmas: unknown; mapped: number };
-    expect(r.mapped, "the premise: two mappings of the binary are in the process").toBeGreaterThanOrEqual(2);
     expect([r.state, r.pragmas], line).toEqual(["refused", null]);
-    expect(r.why).toMatch(/more than one|exactly one|second/i);
+    // The premise, read AT the check (the refusal names what it saw): two mappings, the copy among them. Not read after
+    // it: MEASURED, the copy is unmapped again once the refused thread has exited (mapped reads 1 by then).
+    expect(r.why).toMatch(/maps 2 better-sqlite3 binaries .*exactly one/);
+    expect(r.why, "the copy is one of the two (its temp dir, whatever form of the path the loader reports)").toContain(path.basename(dir));
   });
 
   it("a worker whose SQLite source id is not the daemon's: refused, and never told to open the database", async () => {

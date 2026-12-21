@@ -381,14 +381,17 @@ async function checkDiskSpace(p: string): Promise<CheckResult> {
 }
 
 /**
- * ADR-0056 §2.4: the daemon's /health `checkpoints` field, judged. "starved" (a reader pins the WAL) and "main-thread"
- * (the worker is not running: each checkpoint's fsync stalls the daemon's loop again) are WARNs; an older daemon has no
- * field.
+ * ADR-0056 §2.4 (ruling 11e9fcb4 (3)): the daemon's /health `checkpoints` field, judged. Only "worker", or no field (an
+ * older daemon), PASSes. "starved" (a reader pins the WAL) and "main-thread" (the worker is not running: each
+ * checkpoint's fsync stalls the daemon's loop again) WARN. "none" FAILs: nothing checkpoints, so the WAL grows without
+ * bound. Any other value WARNs (a field this doctor does not know).
  */
 export function checkpointsVerdict(cp: unknown): { status: Status; note: string } {
+  if (cp === undefined || cp === "worker") return { status: "PASS", note: "" };
   if (cp === "starved") return { status: "WARN", note: ": its checkpoint worker is STARVED (a reader keeps the WAL from being backfilled; see the daemon's log)" };
   if (cp === "main-thread") return { status: "WARN", note: ": checkpoints run on the daemon's main thread (its checkpoint worker is not running; see the daemon's log)" };
-  return { status: "PASS", note: "" };
+  if (cp === "none") return { status: "FAIL", note: ": NOTHING checkpoints the daemon's database (its checkpoint worker is not running and its own autocheckpoint could not be restored), so the WAL grows without bound; see the daemon's log, then restart the daemon" };
+  return { status: "WARN", note: `: an unknown checkpoints value (${JSON.stringify(cp)}); this doctor may be older than the daemon` };
 }
 
 async function checkDaemon(): Promise<CheckResult> {

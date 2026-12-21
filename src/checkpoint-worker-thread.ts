@@ -12,9 +12,15 @@
  * - Pragmas on THIS connection: checkpoint_fullfsync = 1 and fullfsync = 1 (rev 3 §2.3 case 2 holds only when the
  *   checkpoint's own connection has them), busy_timeout = 0 (it never waits on a lock), wal_autocheckpoint = 0.
  * - A HEARTBEAT on every tick (the controller treats silence as a hang: review R1 A2).
- * - THE TICK (review R1 A1):
- *   - IDLE: when the -wal file's size and mtime are unchanged since the last checkpoint, nothing is run at all (no
- *     PASSIVE, so no sync). A stat opens no descriptor, so INV-DB-01's fs-open rule holds.
+ * - THE ORDER (ruling 11e9fcb4 (8)): the binding loads and only an IN-MEMORY connection opens; the thread reports its
+ *   SQLite ("identity") and WAITS for "go", sent only once the controller has proved this process maps exactly one
+ *   better-sqlite3 and that it is the daemon's. Only then is the database opened.
+ * - THE TICK (review R1 A1; ruling 11e9fcb4 (4), (5)):
+ *   - IDLE: when the -wal file's size and mtime are unchanged since the last checkpoint THAT RAN, nothing is run at all
+ *     (no PASSIVE, so no sync). After a busy skip or an error the next tick retries. At start the last checkpoint is
+ *     "never", so a WAL already past T is checkpointed on the first tick. A stat opens no descriptor, so INV-DB-01's
+ *     fs-open rule holds. A stat that fails with anything but ENOENT is reported (once per code per 10 min) and read
+ *     as changed and past T.
  *   - Otherwise a PASSIVE checkpoint when the -wal file holds at least `thresholdPages` (T, default 1000: SQLite's own
  *     autocheckpoint cadence) pages: SIZE ONLY, never a period (ruling 764022c2). Each checkpoint that empties the WAL
  *     lets the next writer RESTART it, and that restart's header sync runs on the writer's thread, the daemon's MAIN
@@ -55,14 +61,26 @@ export interface WorkerConfig {
   skipReadAtOpen?: boolean;
   /** TESTS ONLY: ALSO checkpoint once this many ms passed since the last one (the SPARSE row's KNOWN-BAD: a period). */
   periodMsForTests?: number;
+  /** TESTS ONLY: every stat of the -wal fails with this error code (the stat rows of ruling 11e9fcb4 (4)). */
+  walStatFaultForTests?: string;
+}
+/** The -wal's state as a tick reads it: `unknown` when its stat failed with anything but ENOENT. */
+interface WalState {
+  size: number;
+  mtime: bigint;
+  unknown: boolean;
 }
 export type WorkerMessage =
-  | { type: "open"; pragmas: { checkpoint_fullfsync: number; fullfsync: number; busy_timeout: number; wal_autocheckpoint: number }; sourceId: string }
+  /** The FIRST message: the SQLite this thread loaded (its in-memory connection's source id); the database is not open. */
+  | { type: "identity"; sourceId: string }
+  | { type: "open"; pragmas: { checkpoint_fullfsync: number; fullfsync: number; busy_timeout: number; wal_autocheckpoint: number } }
   | { type: "failed"; why: string }
   | { type: "beat" }
   | { type: "stats"; stats: WorkerStats }
   | { type: "starved"; unbackfilledBytes: number; attempts: number; restart: "done" | "busy" | string }
   | { type: "error"; why: string }
+  /** `skips` busy skips in a row past T: the checkpoint lock is held elsewhere (rate-limited; not starvation). */
+  | { type: "lock-held"; skips: number }
   | { type: "closed"; stats: WorkerStats }
   | { type: "close-failed"; why: string };
 export interface WorkerStats {
@@ -89,120 +107,187 @@ const isBusy = (err: unknown): boolean => {
 };
 type Row = { busy: number; log: number; checkpointed: number };
 
+/** How long one report per distinct error code stands before the same code is reported again (ruling 11e9fcb4 (4)). */
+export const REPORT_WINDOW_MS = 10 * 60_000;
+
 function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
   const post = (m: WorkerMessage) => port.postMessage(m);
-  let db: ReturnType<typeof openNativeDb>;
+  const stats: WorkerStats = { ticks: 0, idle: 0, checkpoints: 0, backfills: 0, emptied: 0, skippedBusy: 0, errors: 0, starved: 0 };
+  const flag = new Int32Array(cfg.closedFlag);
+  const closed = () => {
+    Atomics.store(flag, 0, 1);
+    Atomics.notify(flag, 0);
+    post({ type: "closed", stats: { ...stats } });
+  };
+  // IDENTITY FIRST (ruling 11e9fcb4 (8a)): load the binding and open ONLY an in-memory connection of it, report its
+  // SQLite, and open the database only once the controller has checked that this process maps exactly ONE better-sqlite3
+  // (two SQLite copies in one process do not share POSIX lock state) and that it is the daemon's. A separate IN-MEMORY
+  // connection: a statement on the database connection would itself act as a read (MEASURED: a `SELECT
+  // sqlite_source_id()` there keeps the side files like the read at open does).
+  let sourceId: string;
   try {
-    db = openNativeDb(cfg.dbPath, { fileMustExist: true, timeout: 0, ...(cfg.nativeBinding ? { nativeBinding: cfg.nativeBinding } : {}) }, cfg.header);
-    db.pragma("busy_timeout = 0");
-    db.pragma("wal_autocheckpoint = 0");
-    db.pragma("checkpoint_fullfsync = 1");
-    db.pragma("fullfsync = 1");
+    const idDb = openNativeDb(":memory:", cfg.nativeBinding ? { nativeBinding: cfg.nativeBinding } : {}, cfg.header);
+    sourceId = String((idDb.prepare("SELECT sqlite_source_id() AS s").get() as { s: string }).s);
+    idDb.close();
   } catch (err) {
     post({ type: "failed", why: err instanceof Error ? err.message : String(err) });
+    port.close();
     return;
   }
-  // ONE READ at open (ruling d3c4beb2 (a); MEASURED by a 2×2: thread or not, read or not; the read decides): a
-  // connection that never read holds no db SHARED lock and no -shm reference, so the daemon connection's close would be
-  // "the last close" and remove -wal and -shm under this open connection, and a conversion could then proceed.
-  if (!cfg.skipReadAtOpen) db.prepare("SELECT 1 FROM sqlite_schema").get();
-  const read = (p: string) => Number(db.pragma(p, { simple: true }));
-  // The SQLite this thread loaded, identified on a separate IN-MEMORY connection of the same binary: a statement on the
-  // database connection would itself act as a read (MEASURED: a `SELECT sqlite_source_id()` there keeps the side files
-  // like the read above does), so the read above stays the ONLY statement on it, and the read row pins exactly it.
-  const idDb = openNativeDb(":memory:", cfg.nativeBinding ? { nativeBinding: cfg.nativeBinding } : {}, cfg.header);
-  const sourceId = String((idDb.prepare("SELECT sqlite_source_id() AS s").get() as { s: string }).s);
-  idDb.close();
-  post({ type: "open", sourceId, pragmas: { checkpoint_fullfsync: read("checkpoint_fullfsync"), fullfsync: read("fullfsync"), busy_timeout: read("busy_timeout"), wal_autocheckpoint: read("wal_autocheckpoint") } });
-  const pageSize = read("page_size");
-  const wal = `${cfg.dbPath}-wal`;
-  const walState = (): { size: number; mtime: bigint } => {
-    try {
-      const s = fs.statSync(wal, { bigint: true });
-      return { size: Number(s.size), mtime: s.mtimeNs };
-    } catch {
-      return { size: 0, mtime: -1n };
-    }
-  };
-  const stats: WorkerStats = { ticks: 0, idle: 0, checkpoints: 0, backfills: 0, emptied: 0, skippedBusy: 0, errors: 0, starved: 0 };
-  const threshold = cfg.thresholdPages * pageSize;
-  let last = { at: Date.now(), ...walState() };
-  let lastCheckpointed = 0;
-  let lastLog = 0;
-  let starveRun = 0;
-  const checkpoint = (now: { size: number; mtime: bigint }): void => {
-    last = { at: Date.now(), ...now };
-    let row: Row | undefined;
-    try {
-      row = (db.pragma("wal_checkpoint(PASSIVE)") as Row[])[0];
-    } catch (err) {
-      if (isBusy(err)) stats.skippedBusy++;
-      else {
-        stats.errors++;
-        post({ type: "error", why: err instanceof Error ? err.message : String(err) });
-      }
-      return;
-    }
-    if (!row) return;
-    if (row.busy === 1) {
-      stats.skippedBusy++; // another checkpointer holds the lock: a skip, never starvation
-      return;
-    }
-    stats.checkpoints++;
-    // A WAL RESTARTED since the last checkpoint starts its count again. It shows as a log that shrank, or (MEASURED: a
-    // size trigger refills the WAL to the same frame count each cycle) as the same log after a checkpoint that had
-    // emptied it: the file changed (or this tick would have been idle), and a writer appends to an emptied WAL only by
-    // restarting it unless a reader holds an older snapshot, in which case the log grows past the old one.
-    const restarted = row.log < lastLog || (lastLog > 0 && lastCheckpointed === lastLog && row.log === lastLog);
-    const before = restarted ? 0 : lastCheckpointed;
-    if (row.checkpointed > before) {
-      stats.backfills++;
-      if (row.log > 0 && row.checkpointed === row.log) stats.emptied++;
-    }
-    lastCheckpointed = row.checkpointed;
-    lastLog = row.log;
-    const left = Math.max(0, row.log - row.checkpointed) * pageSize;
-    starveRun = left > cfg.starveBytes ? starveRun + 1 : 0;
-    if (starveRun >= cfg.starveAttempts) {
-      stats.starved++;
-      starveRun = 0;
-      let restart: string;
-      try {
-        const r = (db.pragma("wal_checkpoint(RESTART)") as Row[])[0];
-        restart = r && r.busy === 1 ? "busy" : "done";
-      } catch (err) {
-        restart = isBusy(err) ? "busy" : err instanceof Error ? err.message : String(err);
-      }
-      post({ type: "starved", unbackfilledBytes: left, attempts: cfg.starveAttempts, restart });
-    }
-  };
-  const timer = setInterval(() => {
-    stats.ticks++;
-    post({ type: "beat" });
-    const now = walState();
-    if (now.size === last.size && now.mtime === last.mtime) {
-      stats.idle++; // nothing written since the last checkpoint: no PASSIVE, no sync
-      return;
-    }
-    const period = cfg.periodMsForTests !== undefined && Date.now() - last.at >= cfg.periodMsForTests;
-    if (now.size >= threshold || period) checkpoint(now);
-  }, cfg.tickMs);
+  let running: { stop: () => void } | null = null;
+  let stopped = false;
   port.on("message", (m: unknown) => {
     if (m === "stats") post({ type: "stats", stats: { ...stats } });
-    if (m === "stop") {
-      clearInterval(timer);
-      try {
-        db.close();
-        const flag = new Int32Array(cfg.closedFlag);
-        Atomics.store(flag, 0, 1);
-        Atomics.notify(flag, 0);
-        post({ type: "closed", stats: { ...stats } });
-      } catch (err) {
-        post({ type: "close-failed", why: err instanceof Error ? err.message : String(err) });
-      }
-      port.close(); // the thread ends; on a failed close its exit closes the connection
+    else if (m === "go" && running === null && !stopped) running = open();
+    else if (m === "stop" && !stopped) {
+      stopped = true;
+      if (running === null) {
+        closed(); // never opened the database: nothing to close
+        port.close();
+      } else running.stop();
     }
   });
+  post({ type: "identity", sourceId });
+
+  /** The database connection, its pragmas, the read at open, and the tick. Null when the open failed (reported). */
+  function open(): { stop: () => void } | null {
+    let db: ReturnType<typeof openNativeDb>;
+    try {
+      db = openNativeDb(cfg.dbPath, { fileMustExist: true, timeout: 0, ...(cfg.nativeBinding ? { nativeBinding: cfg.nativeBinding } : {}) }, cfg.header);
+      db.pragma("busy_timeout = 0");
+      db.pragma("wal_autocheckpoint = 0");
+      db.pragma("checkpoint_fullfsync = 1");
+      db.pragma("fullfsync = 1");
+    } catch (err) {
+      post({ type: "failed", why: err instanceof Error ? err.message : String(err) });
+      port.close();
+      return null;
+    }
+    // ONE READ at open (ruling d3c4beb2 (a); MEASURED by a 2×2: thread or not, read or not; the read decides): a
+    // connection that never read holds no db SHARED lock and no -shm reference, so the daemon connection's close would be
+    // "the last close" and remove -wal and -shm under this open connection, and a conversion could then proceed.
+    if (!cfg.skipReadAtOpen) db.prepare("SELECT 1 FROM sqlite_schema").get();
+    const read = (p: string) => Number(db.pragma(p, { simple: true }));
+    post({ type: "open", pragmas: { checkpoint_fullfsync: read("checkpoint_fullfsync"), fullfsync: read("fullfsync"), busy_timeout: read("busy_timeout"), wal_autocheckpoint: read("wal_autocheckpoint") } });
+    const pageSize = read("page_size");
+    const wal = `${cfg.dbPath}-wal`;
+    /** One report per distinct code per REPORT_WINDOW_MS (ruling 11e9fcb4 (4)): every occurrence still counts. */
+    const reportedAt = new Map<string, number>();
+    const report = (code: string, why: string) => {
+      stats.errors++;
+      const at = reportedAt.get(code);
+      if (at !== undefined && Date.now() - at < REPORT_WINDOW_MS) return;
+      reportedAt.set(code, Date.now());
+      post({ type: "error", why });
+    };
+    /**
+     * The -wal's size and mtime. ENOENT is an EMPTY WAL (none yet, or removed at a last close). ANY OTHER error is
+     * reported and read as UNKNOWN, which the tick treats as CHANGED and past T: it fails toward checkpointing, never
+     * toward silence (ruling 11e9fcb4 (4)).
+     */
+    const walState = (): WalState => {
+      try {
+        if (cfg.walStatFaultForTests) throw Object.assign(new Error(`${cfg.walStatFaultForTests}: injected (a test seam)`), { code: cfg.walStatFaultForTests });
+        const s = fs.statSync(wal, { bigint: true });
+        return { size: Number(s.size), mtime: s.mtimeNs, unknown: false };
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code ?? "UNKNOWN";
+        if (code === "ENOENT") return { size: 0, mtime: -1n, unknown: false };
+        report(`stat:${code}`, `the -wal could not be stat'ed (${code}: ${err instanceof Error ? err.message : String(err)}): its size is unknown, so every tick attempts a checkpoint until it can be read`);
+        return { size: Number.POSITIVE_INFINITY, mtime: -2n, unknown: true };
+      }
+    };
+    const threshold = cfg.thresholdPages * pageSize;
+    // At START the last checkpoint is "never" (mtime -1n, ruling 11e9fcb4 (5)): a WAL already past T is checkpointed on
+    // the first tick. An absent -wal reads the same (size 0, mtime -1n): nothing to do.
+    let last: { at: number } & WalState = { at: Date.now(), size: 0, mtime: -1n, unknown: false };
+    let lastCheckpointed = 0;
+    let lastLog = 0;
+    let starveRun = 0;
+    let busyRun = 0;
+    let lockWarnedAt: number | null = null;
+    const busy = () => {
+      stats.skippedBusy++;
+      busyRun++;
+      // Ruling 11e9fcb4 (5): starveAttempts busy skips in a row past T → ONE warning per REPORT_WINDOW_MS. Not
+      // starvation (no reader pins it: another checkpointer holds the lock), and the health field does not change.
+      if (busyRun >= cfg.starveAttempts && (lockWarnedAt === null || Date.now() - lockWarnedAt >= REPORT_WINDOW_MS)) {
+        lockWarnedAt = Date.now();
+        post({ type: "lock-held", skips: busyRun });
+      }
+    };
+    /** A checkpoint. `last` moves ONLY when one RAN (not busy, not thrown): after a skip or an error, the next tick retries. */
+    const checkpoint = (now: WalState): void => {
+      let row: Row | undefined;
+      try {
+        row = (db.pragma("wal_checkpoint(PASSIVE)") as Row[])[0];
+      } catch (err) {
+        if (isBusy(err)) busy();
+        else report(`checkpoint:${(err as { code?: string }).code ?? (err instanceof Error ? err.message : String(err))}`, `a checkpoint failed (retried next tick): ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+      if (!row) {
+        report("checkpoint:no-row", "a checkpoint returned no row (retried next tick)");
+        return;
+      }
+      if (row.busy === 1) {
+        busy(); // another checkpointer holds the lock: a skip, never starvation
+        return;
+      }
+      busyRun = 0;
+      last = { at: Date.now(), ...now };
+      stats.checkpoints++;
+      // A WAL RESTARTED since the last checkpoint starts its count again. It shows as a log that shrank, or (MEASURED: a
+      // size trigger refills the WAL to the same frame count each cycle) as the same log after a checkpoint that had
+      // emptied it: the file changed (or this tick would have been idle), and a writer appends to an emptied WAL only by
+      // restarting it unless a reader holds an older snapshot, in which case the log grows past the old one.
+      const restarted = row.log < lastLog || (lastLog > 0 && lastCheckpointed === lastLog && row.log === lastLog);
+      const before = restarted ? 0 : lastCheckpointed;
+      if (row.checkpointed > before) {
+        stats.backfills++;
+        if (row.log > 0 && row.checkpointed === row.log) stats.emptied++;
+      }
+      lastCheckpointed = row.checkpointed;
+      lastLog = row.log;
+      const left = Math.max(0, row.log - row.checkpointed) * pageSize;
+      starveRun = left > cfg.starveBytes ? starveRun + 1 : 0;
+      if (starveRun >= cfg.starveAttempts) {
+        stats.starved++;
+        starveRun = 0;
+        let restart: string;
+        try {
+          const r = (db.pragma("wal_checkpoint(RESTART)") as Row[])[0];
+          restart = r && r.busy === 1 ? "busy" : "done";
+        } catch (err) {
+          restart = isBusy(err) ? "busy" : err instanceof Error ? err.message : String(err);
+        }
+        post({ type: "starved", unbackfilledBytes: left, attempts: cfg.starveAttempts, restart });
+      }
+    };
+    const timer = setInterval(() => {
+      stats.ticks++;
+      post({ type: "beat" });
+      const now = walState();
+      if (!now.unknown && now.size === last.size && now.mtime === last.mtime) {
+        stats.idle++; // nothing written since the last checkpoint that ran: no PASSIVE, no sync
+        return;
+      }
+      const period = cfg.periodMsForTests !== undefined && Date.now() - last.at >= cfg.periodMsForTests;
+      if (now.size >= threshold || period) checkpoint(now);
+    }, cfg.tickMs);
+    return {
+      stop: () => {
+        clearInterval(timer);
+        try {
+          db.close();
+          closed();
+        } catch (err) {
+          post({ type: "close-failed", why: err instanceof Error ? err.message : String(err) });
+        }
+        port.close(); // the thread ends; on a failed close its exit closes the connection
+      },
+    };
+  }
 }
 
 if (parentPort && workerData) main(workerData as WorkerConfig, parentPort);
