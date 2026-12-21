@@ -400,7 +400,9 @@ An advisory published after a change merged used to turn main's required check r
 The relay serves both MCP eras on `/mcp`: the 2025-era protocol (`initialize`, sessions) and the 2026-07-28 revision (stateless: per-request `_meta`, `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name`). Two official SDK lines therefore ship side by side, each pinned with `~`:
 
 - `@modelcontextprotocol/sdk ~1.32` serves stdio and every legacy HTTP request, unchanged.
-- `@modelcontextprotocol/server ~2.4` (Apache-2.0, node >=20) serves the modern requests, with `@modelcontextprotocol/node ~2.1` (Apache-2.0, node >=20) as its Node bridge. The bridge depends on `hono` and `@hono/node-server`, which are already in the tree and covered by the overrides below.
+- `@modelcontextprotocol/server ~2.6` (Apache-2.0, node >=20) serves the modern requests, with `@modelcontextprotocol/node ~2.1.3` (Apache-2.0, node >=20) as its Node bridge. The bridge depends on `hono` and `@hono/node-server`, which are already in the tree and covered by the overrides below.
+  - **These two move together.** The bridge declares the server package as a peer. When its range left ours, npm installed a second copy without a word. The release gate refuses a tree with two copies (`tests/release/_one-copy.ts`).
+  - **`@opentelemetry/api ~1.9` (Apache-2.0, no dependencies) comes with server 2.6.** It is the API only: it exports nothing by itself. The SDK uses it only for a server created with `openTelemetry: true`; the relay never sets that.
 
 The v2 SDK's own classifier (`isLegacyRequest`) decides the era of a POST. A modern request reaches the relay's single tool dispatch, the same one the v1 server calls, so every gate (auth, revalidation, rate limit, audit, schemas) is shared. Identity is the agent token header, as before.
 

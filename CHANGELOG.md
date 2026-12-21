@@ -12,6 +12,15 @@
 - **Who gets it:** the override applies to this repository and to a relay run from it. An npm install of the package
   resolves `@hono/node-server` through the MCP SDK's own range instead, which takes the newest 2.x.
 
+### One copy of the modern MCP server package
+
+- **Fixed (before any release):** `@modelcontextprotocol/server` rises to `~2.6.0` and `@modelcontextprotocol/node` to `~2.1.3`,
+  together. An install of the unreleased package resolved two copies of the first, 2.4.0 and 2.6.0, because the second had
+  moved its peer range. The published 4.0.0 has neither package.
+- **Added:** the release gate refuses an install that holds two copies.
+- **New in the tree:** `@opentelemetry/api`, a dependency of server 2.6. The SDK uses it only when a server asks for
+  telemetry; the relay does not.
+
 ### `relay convert-journal` writes only the database's own config, or one you name
 
 - **Fixed (HIGH):** for a database outside every instance directory, `relay convert-journal` fell back to the config
