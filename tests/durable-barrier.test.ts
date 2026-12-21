@@ -876,6 +876,50 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     expect(warns.mock.calls.map((c) => c.map(String).join(" ")).join("\n"), "the WARN names the barrier").toMatch(/durability barrier/);
   });
 
+  it("RETURN TO SERVICE (ruling fd2f1ff6 (2)): after a REFUSED close (no forExit) the barrier serves again: once the hung sync settles, a NEW durable() resolves and its gated effect fires", { timeout: 15_000 }, async () => {
+    const db = dbm.getDb() as any;
+    const h = await hungBarrier(db);
+    expect(() => dbm.closeDb()).toThrow(/DB_CLOSE_REFUSED.*durability barrier/);
+    expect(await h.waiter, "the waiter on the hung sync: rejected (as ruled)").toBe("rejected");
+    db.prepare("CREATE TABLE after_refusal (x)").run();
+    let fired = false;
+    const next = await h.d.barrier.durable(h.d.accounting!.commitSeq()).then(
+      () => ((fired = true), "resolved" as const),
+      (err: Error) => `rejected: ${err.message}`,
+    );
+    expect(next, "a new durable() after the refused close, once the hung sync settled").toBe("resolved");
+    expect(fired, "its gated effect fires").toBe(true);
+    expect(h.d.barrier.state()).toBe("ok");
+  });
+
+  it("RETURN TO SERVICE, KNOWN-BAD (the barrier closed as the reviewed hook leaves it): every new durable() rejects while the daemon runs", { timeout: 15_000 }, async () => {
+    const db = dbm.getDb() as any;
+    const h = await hungBarrier(db);
+    expect(h.d.barrier.closeSync(), "past its bound: a sync still runs").toBe(false);
+    await h.waiter;
+    const next = await h.d.barrier.durable(h.d.accounting!.commitSeq()).then(
+      () => "resolved",
+      (err: Error) => `rejected: ${err.message}`,
+    );
+    expect(next).toMatch(/^rejected: .*closed/);
+    h.d.barrier.reopen(); // the cleanup's stop then closes it once the sync has settled
+  });
+
+  it("ONE REFUSAL STOPS THE CLOSE (ruling fd2f1ff6 (2)): a before-close step that is not ready stops the steps after it, so the barrier is never closed for a close another step refused", () => {
+    const order: string[] = [];
+    dbm.getDb(); // the daemon connection open (an earlier row's cleanup may have closed it)
+    const offA = dbm.registerBeforeCloseDb(() => (order.push("first: not ready"), false), "a planted step");
+    const offB = dbm.registerBeforeCloseDb(() => (order.push("second ran"), true), "a second step");
+    try {
+      expect(() => dbm.closeDb()).toThrow(/DB_CLOSE_REFUSED.*a planted step/);
+      expect(order).toEqual(["first: not ready"]);
+      expect(dbm.peekDb()).not.toBeNull();
+    } finally {
+      offA();
+      offB();
+    }
+  });
+
   it("ORDER: closeDb() closes the barrier (and its -wal handle) BEFORE the daemon connection closes", async () => {
     const db = dbm.getDb() as any;
     const order: string[] = [];
