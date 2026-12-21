@@ -1,0 +1,58 @@
+name: period-50 catch-rate probe (temporary, scratch branch only)
+
+# PRE-REGISTERED (ruling on 399d3939): the live period-50 known-bad, 5 runs on Node 22 and 5 on Node 24.13.0, must be
+# caught 10/10, each run printing the cadence rule that caught it. Anything less is reported with the per-window counts.
+on:
+  push:
+    branches: [probe/period-50]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: period-50 x5 (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24.13.0']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Install strace only if missing
+        run: command -v strace || { sudo apt-get update && sudo apt-get install -y strace; }
+      - name: Tools
+        run: |
+          strace -V
+          cat /proc/sys/kernel/yama/ptrace_scope
+          node -v
+      - name: The live period-50 known-bad, 5 runs (each must pass, i.e. be CAUGHT by a cadence rule)
+        timeout-minutes: 30
+        env:
+          RELAY_FSYNC_COUNT: '1'
+        run: |
+          caught=0
+          for i in 1 2 3 4 5; do
+            echo "=== PERIOD-50 RUN $i (node $(node -v))"
+            if npx vitest run tests/fsync-count-bar.test.ts -t "a 50 ms PERIOD trigger restored" --silent=false --reporter=verbose; then
+              caught=$((caught + 1))
+              echo "PERIOD-50 RUN $i: CAUGHT"
+            else
+              echo "PERIOD-50 RUN $i: NOT CAUGHT (or not evaluated)"
+            fi
+          done
+          echo "PERIOD-50 SUMMARY node $(node -v): ${caught}/5 caught"
+          test "$caught" -eq 5
