@@ -170,23 +170,24 @@ async function endRun(pidFile: string, boundMs = 5_000): Promise<string[]> {
   return problems;
 }
 /**
- * After every row: FIRST every sampler's stop() (THE JOIN: no run is ended, and no pid read, while a stop() is still
- * retiring observers or running helpers), THEN every run's kill switch and the read of its pids. `onStep` is a seam:
- * the JOIN row records the order.
+ * After every row: FIRST every sampler's stop() (THE JOIN: a stop() that settles within the join's bound has finished
+ * retiring its observers and helpers before any run is ended or any pid read), THEN every run's kill switch and the read
+ * of its pids. The join never throws: a stop() that rejected, or did not settle in time, is one more problem to report,
+ * and every run is still ended.
+ * `onStep` is a seam: the JOIN row records the order.
  */
 async function afterRow(onStep: (what: string) => void = () => {}): Promise<void> {
-  await drainSamplers();
-  const problems = (
-    await Promise.all(
-      [...runs].map((pidFile) => {
-        onStep(`end run ${path.basename(pidFile)}`);
-        return endRun(pidFile);
-      }),
-    )
-  ).flat();
+  const problems = await drainSamplers();
+  const ended = await Promise.all(
+    [...runs].map((pidFile) => {
+      onStep(`end run ${path.basename(pidFile)}`);
+      return endRun(pidFile);
+    }),
+  );
+  problems.push(...ended.flat());
   if (problems.length > 0) throw new Error(`cleanup: ${problems.join("; ")}`);
 }
-afterEach(() => afterRow(), 21_000); // the join (at most the stop() budget plus its grace, 6 s) + the 15 s the reads had
+afterEach(() => afterRow(), 23_000); // the join (at most 8 s, drainSamplers' bound) + the 15 s the reads had
 
 describe("the witness and the diagnostics (pure)", () => {
   it("a table WITNESSES the target only with a line holding a pid AND the marker", () => {

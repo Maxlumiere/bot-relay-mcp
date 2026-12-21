@@ -223,14 +223,29 @@ async function treeGone(p: ChildProcess, run: RunHelper, budget: () => number): 
 
 /**
  * Every live sampler (registered at start). drainSamplers() awaits every one's stop() (memoized: one stop per
- * sampler) and then clears the registry: the test file's cleanup calls it FIRST, so no run is ended while a
- * stop() is still working.
+ * sampler): the test file's cleanup calls it FIRST, so a run is ended only after its stop() settled, or after the bound
+ * passed (`boundMs`: stop()'s own bound plus 2 s; that stop() may then still be working). It NEVER throws, so the caller
+ * always gets to end its runs: a stop() that rejected, or did not settle, is RETURNED as a problem. The registry is cleared either way, so one failed stop()
+ * is reported once, never again by every later row.
  */
 const SAMPLERS = new Set<ArgvSampler>();
-export async function drainSamplers(): Promise<void> {
+export async function drainSamplers(boundMs = STOP_BUDGET_MS + STOP_GRACE_MS + 2_000): Promise<string[]> {
   const all = [...SAMPLERS];
-  await Promise.all(all.map((s) => s.stop()));
-  for (const s of all) SAMPLERS.delete(s);
+  SAMPLERS.clear();
+  const drained = await Promise.all(
+    all.map(async (s): Promise<string[]> => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const late = new Promise<string[]>((res) => (timer = setTimeout(() => res([`a sampler's stop() did not settle within ${boundMs} ms`]), boundMs)));
+        return await Promise.race([s.stop().then((): string[] => []), late]);
+      } catch (e) {
+        return [`a sampler's stop() failed: ${e instanceof Error ? e.message : String(e)}`];
+      } finally {
+        clearTimeout(timer);
+      }
+    }),
+  );
+  return drained.flat();
 }
 
 /** The Windows probe: a marker child must appear in a PowerShell table with its pid AND its full command line. */
@@ -693,8 +708,8 @@ export function startArgvSampler(
         for (const ob of observers) if (!confirmed.has(ob) && ob.p.pid) named.add(ob.p.pid);
         for (const h of liveObservers) if (h.exitCode === null && h.signalCode === null && h.pid) named.add(h.pid);
         for (const pid of named) failures.push(`possible surviving observer process: ${pid}`);
-        // No helper outlives stop(): the deadline is every helper's timeout; one still running after its kill plus the
-        // grace is NAMED and does not hold stop() open.
+        // No helper holds stop() open: the deadline is every helper's timeout; one still running after its kill plus the
+        // grace is NAMED, and may outlive stop().
         for (const [h, sig] of liveHelpers) {
           try {
             h.kill(sig);
