@@ -23,9 +23,9 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
-import { spawn, type ChildProcess } from "child_process";
+import type { ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { toolCallResult, type ToolRefusal } from "./_helpers/mcp-tool-call.js";
 import { mintHeaders } from "./_helpers/mint.js";
 
@@ -41,39 +41,21 @@ let daemon: ChildProcess | null = null;
 let port = 0;
 
 async function startDaemon(extraEnv: Record<string, string> = {}): Promise<void> {
-  // v2.6.3: pre-allocate via getFreePort (kernel-assigned 127.0.0.1 port,
-  // released microseconds before daemon binds). Replaces pre-v2.6.3
-  // `40000 + Math.random()*10000` random-in-range pattern which had a
-  // small but real collision risk against stale processes from interrupted
-  // gate iterations.
-  port = await getFreePort();
-  daemon = spawn(
-    "node",
-    [RELAY_BIN],
-    {
-      env: {
-        ...process.env,
-        RELAY_TRANSPORT: "http",
-        RELAY_HTTP_PORT: String(port),
-        RELAY_HTTP_HOST: "127.0.0.1",
-        RELAY_DB_PATH: TEST_DB_PATH,
-        RELAY_CONFIG_PATH: path.join(TEST_ROOT, "config.json"),
-        ...extraEnv,
-      },
-      stdio: ["ignore", "ignore", "pipe"],
-    }
-  );
-  // Wait up to 5s for /health to respond.
-  for (let i = 0; i < 50; i++) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/health`);
-      if (r.ok) return;
-    } catch {
-      /* not ready yet */
-    }
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  throw new Error("daemon did not come up");
+  // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+  // a daemon that never comes up fails here with its stderr (afterEach removes TEST_ROOT). Each start, a restart
+  // included, takes a fresh port; every call reads `port`.
+  const started = await spawnDaemonReady({
+    args: [RELAY_BIN],
+    env: {
+      ...process.env,
+      RELAY_TRANSPORT: "http",
+      RELAY_DB_PATH: TEST_DB_PATH,
+      RELAY_CONFIG_PATH: path.join(TEST_ROOT, "config.json"),
+      ...extraEnv,
+    },
+  });
+  daemon = started.child;
+  port = started.port;
 }
 
 async function killDaemon(signal: NodeJS.Signals = "SIGTERM"): Promise<void> {
@@ -146,7 +128,7 @@ describe("v2.1 Phase 5b — chaos injection", { concurrent: false }, () => {
     await Promise.allSettled(sends);
     // Reopen + integrity_check.
     expect(integrityCheck()).toBe("ok");
-  }, 30_000);
+  }, 30_000 + SPAWN_READY_WORST_MS);
 
   it("(C.2) SIGKILL mid-rotation — auth_state coherent on restart (never dangling grace)", async () => {
     await startDaemon();
@@ -179,7 +161,7 @@ describe("v2.1 Phase 5b — chaos injection", { concurrent: false }, () => {
       expect(row!.auth_state).toBe("active");
       expect(row!.previous_token_hash ?? null).toBeNull();
     }
-  }, 30_000);
+  }, 30_000 + SPAWN_READY_WORST_MS);
 
   it("(C.3) SIGKILL mid-encrypt — webhook row either fully committed with ciphertext or absent", async () => {
     await startDaemon({ RELAY_ENCRYPTION_KEY: require("crypto").randomBytes(32).toString("base64") });
@@ -199,7 +181,7 @@ describe("v2.1 Phase 5b — chaos injection", { concurrent: false }, () => {
         expect(r.secret.startsWith("enc:") || r.secret.startsWith("enc1:")).toBe(true);
       }
     }
-  }, 30_000);
+  }, 30_000 + SPAWN_READY_WORST_MS);
 
   it("(C.4) WAL file deleted while the daemon is down — the CHECKPOINTED baseline survives, integrity ok, and the restarted daemon serves authenticated writes and reads", async () => {
     await startDaemon();
@@ -237,7 +219,7 @@ describe("v2.1 Phase 5b — chaos injection", { concurrent: false }, () => {
     const got = after.messages.filter((m: { id: string }) => m.id === post.message_id);
     expect(got, "the post-restart message reads back by its id").toHaveLength(1);
     expect(got[0].content).toBe("c4-post-restart");
-  }, 30_000);
+  }, 30_000 + 2 * SPAWN_READY_WORST_MS);
 
   it("(C.5) DB file downgrade — older-schema DB in place is detected + migrated or errored cleanly", async () => {
     await startDaemon();
@@ -286,7 +268,7 @@ describe("v2.1 Phase 5b — chaos injection", { concurrent: false }, () => {
     const r = await rpc("register_agent", { name: "c5-downgraded", role: "r", capabilities: [] });
     expect(r.success).toBe(true);
     expect(r.agent_token).toBeTruthy();
-  }, 30_000);
+  }, 30_000 + 2 * SPAWN_READY_WORST_MS);
 
   it("(C.6) backup after concurrent writes — archive integrity is ok (daemon lock not a blocker)", async () => {
     // Original intent: `relay backup` concurrent with writes. In practice
@@ -337,5 +319,5 @@ delete process.env.RELAY_AGENT_CAPABILITIES;
     } finally {
       fs.rmSync(stage, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 60_000 + SPAWN_READY_WORST_MS);
 });
