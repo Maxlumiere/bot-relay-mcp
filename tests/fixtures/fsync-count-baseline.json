@@ -1,0 +1,10 @@
+{
+  "about": "The fsync-count bar's baseline (tests/fsync-count-bar.test.ts). Commits are exact. WAL frames: the pre-registered band rule ([min, max] over 10 runs, widened by 5% of the median, rounded outward). Source: 10 baseline runs, CI run 50485865735 (19 Dec 2026, ubuntu-latest, Node 22). The 2 runs in that job under injected io pressure (some avg10 max 61.61 and 71.11) gave the same commits and frames inside the bands. This file moves only in its own commit, with a reason.",
+  "workloads": {
+    "control x20 serial": { "commits": 20, "frames": { "min": 97, "max": 109 }, "measured": [103, 103, 103, 103, 103, 103, 103, 103, 103, 103] },
+    "control x20 burst": { "commits": 20, "frames": { "min": 98, "max": 110 }, "measured": [104, 104, 104, 104, 104, 104, 104, 104, 104, 104] },
+    "(b) wrong token, register_agent x20": { "commits": 1, "frames": { "min": 4, "max": 6 }, "measured": [5, 5, 5, 5, 5, 5, 5, 5, 5, 5] },
+    "(c) wrong token, get_messages x20": { "commits": 1, "frames": { "min": 4, "max": 6 }, "measured": [5, 5, 5, 5, 5, 5, 5, 5, 5, 5] },
+    "control x200 serial": { "commits": 200, "frames": { "min": 996, "max": 1111 }, "measured": [1049, 1050, 1051, 1051, 1052, 1052, 1053, 1054, 1056, 1058] }
+  }
+}
