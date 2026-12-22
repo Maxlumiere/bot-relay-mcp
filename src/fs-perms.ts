@@ -352,7 +352,12 @@ export function windowsOwner(path: string): string {
     named: { RELAY_OWNER_PATH: path }, // the clean base + the one variable the script reads (SEC-22 (ii))
   });
   const owner = r.status === 0 ? sddlOwner(r.stdout ?? "") : null;
-  if (!owner) throw new Error(`the owner of "${path}" could not be read (powershell exit ${r.status}): ${(r.stderr || r.stdout || "").trim().slice(0, 200)}`);
+  if (!owner) {
+    // PROBE ONLY (never for merge): everything the failed spawn returned, then one immediate retry's outcome.
+    const again = runSystem("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf-8", windowsHide: true, named: { RELAY_OWNER_PATH: path } });
+    const diag = `[probe-diag status=${r.status} signal=${r.signal} error=${r.error ? `${(r.error as NodeJS.ErrnoException).code ?? ""} ${r.error.message}` : "none"} pid=${r.pid} stdoutBytes=${(r.stdout ?? "").length} stderrBytes=${(r.stderr ?? "").length} stdout=${JSON.stringify((r.stdout ?? "").slice(0, 200))} | retry: status=${again.status} owner=${again.status === 0 ? sddlOwner(again.stdout ?? "") : "none"} stderr=${JSON.stringify((again.stderr ?? "").slice(0, 200))}]`;
+    throw new Error(`the owner of "${path}" could not be read (powershell exit ${r.status}): ${(r.stderr || r.stdout || "").trim().slice(0, 200)} ${diag}`);
+  }
   return owner;
 }
 

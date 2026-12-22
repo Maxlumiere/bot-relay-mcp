@@ -142,7 +142,32 @@ async function readersAgainstWriters(withWriters: boolean, label: string): Promi
   return bad;
 }
 
-describe.skipIf(!WIN)("PROBE round 2: owner reads while the same objects' DACLs are rewritten (Windows)", () => {
+/**
+ * Round 3: the EXACT race of tests/pr-d-mint-gate.test.ts ("8 processes racing the FIRST start"), the test's own child
+ * code, RACE_ROUNDS rounds, against this branch's DIAGNOSTIC windowsOwner (src/fs-perms.ts: a failed read carries
+ * everything its spawn returned and one immediate retry's outcome). Every non-OK racer is printed in full.
+ */
+const RACE_ROUNDS = 50;
+describe.skipIf(!WIN)("PROBE round 3: the exact first-start race, many rounds, diagnostic owner read (Windows)", () => {
+  it(`8 racers, ${RACE_ROUNDS} rounds`, async () => {
+    const raceDir = fs.mkdtempSync(path.join(dir, "race-"));
+    const mod = path.resolve("dist/mint-secret.js");
+    const child = `const { ensureMintSecret, readMintSecret } = await import(${JSON.stringify(pathToFileURL(mod).href)}); const go = Number(process.argv[1]); while (Date.now() < go) {} try { ensureMintSecret(${JSON.stringify(raceDir)}); console.log("OK " + readMintSecret(${JSON.stringify(raceDir)})); } catch (e) { console.log("ERR " + e.message); }`;
+    const bad: string[] = [];
+    for (let round = 0; round < RACE_ROUNDS; round++) {
+      fs.rmSync(path.join(raceDir, "secrets"), { recursive: true, force: true });
+      const go = String(Date.now() + 600);
+      const outs = await Promise.all(Array.from({ length: 8 }, () => run(process.execPath, ["--no-warnings", "--input-type=module", "-e", child, go], { ...process.env } as Record<string, string>)));
+      for (const o of outs) if (!o.out.startsWith("OK ")) bad.push(`round ${round}: exit ${o.code}: ${o.out.slice(0, 1500)} stderr=${JSON.stringify(o.err.slice(0, 300))}`);
+      if (new Set(outs.filter((o) => o.out.startsWith("OK ")).map((o) => o.out)).size > 1) bad.push(`round ${round}: racers read DIFFERENT secrets`);
+    }
+    console.log(`[owner-probe] round 3 (exact race): ${RACE_ROUNDS * 8} racers, ${bad.length} not OK`);
+    for (const b of bad) console.log(`[owner-probe] round 3: ${b}`);
+    expect(bad).toEqual([]);
+  }, 1_800_000);
+});
+
+describe.skip("PROBE round 2 (measured twice: 0 of 480): owner reads while the same objects' DACLs are rewritten (Windows)", () => {
   it("E (control): 4 readers, no writer", async () => {
     expect(await readersAgainstWriters(false, "E (readers, no writer)")).toEqual([]);
   }, 900_000);
@@ -151,7 +176,7 @@ describe.skipIf(!WIN)("PROBE round 2: owner reads while the same objects' DACLs 
   }, 900_000);
 });
 
-describe.skipIf(!WIN)("PROBE: the owner read under concurrent PowerShell starts (Windows)", () => {
+describe.skip("PROBE round 1 (measured twice: 0 of 1,000): the owner read under concurrent PowerShell starts (Windows)", () => {
   it("CONTROL: the product's read, one at a time", async () => {
     expect(await rounds(1, productChild, (o) => o.out.startsWith("OK "), "control (product read, serial)")).toEqual([]);
   }, 600_000);
