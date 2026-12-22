@@ -1,7 +1,8 @@
 name: Windows owner rows probe (temporary, scratch branch only)
 
-# The INV-DB-01 black-box rows 4a/4b, 5 runs each on #554's head 5f612f57 (red once) and on its RED2 7508d8ad (green
-# once), Windows only, with each runner's image version printed. Measured, never a gate.
+# Probe 2: the WHOLE Windows serial step (vitest.serial.config.ts, as the CI Windows job runs it, the black-box rows 4a/4b
+# among them, after rows 1 to 3b), 5 runs on #554's head 5f612f57 only (where 4a/4b failed once in CI), with the runner's
+# image printed. Measured, never a gate. (Probe 1: 4a/4b alone, 5/5 on the head and 5/5 on RED2 7508d8ad.)
 on:
   push:
     branches: [probe/win-owner]
@@ -11,22 +12,14 @@ permissions:
 
 jobs:
   probe:
-    name: 4a/4b x5 on ${{ matrix.label }}
+    name: whole serial step x5 on head-5f612f57
     runs-on: windows-2022
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: head-5f612f57
-            ref: 5f612f57f8c9a279b74dad816654c6ad4e4ab468
-          - label: red2-7508d8ad
-            ref: 7508d8add2ae3ecd715c9496c79f41d186c6976a
+    timeout-minutes: 60
     steps:
       - name: Checkout the probed commit
         uses: actions/checkout@v7
         with:
-          ref: ${{ matrix.ref }}
+          ref: 5f612f57f8c9a279b74dad816654c6ad4e4ab468
           persist-credentials: false
       - name: Setup Node.js 22
         uses: actions/setup-node@v7
@@ -40,17 +33,17 @@ jobs:
       - name: Runner image
         shell: bash
         run: echo "RUNNER IMAGE ${ImageOS:-?} ${ImageVersion:-?} | commit $(git rev-parse HEAD)"
-      - name: Rows 4a and 4b, 5 runs
+      - name: The whole serial step, 5 runs
         shell: bash
         run: |
           ok=0
           for i in 1 2 3 4 5; do
-            echo "=== OWNER RUN $i"
-            if npx vitest run --config vitest.serial.config.ts tests/inv-db-01-single-owner-blackbox.test.ts -t "4[ab]\. the header decides" --reporter=verbose; then
+            echo "=== SERIAL RUN $i"
+            if npx vitest run --config vitest.serial.config.ts --reporter=verbose; then
               ok=$((ok + 1))
-              echo "OWNER RUN $i: PASS"
+              echo "SERIAL RUN $i: PASS"
             else
-              echo "OWNER RUN $i: FAIL"
+              echo "SERIAL RUN $i: FAIL"
             fi
           done
-          echo "OWNER SUMMARY ${{ matrix.label }} image ${ImageVersion:-?}: ${ok}/5 passed"
+          echo "SERIAL SUMMARY head-5f612f57 image ${ImageVersion:-?}: ${ok}/5 passed"
