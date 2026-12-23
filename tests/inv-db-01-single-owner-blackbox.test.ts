@@ -917,6 +917,61 @@ describe("the /health instrument names every attempt's outcome (controls)", () =
     }
   }, 20_000);
 
+  // ---- Codex #570 R1 controls --------------------------------------------------------------------------------
+  it("B1: the window is ENFORCED: with readyAt already 6 s in the past, even an immediate 200 FAILS (no attempt starts after the bound)", async () => {
+    const st = await stub((res) => { res.statusCode = 200; res.end("{}"); });
+    try {
+      const err = await expectHealthy(st.port, performance.now() - 6_000, "ctl-expired").then(() => null, (e: Error) => e);
+      expect(err, "an expired window is a FAIL, never a pass").not.toBeNull();
+    } finally {
+      await st.close();
+    }
+  }, 20_000);
+
+  it("B1: a 200 that COMPLETES after the bound FAILS, naming \"late\" (each attempt is capped to the time left)", async () => {
+    const st = await stub((res) => setTimeout(() => { if (!res.writableEnded) { res.statusCode = 200; res.end("{}"); } }, 800));
+    try {
+      // 4.5 s of the window are spent: the one attempt has 0.5 s left, and the 200 comes at 0.8 s.
+      const err = await expectHealthy(st.port, performance.now() - 4_500, "ctl-late").then(() => null, (e: Error) => e);
+      expect(err, "a 200 after the bound is a FAIL").not.toBeNull();
+      expect(String(err?.message)).toMatch(/late/);
+    } finally {
+      await st.close();
+    }
+  }, 20_000);
+
+  it("B3: 500 headers then a body that HANGS: the probe reports \"status 500\" (the status is read from the headers first)", async () => {
+    const st = await stub((res) => { res.writeHead(500, { "content-type": "application/json" }); res.write("{"); /* never ends */ });
+    try {
+      const a = (await healthOk(st.port)) as unknown as { ok: boolean; reason: string };
+      expect([a.ok, a.reason]).toEqual([false, "status 500"]);
+    } finally {
+      await st.close();
+    }
+  }, 20_000);
+
+  it("B2: the racer's own child DIES during the poll while another listener supplies the 200: the owner check FAILS", async () => {
+    // The 200 comes from a stub on the racer's port, 600 ms after the poll starts; the racer's child is killed at 200 ms.
+    const st = await stub((res) => setTimeout(() => { if (!res.writableEnded) { res.statusCode = 200; res.end("{}"); } }, 600));
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+    let exitInfo: ExitInfo | null = null;
+    const exit = new Promise<ExitInfo>((r) => child.once("exit", (code, signal) => { exitInfo = { code, signal } as ExitInfo; r(exitInfo); }));
+    const p = {
+      label: "ctl-dies", child, pid: child.pid, port: st.port, stderr: () => "", stdout: () => "",
+      exited: () => exitInfo, exit, readyAt: performance.now(),
+      outcome: { kind: "ready", rec: undefined as never, port: st.port, baseUrl: `http://127.0.0.1:${st.port}`, readyAt: performance.now() },
+    } as unknown as Proc;
+    setTimeout(() => child.kill("SIGKILL"), 200);
+    try {
+      const err = await expectOwner(p, "ctl-dies").then(() => null, (e: Error) => e);
+      expect(err, "a dead racer is never the owner, whoever answered /health").not.toBeNull();
+    } finally {
+      child.kill("SIGKILL");
+      await exit;
+      await st.close();
+    }
+  }, 20_000);
+
   it("a stub answering 200 with JSON: ok, status 200 (the known-good twin)", async () => {
     const st = await stub((res) => { res.statusCode = 200; res.end("{\"ok\":true}"); });
     try {
