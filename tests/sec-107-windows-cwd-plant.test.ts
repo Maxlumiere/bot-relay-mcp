@@ -68,6 +68,17 @@ try {
   } else if (mode.startsWith("spawn-")) {
     const { spawnAgent } = await import(dist("spawn/dispatcher.js"));
     out.result = spawnAgent({ name: "sec107-agent", role: "probe", capabilities: [], cwd: process.env.SEC107_AGENT_CWD }, undefined, undefined, "win32");
+  } else if (mode.startsWith("diag-")) {
+    // MEASURED, report only: the exact command spawn_agent would start, run NOT detached, its output captured.
+    process.env.RELAY_SPAWN_DRY_RUN = "1";
+    const { spawnAgent } = await import(dist("spawn/dispatcher.js"));
+    const r = spawnAgent({ name: "sec107-agent", role: "probe", capabilities: [], cwd: process.env.SEC107_AGENT_CWD }, undefined, undefined, "win32");
+    out.result = r;
+    if (r.dryRunCommand) {
+      const t0 = Date.now();
+      const x = cp.spawnSync(r.dryRunCommand.exec, r.dryRunCommand.args, { encoding: "utf-8", timeout: 40000, stdio: ["ignore", "pipe", "pipe"] });
+      out.ran = { ms: Date.now() - t0, status: x.status, signal: x.signal, error: x.error ? String(x.error.message) : null, stdout: (x.stdout || "").slice(-1500), stderr: (x.stderr || "").slice(-1500) };
+    }
   } else if (mode === "has-binary") {
     const { defaultHasBinary } = await import(dist("spawn/dispatcher.js"));
     out.result = defaultHasBinary("wt.exe");
@@ -231,7 +242,7 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
   it.each([
     ["RELAY_TERMINAL_APP=cmd", { RELAY_TERMINAL_APP: "cmd" }],
     ["RELAY_TERMINAL_APP=powershell", { RELAY_TERMINAL_APP: "powershell" }],
-  ])("spawn_agent, %s, into a folder named with & %% ^: entered LITERALLY (no expansion, no command split), and no plant runs", async (_label, extra) => {
+  ])("spawn_agent, %s, into a folder named with an ampersand, a percent sign and a caret: entered LITERALLY (no expansion, no command split), and no plant runs", async (_label, extra) => {
     const out = runChild("spawn-metadir", d.cleanCwd, { ...extra, SEC107_AGENT_CWD: d.metaAgentDir });
     await settle();
     expect(plantsThatRan(), `no planted program ran (spawn result ${JSON.stringify(out.result)})`).toEqual([]);
@@ -250,9 +261,15 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
     expect(String(out.result), "a real node answered --version").toMatch(/^v\d+\./);
   });
 
-  it("the dashboard focus action, from the PLANTED folder: no plant runs", () => {
+  it("the dashboard focus action, from the PLANTED folder: no plant runs, and a real powershell ran (no matching window)", () => {
     const out = runChild("focus", d.plantedCwd);
-    expect(plantsThatRan(), `no planted program ran (focus result ${JSON.stringify(out.result)})`).toEqual([]);
+    const r = out.result as { raised?: boolean; dry_run?: boolean; reason?: string; driver_name?: string };
+    process.stderr.write(`[sec107] focus result: ${JSON.stringify(r)}\n`);
+    expect(plantsThatRan(), `no planted program ran (focus result ${JSON.stringify(r)})`).toEqual([]);
+    // Not vacuous: the driver was chosen and its command RAN (a planted powershell exits 0 = "raised").
+    expect(r.driver_name, `the Windows focus driver was chosen (${JSON.stringify(r)})`).toBe("appactivate");
+    expect(r.dry_run, "not a dry run").not.toBe(true);
+    expect(r.raised, `no window is titled sec107-no-such-window, so a REAL powershell reports not raised (${JSON.stringify(r)})`).toBe(false);
   });
 
   it("relay open's program, started from the PLANTED folder: no plant runs, and it is an absolute path", () => {
@@ -277,4 +294,15 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
     const wt = windowsProgram("wt.exe");
     expect(wt === null || path.win32.isAbsolute(wt), `wt resolved to ${JSON.stringify(wt)}`).toBe(true);
   });
+
+  it.each([
+    ["powershell", { RELAY_TERMINAL_APP: "powershell" }],
+    ["cmd", { RELAY_TERMINAL_APP: "cmd" }],
+  ])("MEASURED, report only: the %s chain run NOT detached, from a clean folder into the agent folder (does it reach the agent CLI?)", async (label, extra) => {
+    const out = runChild(`diag-${label}`, d.cleanCwd, { ...extra, SEC107_AGENT_CWD: d.agentDir });
+    process.stderr.write(`[sec107] diag ${label}: command ${JSON.stringify((out.result as { dryRunCommand?: unknown }).dryRunCommand)}\n`);
+    process.stderr.write(`[sec107] diag ${label}: ran ${JSON.stringify(out.ran)}\n`);
+    process.stderr.write(`[sec107] diag ${label}: markers ${JSON.stringify(markers())}\n`);
+    expect(out.result).toBeDefined();
+  }, 90_000);
 });
