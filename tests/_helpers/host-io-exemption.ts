@@ -9,7 +9,13 @@
  * A ceiling breach whose uncovered time would make it a FREEZE (FAIL) is NOT_EVALUATED, as HOST I/O, only when ALL hold:
  *   (a) the main thread was seen stalled over the breach (the off-CPU watch, tests/_helpers/offcpu-watch.ts), and EACH
  *       stall overlapping it has at least 2 conclusive samples, every one `fsync` or `fdatasync`, in state D, on THIS
- *       daemon's database (the db or its -wal, the exact paths the caller passes: never a basename match);
+ *       daemon's database (the db or its -wal, the exact paths the caller passes: never a basename match).
+ *       ONE exception (ruling b01a19dc, 23 Dec): a stall caught at its end. Its LAST conclusive sample is dropped before
+ *       (a) is judged when it reads state R, syscall `running`, at an atMs within [durationMs - TRAILING_R_WINDOW_MS,
+ *       durationMs]: one sample interval of the stall's end. At most ONE sample is dropped, the floor of 2 is counted
+ *       AFTER the drop, and a drop is named in the verdict. INFERRED (not measured): such a sample is the thread waking
+ *       as its fsync returns (job 158538364355: 12 samples fsync in state D on the -wal, then "R running" at 515 ms of
+ *       a 520 ms stall);
  *   (b) io pressure "some avg10", read at EACH such stall's FIRST sample, is >= HOST_IO_T (5.0, pre-registered a
  *       priori: every stall logs its reading; after 10 readings it goes back for review);
  *   (c) THIS invocation's fsync-count bar is green (tests/fsync-count-bar.test.ts wrote PASS, with the runner's nonce
@@ -26,6 +32,23 @@ import fs from "node:fs";
 import type { StallRecord } from "./offcpu-watch.js";
 
 export const HOST_IO_T = 5.0;
+/**
+ * (a)'s one exception: how close to its stall's end a last "R running" sample must be to be dropped. One sample interval
+ * of the off-CPU watch (it samples on a 10 ms tick once 25 ms have passed: 29 to 31 ms apart in job 158538364355).
+ */
+export const TRAILING_R_WINDOW_MS = 30;
+
+/**
+ * (a)'s one exception (ruling b01a19dc): the stall's conclusive samples with its LAST one dropped when that one reads
+ * state R, syscall `running`, within [durationMs - TRAILING_R_WINDOW_MS, durationMs]; otherwise all of them. At most one.
+ */
+function dropTrailingRunning(r: StallRecord, conclusive: StallRecord["samples"]): { judged: StallRecord["samples"]; dropped?: StallRecord["samples"][number] } {
+  const last = conclusive[conclusive.length - 1];
+  if (last && last.state === "R" && last.syscall === "running" && last.atMs >= r.durationMs - TRAILING_R_WINDOW_MS && last.atMs <= r.durationMs) {
+    return { judged: conclusive.slice(0, -1), dropped: last };
+  }
+  return { judged: conclusive };
+}
 
 export interface Interval {
   from: number;
@@ -87,7 +110,7 @@ export function readCountBarVerdict(env: NodeJS.ProcessEnv = process.env, read: 
  * Does the host-I/O exemption apply to this breach? `exempt` with the evidence named, or not with EVERY unmet
  * condition named, (a) to (d), none skipped (review R1: no early return).
  * Review R1 B1: the evidence qualifies PER STALL. A stall's interval is credited to (d) only when that stall itself has
- * 2+ conclusive samples, all fsync in state D on THIS daemon's database (B2: ev.dbFiles, never a basename), and its own
+ * 2+ conclusive samples (after (a)'s one exception, a last "R running" at its end), all fsync in state D on THIS daemon's database (B2: ev.dbFiles, never a basename), and its own
  * first-sample pressure is >= T; and every stall over the breach must qualify.
  */
 export function hostIoExemption(breach: Interval, sentinelGaps: Interval[], ceilingMs: number, ev: HostIoEvidence, t: number = HOST_IO_T): { exempt: boolean; why: string } {
@@ -111,9 +134,11 @@ export function hostIoExemption(breach: Interval, sentinelGaps: Interval[], ceil
   const targets = new Set<string>();
   const readings: number[] = [];
   let conclusive = 0;
+  const drops: string[] = [];
   for (const r of stalls) {
-    const at = `the stall at ${Math.round(r.startedAtMs)} (${Math.round(r.durationMs)} ms)`;
-    const ss = r.samples.filter((x) => !x.inconclusive);
+    const { judged: ss, dropped } = dropTrailingRunning(r, r.samples.filter((x) => !x.inconclusive));
+    const dropNote = dropped ? `: its last sample, R running at ${dropped.atMs} ms, dropped (within ${TRAILING_R_WINDOW_MS} ms of the stall's end; INFERRED: the thread waking as the fsync returns)` : "";
+    const at = `the stall at ${Math.round(r.startedAtMs)} (${Math.round(r.durationMs)} ms)${dropNote}`;
     let ok = true;
     if (ss.length < 2) {
       a.push(`(a) ${at} has ${ss.length} conclusive samples, fewer than 2`);
@@ -138,6 +163,7 @@ export function hostIoExemption(breach: Interval, sentinelGaps: Interval[], ceil
       credited.push({ from: r.startedAtMs, to: r.startedAtMs + r.durationMs });
       conclusive += ss.length;
       for (const x of ss) targets.add(x.fdTarget as string);
+      if (dropped) drops.push(at);
     }
   }
   const len = breach.to - breach.from;
@@ -147,6 +173,6 @@ export function hostIoExemption(breach: Interval, sentinelGaps: Interval[], ceil
   if (unmet.length) return { exempt: false, why: unmet.join("; ") };
   return {
     exempt: true,
-    why: `HOST-IO NOT_EVALUATED: every one of ${conclusive} conclusive samples is fsync in state D on the relay database (${[...targets].join(", ")}); io "some avg10" at the first sample ${readings.map((x) => x.toFixed(2)).join("/")} >= T = ${t}; the count bar is PASS; unexplained ${unexplained.toFixed(1)} ms < ${ceilingMs}`,
+    why: `HOST-IO NOT_EVALUATED: every one of ${conclusive} conclusive samples is fsync in state D on the relay database (${[...targets].join(", ")}); io "some avg10" at the first sample ${readings.map((x) => x.toFixed(2)).join("/")} >= T = ${t}; the count bar is PASS; unexplained ${unexplained.toFixed(1)} ms < ${ceilingMs}${drops.length ? `; (a)'s one exception (ruling b01a19dc): ${drops.join("; ")}` : ""}`,
   };
 }
