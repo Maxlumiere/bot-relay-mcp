@@ -49,6 +49,8 @@ static class Planted {
  * The child: wraps child_process.spawn to record every pid, THEN imports the built module (a static import would bind
  * before the wrap), runs one mode, and prints one JSON line.
  */
+/** The prefix of the child's one JSON line. */
+const JSON_MARK = "SEC107_JSON:";
 const CHILD_MJS = `import { createRequire, syncBuiltinESMExports } from "node:module";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
@@ -112,8 +114,9 @@ try {
 } catch (e) {
   out.threw = String((e && e.stack) || e);
 }
-process.stdout.write(JSON.stringify(out));
-`;
+// One marked line: the code under test may print to stdout too (relay open prints "Opening <url>").
+process.stdout.write("\\n" + JSON_MARK + JSON.stringify(out) + "\\n");
+`.replace("JSON_MARK", JSON.stringify(JSON_MARK));
 
 interface Dirs {
   root: string;
@@ -175,7 +178,8 @@ function runChild(mode: string, cwd: string, extra: Record<string, string> = {})
   const r = spawnSync(process.execPath, [d.child, mode, path.join(REPO, "dist")], { cwd, env: childEnv(extra), encoding: "utf-8", timeout: 60_000 });
   let out: Record<string, unknown>;
   try {
-    out = JSON.parse(r.stdout);
+    const line = (r.stdout ?? "").split("\n").filter((l) => l.startsWith(JSON_MARK)).pop();
+    out = JSON.parse(line!.slice(JSON_MARK.length));
   } catch {
     throw new Error(`the child printed no JSON (status ${r.status}, error ${r.error?.message ?? "none"}): stdout ${JSON.stringify(r.stdout)} stderr ${JSON.stringify(r.stderr)}`);
   }
