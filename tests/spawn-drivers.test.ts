@@ -249,9 +249,9 @@ describe("windows driver — fallback chain", () => {
 //
 // The launching shell on Windows hydrates RELAY_AGENT_TOKEN from the per-
 // instance vault before `claude` runs (parity with macOS + Linux). The
-// snippet is single-line PowerShell, shared across all 3 sub-drivers
-// (wt.exe wraps via powershell, powershell.exe prepends inline, cmd.exe
-// delegates to powershell). Daemon-side R2/R3 stdio-only fallback in
+// snippet is single-line PowerShell, shared by the 2 launched sub-drivers
+// (wt.exe and cmd.exe both run it in a powershell.exe they start; the
+// detached-spawn fix retired the lone powershell.exe launch). Daemon-side R2/R3 stdio-only fallback in
 // src/server.ts:resolveToken is the universal safety net.
 describe("v2.6.2 — Windows FIX 1 vault prelude (cross-platform parity)", () => {
   // The signature snippet fragments the prelude must contain. Drift in
@@ -278,7 +278,7 @@ describe("v2.6.2 — Windows FIX 1 vault prelude (cross-platform parity)", () =>
     expect(inner!.indexOf("$env:RELAY_AGENT_TOKEN")).toBeLessThan(inner!.indexOf("Set-Location"));
   });
 
-  it("powershell.exe sub-driver embeds the vault prelude before Set-Location", () => {
+  it("the PowerShell script cmd.exe starts embeds the vault prelude before Set-Location", () => {
     const ctx = makeCtx(["powershell.exe", "cmd.exe"]);
     const cmd = windowsDriver.buildCommand(baseInput({ name: "build-agent", cwd: "C:\\work" }), ctx);
     const inner = cmdScript(cmd.args);
@@ -322,10 +322,11 @@ describe("v2.6.2 — Windows FIX 1 vault prelude (cross-platform parity)", () =>
     expect(inner).toMatch(/^Set-Location -LiteralPath '.*'; claude$/);
   });
 
-  it("cross-driver invariant: all 3 Windows sub-drivers embed the SAME prelude shape", () => {
+  it("cross-driver invariant: the wt and cmd sub-drivers embed the SAME prelude shape", () => {
     // Single source of truth — drift between sub-drivers re-creates the
     // v2.4.5 R2 split-brain class of bug at the spawn layer. This test
-    // asserts the prelude byte-pattern is identical across wt / ps / cmd.
+    // asserts the prelude byte-pattern is identical across wt and cmd (the third build is cmd too: a powershell
+    // override maps to it).
     const wt = windowsDriver.buildCommand(baseInput({ name: "shared", cwd: "C:\\x" }), makeCtx(["wt.exe", "powershell.exe"]));
     const ps = windowsDriver.buildCommand(baseInput({ name: "shared", cwd: "C:\\x" }), makeCtx(["powershell.exe", "cmd.exe"]));
     // v2.6.2 R1: cmd requires powershell — use override to force cmd path.
@@ -662,7 +663,7 @@ describe("adversarial payloads — Windows driver parity (v1.9.1 Blocker 1)", ()
     expect(script).toContain("claude");
   });
 
-  it("(defense-in-depth) PowerShell driver doubles single quotes inside cwd even if zod relaxes (v1.9.1)", () => {
+  it("(defense-in-depth) the PowerShell script (cmd path) doubles single quotes inside cwd even if zod relaxes (v1.9.1)", () => {
     const ctx = makeCtx(["powershell.exe", "cmd.exe"]);
     // Fabricated input: zod would reject this, but we pass it directly to
     // prove the driver's PowerShell-literal embedding is safe.
@@ -859,7 +860,7 @@ describe("v2.1.5 brief_file_path KICKSTART wiring (I10 cross-platform completion
       expect(cmd.args[5]).toContain(briefPath);
     });
 
-    it("(powershell) brief_file_path → kickstart embedded as PS single-quoted arg in -Command", () => {
+    it("(cmd, its PowerShell script) brief_file_path → kickstart embedded as PS single-quoted arg", () => {
       const ctx = makeCtx(["powershell.exe", "cmd.exe"]);
       const cmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), ctx, briefPath);
       const inner = cmdScript(cmd.args);

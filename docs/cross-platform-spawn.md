@@ -67,14 +67,14 @@ If NONE are available the spawn errors with a clear message listing the four opt
 
 ## Platform: Windows (win32)
 
-TypeScript-native driver. Tries three terminal hosts in order.
+TypeScript-native driver. Tries two terminal hosts in order: Windows Terminal, then cmd (which runs PowerShell inside it).
 
 | Sub-driver | When | Invocation |
 |---|---|---|
 | `wt.exe` | Windows Terminal (Win10 21H2+, Win11 default) | `<wt.exe> -d <cwd> <powershell.exe> -NoExit -Command "[vault prelude] Set-Location -LiteralPath '<cwd>'; claude"` |
 | `cmd.exe` | Fallback, always present | `<cmd.exe> /K <powershell.exe> -NoExit -EncodedCommand <the same script, base64 UTF-16LE>` |
 
-**powershell.exe is not launched on its own.** Started detached, as every terminal is, a lone powershell.exe never reached the agent CLI on a Windows Server 2022 runner (MEASURED; not measured on a desktop), while cmd running the same PowerShell inside it did. So `RELAY_TERMINAL_APP=powershell` is still accepted, but it maps to the cmd path, and the relay logs a warning saying so.
+**powershell.exe is not launched on its own.** Started detached, as every terminal is, a lone powershell.exe never reached the agent CLI on a Windows Server 2022 runner (MEASURED; not measured on a desktop), while cmd running the same PowerShell inside it did. So `RELAY_TERMINAL_APP=powershell` is still accepted, but it maps to the cmd path, and the relay logs one warning per spawn saying so (at the `warn` level: `RELAY_LOG_LEVEL=error` hides it).
 
 **Programs by absolute path (#107):** each `<program>` above is an absolute path, never a bare name, because Windows looks for a bare name in the working folder before PATH. `powershell.exe` and `cmd.exe` come from `%SystemRoot%\System32`. `wt.exe` comes from PATH, walking only drive-rooted entries: the working folder, relative and UNC entries are skipped, and only the exact `wt.exe` is taken (never a `wt.cmd` or `wt.bat`). The cmd sub-driver passes the script encoded, so cmd parses no folder name: a folder named with `&`, `%` or `^` is entered literally.
 
@@ -167,12 +167,12 @@ node -e '
 # From the bot-relay-mcp directory:
 $env:RELAY_SPAWN_DRY_RUN="1"
 node -e "import('./dist/spawn/dispatcher.js').then(({spawnAgent}) => console.log(JSON.stringify(spawnAgent({name:'smoke-w',role:'builder',capabilities:['test'],cwd:'C:\\tmp'}), null, 2)))"
-# Expect: ok:true, driverName one of wt/powershell/cmd, dryRunCommand shows the invocation
+# Expect: ok:true, driverName wt or cmd, dryRunCommand shows the invocation
 
-# Force PowerShell sub-driver:
+# Ask for PowerShell (it maps to the cmd path):
 $env:RELAY_TERMINAL_APP="powershell"
 node -e "..."
-# Expect: driverName:"powershell", args include "-NoExit -Command 'Set-Location ...; claude'"
+# Expect: driverName:"cmd", a warning naming the mapping, args "/K <powershell.exe> -NoExit -EncodedCommand <base64>"
 
 # Live invocation:
 Remove-Item env:RELAY_SPAWN_DRY_RUN

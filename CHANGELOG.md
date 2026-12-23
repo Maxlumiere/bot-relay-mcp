@@ -9,8 +9,8 @@
   Server 2022 runner, while `cmd` running the same PowerShell did. PowerShell was the automatic pick whenever Windows
   Terminal was absent, so on such a host spawn_agent could start nothing. Whether a desktop session behaves the same
   was not measured.
-- **Changed:** `RELAY_TERMINAL_APP=powershell` is still accepted. It now uses the `cmd` path, and the relay logs a
-  warning saying so.
+- **Changed:** `RELAY_TERMINAL_APP=powershell` is still accepted. It now uses the `cmd` path, and the relay logs one
+  warning per spawn saying so (at the `warn` level, so `RELAY_LOG_LEVEL=error` hides it).
 
 ### Windows: programs are started by absolute path, never from the working folder
 
