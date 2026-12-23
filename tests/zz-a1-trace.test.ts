@@ -45,14 +45,26 @@ describe("A1 IDLE trace", () => {
         const ins = db.prepare("INSERT INTO t VALUES (?)");
         for (let i = 0; i < Number(process.env.A1_WRITES ?? "300"); i++) ins.run(i);
         M("write-end");
-        await until(async () => ((await w.stats())?.backfills ?? 0) >= 1);
-        const before = (await w.stats())!;
-        M(`before ckpts=${before.checkpoints} backfills=${before.backfills} ticks=${before.ticks}`);
-        await until(async () => ((await w.stats())?.ticks ?? 0) >= before.ticks + 15);
-        const after = (await w.stats())!;
-        M(`after ckpts=${after.checkpoints} backfills=${after.backfills} ticks=${after.ticks}`);
-        const fail = after.checkpoints !== before.checkpoints || after.skippedBusy !== before.skippedBusy || after.errors !== before.errors;
-        summary.push(`run ${run}: ${fail ? "FAIL" : "ok"} before=${before.checkpoints} after=${after.checkpoints}`);
+        // the RULED row (da9d462c), copied: S0 at once, S1 once ticks >= S0 + 2, S2 15 ticks after S1, one judge
+        const s0 = (await w.stats())!;
+        M(`S0 ckpts=${s0.checkpoints} backfills=${s0.backfills} ticks=${s0.ticks}`);
+        await until(async () => ((await w.stats())?.ticks ?? 0) >= s0.ticks + 2);
+        const s1 = (await w.stats())!;
+        M(`S1 ckpts=${s1.checkpoints} backfills=${s1.backfills} ticks=${s1.ticks}`);
+        await until(async () => ((await w.stats())?.ticks ?? 0) >= s1.ticks + 15);
+        const s2 = (await w.stats())!;
+        M(`S2 ckpts=${s2.checkpoints} backfills=${s2.backfills} ticks=${s2.ticks}`);
+        const extra = s1.checkpoints - s0.checkpoints;
+        const faults: string[] = [];
+        if (extra > 1) faults.push(`AT-MOST-ONE:${extra}`);
+        if (s2.checkpoints !== s1.checkpoints) faults.push(`THEN-NONE:${s2.checkpoints - s1.checkpoints}`);
+        if (s1.backfills < 1) faults.push("BACKFILL");
+        if (s2.skippedBusy !== s0.skippedBusy || s2.errors !== s0.errors) faults.push("SKIP-OR-ERROR");
+        if (s2.idle - s1.idle + (s2.belowT - s1.belowT) !== s2.ticks - s1.ticks) faults.push("ACCOUNTING");
+        if (s2.errors !== 0 || s2.starved !== 0) faults.push("ERROR-OR-STARVED");
+        const fail = faults.length > 0;
+        M(`JUDGE extra=${extra} s0ckpts=${s0.checkpoints} faults=${faults.join(",") || "none"}`);
+        summary.push(`run ${run}: ${fail ? "FAIL" : "ok"} extra=${extra} s0ckpts=${s0.checkpoints} faults=${faults.join(",") || "none"}`);
       } finally {
         await w.stop();
         db.close();
