@@ -69,7 +69,7 @@ import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { loadConfig, resolveDashboardSecret, getConfigPath } from "../config.js";
 import { log } from "../logger.js";
 import { errorMessageOf, internalErrorMessage, publicError } from "../public-error.js";
-import { prepareMintSecret } from "../mint-gate.js";
+import { mintMode, prepareMintSecret } from "../mint-gate.js";
 import { publicHealthFields } from "../public-health.js";
 import { PROTOCOL_VERSION } from "../protocol.js";
 import { pushKanbanSnapshotOnce } from "../dashboard-push.js";
@@ -2609,7 +2609,11 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     // The line means READY, for the hooks too (they need the owner record to register and to read mail): bind, then the
     // record, then the line. A record that could not be written is not fatal, but the line says so.
     const ready = (recordFailure: string | null): void => {
-      const note = recordFailure === null ? "" : `; owner record NOT written: ${recordFailure.replace(/\s+/g, " ")}`;
+      // Read the registration secret's chain ONCE before the line, so the line also means "/health is cheap": on Windows
+      // each chain element read uncached is a synchronous ACL read (MEASURED: the first /health after the line cost about
+      // 460 ms on windows-2022). After the record write, which changes the directory the chain's cache key holds.
+      if (!ownerPeek) mintMode();
+      const note =recordFailure === null ? "" : `; owner record NOT written: ${recordFailure.replace(/\s+/g, " ")}`;
       log.info(`HTTP server listening on http://${host}:${boundPort}${ownerPeek ? " (the owner-peek listener: the hooks' mail only)" : ""}${note}`);
       log.info(`  MCP endpoint: POST http://${host}:${port}/mcp`);
       log.info(`  Health check: GET http://${host}:${port}/health`);
