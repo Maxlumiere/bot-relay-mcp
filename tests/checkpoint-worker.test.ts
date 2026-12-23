@@ -227,11 +227,9 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     }
   });
 
-  it("A1 IDLE: once the writes stop and their checkpoint ran, further ticks run NO checkpoint at all (no PASSIVE, so no sync), each accounted as idle or below T", async () => {
-    const { db } = daemonDb();
-    const w = started(db);
-    await until(() => w.state() === "running");
-    write(db, 300);
+  /** A1 IDLE's check, after `burst` wrote and returned. */
+  async function idleAfter(w: CheckpointWorker, burst: () => Promise<void> | void): Promise<void> {
+    await burst();
     await until(async () => ((await w.stats())?.backfills ?? 0) >= 1, 10_000, "a backfill on the worker");
     const before = (await w.stats())!;
     await until(async () => ((await w.stats())?.ticks ?? 0) >= before.ticks + 15, 10_000, "15 more ticks");
@@ -244,6 +242,32 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     const ticks = after.ticks - before.ticks;
     expect(after.idle - before.idle + (after.belowT - before.belowT), `${ticks} ticks: idle + below T`).toBe(ticks);
     expect([after.errors, after.starved]).toEqual([0, 0]);
+  }
+
+  it("A1 IDLE: once the writes stop and their checkpoint ran, further ticks run NO checkpoint at all (no PASSIVE, so no sync), each accounted as idle or below T", async () => {
+    const { db } = daemonDb();
+    const w = started(db);
+    await until(() => w.state() === "running");
+    await idleAfter(w, () => write(db, 300));
+  });
+
+  /**
+   * MEASURED (macOS, 23-24 Dec; CI macOS job 158958534298 failed A1 IDLE with [2, 0, 0] for [1, 0, 0]): when the write
+   * burst outlasts a tick, a checkpoint runs on part of it, the rest lands after, and the next tick checkpoints that
+   * rest, by design (the WAL changed since the last checkpoint that ran). A row that takes its baseline on "a backfill"
+   * takes it between the two and counts the second as a checkpoint "while nothing was written". Here the burst's first
+   * half is checkpointed for certain before the second half is written; ticks of 200 ms keep the next tick well after
+   * the second half, so the old baseline is taken before the rest is checkpointed, every time.
+   */
+  it("A1 IDLE, a checkpoint IN the burst: one ran on the burst's first half, the second half lands after it; once the writes stop and THEIR checkpoint ran, further ticks run no checkpoint", async () => {
+    const { db } = daemonDb();
+    const w = started(db, { tickMs: 200 });
+    await until(() => w.state() === "running");
+    await idleAfter(w, async () => {
+      write(db, 150);
+      await until(async () => ((await w.stats())?.backfills ?? 0) >= 1, 10_000, "a checkpoint on the burst's first half");
+      write(db, 150);
+    });
   });
 
   it("EMPTIED (ruling df893e97): with no reader, a backfill that leaves nothing unbackfilled is counted, never more than the backfills; the stop line names the count", async () => {
