@@ -954,6 +954,29 @@ describe("#107: when the PATH walk fails closed (the working folder's realpath u
   });
 });
 
+describe("the detached-spawn fix: the Windows picker never returns powershell (a detached powershell never reached the agent CLI)", () => {
+  it("for every override and every set of installed programs, the chosen sub-driver is never powershell", () => {
+    const programs = ["wt.exe", "powershell.exe", "cmd.exe"];
+    const subsets = [...Array(8).keys()].map((m) => programs.filter((_, i) => m & (1 << i)));
+    for (const installed of subsets) {
+      for (const override of [null, "wt", "powershell", "cmd"]) {
+        const ctx = makeCtx(installed, override);
+        if (!windowsDriver.canHandle(ctx)) continue;
+        const cmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), ctx);
+        expect(cmd.driverName, `installed ${JSON.stringify(installed)}, override ${override}`).not.toBe("powershell");
+        expect(cmd.exec, `installed ${JSON.stringify(installed)}, override ${override}`).not.toBe(PS);
+      }
+    }
+  });
+
+  it("with powershell and cmd installed and no wt, the default pick is cmd (it starts powershell inside)", () => {
+    const cmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["powershell.exe", "cmd.exe"]));
+    expect(cmd.driverName).toBe("cmd");
+    expect(cmd.exec).toBe(CMD);
+    expect(cmdScript(cmd.args)).toMatch(/Set-Location -LiteralPath 'C:\\work'; claude$/);
+  });
+});
+
 describe("#107 cmd sub-driver refusals (the command line cmd.exe would parse)", () => {
   it("a powershell path holding a character cmd.exe acts on (a space, &, %) is REFUSED, never passed to cmd", () => {
     for (const bad of ["C:\\Win dows\\powershell.exe", "C:\\W&\\powershell.exe", "C:\\%X%\\powershell.exe"]) {
