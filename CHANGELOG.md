@@ -13,6 +13,13 @@
   (`registration skipped: no owner record`, or that the daemon is unreachable). For a new agent it used to blame a wrong
   instance's database; for an agent already registered it gave no reason for the skip.
 
+### The extension's packaging tool resolves `parse5` 8.1.1
+
+- **Security:** the VS Code extension's lockfile moves `parse5` from 8.0.1 to 8.1.1 (HIGH GHSA-wp8c-jm64-5g84, a denial
+  of service through incorrect low-surrogate pairing, `>=7.0.0 <8.1.1`), with `entities` 9.0.0, which 8.1.1 requires.
+  `parse5` comes in through `@vscode/vsce`, the packaging tool, whose own range (`^8.0.1`) admits the fix: no override.
+  Development only: neither package is in the extension's bundle or in the npm package.
+
 ### `@hono/node-server` 1.19.20
 
 - **Security:** the `@hono/node-server` override floor rises to `^1.19.20` in both manifests. 1.19.20 fixes six advisories.
