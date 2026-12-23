@@ -123,8 +123,10 @@ let systemSpawnDeadlineMs: number | null = null;
 export function setSystemSpawnDeadline(deadlineMs: number | null): void {
   systemSpawnDeadlineMs = deadlineMs;
 }
+/** TESTS ONLY: a stand-in for spawnSystem (null: the real one). */
+export const fsPermsSeamsForTests: { spawn: typeof spawnSystem | null } = { spawn: null };
 const runSystem: typeof spawnSystem = (name, args, opts) =>
-  spawnSystem(name, args, systemSpawnDeadlineMs === null ? opts : { ...opts, timeout: Math.max(1, systemSpawnDeadlineMs - Date.now()) });
+  (fsPermsSeamsForTests.spawn ?? spawnSystem)(name, args, systemSpawnDeadlineMs === null ? opts : { ...opts, timeout: Math.max(1, systemSpawnDeadlineMs - Date.now()) });
 
 let currentUserSid: string | null | undefined;
 let currentUserSidFailure: string | null = null;
@@ -147,6 +149,13 @@ export function sidUnreadable(): string {
 export function _resetWindowsUserSidForTests(): void {
   currentUserSid = undefined;
   currentUserSidFailure = null;
+}
+
+/** Tests only: forget the cached SID AND the cached owner token (how icacls writes this user), as a fresh process has. */
+export function _resetFsPermsCachesForTests(): void {
+  _resetWindowsUserSidForTests();
+  ownerSddlToken = undefined;
+  windowsOwnerProbeNote = "not probed";
 }
 
 const describeSid = (sid: string) => (FORBIDDEN_SIDS[sid] ? `${FORBIDDEN_SIDS[sid]} (${sid})` : sid);

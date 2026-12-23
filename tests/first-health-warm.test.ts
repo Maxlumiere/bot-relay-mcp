@@ -18,6 +18,14 @@
  *   d. macOS and Linux: the chain is read at least once between the owner record's write and the line (counted as calls
  *      of mintChainSeams.euid, which every POSIX chain element calls).
  *   e. Report only, a real daemon on Windows: the ms of the first /health on a fresh start and on a restart.
+ * Review R1 (ruling 11eac91d): the warm-up runs under a 2 s bound (withSystemSpawnDeadline), and while a bound is set
+ * only successes are cached:
+ *   f. Windows: every tool HANGS from the record's publication to the line: no tool runs unbounded, the named warning,
+ *      then the line. (The record's own ACL calls, before its publication, are a later item.)
+ *   g. Windows, not poisoned: every cache cleared, the warm-up expires; with the real tools back, the next /health says
+ *      "secret" with no restart.
+ *   h. Every OS: the helper restores the previous deadline, also when its function throws.
+ *   i. Windows: after the line, tools that FAIL at once: the gate refuses with "unavailable".
  * KNOWN COST: the line comes later by what the first /health used to pay.
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
@@ -43,7 +51,9 @@ const { startHttpServer } = await import("../src/transport/http.js");
 const { _setWriterHookForTests } = await import("../src/owner-endpoint.js");
 const { closeDb, getDb } = await import("../src/db.js");
 const { log } = await import("../src/logger.js");
-const { ensureMintSecret, mintChainSeams, windowsChainReadsForTests } = await import("../src/mint-secret.js");
+const { ensureMintSecret, mintChainSeams, readMintSecret, windowsChainReadsForTests, _clearWindowsChainCacheForTests } = await import("../src/mint-secret.js");
+const fsPerms = await import("../src/fs-perms.js");
+const { checkMintGate } = await import("../src/mint-gate.js");
 
 const WIN = process.platform === "win32";
 const LINE = /^HTTP server listening on /;
@@ -66,22 +76,36 @@ afterEach(async () => {
   if (s) await new Promise((r) => s.close(r));
 });
 
-/** Start the in-process listener; resolves once its line is logged, with the uncached-read count at that instant. */
-async function start(onRecordWrite?: () => void, onLine?: () => void): Promise<{ port: number; readsAtLine: number }> {
+/** The owner record's own log line: the record is written, and the listener's ready step has not begun. */
+const RECORDED = /^\[owner-endpoint\] the owner endpoint record is /;
+
+/**
+ * Start the in-process listener; resolves once its line is logged, with the uncached-read count at that instant and
+ * every warning and line logged, in order. `onRecordWrite`: inside the record write (its temp file created, before its
+ * own ACL calls); `onRecorded`: once the record is written, before the ready step; `onLine`: at the line.
+ */
+async function start(
+  o: { onRecordWrite?: () => void; onRecorded?: () => void; onLine?: () => void; timeoutMs?: number } = {},
+): Promise<{ port: number; readsAtLine: number; events: string[] }> {
   getDb();
   let readsAtLine = -1;
+  const events: string[] = [];
   vi.spyOn(log, "info").mockImplementation((...a: unknown[]) => {
     const text = a.map(String).join(" ");
+    if (RECORDED.test(text)) o.onRecorded?.();
     if (LINE.test(text) && !text.includes("owner-peek") && readsAtLine < 0) {
       readsAtLine = windowsChainReadsForTests.uncached;
-      onLine?.();
+      events.push(`LINE ${text}`);
+      o.onLine?.();
     }
   });
-  vi.spyOn(log, "warn").mockImplementation(() => undefined);
-  if (onRecordWrite) _setWriterHookForTests(onRecordWrite);
+  vi.spyOn(log, "warn").mockImplementation((...a: unknown[]) => {
+    events.push(`WARN ${a.map(String).join(" ")}`);
+  });
+  if (o.onRecordWrite) _setWriterHookForTests(o.onRecordWrite);
   server = startHttpServer(0, "127.0.0.1");
-  await vi.waitFor(() => expect(readsAtLine).toBeGreaterThanOrEqual(0), { timeout: 15_000 });
-  return { port: (server.address() as AddressInfo).port, readsAtLine };
+  await vi.waitFor(() => expect(readsAtLine).toBeGreaterThanOrEqual(0), { timeout: o.timeoutMs ?? 15_000 });
+  return { port: (server.address() as AddressInfo).port, readsAtLine, events };
 }
 
 async function health(port: number): Promise<{ status: number; mint: string }> {
@@ -119,13 +143,15 @@ describe("the listening line comes after the registration secret's chain is read
     expect(g.status, `precondition: the foreign ACE was granted: ${g.stdout}${g.stderr}`).toBe(0);
     try {
       expect(await health(port)).toEqual({ status: 200, mint: "unavailable" });
+      // the cause is the planted ACE itself, read back by the chain check (not some other read failure)
+      expect(() => readMintSecret(DB_DIR)).toThrow(/S-1-1-0/);
     } finally {
       const r = spawnSync("icacls", [DB_DIR, "/remove", "*S-1-1-0"], { encoding: "utf-8", windowsHide: true });
       expect(r.status, `cleanup: the foreign ACE was removed: ${r.stdout}${r.stderr}`).toBe(0);
     }
   });
 
-  it.skipIf(WIN)("d. macOS and Linux: the chain is read at least once between the owner record's write and the line", async () => {
+  it.skipIf(WIN)("d. macOS and Linux: the chain is read at least once after the record's temp file is created and before the line", async () => {
     let counting = false;
     let calls = 0;
     const real = mintChainSeams.euid;
@@ -134,19 +160,107 @@ describe("the listening line comes after the registration secret's chain is read
       return real();
     });
     let callsAtLine = -1;
-    const { port } = await start(
-      () => {
+    const { port } = await start({
+      onRecordWrite: () => {
         counting = true;
       },
-      () => {
+      onLine: () => {
         // the count stops AT the line
         callsAtLine = calls;
         counting = false;
       },
-    );
-    console.log(`COUNT d: chain element checks between the record write and the line: ${callsAtLine}`);
-    expect(callsAtLine, "the chain was not read between the record write and the line").toBeGreaterThanOrEqual(1);
+    });
+    console.log(`COUNT d: chain element checks after the record's temp file is created and before the line: ${callsAtLine}`);
+    expect(callsAtLine, "the chain was not read after the record's temp file was created and before the line").toBeGreaterThanOrEqual(1);
     expect(await health(port)).toEqual({ status: 200, mint: "secret" });
+  });
+});
+
+describe("ruling 11eac91d (review R1): the warm-up is BOUNDED, and a bounded read never caches a failure", () => {
+  type Spawn = NonNullable<(typeof fsPerms.fsPermsSeamsForTests)["spawn"]>;
+  /** Every tool HANGS: a real sleeping process run with the timeout it was given; given none, an 8 s cap, recorded. */
+  const hangingTools = (): { unbounded: string[]; stub: Spawn } => {
+    const unbounded: string[] = [];
+    const stub = ((name: string, _args: string[], opts: { timeout?: number }) => {
+      if (opts.timeout === undefined) unbounded.push(name);
+      return spawnSync(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { encoding: "utf-8", windowsHide: true, timeout: opts.timeout ?? 8_000 });
+    }) as unknown as Spawn;
+    return { unbounded, stub };
+  };
+  /** Every cache a fresh process starts without: the SID, the owner token, the chain verdicts. */
+  const forgetAll = () => {
+    fsPerms._resetFsPermsCachesForTests();
+    _clearWindowsChainCacheForTests();
+  };
+  afterEach(() => {
+    fsPerms.fsPermsSeamsForTests.spawn = null;
+    fsPerms.setSystemSpawnDeadline(null);
+    forgetAll();
+  });
+
+  it.skipIf(!WIN)("f. WINDOWS: every tool hangs from the record's publication to the line: no unbounded run, the named warning, then the line", async () => {
+    const { unbounded, stub } = hangingTools();
+    const { events } = await start({
+      // the record is written (its own ACL calls are a later item); the ready step has not begun
+      onRecorded: () => {
+        forgetAll();
+        fsPerms.fsPermsSeamsForTests.spawn = stub;
+      },
+      onLine: () => {
+        fsPerms.fsPermsSeamsForTests.spawn = null;
+      },
+      timeoutMs: 60_000,
+    });
+    console.log(`ROW f: unbounded runs between the record and the line: [${unbounded.join(", ")}]; events: ${events.map((e) => e.slice(0, 160)).join(" | ")}`);
+    expect(unbounded, "a tool ran with no bound between the record and the line").toEqual([]);
+    const warn = events.findIndex((e) => /^WARN .*did not finish within 2000 ms/.test(e));
+    const line = events.findIndex((e) => e.startsWith("LINE "));
+    expect(warn, `the named warning\n${events.join("\n")}`).toBeGreaterThanOrEqual(0);
+    expect(warn, "the warning comes BEFORE the line").toBeLessThan(line);
+  }, 90_000);
+
+  it.skipIf(!WIN)("g. WINDOWS, not poisoned: every cache cleared, the warm-up expires; with the real tools back, the next /health says secret, with no restart", async () => {
+    const { stub } = hangingTools();
+    const { port } = await start({
+      onRecorded: () => {
+        forgetAll();
+        fsPerms.fsPermsSeamsForTests.spawn = stub;
+      },
+      onLine: () => {
+        fsPerms.fsPermsSeamsForTests.spawn = null;
+      },
+      timeoutMs: 60_000,
+    });
+    expect(await health(port), "the next /health after an expired warm-up").toEqual({ status: 200, mint: "secret" });
+  }, 90_000);
+
+  it("h. the helper restores the previous deadline, also when its function throws (every OS)", () => {
+    fsPerms.setSystemSpawnDeadline(null);
+    let inside: number | null = null;
+    expect(
+      fsPerms.withSystemSpawnDeadline(500, () => {
+        inside = fsPerms.currentSystemSpawnDeadline();
+        return 7;
+      }),
+    ).toBe(7);
+    expect(inside, "the deadline is set while the function runs").toBeGreaterThan(Date.now());
+    expect(fsPerms.currentSystemSpawnDeadline(), "and gone after it").toBeNull();
+    fsPerms.setSystemSpawnDeadline(123_456);
+    expect(() =>
+      fsPerms.withSystemSpawnDeadline(500, () => {
+        throw new Error("planted");
+      }),
+    ).toThrow("planted");
+    expect(fsPerms.currentSystemSpawnDeadline(), "the PREVIOUS deadline, restored after a throw").toBe(123_456);
+  });
+
+  it.skipIf(!WIN)("i. WINDOWS: after the line, tools that FAIL at once: the gate refuses with unavailable", async () => {
+    const { port } = await start();
+    expect(await health(port)).toEqual({ status: 200, mint: "secret" });
+    forgetAll();
+    fsPerms.fsPermsSeamsForTests.spawn = (() => ({ pid: 0, output: [null, "", ""], stdout: "", stderr: "", status: 1, signal: null })) as unknown as Spawn;
+    expect(await health(port)).toEqual({ status: 200, mint: "unavailable" });
+    expect(checkMintGate("http", "x".repeat(48))).toMatchObject({ ok: false, reason: "unavailable" });
   });
 });
 

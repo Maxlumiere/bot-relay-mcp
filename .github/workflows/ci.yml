@@ -586,7 +586,7 @@ jobs:
         run: npx vitest run tests/first-health-warm.test.ts --reporter=verbose --reporter=json --outputFile.json=first-health-win.json
       - name: "The first /health after the line: the Windows rows PASSED (not skipped, not filtered away)"
         if: ${{ !cancelled() }}
-        run: node tools/ci/require-rows-passed.mjs first-health-win.json "a. WINDOWS, by count" "after one file is created in the DB" "c. WINDOWS, KNOWN-BAD" "e. the ms of the first /health after the line"
+        run: node tools/ci/require-rows-passed.mjs first-health-win.json "a. WINDOWS, by count" "after one file is created in the DB" "c. WINDOWS, KNOWN-BAD" "e. the ms of the first /health after the line" "every tool hangs from the record" "not poisoned" "tools that FAIL at once"
       # Argv non-exposure on WINDOWS: the argv sampler's framed observer (a PowerShell loop over Win32_Process
       # CommandLine) and the mint-gate argv rows run HERE, and the next step fails unless the named rows PASSED (a skip,
       # or a NOT_EVALUATED that skips at run time, would otherwise read as green).

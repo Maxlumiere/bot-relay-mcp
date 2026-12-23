@@ -86,6 +86,10 @@ export const chainCacheKey = (p: string, st: { ino: bigint; ctimeNs: bigint; mti
  * the rows count the reads a /health pays (tests/first-health-warm.test.ts).
  */
 export const windowsChainReadsForTests = { uncached: 0 };
+/** TESTS ONLY: forget every cached chain verdict, as a fresh process has. */
+export function _clearWindowsChainCacheForTests(): void {
+  windowsChainCache.clear();
+}
 function windowsFaults(p: string): string[] {
   let st: fs.BigIntStats;
   try {
