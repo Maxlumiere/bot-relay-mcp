@@ -43,7 +43,8 @@ function runWithListing(listing: string): { status: number | null; out: string }
   fs.writeFileSync(path.join(bin, "npm"), `#!/bin/sh\ncat "${listingFile}"\n`, { mode: 0o755 });
   const r = spawnSync("/bin/bash", ["-c", `set -u\nset -o pipefail\nPROJECT_ROOT="${TMP}"\n${packContentsFunction()}\nnpm_pack_contents`], {
     encoding: "utf8",
-    env: { PATH: `${bin}:/usr/bin:/bin`, HOME: TMP },
+    // node's own directory too: the step parses the listing with node (its stub npm still comes first)
+    env: { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: TMP },
     timeout: 60_000,
   });
   return { status: r.status, out: `${r.stdout}${r.stderr}` };
@@ -89,5 +90,38 @@ describe("pre-publish gate: npm pack contents under pipefail", () => {
     const r = runWithListing(out);
     expect(r.status, `must fail\n${r.out}`).toBe(1);
     expect(r.out, "named, never a SKIP").not.toMatch(/SKIP/);
+  });
+
+  it("each failure is NAMED: empty, not JSON, not a listing (no listing), and a listing without the file (missing)", () => {
+    const noListing = /npm pack --dry-run --json gave no pack listing: /;
+    expect(runWithListing("").out).toMatch(new RegExp(`${noListing.source}the output is empty`));
+    expect(runWithListing('not JSON "docs/agents/external-cli-setup.md"').out).toMatch(new RegExp(`${noListing.source}the output is not JSON \\(`));
+    expect(runWithListing('{"files":"docs/agents/external-cli-setup.md"}').out).toMatch(new RegExp(`${noListing.source}the output is JSON but not a pack listing`));
+    const empty = runWithListing('[{"files":[],"note":"docs/agents/external-cli-setup.md"}]');
+    expect(empty.out).toMatch(/Required tarball files missing from npm pack output:\n {2}- docs\/agents\/external-cli-setup\.md/);
+  });
+
+  it("only an EXACT files[].path counts: the path with a suffix, in another folder, or as a prefix of another path is missing", () => {
+    for (const p of ["docs/agents/external-cli-setup.md.bak", "x/docs/agents/external-cli-setup.md", "docs/agents/external-cli-setup"]) {
+      const r = runWithListing(listing(p, 3));
+      expect(r.status, `${p} is not the file\n${r.out}`).toBe(1);
+      expect(r.out).toMatch(/Required tarball files missing from npm pack output:\n {2}- docs\/agents\/external-cli-setup\.md/);
+    }
+  });
+
+  it("a REAL npm pack listing of this checkout (npm pack --dry-run --json --ignore-scripts): present", () => {
+    const real = spawnSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
+      cwd: REPO,
+      encoding: "utf8",
+      env: { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: TMP, npm_config_cache: path.join(TMP, "npm-cache") },
+      timeout: 120_000,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    expect(real.status, `npm pack --dry-run ran\n${real.stderr}`).toBe(0);
+    const paths = (JSON.parse(real.stdout) as Array<{ files: Array<{ path: string }> }>).flatMap((p) => p.files.map((x) => x.path));
+    expect(paths, "the real listing carries the doc (package.json files)").toContain("docs/agents/external-cli-setup.md");
+    const r = runWithListing(real.stdout);
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toMatch(/npm pack carries 1 required cross-linked doc/);
   });
 });

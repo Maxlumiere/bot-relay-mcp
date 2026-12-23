@@ -1054,18 +1054,46 @@ npm_pack_contents() {
     echo "  SKIP  npm pack --dry-run --json failed (network or registry)"
     return 0
   }
+  # The listing is PARSED, and a required file counts only as an exact files[].path of it: text anywhere else in the
+  # output (a note, an error message, a non-JSON answer) proves nothing. Output that is empty, not JSON, or not a pack
+  # listing FAILS, named (never a SKIP). node reads ALL of its input from a here-string, so no pipe can end early: a
+  # pipe into `grep -q` once read a PRESENT file as missing (the listing outgrew the pipe's buffer, grep exited on its
+  # match, printf died on SIGPIPE, and `set -o pipefail` turned the match into a failure: MEASURED on CI, 23 Dec;
+  # tests/pre-publish-pack-contents-pipefail.test.ts). Exit 0: all present; 1: the missing paths, one per line; 2: not
+  # a listing, the reason. No jq dependency.
+  local verdict rc
+  verdict=$(node -e '
+    let s = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (d) => (s += d)).on("end", () => {
+      let v;
+      try { v = JSON.parse(s); } catch (e) { console.log(s.trim() === "" ? "the output is empty" : "the output is not JSON (" + e.message + ")"); process.exit(2); }
+      const isListing = Array.isArray(v) && v.length > 0 && v.every((p) => p !== null && typeof p === "object" && Array.isArray(p.files) && p.files.every((x) => x !== null && typeof x === "object" && typeof x.path === "string"));
+      if (!isListing) { console.log("the output is JSON but not a pack listing (an array of packages, each with files[].path)"); process.exit(2); }
+      const have = new Set(v.flatMap((p) => p.files.map((x) => x.path)));
+      const miss = process.argv.slice(1).filter((f) => !have.has(f));
+      for (const f of miss) console.log(f);
+      process.exit(miss.length ? 1 : 0);
+    });
+  ' "${required[@]}" <<<"$pack_out")
+  rc=$?
+  if [ "$rc" -eq 2 ]; then
+    echo "npm pack --dry-run --json gave no pack listing: $verdict" >&2
+    echo "  (the required files cannot be shown present, so the step fails)" >&2
+    return 1
+  elif [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+    echo "npm pack contents: the listing reader failed (exit $rc): $verdict" >&2
+    return 1
+  fi
   local missing=()
   local f
-  for f in "${required[@]}"; do
-    # The JSON output is one large blob; look for the quoted path IN the variable, with no pipe. A pipe into
-    # `grep -q` read a PRESENT file as missing: once the listing outgrew a pipe's buffer, grep matched and exited
-    # early, printf died writing the rest (SIGPIPE), and `set -o pipefail` turned the match into a failure (MEASURED
-    # on CI, 23 Dec; tests/pre-publish-pack-contents-pipefail.test.ts). Avoid jq dep.
-    case "$pack_out" in
-      *"\"$f\""*) ;;
-      *) missing+=("$f") ;;
-    esac
-  done
+  if [ "$rc" -eq 1 ]; then
+    while IFS= read -r f; do
+      [ -n "$f" ] && missing+=("$f")
+    done <<<"$verdict"
+    # exit 1 always names at least one path; an empty list here would be the reader's fault, never a pass
+    [ ${#missing[@]} -gt 0 ] || missing=("(the listing reader exited 1 and named no path)")
+  fi
   if [ ${#missing[@]} -gt 0 ]; then
     echo "Required tarball files missing from npm pack output:" >&2
     for f in "${missing[@]}"; do echo "  - $f" >&2; done
