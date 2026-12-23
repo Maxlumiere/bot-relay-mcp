@@ -25,7 +25,7 @@ import path from "path";
 import type { SpawnSyncReturns } from "child_process";
 import { spawnSystem } from "../src/system-binary.js";
 import { fsPermsSeamsForTests, _resetFsPermsCachesForTests, setSystemSpawnDeadline, sidUnreadable, windowsOwnerFault, windowsUserSid } from "../src/fs-perms.js";
-import { ensureMintSecret, readMintSecret } from "../src/mint-secret.js";
+import { ensureMintSecret, readMintSecret, _clearWindowsChainCacheForTests } from "../src/mint-secret.js";
 import { log } from "../src/logger.js";
 
 const DIED = 0xc0000142; // 3221225794
@@ -155,8 +155,10 @@ describe("Windows: a second death is not cached (a real registration secret, rea
       expect(() => readMintSecret(dir), "the first check: the SID unreadable").toThrow(/0xC0000142/);
       expect(readMintSecret(dir), "the next check, with no restart").not.toBeNull();
 
-      // the owner token: the probe's icacls /grant dies on both attempts once; then the tools are real
+      // the owner token: the probe's icacls /grant dies on both attempts once; then the tools are real. EVERY cache a
+      // fresh process lacks is cleared, the chain verdicts included, so the first check really reaches the probe.
       _resetFsPermsCachesForTests();
+      _clearWindowsChainCacheForTests();
       let probeDeaths = 2;
       fsPermsSeamsForTests.spawn = ((name: string, args: string[], opts: Parameters<typeof spawnSystem>[2]) => {
         if (name === "icacls" && probeDeaths > 0 && args[1] === "/inheritance:r" && /relay-owner-probe-/.test(args[0] ?? "")) {
@@ -172,6 +174,38 @@ describe("Windows: a second death is not cached (a real registration secret, rea
         first = err as Error;
       }
       console.log(`ROW e (owner token): the first check after the probe died twice: ${first instanceof Error ? `refused: ${first.message}` : "read"}`);
+      expect(probeDeaths, "the stub's two deaths were used: the first check reached the probe").toBe(0);
+      expect(first, "the first check, its probe dead: REFUSED").toBeInstanceOf(Error);
+      expect((first as Error).message).toMatch(/could not be read/);
+      expect(readMintSecret(dir), "the next check, with no restart").not.toBeNull();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "win32")("g. the owner-token probe's icacls /remove dies on both attempts (its grant worked): the first check is refused and NOT cached; the next check, the tools real, reads the secret with no restart", () => {
+    const dir = fresh();
+    try {
+      _clearWindowsChainCacheForTests();
+      // the probe's FIRST /remove dies on both attempts; every other run is the real tool
+      let removeDeaths = 2;
+      fsPermsSeamsForTests.spawn = ((name: string, args: string[], opts: Parameters<typeof spawnSystem>[2]) => {
+        if (name === "icacls" && removeDeaths > 0 && args[1] === "/remove" && /relay-owner-probe-/.test(args[0] ?? "")) {
+          removeDeaths--;
+          return result(died());
+        }
+        return real(name as Tool, args, opts, name as Tool);
+      }) as typeof spawnSystem;
+      let first: string | null | Error;
+      try {
+        first = readMintSecret(dir);
+      } catch (err) {
+        first = err as Error;
+      }
+      console.log(`ROW g: the first check after the probe's /remove died twice: ${first instanceof Error ? `refused: ${first.message}` : "read"}`);
+      expect(removeDeaths, "the stub's two deaths were used: the probe ran a /remove").toBe(0);
+      expect(first, "the first check, its probe's /remove dead: REFUSED").toBeInstanceOf(Error);
+      expect((first as Error).message, "refused as UNREAD (never a verdict computed without this user's spelling)").toMatch(/could not be read/);
       expect(readMintSecret(dir), "the next check, with no restart").not.toBeNull();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
