@@ -374,6 +374,27 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
     expect(String(out.result), "a real node answered --version").toMatch(/^v\d+\./);
   });
 
+  /**
+   * The parent test on the runner: a PATH folder OUTSIDE the working folder whose node.exe is a FILE link to the
+   * planted node.exe directly in the working folder. A file link needs a privilege the runner's user may lack: when it
+   * cannot be made, the row SAYS so (stderr) and asserts the refusal is EPERM; the logic itself is in the fs-seam rows
+   * (tests/sec-107-path-program.test.ts), including the drive-root case the runner cannot plant.
+   */
+  it("a PATH candidate that is a FILE LINK to a program directly in the working folder is refused (the parent test)", () => {
+    const linkDir = path.join(d.root, "file-link-bin");
+    fs.mkdirSync(linkDir, { recursive: true });
+    try {
+      fs.symlinkSync(path.join(d.plantedCwd, "node.exe"), path.join(linkDir, "node.exe"), "file");
+    } catch (err) {
+      process.stderr.write(`[sec107] a file link could not be made on this runner: ${String(err)}\n`);
+      expect((err as NodeJS.ErrnoException).code, "the only acceptable reason is a missing privilege").toBe("EPERM");
+      return;
+    }
+    const out = runChild("fleet-node", d.plantedCwd, { SEC107_PATH_FIRST: linkDir });
+    expect(plantsThatRan(), `no planted node ran (result ${JSON.stringify(out.result)})`).toEqual([]);
+    expect(String(out.result), "a real node answered --version").toMatch(/^v\d+\./);
+  });
+
   it("KNOWN-GOOD: a normal PATH entry is accepted, and the candidate's REALPATH is returned (a junction spelling resolves to the real node.exe)", () => {
     const out = runChild("path-program", d.cleanCwd, { SEC107_PATH_FIRST: d.nodeJunction, SEC107_NAME: "node.exe" });
     expect(String(out.result).toLowerCase()).toBe(fs.realpathSync.native(process.execPath).toLowerCase());

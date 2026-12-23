@@ -138,6 +138,29 @@ describe("#107 pathProgram (Codex R1 B2): REAL paths are judged against the work
     expect(pathProgram("node.exe", { Path: `C:\\;${PATH_TAIL}` }, "win32", fs, "C:\\")).toBe("C:\\Program Files\\nodejs\\node.exe");
   });
 
+  it("Codex R2: cwd at a DRIVE ROOT, a PATH entry elsewhere whose candidate is a LINK to a program in the root: refused (the parent test)", () => {
+    // cwd C:\, PATH C:\bin, and C:\bin\node.exe links to C:\node.exe: a bare-name lookup in C:\ would find that file.
+    const fs = fakeFs({ files: ["C:\\node.exe"], real: { "C:\\bin\\node.exe": "C:\\node.exe" } });
+    fs.stat = ((orig) => (p: string) => { const k = orig(p); return p.toLowerCase() === "c:\\bin\\node.exe" ? "file" : k; })(fs.stat);
+    expect(pathProgram("node.exe", { Path: "C:\\bin" }, "win32", fs, "C:\\")).toBeNull();
+  });
+
+  it("the parent test also holds at a non-root working folder: a candidate linking to a file DIRECTLY in the working folder is refused", () => {
+    const fs = fakeFs({ files: ["C:\\work\\repo\\node.exe", "C:\\Program Files\\nodejs\\node.exe"], real: { "C:\\bin\\node.exe": "C:\\work\\repo\\node.exe" } });
+    fs.stat = ((orig) => (p: string) => { const k = orig(p); return p.toLowerCase() === "c:\\bin\\node.exe" ? "file" : k; })(fs.stat);
+    expect(pathProgram("node.exe", { Path: "C:\\bin;C:\\Program Files\\nodejs" }, "win32", fs, CWD)).toBe("C:\\Program Files\\nodejs\\node.exe");
+  });
+
+  it("an ENTRY that is a junction to the working folder at a drive root is skipped (its realpath equals the working folder)", () => {
+    const fs = fakeFs({ files: ["C:\\node.exe", "C:\\Program Files\\nodejs\\node.exe"], real: { "C:\\j": "C:\\" } });
+    expect(pathProgram("node.exe", { Path: "C:\\j;C:\\Program Files\\nodejs" }, "win32", fs, "C:\\")).toBe("C:\\Program Files\\nodejs\\node.exe");
+  });
+
+  it("the working folder's realpath FAILS: FAIL CLOSED, null (never a lexical guess at the working folder)", () => {
+    const fs = fakeFs({ files: ["C:\\Program Files\\nodejs\\node.exe"], broken: ["C:\\gone"] });
+    expect(pathProgram("node.exe", { Path: "C:\\Program Files\\nodejs" }, "win32", fs, "C:\\gone")).toBeNull();
+  });
+
   it("an APP EXECUTION ALIAS (realpath fails): its link target is judged, and the alias is returned; a target in the working folder is skipped", () => {
     const alias = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe";
     const ok = fakeFs({ links: [alias], aliasTargets: { [alias]: "C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal_1\\wt.exe" } });
