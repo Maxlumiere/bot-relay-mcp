@@ -28,7 +28,7 @@ import path from "path";
 import os from "os";
 import http from "http";
 import { fileURLToPath } from "url";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
@@ -38,25 +38,6 @@ const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
 const BIN_RELAY = path.join(REPO_ROOT, "bin", "relay"); // the real CLI entry point (dispatches to dist/cli/send.js)
 const DASHBOARD_SECRET = "relay-send-test-dashboard-secret-0123456789ab"; // >= 32
 
-function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  return new Promise((resolve, reject) => {
-    const tick = (): void => {
-      const req = http.get({ host: "127.0.0.1", port, path: "/health" }, (r) => {
-        r.resume();
-        if (r.statusCode === 200) return resolve();
-        retry();
-      });
-      req.on("error", retry);
-      req.setTimeout(400, () => req.destroy());
-    };
-    const retry = (): void => {
-      if (Date.now() - start > timeoutMs) return reject(new Error("daemon not healthy in time"));
-      setTimeout(tick, 100);
-    };
-    tick();
-  });
-}
 
 async function rpc(port: number, name: string, args: Record<string, unknown>, extraHeaders: Record<string, string> = {}): Promise<any> {
   const resp = await fetch(`http://127.0.0.1:${port}/mcp`, {
@@ -102,7 +83,6 @@ describe("v2.24.2 — relay send survives operator-auth (ADR-0006 P1)", () => {
     expect(fs.existsSync(DIST_INDEX)).toBe(true);
     expect(fs.existsSync(BIN_RELAY)).toBe(true);
 
-    const PORT = await getFreePort();
     const ROOT = path.join(os.tmpdir(), "v2-24-2-relay-send-" + process.pid);
     if (fs.existsSync(ROOT)) fs.rmSync(ROOT, { recursive: true, force: true });
     fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
@@ -110,17 +90,13 @@ describe("v2.24.2 — relay send survives operator-auth (ADR-0006 P1)", () => {
     // dashboard_secret lives in the config FILE — no RELAY_DASHBOARD_SECRET env —
     // so the CLI's resolveDashboardSecret must read cfg.dashboard_secret (the 4th
     // resolver). http_secret is absent, proving http_secret is not what authorizes.
-    fs.writeFileSync(
-      CONFIG_PATH,
-      JSON.stringify({ transport: "http", http_port: PORT, http_host: "127.0.0.1", dashboard_secret: DASHBOARD_SECRET }),
-      { mode: 0o600 },
-    );
+    // The config carries no port yet: the port is the one the daemon is ready on, written in below.
+    const cfg = { transport: "http", http_host: "127.0.0.1", dashboard_secret: DASHBOARD_SECRET };
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg), { mode: 0o600 });
 
     const daemonEnv = {
       ...process.env,
       RELAY_TRANSPORT: "http",
-      RELAY_HTTP_PORT: String(PORT),
-      RELAY_HTTP_HOST: "127.0.0.1",
       RELAY_HOME: ROOT,
       RELAY_DB_PATH: path.join(ROOT, "relay.db"),
       RELAY_CONFIG_PATH: CONFIG_PATH,
@@ -128,12 +104,17 @@ describe("v2.24.2 — relay send survives operator-auth (ADR-0006 P1)", () => {
       RELAY_AGENT_NAME: "",
       RELAY_DASHBOARD_SECRET: "", // force the daemon onto config.dashboard_secret too
     };
-    const child = spawn("node", [DIST_INDEX], { env: daemonEnv, stdio: ["ignore", "pipe", "pipe"] });
-    let daemonErr = "";
-    child.stderr.on("data", (d: Buffer) => { daemonErr += d.toString(); });
+    // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+    // a daemon that never comes up fails here with its stderr (the helper already killed it).
+    const started = await spawnDaemonReady({ args: [DIST_INDEX], env: daemonEnv }).catch((err: unknown) => {
+      fs.rmSync(ROOT, { recursive: true, force: true });
+      throw err;
+    });
+    const child = started.child;
+    const PORT = started.port;
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify({ ...cfg, http_port: PORT }), { mode: 0o600 });
 
     try {
-      await waitForHealth(PORT, 8000);
 
       // register sender + receiver over /mcp (agent transport — no dashboard secret needed).
       // PR-D: creating a name over HTTP needs the daemon's registration secret (beside its RELAY_DB_PATH).
@@ -206,5 +187,5 @@ describe("v2.24.2 — relay send survives operator-auth (ADR-0006 P1)", () => {
     } finally {
       await stopAndRemove(child, ROOT);
     }
-  }, 30000);
+  }, 30000 + SPAWN_READY_WORST_MS);
 });

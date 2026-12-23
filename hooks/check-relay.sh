@@ -682,6 +682,11 @@ relay_mail_unreadable() {
   why=$(printf '%s' "$1" | tr -cd 'A-Za-z0-9 _./:()=,-' | cut -c1-200)
   echo "[RELAY] relay unreadable: pending mail for $AGENT_NAME could not be read at session start. Mail may be waiting: call get_messages. (relay pending $AGENT_NAME shows the reason.)"
   echo "[bot-relay] local mail read failed for $AGENT_NAME: $why. Pending mail NOT delivered to context; no HTTP fallback." >&2
+  # Of an agent this hook has just left unregistered, the read can only say "the wrong instance's DB, or an agent that has
+  # never registered": as a verdict it sends its reader to the wrong place. The reason is the skipped registration.
+  if [ -n "${RELAY_REGISTER_SKIPPED:-}" ]; then
+    case "$why" in *" is not registered in "*) relay_degrade "$RELAY_REGISTER_SKIPPED"; return 0 ;; esac
+  fi
   relay_degrade "relay unreadable: ${why:-the local relay mailbox could not be read}"
 }
 
@@ -898,6 +903,7 @@ RELAY_CRED_OK=0
 RELAY_CURL_GUARD=(-q --noproxy '*')
 _door_bin="$(cd "$HOOKS_DIR/.." 2>/dev/null && pwd)/bin/relay"
 _cred_why=""
+_no_owner_record=0
 _local_db=0
 [ "${RELAY_RES_KIND:-error}" != error ] && [ "${RELAY_RES_EXISTS:-}" = true ] && _local_db=1
 if relay_remote_declared; then
@@ -912,6 +918,7 @@ elif [ "$_local_db" = 1 ]; then
   case "${RELAY_RES_HOOK_DB:-}" in
     http|sqlite3)
       if [ -z "${RELAY_RES_OWNER_ENDPOINT:-}" ]; then
+        _no_owner_record=1
         _cred_why="this DB has no valid owner record (no daemon, or one too old to write it): restart the relay daemon if it is running"
       elif ! relay_budget_for "the owner door check" 2; then
         _cred_why="no time budget left for the owner door check"
@@ -1439,6 +1446,19 @@ elif [ "$RELAY_VERDICT" = "HEALTHY" ] && command -v relay_verdict_set >/dev/null
     relay_verdict_set "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$RELAY_MINT_SECRET_FILE\""
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && printf '%s' "${REG_BODY:-}" | grep -qE '"isError":[[:space:]]*true'; then
     relay_verdict_set "REGISTER_FAILED" "register_agent returned an error (for example the name is held by another live agent)" " agent=\"$AGENT_NAME\""
+  fi
+fi
+
+# A registration skipped because the DB has no valid owner record, while the daemon answers, is a fault of its own: named.
+# (A daemon that does not answer has its branches above; the words here are for the mail read alone.) The mail read runs
+# next and takes the reason from RELAY_REGISTER_SKIPPED (relay_mail_unreadable).
+RELAY_REGISTER_SKIPPED=""
+if [ "$_no_owner_record" = 1 ] && [ "$SKIP_REGISTER" -eq 0 ]; then
+  if [ "$DAEMON_REACHABLE" = 0 ]; then
+    RELAY_REGISTER_SKIPPED="daemon unreachable: register skipped, wake may be unavailable"
+  else
+    RELAY_REGISTER_SKIPPED="registration skipped: no owner record (the relay daemon has just started, or is too old to write one)"
+    command -v relay_verdict_raise >/dev/null 2>&1 && relay_verdict_raise "DEGRADED" "$RELAY_REGISTER_SKIPPED" " agent=\"$AGENT_NAME\"" other
   fi
 fi
 
