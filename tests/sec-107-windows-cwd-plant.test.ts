@@ -56,11 +56,12 @@ const require = createRequire(import.meta.url);
 const cp = require("child_process");
 const pids = [];
 const realSpawn = cp.spawn;
-cp.spawn = function (...a) { const c = realSpawn.apply(this, a); if (c && c.pid) pids.push(c.pid); return c; };
+const calls = [];
+cp.spawn = function (...a) { calls.push({ file: a[0], args: Array.isArray(a[1]) ? a[1] : [] }); const c = realSpawn.apply(this, a); if (c && c.pid) pids.push(c.pid); return c; };
 syncBuiltinESMExports();
 const [, , mode, distDir] = process.argv;
 const dist = (p) => pathToFileURL(path.join(distDir, p)).href;
-const out = { mode, pids, cwd: process.cwd() };
+const out = { mode, pids, calls, cwd: process.cwd() };
 try {
   if (mode === "control-bare-cmd") {
     const r = cp.spawnSync("cmd.exe", ["/c", "exit", "0"], { encoding: "utf-8" });
@@ -82,6 +83,7 @@ try {
   } else if (mode === "has-binary") {
     const { defaultHasBinary } = await import(dist("spawn/dispatcher.js"));
     out.result = defaultHasBinary("wt.exe");
+    out.cmd = defaultHasBinary("cmd.exe");
   } else if (mode === "fleet-node") {
     const { realSystemDeps } = await import(dist("fleet-system.js"));
     out.result = realSystemDeps.nodeOnPath();
@@ -96,8 +98,14 @@ try {
     const { pickDriver } = await import(dist("cli/open.js"));
     const d = pickDriver("win32", "http://127.0.0.1:9/");
     out.command = d.command;
-    const r = cp.spawnSync(d.command, ["/c", "exit", "0"], { encoding: "utf-8" });
-    out.status = r.status;
+  } else if (mode === "open-run") {
+    // relay open, for real, with a URL holding "&whoami" (Codex #567 R1 B1).
+    const { run } = await import(dist("cli/open.js"));
+    out.code = await run(["--url", process.env.SEC107_URL]);
+    await new Promise((r) => setTimeout(r, 3000));
+  } else if (mode === "path-program") {
+    const { pathProgram } = await import(dist("system-binary.js"));
+    out.result = pathProgram(process.env.SEC107_NAME);
   } else {
     throw new Error("unknown mode " + mode);
   }
@@ -121,6 +129,12 @@ interface Dirs {
   sentinelDir: string;
   /** A folder put FIRST on PATH, holding a batch wt.cmd (never run: a batch file goes through cmd.exe's parser). */
   batchDir: string;
+  /** A folder UNDER the planted working folder (like an npm-run node_modules\.bin), holding a planted node.exe. */
+  nestedBin: string;
+  /** A junction OUTSIDE the working folder whose target is nestedBin (inside it). */
+  junctionIn: string;
+  /** A junction to the real node's folder: the same node.exe by another spelling. */
+  nodeJunction: string;
   child: string;
   home: string;
 }
@@ -135,7 +149,7 @@ function killTree(pid: number): void {
 /** Every ".ran" marker under the test's folders, as "<folder>\<plant>" → its content. */
 function markers(): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const dir of [d.plantedCwd, d.cleanCwd, d.agentDir, d.metaAgentDir, d.sentinelDir, d.batchDir]) {
+  for (const dir of [d.plantedCwd, d.cleanCwd, d.agentDir, d.metaAgentDir, d.sentinelDir, d.batchDir, d.nestedBin]) {
     for (const f of fs.readdirSync(dir)) if (f.endsWith(".ran")) out[path.join(dir, f)] = fs.readFileSync(path.join(dir, f), "utf-8");
   }
   return out;
@@ -190,6 +204,9 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
       metaAgentDir: path.join(root, "ag&ent%PATH%^dir"),
       sentinelDir: path.join(root, "sentinel"),
       batchDir: path.join(root, "batch"),
+      nestedBin: path.join(root, "untrusted", "node_modules", ".bin"),
+      junctionIn: path.join(root, "junction-in"),
+      nodeJunction: path.join(root, "node-junction"),
       child: path.join(root, "child.mjs"),
       home: path.join(root, "home"),
     };
@@ -202,7 +219,12 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
     const csc = path.win32.join(process.env.SystemRoot!, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
     const c = spawnSync(csc, ["/nologo", "/target:exe", `/out:${exe}`, src], { encoding: "utf-8", timeout: 120_000 });
     if (!fs.existsSync(exe)) throw new Error(`HARNESS: csc could not build the planted exe (${csc}, status ${c.status}): ${c.stdout} ${c.stderr} ${c.error?.message ?? ""}`);
-    for (const n of ["cmd.exe", "powershell.exe", "wt.exe", "node.exe", "where.exe", "claude.exe"]) fs.copyFileSync(exe, path.join(d.plantedCwd, n));
+    for (const n of ["cmd.exe", "powershell.exe", "wt.exe", "node.exe", "where.exe", "claude.exe", "whoami.exe"]) fs.copyFileSync(exe, path.join(d.plantedCwd, n));
+    fs.mkdirSync(d.nestedBin, { recursive: true });
+    fs.copyFileSync(exe, path.join(d.nestedBin, "node.exe"));
+    // Junctions need no privilege on Windows (file symlinks may: their logic is unit-tested through the fs seam).
+    fs.symlinkSync(d.nestedBin, d.junctionIn, "junction");
+    fs.symlinkSync(path.dirname(process.execPath), d.nodeJunction, "junction");
     for (const dir of [d.agentDir, d.metaAgentDir]) for (const n of ["cmd.exe", "powershell.exe", "claude.exe"]) fs.copyFileSync(exe, path.join(dir, n));
     fs.copyFileSync(exe, path.join(d.sentinelDir, "claude.exe"));
   }, 180_000);
@@ -236,6 +258,7 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
     await settle();
     const detachedReached = fs.existsSync(sentinelMarker());
     const plantsDetached = plantsThatRan();
+    fs.rmSync(sentinelMarker(), { force: true }); // the attached phase must reach the agent CLI on its own (Codex R1 nit)
     const attached = runChild("diag-row", cwd, extra);
     process.stderr.write(`[sec107] spawn ${JSON.stringify(extra)} from ${cwd}: detached result ${JSON.stringify(real.result)}, detached reached the agent CLI: ${detachedReached}; attached run ${JSON.stringify(attached.ran)}\n`);
     expect(plantsDetached, `no planted program ran from the REAL (detached) spawn (result ${JSON.stringify(real.result)})`).toEqual([]);
@@ -267,9 +290,10 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
     expect(await spawnRow(d.cleanCwd, { ...extra, SEC107_AGENT_CWD: d.metaAgentDir }, detachedMustReach), "the folder's name taken literally").toBe(d.metaAgentDir);
   }, 120_000);
 
-  it("the spawn probe (is wt.exe installed?) started from the PLANTED folder: no plant runs", () => {
+  it("the spawn probe (is wt.exe installed?) started from the PLANTED folder: no plant runs, and an installed program (cmd.exe) IS found", () => {
     const out = runChild("has-binary", d.plantedCwd);
     expect(plantsThatRan(), `no planted program ran (probe said ${JSON.stringify(out.result)})`).toEqual([]);
+    expect(out.cmd, "POSITIVE CONTROL: the probe finds the system cmd.exe (a probe that answers false for everything fails here)").toBe(true);
   });
 
   it("the fleet view's node on PATH, read from the PLANTED folder: no plant runs, and it reads a real node version", () => {
@@ -293,16 +317,58 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
     expect((out.started as { status?: number })?.status, "the real powershell ran `exit 0`").toBe(0);
   });
 
-  it("relay open's program, started from the PLANTED folder: no plant runs, and it is an absolute path", () => {
+  it("relay open's program is an absolute System32 path", () => {
     const out = runChild("open-driver", d.plantedCwd);
-    expect(plantsThatRan(), `no planted program ran (command ${JSON.stringify(out.command)})`).toEqual([]);
     expect(path.win32.isAbsolute(String(out.command)), `an absolute program path (got ${JSON.stringify(out.command)})`).toBe(true);
-    expect(out.status, "the real cmd.exe ran /c exit 0").toBe(0);
+    expect(path.win32.dirname(String(out.command)).toLowerCase()).toBe(path.win32.join(process.env.SystemRoot!, "System32").toLowerCase());
   });
+
+  /**
+   * Codex #567 R1 B1: relay open, run for real from the planted folder, with a URL holding "&whoami". Through cmd's
+   * `start`, the "&" would end the command and cmd would look for whoami in the working folder first. Nothing but the
+   * one launch may run, and it must carry the whole URL. (The launch opens the runner's default browser at a refused
+   * address; it is not a process this test can own.)
+   */
+  it("relay open with a URL holding &whoami, from the PLANTED folder: one launch carrying the WHOLE URL, and nothing else runs", async () => {
+    const url = "http://127.0.0.1:9/&whoami";
+    const out = runChild("open-run", d.plantedCwd, { SEC107_URL: url });
+    await settle(3_000);
+    const calls = out.calls as Array<{ file: string; args: string[] }>;
+    process.stderr.write(`[sec107] open-run: code ${JSON.stringify(out.code)}, calls ${JSON.stringify(calls)}\n`);
+    expect(plantsThatRan(), `nothing else ran: no planted whoami (calls ${JSON.stringify(calls)})`).toEqual([]);
+    expect(out.code, "relay open succeeded").toBe(0);
+    expect(calls, "exactly one launch").toHaveLength(1);
+    expect(calls[0].args, "the launch carries the whole URL as one argument").toContain(url);
+    expect(path.win32.basename(calls[0].file).toLowerCase(), "never through cmd.exe").not.toBe("cmd.exe");
+  }, 60_000);
 
   it("a batch wt.cmd FIRST on PATH is never run (pathProgram matches the exact .exe; no PATHEXT, no cmd.exe parse)", async () => {
     await spawnRow(d.cleanCwd, { SEC107_PATH_FIRST: d.batchDir, SEC107_AGENT_CWD: d.cleanCwd }, false);
   }, 120_000);
+
+  /**
+   * Codex #567 R1 B2 (design ruling): the PATH walk judges REAL paths. An entry whose realpath equals or
+   * is under the working folder's realpath is skipped, and what is returned (and spawned) is the candidate's realpath.
+   */
+  it.each([
+    ["a PATH entry EQUAL to the working folder", () => d.plantedCwd],
+    ["a PATH entry UNDER the working folder (node_modules\\.bin)", () => d.nestedBin],
+    ["a drive-rooted PATH entry that is a JUNCTION into the working folder", () => d.junctionIn],
+  ])("%s is skipped: the fleet node check runs the real node, no plant", (_label, entry) => {
+    const out = runChild("fleet-node", d.plantedCwd, { SEC107_PATH_FIRST: entry() });
+    expect(plantsThatRan(), `no planted node ran (result ${JSON.stringify(out.result)})`).toEqual([]);
+    expect(String(out.result), "a real node answered --version").toMatch(/^v\d+\./);
+  });
+
+  it("KNOWN-GOOD: a normal PATH entry is accepted, and the candidate's REALPATH is returned (a junction spelling resolves to the real node.exe)", () => {
+    const out = runChild("path-program", d.cleanCwd, { SEC107_PATH_FIRST: d.nodeJunction, SEC107_NAME: "node.exe" });
+    expect(String(out.result).toLowerCase()).toBe(fs.realpathSync.native(process.execPath).toLowerCase());
+  });
+
+  it("the node-on-PATH check reads the SAME version when PATH reaches this node by another spelling (no false warning)", () => {
+    const out = runChild("fleet-node", d.cleanCwd, { SEC107_PATH_FIRST: d.nodeJunction });
+    expect(out.result).toBe(process.version);
+  });
 
   it("the resolver answers ABSOLUTE system paths for powershell.exe and cmd.exe, and wt.exe is absolute or absent", () => {
     const root = process.env.SystemRoot!;
