@@ -31,7 +31,7 @@ import { sameFileIdentity } from "./file-identity.js";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
-import { restrictToOwnerWindows, windowsForeignAllowSids, windowsOwnerFault, windowsOwnerInfo, windowsOwnerProbeNote } from "./fs-perms.js";
+import { currentSystemSpawnDeadline, restrictToOwnerWindows, windowsForeignAllowSids, windowsOwnerFault, windowsOwnerInfo, windowsOwnerProbeNote } from "./fs-perms.js";
 
 export const MINT_SECRET_DIR = "secrets";
 export const MINT_SECRET_FILE = "mint.secret";
@@ -111,6 +111,9 @@ function windowsFaults(p: string): string[] {
   const ownerFault = windowsOwnerFault(p);
   if (ownerFault && /could not be read|could not be$/.test(ownerFault)) return [...faults, ownerFault]; // never cached
   if (ownerFault) faults.push(ownerFault);
+  // Under a system-tool deadline, only a clean verdict is cached: a fault may only be the deadline, or a verdict
+  // computed without this user's SDDL spelling (ruling 11eac91d).
+  if (faults.length > 0 && currentSystemSpawnDeadline() !== null) return faults;
   if (windowsChainCache.size > 64) windowsChainCache.clear();
   windowsChainCache.set(key, faults);
   return faults;

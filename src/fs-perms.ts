@@ -123,6 +123,27 @@ let systemSpawnDeadlineMs: number | null = null;
 export function setSystemSpawnDeadline(deadlineMs: number | null): void {
   systemSpawnDeadlineMs = deadlineMs;
 }
+/** The deadline every tool spawned here is bounded by now (epoch ms), or null when none is set. */
+export function currentSystemSpawnDeadline(): number | null {
+  return systemSpawnDeadlineMs;
+}
+
+/**
+ * Run SYNCHRONOUS `fn` with every system tool it spawns here bounded to `ms` from now (ruling 11eac91d): the previous
+ * deadline is saved and restored in a finally, so a throw restores it too. A tool still running at the deadline is
+ * KILLED (spawnSync's timeout). LIMIT: a process Windows cannot kill is not covered by this bound. While a deadline is
+ * set, only SUCCESSES are cached (the SID, the owner token, a chain verdict): a failure that may only be the deadline
+ * is returned, never cached. `fn` must not return a promise: the bound ends when it returns.
+ */
+export function withSystemSpawnDeadline<T>(ms: number, fn: () => T): T {
+  const previous = systemSpawnDeadlineMs;
+  systemSpawnDeadlineMs = Date.now() + ms;
+  try {
+    return fn();
+  } finally {
+    systemSpawnDeadlineMs = previous;
+  }
+}
 /** TESTS ONLY: a stand-in for spawnSystem (null: the real one). */
 export const fsPermsSeamsForTests: { spawn: typeof spawnSystem | null } = { spawn: null };
 const runSystem: typeof spawnSystem = (name, args, opts) =>
@@ -135,8 +156,10 @@ export function windowsUserSid(): string | null {
   if (currentUserSid !== undefined) return currentUserSid;
   const r = runSystem("whoami", ["/user", "/fo", "csv", "/nh"], { encoding: "utf-8", windowsHide: true });
   const m = r.status === 0 ? /"(S-1-[0-9-]+)"\s*$/m.exec(r.stdout ?? "") : null;
-  currentUserSid = m ? m[1] : null;
   currentUserSidFailure = m ? null : r.error instanceof SystemBinaryError ? r.error.message : `whoami exit ${r.status}: ${(r.stderr || r.stdout || "").trim().slice(0, 200)}`;
+  // Under a deadline, only a success is cached: a null here may only be the deadline (ruling 11eac91d).
+  if (!m && systemSpawnDeadlineMs !== null) return null;
+  currentUserSid = m ? m[1] : null;
   return currentUserSid;
 }
 
@@ -437,11 +460,17 @@ let ownerSddlToken: string | null | undefined;
 export let windowsOwnerProbeNote = "not probed";
 export function windowsOwnerSddlToken(): string | null {
   if (ownerSddlToken !== undefined) return ownerSddlToken;
+  // Under a deadline, only a success is cached: a null may only be the deadline (ruling 11eac91d).
+  const settle = (token: string | null): string | null => {
+    if (token !== null || systemSpawnDeadlineMs === null) ownerSddlToken = token;
+    return token;
+  };
   const sid = windowsUserSid();
   if (!sid) {
     windowsOwnerProbeNote = sidUnreadable();
-    return (ownerSddlToken = null);
+    return settle(null);
   }
+  let token: string | null = null;
   const dir = fs.mkdtempSync(pathJoin(osTmpdir(), "relay-owner-probe-"));
   try {
     const probe = pathJoin(dir, "probe");
@@ -453,16 +482,16 @@ export function windowsOwnerSddlToken(): string | null {
     const before = r.status === 0 ? windowsAllowSids(probe) : [];
     for (const t of before) if (/^S-1-[0-9-]+$/.test(t) && t !== sid) runSystem("icacls", [probe, "/remove", `*${t}`], { encoding: "utf-8", windowsHide: true });
     const tokens = r.status === 0 ? windowsAllowSids(probe) : [];
-    ownerSddlToken = tokens.length === 1 ? tokens[0] : null;
+    token = tokens.length === 1 ? tokens[0] : null;
     windowsOwnerProbeNote =
       r.status !== 0 ? `icacls exit ${r.status}: ${(r.stderr || r.stdout || "").trim()}` : `user ${sid} written as [${tokens.join(", ")}] (before removing the others: [${before.join(", ")}])`;
   } catch (err) {
-    ownerSddlToken = null;
+    token = null;
     windowsOwnerProbeNote = `probe failed: ${(err as Error).message}`;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-  return ownerSddlToken;
+  return settle(token);
 }
 
 /**
