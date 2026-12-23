@@ -595,7 +595,7 @@ jobs:
         run: npx vitest run tests/fs-perms-dll-init-retry.test.ts --reporter=verbose --reporter=json --outputFile.json=dll-init-win.json
       - name: "A system tool that dies while loading: the Windows rows PASSED (not skipped, not filtered away)"
         if: ${{ !cancelled() }}
-        run: node tools/ci/require-rows-passed.mjs dll-init-win.json "a. the code once, then a good read" "b. the code twice" "c. exit 1 with no output" "d. KNOWN-BAD" "e. whoami dies with the code on both attempts" "f. the deadline has passed" "g. the owner-token probe's icacls /remove dies"
+        run: node tools/ci/require-rows-passed.mjs dll-init-win.json "a. the code once, then a good read" "b. the code twice" "c. exit 1 with no output" "d. KNOWN-BAD" "e. whoami dies with the code on both attempts" "f. the deadline has passed" "g. the owner-token probe's icacls /remove dies" "h. whoami always dies" "i. PowerShell always exits 1" "j. a read that fails in prepareMintSecret"
       # Argv non-exposure on WINDOWS: the argv sampler's framed observer (a PowerShell loop over Win32_Process
       # CommandLine) and the mint-gate argv rows run HERE, and the next step fails unless the named rows PASSED (a skip,
       # or a NOT_EVALUATED that skips at run time, would otherwise read as green).

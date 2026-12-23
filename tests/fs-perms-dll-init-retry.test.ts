@@ -24,8 +24,10 @@ import os from "os";
 import path from "path";
 import type { SpawnSyncReturns } from "child_process";
 import { spawnSystem } from "../src/system-binary.js";
-import { fsPermsSeamsForTests, _resetFsPermsCachesForTests, setSystemSpawnDeadline, sidUnreadable, windowsOwnerFault, windowsUserSid } from "../src/fs-perms.js";
+import { fsPermsSeamsForTests, _resetFsPermsCachesForTests, setSystemSpawnDeadline, sidUnreadable, windowsOwnerFault, windowsUserSid, withSystemSpawnDeadline } from "../src/fs-perms.js";
+import * as mintSecretModule from "../src/mint-secret.js";
 import { ensureMintSecret, readMintSecret, _clearWindowsChainCacheForTests } from "../src/mint-secret.js";
+import { mintMode, prepareMintSecret } from "../src/mint-gate.js";
 import { log } from "../src/logger.js";
 
 const DIED = 0xc0000142; // 3221225794
@@ -209,6 +211,97 @@ describe("Windows: a second death is not cached (a real registration secret, rea
       expect(readMintSecret(dir), "the next check, with no restart").not.toBeNull();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+/**
+ * Ruling 1dcf0bac, THE HOLD (src/mint-secret.ts mintSecretChainFaults, Windows). A chain element that could not be READ
+ * (its tools failed) ends the read there: the answer is already no. For 1 s (a monotonic clock, from the end of that read)
+ * the same instance directory gets that same "could not be read" fault with no spawn. A real verdict and a clean chain
+ * behave as before; under a system-tool deadline the hold is neither set nor used. The rows read "/health" as the daemon
+ * does (mintMode(), on this instance), count every spawn, and move the hold's clock through its test seam.
+ */
+describe("Windows: the hold: a chain that could not be read is not read again for 1 s", () => {
+  const real = (name: string, args: string[], opts: Parameters<typeof spawnSystem>[2]) => spawnSystem(name, args, opts);
+  /** The hold's clock seam (src/mint-secret.ts): read through the module, so a tree without it fails on the counts first. */
+  const holdClock = () => (mintSecretModule as unknown as { mintChainHoldForTests?: { skewMs: number } }).mintChainHoldForTests;
+  let prevDbPath: string | undefined;
+  const instance = () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chain-hold-"));
+    fsPermsSeamsForTests.spawn = null;
+    ensureMintSecret(dir);
+    prevDbPath = process.env.RELAY_DB_PATH;
+    process.env.RELAY_DB_PATH = path.join(dir, "relay.db");
+    _resetFsPermsCachesForTests();
+    _clearWindowsChainCacheForTests();
+    return dir;
+  };
+  const done = (dir: string) => {
+    if (prevDbPath === undefined) delete process.env.RELAY_DB_PATH;
+    else process.env.RELAY_DB_PATH = prevDbPath;
+    const c = holdClock();
+    if (c) c.skewMs = 0;
+    fs.rmSync(dir, { recursive: true, force: true });
+  };
+  /** Count each tool's spawns; `fail` answers for the tools it names, the real tool runs for the rest. */
+  const counting = (fail: (name: string) => Run | null) => {
+    const calls: Record<string, number> = {};
+    fsPermsSeamsForTests.spawn = ((name: string, args: string[], opts: Parameters<typeof spawnSystem>[2]) => {
+      calls[name] = (calls[name] ?? 0) + 1;
+      const f = fail(name);
+      return f ? result(f) : real(name, args, opts);
+    }) as typeof spawnSystem;
+    return calls;
+  };
+
+  it.skipIf(process.platform !== "win32")("h. whoami always dies: 20 /health reads inside the hold make exactly 2 whoami spawns, all unavailable; past 1 s, with the real tools back: secret, with no restart", () => {
+    const dir = instance();
+    try {
+      const calls = counting((name) => (name === "whoami" ? died() : null));
+      const modes = Array.from({ length: 20 }, () => mintMode());
+      console.log(`ROW h: 20 /health reads: whoami spawns ${calls.whoami ?? 0}, modes ${[...new Set(modes)].join(",")}`);
+      expect(calls.whoami ?? 0, "whoami spawns for 20 /health reads (its one retry, then the hold)").toBe(2);
+      expect([...new Set(modes)], "every read inside the hold").toEqual(["unavailable"]);
+      fsPermsSeamsForTests.spawn = null;
+      const clock = holdClock();
+      expect(clock, "the hold's clock seam").toBeDefined();
+      clock!.skewMs += 1_001;
+      expect(mintMode(), "past 1 s, the real tools back, no restart").toBe("secret");
+    } finally {
+      done(dir);
+    }
+  });
+
+  it.skipIf(process.platform !== "win32")("i. PowerShell always exits 1: 20 /health reads inside the hold make exactly 1 PowerShell spawn, all unavailable", () => {
+    const dir = instance();
+    try {
+      const calls = counting((name) => (name === "powershell" ? { status: 1 } : null));
+      const modes = Array.from({ length: 20 }, () => mintMode());
+      console.log(`ROW i: 20 /health reads: powershell spawns ${calls.powershell ?? 0}, modes ${[...new Set(modes)].join(",")}`);
+      expect(calls.powershell ?? 0, "PowerShell spawns for 20 /health reads (no retry for exit 1, then the hold)").toBe(1);
+      expect([...new Set(modes)], "every read inside the hold").toEqual(["unavailable"]);
+    } finally {
+      done(dir);
+    }
+  });
+
+  it.skipIf(process.platform !== "win32")("j. a read that fails in prepareMintSecret does not stop the warm-up from reading; and a read that worked ends the hold", () => {
+    const dir = instance();
+    try {
+      const say = { info: () => undefined, warn: () => undefined, error: () => undefined };
+      const calls = counting((name) => (name === "whoami" ? died() : null));
+      expect(prepareMintSecret(true, null, say), "the start's read, whoami dead").toBe("unavailable");
+      const afterStart = calls.whoami ?? 0;
+      expect(mintMode(), "a /health inside the hold").toBe("unavailable");
+      expect(calls.whoami ?? 0, "... ran no tool: the start's failed read set the hold").toBe(afterStart);
+      // the real tools back; the warm-up runs under its system-tool deadline, where the hold is neither set nor used
+      const pass = counting(() => null);
+      expect(withSystemSpawnDeadline(2_000, () => mintMode()), "the warm-up, under its deadline, inside the hold").toBe("secret");
+      expect(Object.values(pass).reduce((a, b) => a + b, 0), "the warm-up READ (it ran the tools)").toBeGreaterThan(0);
+      expect(mintMode(), "the first /health after a warm-up that read: not held").toBe("secret");
+    } finally {
+      done(dir);
     }
   });
 });
