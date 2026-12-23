@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### The release gate no longer reads a present tarball file as missing
+
+- **Fixed (gate):** the "npm pack contents" step checks for each required file with no pipe. It piped the pack
+  listing into `grep -q` under `set -o pipefail`. Once the listing outgrew a pipe's buffer, the early match killed the
+  writer, and pipefail reported the file as missing. That could fail the gate at random.
+
 ### `@hono/node-server` 1.19.20
 
 - **Security:** the `@hono/node-server` override floor rises to `^1.19.20` in both manifests. 1.19.20 fixes six advisories.

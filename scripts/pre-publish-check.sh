@@ -1057,10 +1057,14 @@ npm_pack_contents() {
   local missing=()
   local f
   for f in "${required[@]}"; do
-    # The JSON output is one large blob; grep for the path. Avoid jq dep.
-    if ! printf '%s' "$pack_out" | grep -q "\"$f\""; then
-      missing+=("$f")
-    fi
+    # The JSON output is one large blob; look for the quoted path IN the variable, with no pipe. A pipe into
+    # `grep -q` read a PRESENT file as missing: once the listing outgrew a pipe's buffer, grep matched and exited
+    # early, printf died writing the rest (SIGPIPE), and `set -o pipefail` turned the match into a failure (MEASURED
+    # on CI, 23 Dec; tests/pre-publish-pack-contents-pipefail.test.ts). Avoid jq dep.
+    case "$pack_out" in
+      *"\"$f\""*) ;;
+      *) missing+=("$f") ;;
+    esac
   done
   if [ ${#missing[@]} -gt 0 ]; then
     echo "Required tarball files missing from npm pack output:" >&2
