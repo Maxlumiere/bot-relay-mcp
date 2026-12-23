@@ -337,12 +337,18 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
    * never reached the agent CLI on windows-2022). It maps to the cmd path, which starts powershell inside it, and the
    * relay WARNS that it did.
    */
-  it("RELAY_TERMINAL_APP=powershell maps to the cmd path, with a WARN naming the mapping", () => {
-    const out = runChild("diag-row", d.cleanCwd, { RELAY_TERMINAL_APP: "powershell", SEC107_AGENT_CWD: d.cleanCwd });
+  it("RELAY_TERMINAL_APP=powershell maps to the cmd path: the REAL detached spawn reaches the agent CLI, and logs exactly ONE WARN naming the mapping", async () => {
+    // Codex #569 R1: through the real DETACHED launch (spawn-row), never a dry run run attached: the row must not pass
+    // with no agent started. The warning is read from that same spawn's stderr.
+    const out = runChild("spawn-row", d.cleanCwd, { RELAY_TERMINAL_APP: "powershell", SEC107_AGENT_CWD: d.cleanCwd });
+    await settle();
     const r = out.result as { driverName?: string };
+    expect(plantsThatRan(), `no planted program ran (result ${JSON.stringify(r)})`).toEqual([]);
+    expect(fs.existsSync(sentinelMarker()), `the REAL detached chain reached the agent CLI (result ${JSON.stringify(r)})`).toBe(true);
     expect(r.driverName, `the driver chosen (result ${JSON.stringify(r)})`).toBe("cmd");
-    expect(String(out.stderr), "a WARN line names the mapping").toMatch(/\[warn\].*RELAY_TERMINAL_APP=powershell.*cmd/i);
-  }, 60_000);
+    const warns = String(out.stderr).split("\n").filter((l) => /\[warn\].*RELAY_TERMINAL_APP=powershell.*cmd/i.test(l));
+    expect(warns, `exactly ONE WARN for the one spawn (stderr ${JSON.stringify(String(out.stderr).slice(-1500))})`).toHaveLength(1);
+  }, 90_000);
 
   it("relay open's program is an absolute System32 path", () => {
     const out = runChild("open-driver", d.plantedCwd);
