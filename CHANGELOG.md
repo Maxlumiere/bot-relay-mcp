@@ -8,6 +8,24 @@
   listing into `grep -q` under `set -o pipefail`. Once the listing outgrew a pipe's buffer, the early match killed the
   writer, and pipefail reported the file as missing. That could fail the gate at random.
 
+### A daemon that says it is listening is ready for the hooks
+
+- **Fixed:** the daemon logged `HTTP server listening on ...` before it wrote its owner record, which the hooks need to
+  register an agent. A session that started in between was not registered. It now binds, writes the record, then logs the
+  line. When 127.0.0.1 cannot reach the listener, the line waits for the record of the local listener opened for the hooks.
+- **Changed:** if the record cannot be written, the relay still serves, and the line ends with
+  `; owner record NOT written: <reason>`.
+- **Fixed:** when the session-start hook skips a registration because there is no owner record, its verdict says so
+  (`registration skipped: no owner record`, or that the daemon is unreachable). For a new agent it used to blame a wrong
+  instance's database; for an agent already registered it gave no reason for the skip.
+
+### The extension's packaging tool resolves `parse5` 8.1.1
+
+- **Security:** the VS Code extension's lockfile moves `parse5` from 8.0.1 to 8.1.1 (HIGH GHSA-wp8c-jm64-5g84, a denial
+  of service through incorrect low-surrogate pairing, `>=7.0.0 <8.1.1`), with `entities` 9.0.0, which 8.1.1 requires.
+  `parse5` comes in through `@vscode/vsce`, the packaging tool, whose own range (`^8.0.1`) admits the fix: no override.
+  Development only: neither package is in the extension's bundle or in the npm package.
+
 ### `@hono/node-server` 1.19.20
 
 - **Security:** the `@hono/node-server` override floor rises to `^1.19.20` in both manifests. 1.19.20 fixes six advisories.
