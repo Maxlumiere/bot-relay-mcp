@@ -1,0 +1,38 @@
+name: BUSY holder forced row under CPU load (temporary, scratch branch only)
+
+# #578 review R1 evidence: the forced row, 50 runs per Node, with 2 busy loops per CPU. Measured, never a gate. Never
+# merged.
+on:
+  push:
+    branches: [probe/holder-load]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: forced row x50 under load on Node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24.13.0']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Runner image
+        run: echo "RUNNER IMAGE ${ImageOS:-?} ${ImageVersion:-?} | node $(node --version) | commit $(git rev-parse HEAD)"
+      - name: The forced row, 50 runs under CPU load
+        run: bash probe/forced-row-under-load.sh 50
