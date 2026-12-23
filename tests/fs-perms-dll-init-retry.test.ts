@@ -26,7 +26,7 @@ import type { SpawnSyncReturns } from "child_process";
 import { spawnSystem } from "../src/system-binary.js";
 import { fsPermsSeamsForTests, _resetFsPermsCachesForTests, setSystemSpawnDeadline, sidUnreadable, windowsOwnerFault, windowsUserSid, withSystemSpawnDeadline } from "../src/fs-perms.js";
 import * as mintSecretModule from "../src/mint-secret.js";
-import { ensureMintSecret, readMintSecret, _clearWindowsChainCacheForTests } from "../src/mint-secret.js";
+import { ensureMintSecret, mintChainHoldForTests, readMintSecret, _clearWindowsChainCacheForTests } from "../src/mint-secret.js";
 import { mintMode, prepareMintSecret } from "../src/mint-gate.js";
 import { log } from "../src/logger.js";
 
@@ -68,6 +68,8 @@ function script(plan: Partial<Record<Tool, Run[]>>, after: (tool: Tool, args: st
 const died = (): Run => ({ status: DIED });
 
 afterEach(() => {
+  mintChainHoldForTests.skewMs = 0;
+  _clearWindowsChainCacheForTests();
   fsPermsSeamsForTests.spawn = null;
   fsPermsSeamsForTests.platform = null;
   setSystemSpawnDeadline(null);
@@ -155,7 +157,8 @@ describe("Windows: a second death is not cached (a real registration secret, rea
         return real(name as Tool, args, opts, name as Tool);
       }) as typeof spawnSystem;
       expect(() => readMintSecret(dir), "the first check: the SID unreadable").toThrow(/0xC0000142/);
-      expect(readMintSecret(dir), "the next check, with no restart").not.toBeNull();
+      mintChainHoldForTests.skewMs += 1_001; // past the hold (ruling 1dcf0bac), which is NOT cleared: recovery is proven
+      expect(readMintSecret(dir), "the next check, past the hold, with no restart").not.toBeNull();
 
       // the owner token: the probe's icacls /grant dies on both attempts once; then the tools are real. EVERY cache a
       // fresh process lacks is cleared, the chain verdicts included, so the first check really reaches the probe.
@@ -179,7 +182,8 @@ describe("Windows: a second death is not cached (a real registration secret, rea
       expect(probeDeaths, "the stub's two deaths were used: the first check reached the probe").toBe(0);
       expect(first, "the first check, its probe dead: REFUSED").toBeInstanceOf(Error);
       expect((first as Error).message).toMatch(/could not be read/);
-      expect(readMintSecret(dir), "the next check, with no restart").not.toBeNull();
+      mintChainHoldForTests.skewMs += 1_001; // past the hold (ruling 1dcf0bac), which is NOT cleared: recovery is proven
+      expect(readMintSecret(dir), "the next check, past the hold, with no restart").not.toBeNull();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -208,7 +212,8 @@ describe("Windows: a second death is not cached (a real registration secret, rea
       expect(removeDeaths, "the stub's two deaths were used: the probe ran a /remove").toBe(0);
       expect(first, "the first check, its probe's /remove dead: REFUSED").toBeInstanceOf(Error);
       expect((first as Error).message, "refused as UNREAD (never a verdict computed without this user's spelling)").toMatch(/could not be read/);
-      expect(readMintSecret(dir), "the next check, with no restart").not.toBeNull();
+      mintChainHoldForTests.skewMs += 1_001; // past the hold (ruling 1dcf0bac), which is NOT cleared: recovery is proven
+      expect(readMintSecret(dir), "the next check, past the hold, with no restart").not.toBeNull();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
