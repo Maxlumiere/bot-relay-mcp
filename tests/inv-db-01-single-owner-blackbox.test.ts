@@ -82,6 +82,12 @@ const RACE_DEADLINE = 15_000;
 const STOP_DEADLINE = 6_000;
 const KILL_DEADLINE = 3_000;
 const HTTP_REQUEST_TIMEOUT = 1_000;
+/**
+ * An owner's /health window, from its own listening line (design ruling on the Windows /health red): poll every
+ * HEALTH_POLL_INTERVAL until a 200 or HEALTH_POLL_BOUND. Each attempt keeps HTTP_REQUEST_TIMEOUT.
+ */
+const HEALTH_POLL_BOUND = 5_000;
+const HEALTH_POLL_INTERVAL = 250;
 
 const OUTPUT_CAP = 256 * 1024;
 const IS_WINDOWS = process.platform === "win32";
@@ -109,6 +115,8 @@ interface Proc {
   exit: Promise<ExitInfo>;
   /** How it started (item 9 contender mode): READY on its own listening line, or its exit. */
   outcome?: ContenderOutcome<Proc>;
+  /** performance.now() when its own listening line was seen (READY): the /health window starts here. */
+  readyAt?: number;
 }
 
 /** Every child this file launched, recorded at launch. afterEach empties it. */
@@ -286,24 +294,65 @@ async function startMany(sb: Sandbox, specs: ReadonlyArray<readonly [Mode, strin
     p.port = port;
     return p;
   }, { timeoutMs });
-  for (const o of out) o.rec.outcome = o;
+  for (const o of out) {
+    o.rec.outcome = o;
+    if (o.kind === "ready") o.rec.readyAt = o.readyAt;
+  }
   return out.map((o) => o.rec);
 }
 async function startDaemon(sb: Sandbox, mode: Mode, label: string): Promise<Proc> {
   return (await startMany(sb, [[mode, label]]))[0]!;
 }
 
-/** One /health probe: true only on HTTP 200 with a JSON body. Bounded by HTTP_REQUEST_TIMEOUT. */
-async function healthOk(port: number): Promise<boolean> {
+/** One /health attempt, NAMED: ok only on HTTP 200 with a JSON body. Bounded by HTTP_REQUEST_TIMEOUT. */
+interface HealthAttempt {
+  ok: boolean;
+  /** "status <n>" | "timeout" | "refused" | "parse-error" | "error <code>" */
+  reason: string;
+  elapsedMs: number;
+}
+async function healthOk(port: number): Promise<HealthAttempt> {
+  const t0 = performance.now();
+  const done = (ok: boolean, reason: string): HealthAttempt => ({ ok, reason, elapsedMs: Math.round(performance.now() - t0) });
   try {
     const r = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(HTTP_REQUEST_TIMEOUT) });
     const text = await r.text();
-    if (r.status !== 200) return false;
-    JSON.parse(text);
-    return true;
-  } catch {
-    return false;
+    if (r.status !== 200) return done(false, `status ${r.status}`);
+    try {
+      JSON.parse(text);
+    } catch {
+      return done(false, "parse-error");
+    }
+    return done(true, "status 200");
+  } catch (err) {
+    const e = err as { name?: string; cause?: { code?: string } };
+    if (e.name === "TimeoutError" || e.name === "AbortError") return done(false, "timeout");
+    const code = e.cause?.code;
+    return done(false, code === "ECONNREFUSED" ? "refused" : `error ${code ?? e.name ?? "unknown"}`);
   }
+}
+const showAttempts = (as: Array<HealthAttempt & { atMs: number }>) => as.map((a) => `+${a.atMs}ms ${a.reason} (${a.elapsedMs}ms)`).join("; ");
+
+/**
+ * (b) An owner's /health check: poll from its listening line (`readyAt`) for up to HEALTH_POLL_BOUND, every
+ * HEALTH_POLL_INTERVAL. PASS on a 200 within the bound; every failed attempt before it is printed (SLOW-HEALTH),
+ * never silent. FAIL after the bound, listing every attempt's reason and latency. Returns the attempts (they are also
+ * appended to HEALTH_MEASURE_FILE when set: the Windows measurement).
+ */
+async function expectHealthy(port: number, readyAt: number, why: string, detail = ""): Promise<Array<HealthAttempt & { atMs: number }>> {
+  const attempts: Array<HealthAttempt & { atMs: number }> = [];
+  for (;;) {
+    const atMs = Math.round(performance.now() - readyAt);
+    const a = await healthOk(port);
+    attempts.push({ ...a, atMs });
+    if (a.ok || performance.now() - readyAt >= HEALTH_POLL_BOUND) break;
+    await sleep(HEALTH_POLL_INTERVAL);
+  }
+  const last = attempts[attempts.length - 1]!;
+  if (process.env.HEALTH_MEASURE_FILE) fs.appendFileSync(process.env.HEALTH_MEASURE_FILE, JSON.stringify({ why, ok: last.ok, attempts }) + "\n");
+  if (last.ok && attempts.length > 1) process.stderr.write(`SLOW-HEALTH ${why}: ${attempts.length - 1} failed attempt(s) before a 200: ${showAttempts(attempts)}\n`);
+  expect(last.ok, `${why}: no /health 200 within ${HEALTH_POLL_BOUND} ms of the listening line; attempts: ${showAttempts(attempts)}\n${detail}`).toBe(true);
+  return attempts;
 }
 
 /**
@@ -318,7 +367,7 @@ async function expectOwner(p: Proc, why: string): Promise<void> {
   }
   expect(o?.kind, `${why}: expected READY on its own listening line\n${describeProc(p)}`).toBe("ready");
   expect(p.exited(), `${why}: the owner is still running\n${describeProc(p)}`).toBeNull();
-  expect(await healthOk(p.port!), `${why}: /health 200 on its line-confirmed port\n${describeProc(p)}`).toBe(true);
+  await expectHealthy(p.port!, p.readyAt ?? performance.now(), `${why}: /health 200 on its line-confirmed port`, describeProc(p));
 }
 
 /**
@@ -455,6 +504,7 @@ async function race(
     const out = await spawnContenders(K, (port) => start(i++, port), { timeoutMs: RACE_DEADLINE, ...(pickPort ? { pickPort } : {}) });
     const cs = out.map((o) => {
       o.rec.outcome = o;
+      if (o.kind === "ready") o.rec.readyAt = o.readyAt;
       return { o, is: classify(o) };
     });
     if (!cs.some((c) => c.is === "in-use")) return cs;
@@ -491,7 +541,7 @@ async function raceOneRound(name: string, mode: Mode, tag: string): Promise<void
     };
   }, tag);
   const owner = raceVerdict(cs, tag);
-  expect(await healthOk(owner.port!), `${tag}: the owner answers /health on its line-confirmed port\n${describeProc(owner)}`).toBe(true);
+  await expectHealthy(owner.port!, owner.readyAt ?? performance.now(), `${tag}: the owner answers /health on its line-confirmed port`, describeProc(owner));
   expectCleanStop(owner, await stop(owner));
   expect(hex(readStamp(sb)), `${tag}: the raced DB's stamp`).toBe(hex(STAMP_WASM));
 }
@@ -529,7 +579,7 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
     await expectOwner(owner, "the owner");
     const c = await startDaemon(sb, "envwasm", "envwasm-contender");
     await expectRefusedContender(c, "the env-wasm contender on an owned RLYW DB");
-    expect(await healthOk(owner.port!), `the owner still answers after the refusal\n${describeProc(owner)}`).toBe(true);
+    expect(await healthOk(owner.port!), `the owner still answers after the refusal\n${describeProc(owner)}`).toMatchObject({ ok: true });
     expectCleanStop(owner, await stop(owner));
     expect(hex(readStamp(sb))).toBe(hex(STAMP_WASM));
   }, 45_000);
@@ -566,7 +616,7 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
         expectRefusedExit(s, r, "the stdio server on an owned RLYW DB");
         expect(s.stderr(), `the stdio refusal names the single-process rule\n${describeProc(s)}`).toMatch(/another relay process owns this wasm DB; wasm is single-process/);
         expect(s.stderr(), `no HTTP hint implying a daemon\n${describeProc(s)}`).not.toMatch(HTTP_HINT);
-        expect(await healthOk(owner.port!), `the owner still answers after the stdio refusal\n${describeProc(owner)}`).toBe(true);
+        expect(await healthOk(owner.port!), `the owner still answers after the stdio refusal\n${describeProc(owner)}`).toMatchObject({ ok: true });
         expectCleanStop(owner, await stop(owner));
       } else {
         // No owner live: this stdio server takes the lock and IS the owner: it answers the tool call.
@@ -588,7 +638,7 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
 
     const n = await startDaemon(sb, "native", "native-contender");
     await expectRefusedContender(n, "the native daemon while an owner is live");
-    expect(await healthOk(owner.port!), `the owner still answers after the native refusal\n${describeProc(owner)}`).toBe(true);
+    expect(await healthOk(owner.port!), `the owner still answers after the native refusal\n${describeProc(owner)}`).toMatchObject({ ok: true });
     expectCleanStop(owner, await stop(owner));
     expect(hex(readStamp(sb)), "the stamp after the native refusal").toBe(hex(STAMP_WASM));
   }, 45_000);
@@ -608,7 +658,7 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
       ["owner", "native-owner-contender-owner"],
     ]);
     await Promise.all(contenders.map((c) => expectRefusedContender(c, `${c.label} while the native-configured owner runs`)));
-    expect(await healthOk(n.port!), `the native-configured owner still answers after the refusals\n${describeProc(n)}`).toBe(true);
+    expect(await healthOk(n.port!), `the native-configured owner still answers after the refusals\n${describeProc(n)}`).toMatchObject({ ok: true });
 
     expectCleanStop(n, await stop(n));
     expect(hex(readStamp(sb)), "a native-configured owner leaves the stamp RLYW").toBe(hex(STAMP_WASM));
@@ -651,7 +701,7 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
     const cr = await waitExit(c, EXIT_DEADLINE);
     expectRefusedExit(c, cr, "a contender while the owner runs");
     expect(c.stderr()).toMatch(OWNER_CAUSE);
-    expect(await healthOk(a.port!), `the first owner still answers\n${describeProc(a)}`).toBe(true);
+    expect(await healthOk(a.port!), `the first owner still answers\n${describeProc(a)}`).toMatchObject({ ok: true });
 
     expectCleanStop(a, await stop(a));
     const b = await startDaemon(sb, "owner", "owner-b");
@@ -720,7 +770,7 @@ describe("item 9: the contender mode's controls (a foreign listener on a racer's
         return p;
       }, { pickPort: async () => foreign.port, timeoutMs: EXIT_DEADLINE });
       o!.rec.outcome = o!;
-      expect(await healthOk(foreign.port), "the planted listener answers /health 200 on the loser's port (a port-probing check would count it)").toBe(true);
+      expect(await healthOk(foreign.port), "the planted listener answers /health 200 on the loser's port (a port-probing check would count it)").toMatchObject({ ok: true });
       expect(classify(o!), `the loser is a lock loss, never READY\n${describeProc(o!.rec)}`).toBe("lock-loss");
       // Through the verdict: the live owner plus this loser is exactly one owner.
       expect(raceVerdict([{ o: owner.outcome!, is: classify(owner.outcome!) }, { o: o!, is: "lock-loss" }], "ctl-loser").label).toBe(owner.label);
@@ -829,6 +879,43 @@ describe("the /health instrument names every attempt's outcome (controls)", () =
     const a = (await healthOk(port)) as unknown as { ok: boolean; reason: string };
     expect([a.ok, a.reason]).toEqual([false, "refused"]);
   });
+
+  it("(b) a stub that answers its first two requests only after the probe's timeout, then 200: PASS within the bound, with a SLOW-HEALTH line naming both timeouts", async () => {
+    let n = 0;
+    const st = await stub((res) => {
+      n += 1;
+      if (n <= 2) setTimeout(() => { if (!res.writableEnded) { res.statusCode = 200; res.end("{}"); } }, HTTP_REQUEST_TIMEOUT + 300);
+      else { res.statusCode = 200; res.end("{}"); }
+    });
+    const written: string[] = [];
+    const orig = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+      written.push(String(chunk));
+      return (orig as (c: string | Uint8Array, ...r: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof process.stderr.write;
+    try {
+      const attempts = await expectHealthy(st.port, performance.now(), "ctl-slow");
+      expect(attempts.map((a) => a.reason)).toEqual(["timeout", "timeout", "status 200"]);
+      expect(written.join(""), "the earlier failures are SAID").toMatch(/SLOW-HEALTH ctl-slow: 2 failed attempt\(s\) before a 200: .*timeout.*timeout.*status 200/);
+    } finally {
+      process.stderr.write = orig;
+      await st.close();
+    }
+  }, 20_000);
+
+  it("(b) KNOWN-BAD: a stub that NEVER answers: the owner check FAILS after the bound, naming every attempt's timeout", async () => {
+    const st = await stub(null);
+    try {
+      const t0 = performance.now();
+      const err = await expectHealthy(st.port, t0, "ctl-never").then(() => null, (e: Error) => e);
+      expect(err, "the check failed").not.toBeNull();
+      expect(String(err?.message)).toMatch(/ctl-never: no \/health 200 within 5000 ms of the listening line; attempts: \+0ms timeout/);
+      expect(String(err?.message).match(/timeout/g)?.length, "every attempt is listed, each a timeout").toBeGreaterThanOrEqual(3);
+      expect(performance.now() - t0, "bounded: not much past the window").toBeLessThan(HEALTH_POLL_BOUND + HTTP_REQUEST_TIMEOUT + 1_000);
+    } finally {
+      await st.close();
+    }
+  }, 20_000);
 
   it("a stub answering 200 with JSON: ok, status 200 (the known-good twin)", async () => {
     const st = await stub((res) => { res.statusCode = 200; res.end("{\"ok\":true}"); });
