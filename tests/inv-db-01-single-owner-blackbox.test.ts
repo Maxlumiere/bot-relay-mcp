@@ -49,7 +49,9 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { getFreePort } from "./_helpers/port.js";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { spawnContenders, type ContenderOutcome } from "./_helpers/spawn-daemon-ready.js";
 import { sandboxEnv } from "./_helpers/sandbox-env.js";
 import { mintSecretFor } from "./_helpers/mint.js";
 import { toolCallResult } from "./_helpers/mcp-tool-call.js";
@@ -105,6 +107,8 @@ interface Proc {
   stdout: () => string;
   exited: () => ExitInfo | null;
   exit: Promise<ExitInfo>;
+  /** How it started (item 9 contender mode): READY on its own listening line, or its exit. */
+  outcome?: ContenderOutcome<Proc>;
 }
 
 /** Every child this file launched, recorded at launch. afterEach empties it. */
@@ -268,11 +272,25 @@ function relayEnv(sb: Sandbox, transport: "http" | "stdio", mode: Mode, port: nu
   return env;
 }
 
-async function startDaemon(sb: Sandbox, mode: Mode, label: string, port?: number): Promise<Proc> {
-  const p = port ?? (await getFreePort());
-  const proc = launch(label, relayEnv(sb, "http", mode, p));
-  proc.port = p;
-  return proc;
+/**
+ * Relay HTTP processes started back to back, each on its OWN fresh port, through the helper's CONTENDER MODE (item 9):
+ * each one's outcome is decided by its own stream: READY on its own listening line, or its exit. It is never decided
+ * by what answers on a port (a foreign listener there is item 9's hazard, and /health carries no pid to tell them
+ * apart).
+ */
+async function startMany(sb: Sandbox, specs: ReadonlyArray<readonly [Mode, string]>, timeoutMs = HEALTH_DEADLINE): Promise<Proc[]> {
+  let i = 0;
+  const out = await spawnContenders(specs.length, (port) => {
+    const [mode, label] = specs[i++]!;
+    const p = launch(label, relayEnv(sb, "http", mode, port));
+    p.port = port;
+    return p;
+  }, { timeoutMs });
+  for (const o of out) o.rec.outcome = o;
+  return out.map((o) => o.rec);
+}
+async function startDaemon(sb: Sandbox, mode: Mode, label: string): Promise<Proc> {
+  return (await startMany(sb, [[mode, label]]))[0]!;
 }
 
 /** One /health probe: true only on HTTP 200 with a JSON body. Bounded by HTTP_REQUEST_TIMEOUT. */
@@ -288,20 +306,19 @@ async function healthOk(port: number): Promise<boolean> {
   }
 }
 
-/** Poll /health until 200 (true), the process exits (false) or the deadline (false). */
-async function waitHealth(p: Proc, ms = HEALTH_DEADLINE): Promise<boolean> {
-  const deadline = Date.now() + ms;
-  while (Date.now() < deadline) {
-    if (p.exited()) return false;
-    if (await healthOk(p.port!)) return true;
-    await sleep(100);
-  }
-  return false;
-}
-
+/**
+ * An owner: READY on its own listening line (contender mode), still running, and /health answers on THAT port. A
+ * start whose own EADDRINUSE ended it is VOID (a foreign listener took its port after it took the lock): a FAIL that
+ * says so, never a pass.
+ */
 async function expectOwner(p: Proc, why: string): Promise<void> {
-  const ok = await waitHealth(p);
-  expect(ok, `${why}: expected /health 200 within ${HEALTH_DEADLINE}ms\n${describeProc(p)}`).toBe(true);
+  const o = p.outcome;
+  if (o?.kind === "exited" && o.inUse) {
+    expect.fail(`${why}: VOID: its port ${o.port} was taken (its own EADDRINUSE), after it took the lock; the start cannot be judged, never a pass\n${describeProc(p)}`);
+  }
+  expect(o?.kind, `${why}: expected READY on its own listening line\n${describeProc(p)}`).toBe("ready");
+  expect(p.exited(), `${why}: the owner is still running\n${describeProc(p)}`).toBeNull();
+  expect(await healthOk(p.port!), `${why}: /health 200 on its line-confirmed port\n${describeProc(p)}`).toBe(true);
 }
 
 /**
@@ -343,13 +360,13 @@ function expectRefusedExit(p: Proc, r: ExitInfo | null, why: string): void {
  * stderr names the owner cause (spec item 2).
  */
 async function expectRefusedContender(c: Proc, why: string): Promise<void> {
-  let answered = false;
-  const deadline = Date.now() + EXIT_DEADLINE;
-  while (Date.now() < deadline && !c.exited()) {
-    if (await healthOk(c.port!)) answered = true;
-    await sleep(100);
+  const o = c.outcome;
+  expect(o?.kind, `${why}: must never be READY on a held RLYW DB\n${describeProc(c)}`).toBe("exited");
+  if (o?.kind === "exited" && o.inUse) {
+    // The lock comes before the bind (src/index.ts): a contender that reached its bind WON the lock while an owner
+    // was live. That is a violation, not a collision to retry.
+    expect.fail(`${why}: it reached its HTTP bind (its own EADDRINUSE), so it took the lock while an owner was live\n${describeProc(c)}`);
   }
-  expect(answered, `${why}: must never serve /health on a held RLYW DB\n${describeProc(c)}`).toBe(false);
   expectRefusedExit(c, c.exited(), why);
   expect(c.stderr(), `${why}: stderr names the owner cause\n${describeProc(c)}`).toMatch(OWNER_CAUSE);
 }
@@ -405,46 +422,76 @@ async function findMintSecret(sb: Sandbox, ms = 5_000): Promise<string> {
 // The contract
 // ---------------------------------------------------------------------------------------------------------------
 
+type Verdict = "ready" | "lock-loss" | "in-use" | "other";
+/** One racer's outcome, CLASSIFIED from its own stream: READY, an owner-lock loss, its own EADDRINUSE, or other. */
+function classify(o: ContenderOutcome<Proc>): Verdict {
+  if (o.kind === "ready") return "ready";
+  if (o.inUse) return "in-use";
+  return OWNER_CAUSE.test(o.stderr) ? "lock-loss" : "other";
+}
+type Classified = { o: ContenderOutcome<Proc>; is: Verdict };
+const describeRace = (tag: string, cs: Classified[]): string =>
+  `${tag}:\n${cs.map((c) => `[${c.is}] :${c.o.port} ${describeProc(c.o.rec)}`).join("\n")}`;
+
+/** A race is re-run whole at most this many times when VOID. */
+const MAX_VOID = 3;
 /**
- * One race: K daemons of `mode` launched back to back on a path with no DB. Exactly one answers /health 200, every
- * other exits non-zero naming the owner cause, and the DB is stamped RLYW after the owner stops.
+ * One race, VOID-aware. K racers start back to back on fresh ports (contender mode), each classified from its own
+ * stream. The owner lock is taken BEFORE the HTTP bind (src/index.ts: initializeDb, then startHttpServer), so a racer
+ * whose own EADDRINUSE ended it may have WON the lock, and the race would read "0 ready" for the wrong reason. So ANY
+ * in-use racer VOIDS the race: every racer is stopped, and the whole race re-runs on a fresh sandbox and fresh ports.
+ * After MAX_VOID voids it is a FAIL naming them, never a pass. `startFor(attempt)` gives one attempt's launcher.
  */
-async function raceOneRound(sb: Sandbox, mode: Mode, tag: string): Promise<void> {
-  const ports = new Set<number>();
-  while (ports.size < K) ports.add(await getFreePort());
-  // Launched back to back, no await between them: a real race on a path where no DB exists.
-  const racers = [...ports].map((port, i) => {
-    const p = launch(`${tag}-racer${i}`, relayEnv(sb, "http", mode, port));
-    p.port = port;
-    return p;
-  });
-
-  const everHealthy = new Set<number>();
-  const deadline = Date.now() + RACE_DEADLINE;
-  while (Date.now() < deadline) {
-    await Promise.all(
-      racers.map(async (p, i) => {
-        if (!p.exited() && (await healthOk(p.port!))) everHealthy.add(i);
-      }),
-    );
-    const exitedCount = racers.filter((p) => p.exited()).length;
-    if (exitedCount === K) break; // nobody left: 0 owners, asserted below
-    if (exitedCount === K - 1 && everHealthy.size >= 1) break; // settled: one left standing
-    if (everHealthy.size >= 2) break; // already a violation
-    await sleep(100);
+async function race(
+  K: number,
+  startFor: (attempt: number) => (i: number, port: number) => Proc,
+  tag: string,
+  pickPort?: () => Promise<number>,
+): Promise<Classified[]> {
+  const voids: string[] = [];
+  for (let attempt = 1; attempt <= MAX_VOID; attempt++) {
+    const start = startFor(attempt);
+    let i = 0;
+    const out = await spawnContenders(K, (port) => start(i++, port), { timeoutMs: RACE_DEADLINE, ...(pickPort ? { pickPort } : {}) });
+    const cs = out.map((o) => {
+      o.rec.outcome = o;
+      return { o, is: classify(o) };
+    });
+    if (!cs.some((c) => c.is === "in-use")) return cs;
+    voids.push(describeRace(`attempt ${attempt}`, cs));
+    for (const c of cs) if (c.is === "ready") await stop(c.o.rec);
   }
+  throw new Error(`${tag}: VOID ${MAX_VOID} times: each time a racer's own EADDRINUSE (its port was taken) left the race unjudgeable; never a pass\n${voids.join("\n")}`);
+}
 
-  const report = `${tag}:\n${racers.map(describeProc).join("\n")}\nanswered /health 200: [${[...everHealthy].join(", ")}]`;
-  expect(everHealthy.size, `exactly one owner answers /health (never 0, never 2)\n${report}`).toBe(1);
-  const ownerIdx = [...everHealthy][0]!;
-  const owner = racers[ownerIdx]!;
-  expect(owner.exited(), `the owner is still running\n${report}`).toBeNull();
-  for (const [i, p] of racers.entries()) {
-    if (i === ownerIdx) continue;
-    expectRefusedExit(p, p.exited(), `${tag}: contender ${p.label}`);
-    expect(p.stderr(), `${tag}: contender ${p.label}'s stderr names the cause\n${report}`).toMatch(OWNER_CAUSE);
-  }
+/** The race's verdict: exactly one READY (its own listening line), K-1 owner-lock losses, nothing else. */
+function raceVerdict(cs: Classified[], tag: string): Proc {
+  const report = describeRace(tag, cs);
+  const ready = cs.filter((c) => c.is === "ready");
+  expect(ready.length, `exactly one owner is READY on its own listening line (never 0, never 2)\n${report}`).toBe(1);
+  expect(cs.filter((c) => c.is === "other").map((c) => c.o.rec.label), `every other racer exits naming the owner cause\n${report}`).toEqual([]);
+  expect(cs.filter((c) => c.is === "lock-loss").length, `K-1 owner-lock losses\n${report}`).toBe(cs.length - 1);
+  for (const c of cs) if (c.is === "lock-loss") expectRefusedExit(c.o.rec, c.o.rec.exited(), `${tag}: contender ${c.o.rec.label}`);
+  return ready[0]!.o.rec;
+}
 
+/**
+ * One race: K daemons of `mode` launched back to back on a path with no DB (a fresh sandbox per attempt). Exactly one
+ * is READY on its own line and answers /health on that port; every other exits naming the owner cause; the DB is
+ * stamped RLYW after the owner stops.
+ */
+async function raceOneRound(name: string, mode: Mode, tag: string): Promise<void> {
+  let sb!: Sandbox;
+  const cs = await race(K, (attempt) => {
+    sb = makeSandbox(`${name}-a${attempt}`);
+    return (i, port) => {
+      const p = launch(`${tag}-a${attempt}-racer${i}`, relayEnv(sb, "http", mode, port));
+      p.port = port;
+      return p;
+    };
+  }, tag);
+  const owner = raceVerdict(cs, tag);
+  expect(await healthOk(owner.port!), `${tag}: the owner answers /health on its line-confirmed port\n${describeProc(owner)}`).toBe(true);
   expectCleanStop(owner, await stop(owner));
   expect(hex(readStamp(sb)), `${tag}: the raced DB's stamp`).toBe(hex(STAMP_WASM));
 }
@@ -473,7 +520,7 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
   }, 30_000);
 
   it(`2-twin (slice 4, BREAKING 5.0.0). ${K} concurrent ENV-WASM daemons on a fresh path: exactly one answers /health, the rest exit non-zero naming the cause (before: all answered, no lock)`, async () => {
-    await raceOneRound(makeSandbox("envwasm-many"), "envwasm", "envwasm");
+    await raceOneRound("envwasm-many", "envwasm", "envwasm");
   }, 45_000);
 
   it("2-header. the header decides regardless of env: an ENV-WASM process on an RLYW DB while an owner runs is refused like any contender", async () => {
@@ -481,22 +528,14 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
     const owner = await startDaemon(sb, "owner", "owner");
     await expectOwner(owner, "the owner");
     const c = await startDaemon(sb, "envwasm", "envwasm-contender");
-    let answered = false;
-    const deadline = Date.now() + EXIT_DEADLINE;
-    while (Date.now() < deadline && !c.exited()) {
-      if (await healthOk(c.port!)) answered = true;
-      await sleep(100);
-    }
-    expect(answered, `the env-wasm contender must never serve /health on an owned RLYW DB\n${describeProc(c)}`).toBe(false);
-    expectRefusedExit(c, c.exited(), "the env-wasm contender on an RLYW DB");
-    expect(c.stderr(), `the env-wasm contender's stderr names the cause\n${describeProc(c)}`).toMatch(OWNER_CAUSE);
+    await expectRefusedContender(c, "the env-wasm contender on an owned RLYW DB");
     expect(await healthOk(owner.port!), `the owner still answers after the refusal\n${describeProc(owner)}`).toBe(true);
     expectCleanStop(owner, await stop(owner));
     expect(hex(readStamp(sb))).toBe(hex(STAMP_WASM));
   }, 45_000);
 
   it(`2. one owner: ${K} concurrent owner daemons on one DB, ${ROUNDS} rounds; exactly one answers /health, the rest exit non-zero naming the cause`, async () => {
-    for (let round = 1; round <= ROUNDS; round++) await raceOneRound(makeSandbox(`race${round}`), "owner", `r${round}`);
+    for (let round = 1; round <= ROUNDS; round++) await raceOneRound(`race${round}`, "owner", `r${round}`);
   }, 75_000);
 
   for (const withOwner of [false, true]) {
@@ -510,7 +549,8 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
         await bornWasmDb(sb, "stdio-rest");
       }
 
-      const port = owner?.port ?? (await getFreePort());
+      // A stdio server never binds the HTTP port: with no owner, the config's port is the suite's inert port 1.
+      const port = owner?.port ?? 1;
       const s = launch("stdio", relayEnv(sb, "stdio", "owner", port), true);
       // A real client handshake, stdin kept OPEN: a refusal is the server's own decision, not a closed pipe.
       const frames = [
@@ -563,10 +603,10 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
 
     // Non-vacuity: the native-configured daemon really HOLDS the DB, so a contender of either configuration is
     // refused while it runs (started concurrently: K <= 4 relays at once, the owner included).
-    const contenders = [
-      await startDaemon(sb, "native", "native-owner-contender-native"),
-      await startDaemon(sb, "owner", "native-owner-contender-owner"),
-    ];
+    const contenders = await startMany(sb, [
+      ["native", "native-owner-contender-native"],
+      ["owner", "native-owner-contender-owner"],
+    ]);
     await Promise.all(contenders.map((c) => expectRefusedContender(c, `${c.label} while the native-configured owner runs`)));
     expect(await healthOk(n.port!), `the native-configured owner still answers after the refusals\n${describeProc(n)}`).toBe(true);
 
@@ -582,7 +622,8 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
 
     // `relay pending AGENT --db-path P` reads the DB at P read-only, with the daemon down (its --help, README
     // "PostToolUse" and docs/post-tool-use-hook.md). Launched with a native process's sandbox env.
-    const env = relayEnv(sb, "http", "native", await getFreePort());
+    // `relay pending` never binds the HTTP port: the suite's inert port 1 (the hint below matches any port).
+    const env = relayEnv(sb, "http", "native", 1);
     const cli = launch("native-cli-pending", env, false, [BIN_RELAY, "pending", "inv-nobody", "--db-path", sb.dbPath]);
     const r = await waitExit(cli, EXIT_DEADLINE);
     expectRefusedExit(cli, r, "relay pending (a native-only opener) on an RLYW DB");
@@ -649,4 +690,79 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
     expect(missing, `acknowledged writes missing after the hand-over (body head: ${body.slice(0, 600)})`).toEqual([]);
     expectCleanStop(b, await stop(b));
   }, 60_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Item 9's controls for the contender mode: a foreign listener never counts as an owner, and still voids a race
+// ---------------------------------------------------------------------------------------------------------------
+
+/** A foreign listener that answers /health 200 with a JSON body, like a relay would. */
+async function foreignHealth(): Promise<{ port: number; close: () => Promise<void> }> {
+  const srv = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ status: "ok", foreign: true }));
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  return { port: (srv.address() as AddressInfo).port, close: () => new Promise<void>((r) => srv.close(() => r())) };
+}
+
+describe("item 9: the contender mode's controls (a foreign listener on a racer's port)", () => {
+  it("a foreign listener on a LOSER's port answers /health 200 and is NEVER counted as an owner (the loser is classified from its own stream)", async () => {
+    const sb = makeSandbox("ctl-loser");
+    const owner = await startDaemon(sb, "owner", "ctl-loser-owner");
+    await expectOwner(owner, "the owner");
+    const foreign = await foreignHealth();
+    try {
+      // The contender's port IS the foreign listener's: it loses the lock before any bind (an owner is live).
+      const [o] = await spawnContenders(1, (port) => {
+        const p = launch("ctl-loser-contender", relayEnv(sb, "http", "owner", port));
+        p.port = port;
+        return p;
+      }, { pickPort: async () => foreign.port, timeoutMs: EXIT_DEADLINE });
+      o!.rec.outcome = o!;
+      expect(await healthOk(foreign.port), "the planted listener answers /health 200 on the loser's port (a port-probing check would count it)").toBe(true);
+      expect(classify(o!), `the loser is a lock loss, never READY\n${describeProc(o!.rec)}`).toBe("lock-loss");
+      // Through the verdict: the live owner plus this loser is exactly one owner.
+      expect(raceVerdict([{ o: owner.outcome!, is: classify(owner.outcome!) }, { o: o!, is: "lock-loss" }], "ctl-loser").label).toBe(owner.label);
+    } finally {
+      await foreign.close();
+    }
+    expectCleanStop(owner, await stop(owner));
+  }, 45_000);
+
+  it("a foreign listener on a racer's port VOIDS the race (its own EADDRINUSE after it took the lock), re-run and finally FAILED by name, never a pass", async () => {
+    const foreign = await foreignHealth();
+    try {
+      // One racer, always on the planted port: it takes the lock (no contention), then cannot bind.
+      await expect(
+        race(1, (attempt) => {
+          const sb = makeSandbox(`ctl-void-a${attempt}`);
+          return (i, port) => {
+            const p = launch(`ctl-void-a${attempt}-racer${i}`, relayEnv(sb, "http", "owner", port));
+            p.port = port;
+            return p;
+          };
+        }, "ctl-void", async () => foreign.port),
+      ).rejects.toThrow(/ctl-void: VOID 3 times/);
+    } finally {
+      await foreign.close();
+    }
+  }, 75_000);
+
+  it("KNOWN-BAD through the contender mode: two READY owners (one DB each) fail the race verdict", async () => {
+    const cs = await race(2, (attempt) => {
+      const sbs = [makeSandbox(`ctl-two-a${attempt}-0`), makeSandbox(`ctl-two-a${attempt}-1`)];
+      return (i, port) => {
+        const p = launch(`ctl-two-a${attempt}-racer${i}`, relayEnv(sbs[i]!, "http", "owner", port));
+        p.port = port;
+        return p;
+      };
+    }, "ctl-two");
+    try {
+      expect(cs.map((c) => c.is), "precondition: both are owners of their own DB").toEqual(["ready", "ready"]);
+      expect(() => raceVerdict(cs, "ctl-two")).toThrow(/exactly one owner is READY/);
+    } finally {
+      for (const c of cs) if (c.is === "ready") await stop(c.o.rec);
+    }
+  }, 45_000);
 });
