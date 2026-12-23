@@ -1036,6 +1036,8 @@ export function ceilingVerdict(label: string, readings: Array<Pick<Reading, "hea
   const freezes: string[] = [];
   const hostStalls: string[] = [];
   const hostIoStalls: string[] = [];
+  // Exempt breaches that dropped a sample (ruling 95c96a05 (4)): a FAIL still names them, WITHOUT the tripwire's text.
+  const droppedExempt: string[] = [];
   readings.forEach((r, i) => {
     if (!Array.isArray(r.sentinelGaps)) {
       throw new Error(`INSTRUMENT FAULT (${label}): reading ${i + 1} has no sentinel stream${r.sentinelFault ? ` (${r.sentinelFault})` : ""}, so the exemption rule cannot be applied; no ceiling verdict is possible`);
@@ -1056,12 +1058,17 @@ export function ceilingVerdict(label: string, readings: Array<Pick<Reading, "hea
       else {
         // The host-I/O exemption (tests/_helpers/host-io-exemption.ts): ALL of its conditions, or the freeze stands.
         const x = hostIoExemption(b, r.sentinelGaps, CEILING_MS, hostIo);
-        if (x.exempt) hostIoStalls.push(`${at}; ${x.why}`);
-        else freezes.push(`${at}; no host-I/O exemption: ${x.why}`);
+        if (x.exempt) {
+          hostIoStalls.push(`${at}; ${x.why}`);
+          if (x.dropped) droppedExempt.push(`${at}; ${x.why.replace(/^HOST-IO NOT_EVALUATED: /, "")}`);
+        } else freezes.push(`${at}; no host-I/O exemption: ${x.why}`);
       }
     }
   });
-  if (freezes.length) return { verdict: "FAIL", why: `a single reading over the ${CEILING_MS} ms ceiling NOT covered by the sentinel's own stall (a freeze: its UNCOVERED time is itself over the ceiling): ${freezes.join("; ")}` };
+  if (freezes.length) {
+    const also = droppedExempt.length ? `; another breach met the host-I/O conditions: ${droppedExempt.join("; ")}` : "";
+    return { verdict: "FAIL", why: `a single reading over the ${CEILING_MS} ms ceiling NOT covered by the sentinel's own stall (a freeze: its UNCOVERED time is itself over the ceiling): ${freezes.join("; ")}${also}` };
+  }
   if (hostIoStalls.length) {
     const also = hostStalls.length ? `; and sentinel-covered: ${hostStalls.join("; ")}` : "";
     return { verdict: "NOT_EVALUATED", why: `HOST-IO NOT_EVALUATED: over the ${CEILING_MS} ms ceiling and uncovered by the sentinel, but a host I/O wait by every pre-registered condition (re-run under (4); tripwire: 3 in any 30 runs → design review): ${hostIoStalls.join("; ")}${also}` };
