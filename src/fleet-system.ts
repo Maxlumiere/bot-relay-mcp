@@ -13,7 +13,7 @@
 import fs from "fs";
 import http from "http";
 import { spawnSync } from "child_process";
-import { spawnSystem, pathProgram } from "./system-binary.js";
+import { spawnSystem, resolvePathProgram } from "./system-binary.js";
 import { buildProcessTable } from "./liveness.js";
 import { readInstalled, type SystemDeps } from "./fleet-verdicts.js";
 
@@ -77,7 +77,10 @@ export const realSystemDeps: SystemDeps = {
     // #107: "the node on PATH" by an absolute path from PATH's absolute entries (pathProgram), never the bare name:
     // Windows looks for a bare name in the working folder first. Still the user's PATH node, not process.execPath:
     // the fleet view compares it with the node each daemon runs.
-    const node = pathProgram(process.platform === "win32" ? "node.exe" : "node");
+    const found = resolvePathProgram(process.platform === "win32" ? "node.exe" : "node");
+    // The working folder's realpath could not be read: the walk failed closed. SAY so, never "no node on PATH".
+    if (found.miss === "working-folder-unresolvable") return { cannotJudge: "the working folder is unresolvable" };
+    const node = found.program;
     if (node === null) return null;
     const r = spawnSync(node, ["--version"], { encoding: "utf-8", timeout: CMD_TIMEOUT_MS });
     const v = (r.stdout ?? "").trim();

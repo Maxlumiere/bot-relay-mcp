@@ -10,8 +10,10 @@
   you. The relay now starts each one by an absolute path:
   - `powershell.exe` and `cmd.exe` from `%SystemRoot%\System32`;
   - `wt.exe` and the fleet view's `node` from PATH, walking only drive-rooted entries. Relative entries, UNC entries
-    and `\\?\` forms are skipped, and so is any entry whose real path is the working folder or inside it (a junction
-    into it included). What is started is the program's real path. Only the exact `.exe` is taken: a `.cmd` or `.bat`
+    and `\\?\` forms are skipped. So is any entry whose real path is the working folder or inside it (a junction into
+    it included), and any program whose real path sits directly in the working folder (a link to it from elsewhere on
+    PATH included). What is started is the program's real path. If the working folder's real path cannot be read,
+    nothing is found, and the fleet view says the node on PATH cannot be judged. Only the exact `.exe` is taken: a `.cmd` or `.bat`
     of the same name is never run.
 
   This covers spawn_agent (each terminal, and the `powershell.exe` it starts inside), the spawn probe (it no longer
@@ -20,7 +22,9 @@
   second command. It is handed to the system `rundll32` (url.dll), which no shell parses. On every OS, `--url` must now
   be `http` or `https`, and the normalized URL is what is opened: the OS handler can start a program for other
   schemes.
-  macOS and Linux are unchanged: there, a bare name is not looked up in the working folder.
+  On macOS and Linux a bare name is not looked up in the working folder, and the terminals they start are unchanged.
+  The fleet view's node check walks PATH the same way there too (absolute entries only, the working folder excluded,
+  the real path started).
 - **Fixed (Windows, `RELAY_TERMINAL_APP=cmd`):** the spawned terminal hands PowerShell its script as `-EncodedCommand`
   and no longer runs `cd /D "<folder>"`, so cmd parses no folder name. The driver enters a folder whose name holds `&`,
   `%` or `^` literally if it is ever given one; spawn_agent's public `cwd` rule still refuses those characters. A command that would pass cmd's 8191-character line limit is refused, with

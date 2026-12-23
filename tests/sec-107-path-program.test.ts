@@ -156,6 +156,13 @@ describe("#107 pathProgram (Codex R1 B2): REAL paths are judged against the work
     expect(pathProgram("node.exe", { Path: "C:\\j;C:\\Program Files\\nodejs" }, "win32", fs, "C:\\")).toBe("C:\\Program Files\\nodejs\\node.exe");
   });
 
+  it("an ALIAS sitting in a PATH entry that IS the working folder is refused, even when its link target is elsewhere (the entry test; the alias path itself would be spawned)", () => {
+    const alias = "C:\\work\\repo\\wt.exe";
+    const fs = fakeFs({ links: [alias], aliasTargets: { [alias]: "C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal_1\\wt.exe" } });
+    expect(pathProgram("wt.exe", { Path: "C:\\work\\repo" }, "win32", fs, CWD)).toBeNull();
+    expect(pathProgram("wt.exe", { Path: "C:\\" }, "win32", fakeFs({ links: ["C:\\wt.exe"], aliasTargets: { "C:\\wt.exe": "C:\\Program Files\\WindowsApps\\T\\wt.exe" } }), "C:\\"), "at a drive root too").toBeNull();
+  });
+
   it("the working folder's realpath FAILS: FAIL CLOSED, null (never a lexical guess at the working folder)", () => {
     const fs = fakeFs({ files: ["C:\\Program Files\\nodejs\\node.exe"], broken: ["C:\\gone"] });
     expect(pathProgram("node.exe", { Path: "C:\\Program Files\\nodejs" }, "win32", fs, "C:\\gone")).toBeNull();

@@ -260,12 +260,16 @@ const realPathProgramFs: PathProgramFs = {
  *   - Only ABSOLUTE PATH entries are walked. Windows: drive-rooted only (`C:\...`); a relative or empty entry, a
  *     root-relative `\dir`, a UNC `\\server\share` and the `\\?\` / `\\.\` device forms are SKIPPED, never probed.
  *     One pair of quotes around an entry is removed first, as Windows does. POSIX: entries starting with `/`.
- *   - REAL paths are judged (Codex #567 R1 B2): an entry whose realpath EQUALS or is UNDER the realpath of the
- *     process's working folder (`cwd`, where Windows resolves bare names) is skipped, e.g. a node_modules\.bin of an
- *     untrusted repo, or a junction into it. "Under" does not apply when the working folder is a drive or file-system
- *     root (every entry would be under it); "equal" still does. The candidate's realpath must be drive-rooted
- *     (Windows: not UNC or a device path) and not in the working folder either, and THE REALPATH IS RETURNED, so the
- *     program spawned is the one checked. A realpath that fails (absent, denied, a loop) skips that entry.
+ *   - REAL paths are judged against the realpath of the process's working folder (`cwd`, where Windows resolves
+ *     bare names). A bare-name lookup searches that folder ITSELF, so the invariant is the PARENT test: a candidate
+ *     whose realpath's parent IS the working folder is refused, and an entry whose realpath IS the working folder is
+ *     skipped, at a drive root or not (Codex #567 R2: a link elsewhere on PATH to C:\node.exe, cwd C:\). "Under" is
+ *     the extra guard for untrusted trees (a node_modules\.bin of an untrusted repo, or a junction into it): an entry
+ *     or candidate under the working folder is refused too, except when the working folder is a drive or file-system
+ *     root (every path would be under it). The candidate's realpath must be drive-rooted (Windows: not UNC or a
+ *     device path), and THE REALPATH IS RETURNED, so the program spawned is the one checked. A realpath that fails
+ *     (absent, denied, a loop) skips that entry. If the WORKING FOLDER's realpath fails, the walk FAILS CLOSED: null,
+ *     never a lexical guess (resolvePathProgram names that reason for callers that must say it).
  *   - Windows app execution aliases (WindowsApps\wt.exe) cannot be opened, so their realpath fails: the alias's own
  *     link target is read and judged instead, and the alias path is returned (the OS maps it to that target).
  *   - The name is matched EXACTLY. Windows: it must end in `.exe`, and there is no PATHEXT expansion. A `.cmd` or
@@ -283,6 +287,20 @@ export function pathProgram(
   fsApi: PathProgramFs = realPathProgramFs,
   cwd: string = process.cwd(),
 ): string | null {
+  return resolvePathProgram(name, env, platform, fsApi, cwd).program;
+}
+
+/** Why pathProgram found nothing: no PATH entry passed, or the working folder's realpath could not be read (fail closed). */
+export type PathProgramMiss = "not-found" | "working-folder-unresolvable";
+
+/** pathProgram, with the reason when it returns null (a caller that must SAY why, e.g. the fleet view's node check). */
+export function resolvePathProgram(
+  name: string,
+  env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
+  fsApi: PathProgramFs = realPathProgramFs,
+  cwd: string = process.cwd(),
+): { program: string; miss?: undefined } | { program: null; miss: PathProgramMiss } {
   const win = platform === "win32";
   const P = win ? path.win32 : path.posix;
   if (!name || /[\\/]/.test(name) || name === "." || name === "..") throw new SystemBinaryError(`pathProgram: "${name}" is not a bare program name`);
@@ -297,13 +315,14 @@ export function pathProgram(
   try {
     realCwd = canon(fsApi.realpath(cwd));
   } catch {
-    realCwd = canon(P.resolve(cwd));
+    return { program: null, miss: "working-folder-unresolvable" }; // FAIL CLOSED: never a lexical guess
   }
   const cwdIsRoot = win ? /^[a-z]:\\?$/.test(realCwd) : realCwd === "/";
-  const inCwd = (real: string): boolean => {
-    const r = canon(real);
-    return r === realCwd || (!cwdIsRoot && r.startsWith(realCwd + (win ? "\\" : "/")));
-  };
+  const under = (real: string): boolean => !cwdIsRoot && canon(real).startsWith(realCwd + (win ? "\\" : "/"));
+  /** An entry (a folder): the working folder itself, or (not at a root) inside it. */
+  const refuseDir = (real: string): boolean => canon(real) === realCwd || under(real);
+  /** A program file: DIRECTLY in the working folder (the parent test, always), or (not at a root) under it. */
+  const refuseProgram = (real: string): boolean => canon(P.dirname(real)) === realCwd || under(real);
   // process.env is case-insensitive on Windows; a plain object (a test's env) is not.
   const raw = win ? (env.Path ?? env.PATH ?? Object.entries(env).find(([k]) => k.toLowerCase() === "path")?.[1]) : env.PATH;
   for (const part of (raw ?? "").split(win ? ";" : ":")) {
@@ -315,7 +334,7 @@ export function pathProgram(
     } catch {
       continue;
     }
-    if (!rooted(realDir) || inCwd(realDir)) continue;
+    if (!rooted(realDir) || refuseDir(realDir)) continue;
     const candidate = P.join(dir, name);
     const kind = fsApi.stat(candidate);
     if (kind !== "file" && !(win && kind === "link")) continue;
@@ -326,8 +345,8 @@ export function pathProgram(
       real = null;
     }
     if (real !== null) {
-      if (!rooted(real) || inCwd(real)) continue;
-      return real;
+      if (!rooted(real) || refuseProgram(real)) continue;
+      return { program: real };
     }
     if (!(win && kind === "link")) continue;
     // An app execution alias: judge its link target, spawn the alias.
@@ -337,10 +356,10 @@ export function pathProgram(
     } catch {
       continue;
     }
-    if (!rooted(target) || inCwd(target)) continue;
-    return candidate;
+    if (!rooted(target) || refuseProgram(target)) continue;
+    return { program: candidate };
   }
-  return null;
+  return { program: null, miss: "not-found" };
 }
 
 /**

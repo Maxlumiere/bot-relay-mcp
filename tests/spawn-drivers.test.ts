@@ -943,6 +943,17 @@ describe("v2.1.5 brief_file_path KICKSTART wiring (I10 cross-platform completion
   });
 });
 
+describe("#107: when the PATH walk fails closed (the working folder's realpath unreadable), spawn falls to the System32 cmd path", () => {
+  it("wt unresolvable (pathProgram null) while powershell and cmd come from System32: the cmd sub-driver is chosen, by absolute path", () => {
+    // windowsProgram("wt.exe") is pathProgram, which returns null when it fails closed; cmd and powershell are
+    // systemBinary (System32), which never reads the working folder.
+    const ctx: DriverContext = { hasBinary: () => true, resolveProgram: (n) => (n === "wt.exe" ? null : (WIN_PATHS[n] ?? null)), terminalOverride: null };
+    const cmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), ctx);
+    expect(cmd.driverName).not.toBe("wt");
+    expect([CMD, PS]).toContain(cmd.exec);
+  });
+});
+
 describe("#107 cmd sub-driver refusals (the command line cmd.exe would parse)", () => {
   it("a powershell path holding a character cmd.exe acts on (a space, &, %) is REFUSED, never passed to cmd", () => {
     for (const bad of ["C:\\Win dows\\powershell.exe", "C:\\W&\\powershell.exe", "C:\\%X%\\powershell.exe"]) {
