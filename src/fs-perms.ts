@@ -257,7 +257,14 @@ export function restrictToOwnerWindows(path: string, isDir: boolean): string[] {
   }
   // `/remove *SID` drops that SID's grant AND deny ACEs. An alias the map below does not know cannot be removed by
   // SID: it stays, and is reported as a fault (fail closed where the caller requires owner-only).
-  for (const f of foreign) if (/^S-1-[0-9-]+$/.test(f)) runSystem("icacls", [path, "/remove", `*${f}`], { encoding: "utf-8", windowsHide: true });
+  // A removal that failed is NAMED (review R1 of #577); the read-back below still decides, and fails closed.
+  const removeFailures: string[] = [];
+  for (const f of foreign) {
+    if (!/^S-1-[0-9-]+$/.test(f)) continue;
+    const rr = runSystem("icacls", [path, "/remove", `*${f}`], { encoding: "utf-8", windowsHide: true });
+    if (rr.status !== 0) removeFailures.push(`icacls /remove *${f}: ${describeRun(rr)}`);
+  }
+  if (removeFailures.length > 0) log.warn(`[fs-perms] ${path}: a removal failed: ${removeFailures.join("; ")}`);
   const left = faults();
   if (left.length > 0) log.warn(`[fs-perms] ${left.join("; ")}`);
   return left;
@@ -542,11 +549,21 @@ export function windowsOwnerSddlToken(): string | null {
     // probe still read [S-1-5-18, S-1-5-32-544, LA]. Remove every SID-spelled ACE that is not the user's, then the
     // one token left is the user's spelling.
     const before = r.status === 0 ? windowsAllowSids(probe) : [];
-    for (const t of before) if (/^S-1-[0-9-]+$/.test(t) && t !== sid) runSystem("icacls", [probe, "/remove", `*${t}`], { encoding: "utf-8", windowsHide: true });
+    // Each /remove is CHECKED (review R1 of #577): one that died while loading on both attempts leaves its ACE, so the
+    // probe would read 2+ tokens and cache a null for good: it is not cached instead (DiedLoadingError). A remove that
+    // failed any other way keeps the old caching, but is named in the note.
+    const removeFailures: string[] = [];
+    for (const t of before) {
+      if (!/^S-1-[0-9-]+$/.test(t) || t === sid) continue;
+      const rr = runSystem("icacls", [probe, "/remove", `*${t}`], { encoding: "utf-8", windowsHide: true });
+      if (rr.diedLoading) throw new DiedLoadingError(`icacls /remove *${t}: ${describeRun(rr)}`);
+      if (rr.status !== 0) removeFailures.push(`icacls /remove *${t}: ${describeRun(rr)}`);
+    }
     const tokens = r.status === 0 ? windowsAllowSids(probe) : [];
     token = tokens.length === 1 ? tokens[0] : null;
     windowsOwnerProbeNote =
-      r.status !== 0 ? `icacls ${describeRun(r)}` : `user ${sid} written as [${tokens.join(", ")}] (before removing the others: [${before.join(", ")}])`;
+      (r.status !== 0 ? `icacls ${describeRun(r)}` : `user ${sid} written as [${tokens.join(", ")}] (before removing the others: [${before.join(", ")}])`) +
+      (removeFailures.length ? `; a removal failed: ${removeFailures.join("; ")}` : "");
   } catch (err) {
     token = null;
     windowsOwnerProbeNote = `probe failed: ${(err as Error).message}`;
