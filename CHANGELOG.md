@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Windows spawn_agent no longer launches a lone PowerShell window
+
+- **Fixed (Windows):** spawn_agent picks Windows Terminal (`wt`), then `cmd`, which runs PowerShell inside it. A
+  PowerShell window started on its own (detached, as every terminal is) never reached the agent CLI on a Windows
+  Server 2022 runner, while `cmd` running the same PowerShell did. PowerShell was the automatic pick whenever Windows
+  Terminal was absent, so on such a host spawn_agent could start nothing. Whether a desktop session behaves the same
+  was not measured.
+- **Changed:** `RELAY_TERMINAL_APP=powershell` is still accepted. It now uses the `cmd` path, and the relay logs a
+  warning saying so.
+
 ### Windows: programs are started by absolute path, never from the working folder
 
 - **Security (Windows):** Node on Windows looks for a bare program name in the working folder before PATH. The relay

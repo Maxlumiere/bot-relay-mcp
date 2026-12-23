@@ -154,15 +154,13 @@ describe("windows driver — fallback chain", () => {
     expect(cmd.platform).toBe("win32");
   });
 
-  it("falls back to powershell.exe when wt.exe missing", () => {
+  it("falls back to cmd (which runs powershell inside it) when wt.exe is missing: powershell is never launched directly", () => {
     const ctx = makeCtx(["powershell.exe", "cmd.exe"]);
     const cmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), ctx);
-    expect(cmd.exec).toBe(PS);
-    expect(cmd.args[0]).toBe("-NoExit");
-    expect(cmd.args[1]).toBe("-Command");
-    expect(cmd.args[2]).toContain("Set-Location -LiteralPath 'C:\\work'");
-    expect(cmd.args[2]).toContain("claude");
-    expect(cmd.driverName).toBe("powershell");
+    expect(cmd.exec).toBe(CMD);
+    expect(cmdScript(cmd.args)).toContain("Set-Location -LiteralPath 'C:\\work'");
+    expect(cmdScript(cmd.args)).toContain("claude");
+    expect(cmd.driverName).toBe("cmd");
   });
 
   it("(v2.6.2 R1) cmd.exe is selectable only when powershell.exe is ALSO present (since cmd delegates inner shell to powershell)", () => {
@@ -210,7 +208,8 @@ describe("windows driver — fallback chain", () => {
   it("(v2.6.2 R2) auto-fallback chain — universal powershell.exe dependency", () => {
     // POSITIVE cases: powershell.exe present.
     expect(windowsDriver.canHandle(makeCtx(["wt.exe", "powershell.exe"]))).toBe(true);
-    expect(windowsDriver.canHandle(makeCtx(["powershell.exe"]))).toBe(true);
+    // powershell alone cannot be LAUNCHED (the detached-spawn fix): it needs wt or cmd to run inside.
+    expect(windowsDriver.canHandle(makeCtx(["powershell.exe"]))).toBe(false);
     expect(windowsDriver.canHandle(makeCtx(["powershell.exe", "cmd.exe"]))).toBe(true);
     expect(windowsDriver.canHandle(makeCtx(["wt.exe", "powershell.exe", "cmd.exe"]))).toBe(true);
 
@@ -226,7 +225,7 @@ describe("windows driver — fallback chain", () => {
 
     // Selection priority when powershell.exe is present + multiple sub-drivers.
     const psAndCmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["powershell.exe", "cmd.exe"]));
-    expect(psAndCmd.driverName).toBe("powershell");
+    expect(psAndCmd.driverName).toBe("cmd");
     const allThree = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["wt.exe", "powershell.exe", "cmd.exe"]));
     expect(allThree.driverName).toBe("wt");
   });
@@ -280,9 +279,9 @@ describe("v2.6.2 — Windows FIX 1 vault prelude (cross-platform parity)", () =>
   });
 
   it("powershell.exe sub-driver embeds the vault prelude before Set-Location", () => {
-    const ctx = makeCtx(["powershell.exe"]);
+    const ctx = makeCtx(["powershell.exe", "cmd.exe"]);
     const cmd = windowsDriver.buildCommand(baseInput({ name: "build-agent", cwd: "C:\\work" }), ctx);
-    const inner = cmd.args[2];
+    const inner = cmdScript(cmd.args);
     expect(inner).toBeDefined();
     for (const sig of PRELUDE_SIGNATURES) {
       expect(inner).toMatch(sig);
@@ -311,9 +310,9 @@ describe("v2.6.2 — Windows FIX 1 vault prelude (cross-platform parity)", () =>
     // Daemon-side resolveToken stdio-only fallback covers identity from
     // env if needed.
     const hostile = { name: "has space", role: "r", capabilities: [], cwd: "C:\\work" } as any;
-    const ctx = makeCtx(["powershell.exe"]);
+    const ctx = makeCtx(["powershell.exe", "cmd.exe"]);
     const cmd = windowsDriver.buildCommand(hostile, ctx);
-    const inner = cmd.args[2];
+    const inner = cmdScript(cmd.args);
     expect(inner).toBeDefined();
     // None of the prelude signatures should appear when the name is invalid.
     expect(inner).not.toMatch(/\$env:RELAY_AGENT_TOKEN/);
@@ -328,7 +327,7 @@ describe("v2.6.2 — Windows FIX 1 vault prelude (cross-platform parity)", () =>
     // v2.4.5 R2 split-brain class of bug at the spawn layer. This test
     // asserts the prelude byte-pattern is identical across wt / ps / cmd.
     const wt = windowsDriver.buildCommand(baseInput({ name: "shared", cwd: "C:\\x" }), makeCtx(["wt.exe", "powershell.exe"]));
-    const ps = windowsDriver.buildCommand(baseInput({ name: "shared", cwd: "C:\\x" }), makeCtx(["powershell.exe"]));
+    const ps = windowsDriver.buildCommand(baseInput({ name: "shared", cwd: "C:\\x" }), makeCtx(["powershell.exe", "cmd.exe"]));
     // v2.6.2 R1: cmd requires powershell — use override to force cmd path.
     const cmd = windowsDriver.buildCommand(baseInput({ name: "shared", cwd: "C:\\x" }), makeCtx(["cmd.exe", "powershell.exe"], "cmd"));
     // Extract the prelude prefix from each (everything before "Set-Location").
@@ -337,7 +336,7 @@ describe("v2.6.2 — Windows FIX 1 vault prelude (cross-platform parity)", () =>
       return idx > 0 ? s.slice(0, idx).trim() : "";
     };
     const wtPrelude = extractPrelude(wt.args[5]);
-    const psPrelude = extractPrelude(ps.args[2]);
+    const psPrelude = extractPrelude(cmdScript(ps.args));
     // #107: the cmd sub-driver's script is -EncodedCommand; decoded, it is the same PowerShell script.
     const cmdPrelude = extractPrelude(cmdScript(cmd.args));
     expect(wtPrelude).toBe(psPrelude);
@@ -664,22 +663,22 @@ describe("adversarial payloads — Windows driver parity (v1.9.1 Blocker 1)", ()
   });
 
   it("(defense-in-depth) PowerShell driver doubles single quotes inside cwd even if zod relaxes (v1.9.1)", () => {
-    const ctx = makeCtx(["powershell.exe"]);
+    const ctx = makeCtx(["powershell.exe", "cmd.exe"]);
     // Fabricated input: zod would reject this, but we pass it directly to
     // prove the driver's PowerShell-literal embedding is safe.
     const hostile = { name: "safe-w", role: "r", capabilities: [], cwd: "C:\\a'; whoami; '" } as any;
     const cmd = windowsDriver.buildCommand(hostile, ctx);
     // The -Command arg must contain DOUBLED single quotes ('') — PowerShell's
     // own quote-escape rule — around the cwd
-    expect(cmd.args[2]).toContain(`''`);
+    expect(cmdScript(cmd.args)).toContain(`''`);
     // And the raw hostile payload must NOT appear as-is (i.e., no
     // successful quote-break into whoami)
-    expect(cmd.args[2]).not.toContain(`C:\\a'; whoami; '`);
+    expect(cmdScript(cmd.args)).not.toContain(`C:\\a'; whoami; '`);
     // v2.6.2: prelude (when agent name is valid) is prepended before
     // Set-Location, so the start anchor moved. The Set-Location + claude
     // tail must still be the closing form, untouched by the cwd's hostile
     // payload attempt.
-    expect(cmd.args[2]).toMatch(/Set-Location -LiteralPath '.*'; claude$/);
+    expect(cmdScript(cmd.args)).toMatch(/Set-Location -LiteralPath '.*'; claude$/);
   });
 
   it("(zod parity) Windows driver is gated by the same allowlist — hostile name rejected", () => {
@@ -861,9 +860,9 @@ describe("v2.1.5 brief_file_path KICKSTART wiring (I10 cross-platform completion
     });
 
     it("(powershell) brief_file_path → kickstart embedded as PS single-quoted arg in -Command", () => {
-      const ctx = makeCtx(["powershell.exe"]);
+      const ctx = makeCtx(["powershell.exe", "cmd.exe"]);
       const cmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), ctx, briefPath);
-      const inner = cmd.args[2];
+      const inner = cmdScript(cmd.args);
       // v2.6.2: prelude (when agent name is valid) prepends the form, so
       // anchor on the Set-Location/claude tail rather than start of string.
       expect(inner).toMatch(/Set-Location -LiteralPath 'C:\\work'; claude '.+'/);
@@ -891,9 +890,9 @@ describe("v2.1.5 brief_file_path KICKSTART wiring (I10 cross-platform completion
       expect(wtCmd.args.slice(0, 5)).toEqual(["-d", "C:\\work", PS, "-NoExit", "-Command"]);
       expect(wtCmd.args[5]).toMatch(/Set-Location -LiteralPath 'C:\\work'; claude$/);
       expect(wtCmd.args[5]).not.toContain(BRIEF_POINTER_PHRASE);
-      const psCmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["powershell.exe"]), briefPath);
-      expect(psCmd.args[2]).toMatch(/Set-Location -LiteralPath 'C:\\work'; claude$/);
-      expect(psCmd.args[2]).not.toContain(BRIEF_POINTER_PHRASE);
+      const psCmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["powershell.exe", "cmd.exe"]), briefPath);
+      expect(cmdScript(psCmd.args)).toMatch(/Set-Location -LiteralPath 'C:\\work'; claude$/);
+      expect(cmdScript(psCmd.args)).not.toContain(BRIEF_POINTER_PHRASE);
       // v2.6.2 R1: cmd requires powershell — use override to force cmd path.
       const cmdCmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["cmd.exe", "powershell.exe"], "cmd"), briefPath);
       // #107 cmd: /K <powershell> -NoExit -EncodedCommand <"...; claude">
@@ -906,17 +905,17 @@ describe("v2.1.5 brief_file_path KICKSTART wiring (I10 cross-platform completion
       const wtCmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["wt.exe", "powershell.exe"]), briefPath);
       expect(wtCmd.args[5]).toContain("claude 'custom-windows-prompt'");
       expect(wtCmd.args.join(" ")).not.toContain(BRIEF_POINTER_PHRASE);
-      const psCmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["powershell.exe"]), briefPath);
-      expect(psCmd.args[2]).toContain("claude 'custom-windows-prompt'");
-      expect(psCmd.args[2]).not.toContain(BRIEF_POINTER_PHRASE);
+      const psCmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["powershell.exe", "cmd.exe"]), briefPath);
+      expect(cmdScript(psCmd.args)).toContain("claude 'custom-windows-prompt'");
+      expect(cmdScript(psCmd.args)).not.toContain(BRIEF_POINTER_PHRASE);
     });
 
     it("NO brief_file_path → behavior unchanged across all sub-drivers (v2.6.2 shapes)", () => {
       const wtCmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["wt.exe", "powershell.exe"]));
       expect(wtCmd.args.slice(0, 5)).toEqual(["-d", "C:\\work", PS, "-NoExit", "-Command"]);
       expect(wtCmd.args[5]).toMatch(/Set-Location -LiteralPath 'C:\\work'; claude$/);
-      const psCmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["powershell.exe"]));
-      expect(psCmd.args[2]).toMatch(/Set-Location -LiteralPath 'C:\\work'; claude$/);
+      const psCmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["powershell.exe", "cmd.exe"]));
+      expect(cmdScript(psCmd.args)).toMatch(/Set-Location -LiteralPath 'C:\\work'; claude$/);
       // v2.6.2 R1: cmd requires powershell — use override to force cmd path.
       const cmdCmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["cmd.exe", "powershell.exe"], "cmd"));
       expect(cmdScript(cmdCmd.args)).toMatch(/Set-Location -LiteralPath 'C:\\work'; claude$/);
@@ -924,10 +923,10 @@ describe("v2.1.5 brief_file_path KICKSTART wiring (I10 cross-platform completion
 
     it("(defense-in-depth) PS kickstart with embedded single quote is doubled (`'` → `''`)", () => {
       process.env.RELAY_SPAWN_KICKSTART = "it's a test";
-      const ctx = makeCtx(["powershell.exe"]);
+      const ctx = makeCtx(["powershell.exe", "cmd.exe"]);
       const cmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), ctx, briefPath);
       // PS-doubling: it''s
-      expect(cmd.args[2]).toContain("'it''s a test'");
+      expect(cmdScript(cmd.args)).toContain("'it''s a test'");
     });
 
     it("(#107) cmd kickstart with embedded `\"` and `%` reaches PowerShell unchanged (the script is -EncodedCommand: cmd never parses it)", () => {
@@ -949,8 +948,9 @@ describe("#107: when the PATH walk fails closed (the working folder's realpath u
     // systemBinary (System32), which never reads the working folder.
     const ctx: DriverContext = { hasBinary: () => true, resolveProgram: (n) => (n === "wt.exe" ? null : (WIN_PATHS[n] ?? null)), terminalOverride: null };
     const cmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), ctx);
-    expect(cmd.driverName).not.toBe("wt");
-    expect([CMD, PS]).toContain(cmd.exec);
+    // Since the detached-spawn fix the only System32 sub-driver the picker LAUNCHES is cmd (powershell runs inside it).
+    expect(cmd.driverName).toBe("cmd");
+    expect(cmd.exec).toBe(CMD);
   });
 });
 
@@ -985,13 +985,13 @@ describe("#107 cmd sub-driver refusals (the command line cmd.exe would parse)", 
     }
   });
 
-  it("a script whose encoded form would pass cmd.exe's 8191-character line is REFUSED with a pointer to RELAY_TERMINAL_APP=powershell", () => {
+  it("a script whose encoded form would pass cmd.exe's 8191-character line is REFUSED, naming the limit", () => {
     const saved = process.env.RELAY_SPAWN_KICKSTART;
     process.env.RELAY_SPAWN_KICKSTART = "x".repeat(3_000); // UTF-16LE then base64: about 8,000 characters
     try {
-      expect(() => windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["cmd.exe", "powershell.exe"], "cmd"), "C:\\brief.md")).toThrow(/8191-character line.*RELAY_TERMINAL_APP=powershell/);
-      // The same kickstart through the powershell sub-driver is not limited by cmd.
-      expect(() => windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["powershell.exe"]), "C:\\brief.md")).not.toThrow();
+      expect(() => windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["cmd.exe", "powershell.exe"], "cmd"), "C:\\brief.md")).toThrow(/8191-character line/);
+      // The same kickstart through Windows Terminal is not limited by cmd.
+      expect(() => windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["wt.exe", "powershell.exe"]), "C:\\brief.md")).not.toThrow();
     } finally {
       if (saved === undefined) delete process.env.RELAY_SPAWN_KICKSTART;
       else process.env.RELAY_SPAWN_KICKSTART = saved;
