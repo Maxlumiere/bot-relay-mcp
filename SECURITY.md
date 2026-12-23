@@ -368,7 +368,10 @@ Trust-model consequences you must accept before deploying a centralized hub:
 
 If you run `npm audit` in a project that depends on **bot-relay-mcp**, you may see an advisory attributed to `bot-relay-mcp` that comes from a *transitive* dependency. We triage these by **reachability**, not just presence — an advisory in the tree is not automatically exploitable through this package.
 
-**Currently present, not reachable (accepted):** none in the shipped tree.
+**Currently present, not reachable (accepted):**
+
+- **`hono` 4.13.23 — LOW** ([GHSA-fchq-xxfc-3c5m](https://github.com/advisories/GHSA-fchq-xxfc-3c5m): hono's AWS Lambda adapters put the `Host` header into the request URL without a check, so a request behind an Application Load Balancer can be routed to the wrong path; affects `hono` < 4.13.26). It reaches your tree transitively through **`@modelcontextprotocol/sdk`**, **`@modelcontextprotocol/node`** and **`@hono/node-server`**. **The Lambda adapters are never loaded:** they are only the package's own `hono/aws-lambda` and `hono/lambda-edge` entries (`dist/adapter/aws-lambda/`, `dist/adapter/lambda-edge/`), and no other hono module imports them. Of hono, the relay's runtime path loads only what `@hono/node-server` imports (`hono/ws`, and `hono/utils/mime` in its `serveStatic`, which nothing here loads); the MCP SDK imports hono only in an example file, and `@modelcontextprotocol/node` imports only `@hono/node-server`. Nothing in `src/` imports hono.
+  - **Re-check trigger:** the override's floor (`hono ^4.13.16`, table below) rises to the fixed version in its own change; this acceptance retires with it.
 
 **Retired acceptance: `@hono/node-server`, MODERATE, both in `serveStatic`, which nothing here loads.** The tree now has 2.1.13, and each advisory gives a 2.x version with its fix:
 
@@ -403,7 +406,9 @@ An advisory published after a change merged used to turn main's required check r
 The relay serves both MCP eras on `/mcp`: the 2025-era protocol (`initialize`, sessions) and the 2026-07-28 revision (stateless: per-request `_meta`, `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name`). Two official SDK lines therefore ship side by side, each pinned with `~`:
 
 - `@modelcontextprotocol/sdk ~1.32` serves stdio and every legacy HTTP request, unchanged.
-- `@modelcontextprotocol/server ~2.4` (Apache-2.0, node >=20) serves the modern requests, with `@modelcontextprotocol/node ~2.1` (Apache-2.0, node >=20) as its Node bridge. The bridge depends on `hono` (covered by the override below) and `@hono/node-server` (no override); both are already in the tree.
+- `@modelcontextprotocol/server ~2.6` (Apache-2.0, node >=20) serves the modern requests, with `@modelcontextprotocol/node ~2.1.3` (Apache-2.0, node >=20) as its Node bridge. The bridge depends on `hono` (covered by the override below) and `@hono/node-server` (no override); both are already in the tree.
+  - **These two move together.** The bridge declares the server package as a peer. When its range left ours, npm installed a second copy without a word. The release gate refuses a tree with two copies (`tests/release/_one-copy.ts`).
+  - **`@opentelemetry/api ~1.9` (Apache-2.0, no dependencies) comes with server 2.6.** It is the API only: it sends no telemetry by itself. The SDK uses it only for a server created with `openTelemetry: true`; the relay never sets that.
 
 The v2 SDK's own classifier (`isLegacyRequest`) decides the era of a POST. A modern request reaches the relay's single tool dispatch, the same one the v1 server calls, so every gate (auth, revalidation, rate limit, audit, schemas) is shared. Identity is the agent token header, as before.
 

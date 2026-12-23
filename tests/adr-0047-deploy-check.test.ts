@@ -17,12 +17,12 @@
  */
 import { describe, it, expect, afterAll } from "vitest";
 import fs from "fs";
-import net from "net";
 import os from "os";
 import path from "path";
 import { spawn, spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "adr0047-pr4-")));
@@ -192,14 +192,6 @@ describe("relay fleet --deploy-check (the CLI)", () => {
 // --- the ruled Codex-shape row, on REAL processes -------------------------------
 const hasLsof = spawnSync("sh", ["-c", "command -v lsof"]).status === 0;
 describe("the Codex shape, REAL processes: an UNBOUND connector through a SYMLINKED install", () => {
-  const freePort = () =>
-    new Promise<number>((res) => {
-      const s = net.createServer().listen(0, "127.0.0.1", () => {
-        const port = (s.address() as net.AddressInfo).port;
-        s.close(() => res(port));
-      });
-    });
-
   it.skipIf(!hasLsof)("CURRENT + UNBOUND → exit 0; the install rebuilt → the connector (and the daemon) STALE → exit 1", async () => {
     // A scratch install: this build's package.json + dist, its node_modules linked.
     const install = path.join(ROOT, "scratch install");
@@ -210,28 +202,22 @@ describe("the Codex shape, REAL processes: an UNBOUND connector through a SYMLIN
     const link = path.join(ROOT, "relay-link"); // the Codex shape: launched through a symlink
     fs.symlinkSync(install, link);
     const db = path.join(ROOT, "e2e.db");
-    const port = await freePort();
-    const env = {
+    const shared = {
       PATH: process.env.PATH ?? "",
       HOME: ROOT,
       RELAY_DB_PATH: db,
       RELAY_CONFIG_PATH: path.join(ROOT, "none.json"),
-      RELAY_HTTP_PORT: String(port),
-      RELAY_HTTP_HOST: "127.0.0.1",
       RELAY_SKIP_TTY_CHECK: "1",
       RELAY_WAKE_COVERAGE_STATUS_PATH: path.join(ROOT, "wc.json"),
     };
-    const daemon = spawn(process.execPath, [path.join(link, "dist", "index.js")], { env: { ...env, RELAY_TRANSPORT: "http" }, stdio: "ignore" });
+    // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE; a
+    // daemon that never comes up fails here with its stderr (the helper killed it; afterAll removes ROOT).
+    const d = await spawnDaemonReady({ args: [path.join(link, "dist", "index.js")], env: { ...shared, RELAY_TRANSPORT: "http" } });
+    const daemon = d.child;
     children.push(daemon);
-    let up = false;
-    for (let t0 = Date.now(); !up && Date.now() - t0 < 15_000; ) {
-      try {
-        up = (await fetch(`http://127.0.0.1:${port}/health`)).ok;
-      } catch {
-        await new Promise((r) => setTimeout(r, 100));
-      }
-    }
-    expect(up, "precondition: the scratch daemon is up").toBe(true);
+    const port = d.port;
+    // The connector is pointed at the port and host the daemon was given (the helper sets them on the daemon's env).
+    const env = { ...shared, RELAY_HTTP_PORT: String(port), RELAY_HTTP_HOST: d.host };
     // The connector: a real stdio server, its stdin held open; its parent is this test (no agent window) → UNBOUND.
     const connector = spawn(process.execPath, [path.join(link, "dist", "index.js")], { env: { ...env, RELAY_TRANSPORT: "stdio" }, stdio: ["pipe", "ignore", "ignore"] });
     children.push(connector);
@@ -276,7 +262,7 @@ describe("the Codex shape, REAL processes: an UNBOUND connector through a SYMLIN
     expect(fail.judgement.connectors).toMatchObject([{ pid: connector.pid, unbound: true, verdict: "STALE" }]);
     expect(fail.judgement.daemon.verdict).toBe("STALE");
     dbm.closeDb();
-  }, 90_000);
+  }, 90_000 + SPAWN_READY_WORST_MS);
 });
 
 describe("PR-D (architect fd2f6b9f Q-B): the deploy check's MINT line", () => {

@@ -21,13 +21,12 @@
  * Mirrors tests/v2-4-2-tty-guard.test.ts's subprocess+stderr harness.
  */
 import { describe, it, expect, beforeAll } from "vitest";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(HERE, "..");
@@ -35,31 +34,6 @@ const ENTRY = path.join(PROJECT_ROOT, "dist", "index.js");
 
 const WARN_RE = /transport="http" was read from the config FILE/;
 
-/** Collect stderr for up to timeoutMs OR until `pattern` matches; returns what was seen. */
-function collectStderr(
-  child: ChildProcessWithoutNullStreams,
-  pattern: RegExp,
-  timeoutMs: number,
-): Promise<{ matched: boolean; stderr: string }> {
-  return new Promise((resolve) => {
-    let stderr = "";
-    let done = false;
-    let timer: NodeJS.Timeout | undefined;
-    const finish = (matched: boolean) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer); // the match may win: the deadline timer must not hold the loop for timeoutMs
-      child.stderr.removeListener("data", onData);
-      resolve({ matched, stderr });
-    };
-    const onData = (c: Buffer) => {
-      stderr += c.toString();
-      if (pattern.test(stderr)) finish(true);
-    };
-    child.stderr.on("data", onData);
-    timer = setTimeout(() => finish(pattern.test(stderr)), timeoutMs);
-  });
-}
 
 beforeAll(() => {
   if (!fs.existsSync(ENTRY)) {
@@ -73,13 +47,14 @@ beforeAll(() => {
 describe("transport:http-from-config warning", () => {
   it("(W1) config FILE sets transport:http → the binary warns loudly on stderr", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), ".thttp-warn-"));
-    const port = await getFreePort();
     const cfgPath = path.join(tmpDir, "config.json");
-    // transport:http lives in the FILE, so sources.transport === "config".
-    fs.writeFileSync(cfgPath, JSON.stringify({ transport: "http", http_port: port, http_host: "127.0.0.1" }));
-    const devNull = fs.openSync("/dev/null", "r");
-    const child = spawn(process.execPath, [ENTRY], {
-      stdio: [devNull, "pipe", "pipe"],
+    // transport:http lives in the FILE, so sources.transport === "config". The port is the helper's (env), so the
+    // file carries none.
+    fs.writeFileSync(cfgPath, JSON.stringify({ transport: "http", http_host: "127.0.0.1" }));
+    // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+    // a daemon that never comes up fails here with its stderr. Its stdin is /dev/null, as before.
+    const started = await spawnDaemonReady({
+      args: [ENTRY],
       env: {
         ...process.env,
         RELAY_CONFIG_PATH: cfgPath,
@@ -87,43 +62,51 @@ describe("transport:http-from-config warning", () => {
         RELAY_TRANSPORT: "", // empty → NOT env-sourced; the file must win + be labeled "config"
         RELAY_SKIP_TTY_CHECK: "1",
       },
-    }) as ChildProcessWithoutNullStreams;
-    fs.closeSync(devNull); // the child holds its own copy
-
-    const { matched, stderr } = await collectStderr(child, WARN_RE, 6000);
+    }).catch((err: unknown) => {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      throw err;
+    });
+    const child = started.child;
+    // The stderr: the helper's capture up to readiness (its last 64 KiB), then every later chunk; the warning is given
+    // up to 6s to appear.
+    let stderr = started.stderr();
+    child.stderr!.on("data", (d: Buffer) => (stderr += d.toString()));
+    for (const end = Date.now() + 6000; !WARN_RE.test(stderr) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 50));
+    const matched = WARN_RE.test(stderr);
     // The daemon keeps writing into tmpDir while it shuts down: it must EXIT before tmpDir is removed.
     await stopAndRemove(child, tmpDir);
     expect(matched, `expected the config-file transport:http warning; stderr was:\n${stderr}`).toBe(true);
     // It must be ACTIONABLE — name the fix (remove the key) and the daemon's env path.
     expect(stderr).toMatch(/remove "transport" from the config file/i);
     expect(stderr).toMatch(/RELAY_TRANSPORT/);
-  }, 15_000);
+  }, 15_000 + SPAWN_READY_WORST_MS);
 
   it("(W2) ENV sets transport:http (the daemon / deliberate HTTP) → NO warning", async () => {
     // Negative control: an operator who sets RELAY_TRANSPORT=http made a
     // deliberate choice — the file-source warning must stay silent, or it would
     // cry wolf on every daemon start.
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), ".thttp-warn-"));
-    const port = await getFreePort();
-    const devNull = fs.openSync("/dev/null", "r");
-    const child = spawn(process.execPath, [ENTRY], {
-      stdio: [devNull, "pipe", "pipe"],
+    // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+    // a daemon that never comes up fails here with its stderr. Ready = its OWN listening line, so the negative
+    // assertion below can no longer pass on a daemon that never started.
+    const started = await spawnDaemonReady({
+      args: [ENTRY],
       env: {
         ...process.env,
         RELAY_CONFIG_PATH: path.join(tmpDir, "config.json"), // absent file → transport from ENV only
         RELAY_DB_PATH: path.join(tmpDir, "relay.db"),
         RELAY_TRANSPORT: "http",
-        RELAY_HTTP_PORT: String(port),
         RELAY_SKIP_TTY_CHECK: "1",
       },
-    }) as ChildProcessWithoutNullStreams;
-    fs.closeSync(devNull); // the child holds its own copy
-
-    // Wait for the server to come up (listening) and give the warning a chance to
-    // appear; then assert it did NOT.
-    const { stderr } = await collectStderr(child, /HTTP server listening/, 6000);
+    }).catch((err: unknown) => {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      throw err;
+    });
+    const child = started.child;
+    // Everything the daemon said up to its listening line (a warning is given at startup, before it): assert it did NOT.
+    const stderr = started.stderr();
     // "listening" is logged BEFORE the daemon writes its owner endpoint record into tmpDir: it must EXIT first.
     await stopAndRemove(child, tmpDir);
     expect(stderr).not.toMatch(WARN_RE);
-  }, 15_000);
+  }, 15_000 + SPAWN_READY_WORST_MS);
 });

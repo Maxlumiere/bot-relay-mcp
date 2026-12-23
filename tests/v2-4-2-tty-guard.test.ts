@@ -39,7 +39,7 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -61,26 +61,6 @@ function waitForExit(child: ChildProcessWithoutNullStreams): Promise<{
   });
 }
 
-function waitForStartupSignal(child: ChildProcessWithoutNullStreams, pattern: RegExp, timeoutMs: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    let buf = "";
-    const onData = (c: Buffer) => {
-      buf += c.toString();
-      if (pattern.test(buf)) {
-        child.stderr.removeListener("data", onData);
-        child.stdout.removeListener("data", onData);
-        resolve(true);
-      }
-    };
-    child.stderr.on("data", onData);
-    child.stdout.on("data", onData);
-    setTimeout(() => {
-      child.stderr.removeListener("data", onData);
-      child.stdout.removeListener("data", onData);
-      resolve(false);
-    }, timeoutMs);
-  });
-}
 
 beforeAll(() => {
   if (!fs.existsSync(ENTRY)) {
@@ -270,30 +250,23 @@ describe("v2.4.2 — TTY guard", () => {
 
   it("(T5) non-stdio transport (http) never engages the guard regardless of stdin", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), ".tty-guard-"));
-    const devNull = fs.openSync("/dev/null", "r");
-    const child = spawn(process.execPath, [ENTRY], {
-      stdio: [devNull, "pipe", "pipe"],
+    // HTTP mode: stdin (/dev/null here) is ignored. The server must print its OWN "listening" line and stay alive.
+    // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+    // a daemon that never comes up fails here with its stderr. (The helper gives a specific port, which config
+    // validation accepts; it rejects RELAY_HTTP_PORT=0.)
+    const started = await spawnDaemonReady({
+      args: [ENTRY],
       env: {
         ...process.env,
         RELAY_DB_PATH: path.join(tmpDir, "relay.db"),
         RELAY_TRANSPORT: "http",
-        // v2.6.3: pre-allocated free port via getFreePort (kernel-assigned
-        // 127.0.0.1 port, released microseconds before daemon binds).
-        // Replaces pre-v2.6.3 random-in-range pattern; config still rejects
-        // RELAY_HTTP_PORT=0, but pre-allocation passes a specific port
-        // number so config validation accepts it.
-        RELAY_HTTP_PORT: String(await getFreePort()),
         RELAY_SKIP_TTY_CHECK: "",
       },
-    }) as ChildProcessWithoutNullStreams;
-
-    // HTTP mode: stdin is ignored. Server should print its "listening"
-    // message to stderr (logger) and stay alive.
-    const sawListen = await waitForStartupSignal(child, /HTTP server listening/, 5000);
-    expect(sawListen).toBe(true);
-    expect(child.exitCode).toBeNull();
-    child.kill("SIGTERM");
-    await waitForExit(child);
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }, 15_000);
+    }).catch((err: unknown) => {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      throw err;
+    });
+    expect(started.child.exitCode).toBeNull();
+    await stopAndRemove(started.child, tmpDir);
+  }, 15_000 + SPAWN_READY_WORST_MS);
 });
