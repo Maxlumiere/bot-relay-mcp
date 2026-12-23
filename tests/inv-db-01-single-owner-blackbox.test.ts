@@ -970,24 +970,65 @@ describe("the /health instrument names every attempt's outcome (controls)", () =
   }, 20_000);
 
   // ---- Codex #570 R1 controls --------------------------------------------------------------------------------
-  it("B1: the window is ENFORCED: with readyAt already 6 s in the past, even an immediate 200 FAILS (no attempt starts after the bound)", async () => {
-    const st = await stub((res) => { res.statusCode = 200; res.end("{}"); });
+  it("B1: the window is ENFORCED through its BOUND: a 500 ms bound and a stub that answers at 800 ms FAILS, naming \"late\"", async () => {
+    const st = await stub((res) => setTimeout(() => { if (!res.writableEnded) { res.statusCode = 200; res.end("{}"); } }, 800));
     try {
-      const err = await expectHealthy(st.port, performance.now() - 6_000, "ctl-expired").then(() => null, (e: Error) => e);
-      expect(err, "an expired window is a FAIL, never a pass").not.toBeNull();
-      expect(String(err?.message), "named: the window had closed before any attempt").toMatch(/no \/health 200 within 5000 ms of the listening line; attempts: \+\d+ms late \(0ms\)/);
+      const err = await expectHealthy(st.port, performance.now(), "ctl-after-bound", "", undefined, { bound: 500 }).then(() => null, (e: Error) => e);
+      expect(err, "a 200 after the bound is a FAIL").not.toBeNull();
+      expect(String(err?.message), "the attempt the window closed on is named late").toMatch(/attempts: \+\d+ms late \(\d+ms\)/);
     } finally {
       await st.close();
     }
   }, 20_000);
 
-  it("B1: a 200 that COMPLETES after the bound FAILS, naming \"late\" (each attempt is capped to the time left)", async () => {
-    const st = await stub((res) => setTimeout(() => { if (!res.writableEnded) { res.statusCode = 200; res.end("{}"); } }, 800));
+  it("B1: no attempt STARTS after the bound: a 300 ms bound and a stub that never answers: ONE attempt, late, and the check ends near the bound", async () => {
+    const st = await stub(null);
     try {
-      // 4.5 s of the window are spent: the one attempt has 0.5 s left, and the 200 comes at 0.8 s.
-      const err = await expectHealthy(st.port, performance.now() - 4_500, "ctl-after-bound").then(() => null, (e: Error) => e);
-      expect(err, "a 200 after the bound is a FAIL").not.toBeNull();
-      expect(String(err?.message), "the attempt the window closed on is named late").toMatch(/attempts: \+\d+ms late \(\d+ms\)/);
+      const t0 = performance.now();
+      const err = await expectHealthy(st.port, t0, "ctl-short-bound", "", undefined, { bound: 300 }).then(() => null, (e: Error) => e);
+      expect(err, "no 200 is a FAIL").not.toBeNull();
+      expect(String(err?.message).match(/\+\d+ms (late|timeout)/g), "exactly one attempt, named late").toEqual([expect.stringMatching(/late$/)]);
+      expect(performance.now() - t0, "it ends near the bound, never at the 5 s default").toBeLessThan(300 + 600);
+    } finally {
+      await st.close();
+    }
+  }, 20_000);
+
+  it("(A) the window starts when the POLL starts if that is later than the listening line, and every attempt line prints the gap", async () => {
+    const st = await stub((res) => { res.statusCode = 200; res.end("{}"); });
+    try {
+      // The listening line was 6 s ago (a slow LOSER's exit spent it): the window still opens when the poll starts.
+      const attempts = await expectHealthy(st.port, performance.now() - 6_000, "ctl-gap");
+      expect(attempts.map((a) => a.reason)).toEqual(["status 200"]);
+      const err = await expectHealthy(st.port, performance.now() - 6_000, "ctl-gap-fail", "", undefined, { bound: 1 }).then(() => null, (e: Error) => e);
+      expect(String(err?.message), "the gap from the listening line to the first attempt is printed").toMatch(/gap \d{4,}ms from the listening line to the first attempt/);
+    } finally {
+      await st.close();
+    }
+  }, 20_000);
+
+  it("(4) FOLLOW-UP mode: a status before the 200 (500, then 200) FAILS, naming it; only timeouts are tolerated there", async () => {
+    let n = 0;
+    const st = await stub((res) => { n += 1; res.statusCode = n === 1 ? 500 : 200; res.end("{}"); });
+    try {
+      const err = await expectHealthy(st.port, performance.now(), "ctl-followup-500", "", undefined, { mode: "follow-up" }).then(() => null, (e: Error) => e);
+      expect(err, "a follow-up check tolerates only timeouts before the 200").not.toBeNull();
+      expect(String(err?.message)).toMatch(/status 500/);
+    } finally {
+      await st.close();
+    }
+  }, 20_000);
+
+  it("(4) FOLLOW-UP mode, KNOWN-GOOD: a timeout, then a 200, passes and prints SLOW-HEALTH", async () => {
+    let n = 0;
+    const st = await stub((res) => {
+      n += 1;
+      if (n === 1) setTimeout(() => { if (!res.writableEnded) { res.statusCode = 200; res.end("{}"); } }, HTTP_REQUEST_TIMEOUT + 300);
+      else { res.statusCode = 200; res.end("{}"); }
+    });
+    try {
+      const attempts = await expectHealthy(st.port, performance.now(), "ctl-followup-slow", "", undefined, { mode: "follow-up" });
+      expect(attempts.map((a) => a.reason)).toEqual(["timeout", "status 200"]);
     } finally {
       await st.close();
     }
@@ -1018,6 +1059,7 @@ describe("the /health instrument names every attempt's outcome (controls)", () =
     try {
       const err = await expectOwner(p, "ctl-dies").then(() => null, (e: Error) => e);
       expect(err, "a dead racer is never the owner, whoever answered /health").not.toBeNull();
+      expect(String(err?.message), "the dead-racer diagnostic, not any rejection").toMatch(/had already exited/);
     } finally {
       child.kill("SIGKILL");
       await exit;
