@@ -42,7 +42,7 @@ import { fileURLToPath } from "url";
 import cp from "child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 
 import { ConnectionLifecycle } from "../extensions/vscode/src/connection-lifecycle.js";
@@ -58,19 +58,6 @@ const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
 
 const WATCHED = "watched-agent";
 
-async function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/health`);
-      if (r.ok) return;
-    } catch {
-      /* not up yet */
-    }
-    await new Promise((res) => setTimeout(res, 50));
-  }
-  throw new Error(`HTTP daemon at :${port} did not become healthy within ${timeoutMs}ms`);
-}
 
 async function waitFor(predicate: () => boolean, timeoutMs: number, intervalMs = 50): Promise<boolean> {
   const start = Date.now();
@@ -81,19 +68,22 @@ async function waitFor(predicate: () => boolean, timeoutMs: number, intervalMs =
   return predicate();
 }
 
-/** Spawn the real daemon on a fixed port + DB (so a restart reuses the same
- *  state). Does NOT delete the root on kill — the caller owns cleanup so the
- *  agent row + inbox survive the restart. */
-function spawnDaemon(port: number, root: string, dbPath: string): {
-  proc: cp.ChildProcessWithoutNullStreams;
+/** Start the real daemon on the given DB (so a restart reuses the same state), ready on its OWN listening line for
+ *  its own host and port. The first start takes a fresh port (retried after its own EADDRINUSE). A RESTART passes
+ *  `port`: the client under test reconnects to that port, so the restart must come back on it, with one attempt;
+ *  if another process took the port during the outage, the start fails with its stderr instead of moving the
+ *  daemon. Does NOT delete the root on kill — the caller owns cleanup so the agent row + inbox survive the restart. */
+async function spawnDaemon(root: string, dbPath: string, port?: number): Promise<{
+  proc: cp.ChildProcess;
+  port: number;
   stderr: () => string;
-} {
-  const proc = cp.spawn("node", [DIST_INDEX], {
+}> {
+  const started = await spawnDaemonReady({
+    args: [DIST_INDEX],
+    ...(port === undefined ? {} : { pickPort: async () => port, maxAttempts: 1 }),
     env: {
       ...process.env,
       RELAY_TRANSPORT: "http",
-      RELAY_HTTP_PORT: String(port),
-      RELAY_HTTP_HOST: "127.0.0.1",
       RELAY_HOME: root,
       RELAY_DB_PATH: dbPath,
       RELAY_CONFIG_PATH: path.join(root, "config.json"),
@@ -101,14 +91,14 @@ function spawnDaemon(port: number, root: string, dbPath: string): {
       RELAY_AGENT_NAME: "",
       RELAY_OUTBOX_POLL_MS: "50",
     },
-    stdio: ["ignore", "pipe", "pipe"],
   });
-  let stderrBuf = "";
-  proc.stderr.on("data", (c: Buffer) => (stderrBuf += c.toString("utf-8")));
-  return { proc, stderr: () => stderrBuf };
+  // The stderr: the helper's capture up to readiness (its last 64 KiB), then every later chunk.
+  let stderrBuf = started.stderr();
+  started.child.stderr!.on("data", (c: Buffer) => (stderrBuf += c.toString("utf-8")));
+  return { proc: started.child, port: started.port, stderr: () => stderrBuf };
 }
 
-async function killProc(proc: cp.ChildProcessWithoutNullStreams): Promise<void> {
+async function killProc(proc: cp.ChildProcess): Promise<void> {
   if (proc.exitCode !== null || proc.signalCode !== null) return;
   const exited = new Promise<void>((res) => proc.once("exit", () => res()));
   proc.kill("SIGKILL"); // decisive, deterministic drop of the SSE socket
@@ -137,12 +127,12 @@ describe("v0.4.1 — Tether auto-reconnect on real daemon restart", () => {
   it("kill+restart daemon, mail sent during outage → EXACTLY ONE catch-up wake, ZERO manual reconnect", async () => {
     expect(fs.existsSync(DIST_INDEX), `missing ${DIST_INDEX} — run \`npm run build\` first`).toBe(true);
 
-    const port = await getFreePort();
     const root = path.join(os.tmpdir(), `v0-4-1-autoreconnect-${process.pid}-${Date.now()}`);
     fs.mkdirSync(root, { recursive: true, mode: 0o700 });
     const dbPath = path.join(root, "relay.db");
 
-    let daemon = spawnDaemon(port, root, dbPath);
+    let daemon: Awaited<ReturnType<typeof spawnDaemon>> | undefined;
+    let port = 0;
     // Tether-under-test state.
     let curClient: Client | undefined;
     let curTransport: StreamableHTTPClientTransport | undefined;
@@ -152,7 +142,8 @@ describe("v0.4.1 — Tether auto-reconnect on real daemon restart", () => {
     const log = (_l: string) => { /* quiet; flip to console.error to debug */ };
 
     try {
-      await waitForHealth(port, 10_000);
+      daemon = await spawnDaemon(root, dbPath);
+      port = daemon.port;
 
       // Register the watched agent + capture its token (used to self-send the
       // outage mail). The agent row + inbox persist in dbPath across restart.
@@ -280,8 +271,7 @@ describe("v0.4.1 — Tether auto-reconnect on real daemon restart", () => {
       expect(manualReconnectCalls, "ZERO manual reconnect — recovery is automatic").toBe(0);
 
       // ---- 3) Restart the daemon on the same port + DB --------------------
-      daemon = spawnDaemon(port, root, dbPath);
-      await waitForHealth(port, 10_000);
+      daemon = await spawnDaemon(root, dbPath, port);
 
       // ---- 4) Mail sent DURING the outage (Tether not yet reconnected) ----
       await withClient(port, async (c) => {
@@ -316,8 +306,9 @@ describe("v0.4.1 — Tether auto-reconnect on real daemon restart", () => {
       expect(wakes, "catch-up wake fires exactly once (no double-wake across reconnects)").toEqual([WATCHED]);
     } finally {
       if (curClient) { try { await curClient.close(); } catch { /* */ } }
-      await killProc(daemon.proc);
+      if (daemon) await killProc(daemon.proc);
       try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* */ }
     }
-  }, 90_000);
+    // Two starts in this row (the first, then the restart): each can take up to the helper's worst case.
+  }, 90_000 + 2 * SPAWN_READY_WORST_MS);
 });

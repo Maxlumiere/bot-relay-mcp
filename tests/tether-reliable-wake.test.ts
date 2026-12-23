@@ -29,6 +29,7 @@ import {
   readInboxSnapshot,
   type DaemonHandle,
 } from "./helpers/relay-http-harness.js";
+import { SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { WakeGate, subscribeInbox } from "../extensions/vscode/src/inbox-subscription.js";
 
 const SENDER = "rw-sender";
@@ -50,7 +51,7 @@ describe("Tether v0.2.3 R1 — subscribe→notify→wake through the production 
   beforeAll(async () => {
     daemon = await spawnDaemon();
     senderToken = (await registerAgentViaHttp(daemon.baseUrl, SENDER)).agentToken;
-  }, 20_000);
+  }, 20_000 + SPAWN_READY_WORST_MS);
 
   afterAll(async () => {
     if (daemon) await tearDownDaemon(daemon);
