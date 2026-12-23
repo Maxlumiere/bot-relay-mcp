@@ -36,7 +36,7 @@ import { fileURLToPath } from "url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
@@ -45,36 +45,21 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
 
-async function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/health`);
-      if (r.ok) return;
-    } catch {
-      /* not up yet */
-    }
-    await new Promise((res) => setTimeout(res, 100));
-  }
-  throw new Error(`HTTP daemon at :${port} did not become healthy within ${timeoutMs}ms`);
-}
 
 describe("v2.6.x / Tether v0.1.1 Phase 2 — broadcast-trace instrumentation validation", () => {
   it("daemon stderr contains the full subscribe→emit→fanout→accept trace in correct order", async () => {
-    const PORT = await getFreePort();
     const ROOT = path.join(os.tmpdir(), "v2-6-tether-trace-" + process.pid);
     if (fs.existsSync(ROOT)) fs.rmSync(ROOT, { recursive: true, force: true });
     fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
     expect(fs.existsSync(DIST_INDEX), `missing ${DIST_INDEX} — run \`npm run build\` first`).toBe(true);
 
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { spawn } = require("child_process") as typeof import("child_process");
-    const daemon = spawn("node", [DIST_INDEX], {
+    // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+    // a daemon that never comes up fails here with its stderr (the helper already killed it).
+    const started = await spawnDaemonReady({
+      args: [DIST_INDEX],
       env: {
         ...process.env,
         RELAY_TRANSPORT: "http",
-        RELAY_HTTP_PORT: String(PORT),
-        RELAY_HTTP_HOST: "127.0.0.1",
         RELAY_HOME: ROOT,
         RELAY_DB_PATH: path.join(ROOT, "relay.db"),
         RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
@@ -87,16 +72,19 @@ describe("v2.6.x / Tether v0.1.1 Phase 2 — broadcast-trace instrumentation val
         // bump the log level to surface them.
         RELAY_LOG_LEVEL: "debug",
       },
-      stdio: ["ignore", "pipe", "pipe"],
+    }).catch((err: unknown) => {
+      fs.rmSync(ROOT, { recursive: true, force: true });
+      throw err;
     });
+    const daemon = started.child;
+    const PORT = started.port;
 
-    let stderrBuf = "";
+    let stderrBuf = started.stderr();
     daemon.stderr!.on("data", (chunk: Buffer) => {
       stderrBuf += chunk.toString("utf-8");
     });
 
     try {
-      await waitForHealth(PORT, 5000);
 
       // PR-D: this client registers a NEW name, which over HTTP needs the daemon's registration secret.
       const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${PORT}/mcp`), {
@@ -184,5 +172,5 @@ describe("v2.6.x / Tether v0.1.1 Phase 2 — broadcast-trace instrumentation val
     } finally {
       await stopAndRemove(daemon, ROOT);
     }
-  }, 20_000);
+  }, 20_000 + SPAWN_READY_WORST_MS);
 });

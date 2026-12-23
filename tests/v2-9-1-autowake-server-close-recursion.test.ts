@@ -56,12 +56,11 @@ import { describe, it, expect } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
-import cp from "child_process";
 import { fileURLToPath } from "url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
@@ -70,23 +69,9 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
 
-async function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/health`);
-      if (r.ok) return;
-    } catch {
-      /* not up yet */
-    }
-    await new Promise((res) => setTimeout(res, 50));
-  }
-  throw new Error(`HTTP daemon at :${port} did not become healthy within ${timeoutMs}ms`);
-}
 
 describe("v2.9.1 — autowake server-side transport.close() recursion regression", () => {
   it("DELETE /mcp (Tether's session-termination path) does NOT trigger RangeError or unhandled rejections", async () => {
-    const PORT = await getFreePort();
     const ROOT = path.join(os.tmpdir(), `v2-9-1-onclose-${process.pid}-${Date.now()}`);
     if (fs.existsSync(ROOT)) fs.rmSync(ROOT, { recursive: true, force: true });
     fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
@@ -95,12 +80,13 @@ describe("v2.9.1 — autowake server-side transport.close() recursion regression
       `missing ${DIST_INDEX} — run \`npm run build\` first`,
     ).toBe(true);
 
-    const daemon = cp.spawn("node", [DIST_INDEX], {
+    // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+    // a daemon that never comes up fails here with its stderr (the helper already killed it).
+    const started = await spawnDaemonReady({
+      args: [DIST_INDEX],
       env: {
         ...process.env,
         RELAY_TRANSPORT: "http",
-        RELAY_HTTP_PORT: String(PORT),
-        RELAY_HTTP_HOST: "127.0.0.1",
         RELAY_HOME: ROOT,
         RELAY_DB_PATH: path.join(ROOT, "relay.db"),
         RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
@@ -108,16 +94,19 @@ describe("v2.9.1 — autowake server-side transport.close() recursion regression
         RELAY_AGENT_NAME: "",
         RELAY_OUTBOX_POLL_MS: "50",
       },
-      stdio: ["ignore", "pipe", "pipe"],
+    }).catch((err: unknown) => {
+      fs.rmSync(ROOT, { recursive: true, force: true });
+      throw err;
     });
+    const daemon = started.child;
+    const PORT = started.port;
 
-    let stderrBuf = "";
+    let stderrBuf = started.stderr();
     daemon.stderr!.on("data", (chunk: Buffer) => {
       stderrBuf += chunk.toString("utf-8");
     });
 
     try {
-      await waitForHealth(PORT, 5000);
 
       // Mirror Tether 0.2.0's transport construction shape — same
       // reconnectionOptions, same URL, same auth-token header injection
@@ -221,5 +210,5 @@ describe("v2.9.1 — autowake server-side transport.close() recursion regression
     } finally {
       await stopAndRemove(daemon, ROOT);
     }
-  }, 15_000);
+  }, 15_000 + SPAWN_READY_WORST_MS);
 });
