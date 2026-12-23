@@ -360,13 +360,17 @@ async function healthOk(port: number, budgetMs = HTTP_REQUEST_TIMEOUT): Promise<
 const showAttempts = (as: Array<HealthAttempt & { atMs: number }>) => as.map((a) => `+${a.atMs}ms ${a.reason} (${a.elapsedMs}ms)`).join("; ");
 
 /**
- * (b) A /health check over a BOUNDED window: from `readyAt` (an owner's own listening line) to readyAt +
- * HEALTH_POLL_BOUND, an attempt every HEALTH_POLL_INTERVAL. ENFORCED (Codex #570 R1 B1): no attempt starts after the
- * bound, each attempt's budget is capped to the time left, and an attempt the window closed on is "late" (a FAIL).
- * PASS on a 200 within the bound; every failed attempt before it is printed (SLOW-HEALTH), never silent. When `alive`
- * is given, the 200 counts only if it still holds AFTER the 200 (B2: a racer that died during the poll is never the
- * owner, whoever answered). FAIL lists every attempt's reason and latency. The attempts are also appended to
- * HEALTH_MEASURE_FILE when set (the Windows measurement).
+ * (b) A /health check over a BOUNDED window. The window opens at max(`readyAt`, the moment the poll starts): an
+ * owner's start path cannot poll before every racer settles, and a slow loser's exit must not spend the owner's window
+ * (design-owner's final read, (A)). The gap from the listening line to the first attempt is printed with the attempts.
+ * The window is ENFORCED (Codex #570 R1 B1): no attempt starts after it closes, each attempt's budget is capped to the
+ * time left, and an attempt the window closed on (or a 200 completing after it) is "late", a FAIL.
+ *   - mode "start" (an owner's start path, the default): every failed attempt before the 200 is tolerated, and printed
+ *     (SLOW-HEALTH), never silent.
+ *   - mode "follow-up" (a "still answers" check on an owner already seen answering): ONLY "timeout" is tolerated before
+ *     the 200 (final read, (4)); a refusal, a status, a parse error or another transport error FAILS, named.
+ * When `alive` is given, the 200 counts only if it still holds AFTER the 200 (B2). FAIL lists every attempt's reason
+ * and latency. The attempts are also appended to HEALTH_MEASURE_FILE when set (the Windows measurement).
  */
 async function expectHealthy(
   port: number,
@@ -374,11 +378,18 @@ async function expectHealthy(
   why: string,
   detail = "",
   alive?: () => string | null,
+  opts: { bound?: number; mode?: "start" | "follow-up" } = {},
 ): Promise<Array<HealthAttempt & { atMs: number }>> {
-  const deadline = readyAt + HEALTH_POLL_BOUND;
+  const bound = opts.bound ?? HEALTH_POLL_BOUND;
+  const followUp = opts.mode === "follow-up";
+  const pollStart = performance.now();
+  const windowStart = Math.max(readyAt, pollStart);
+  const deadline = windowStart + bound;
+  const gap = `gap ${Math.round(pollStart - readyAt)}ms from the listening line to the first attempt`;
   const attempts: Array<HealthAttempt & { atMs: number }> = [];
+  let intolerable: (HealthAttempt & { atMs: number }) | undefined;
   for (;;) {
-    const atMs = Math.round(performance.now() - readyAt);
+    const atMs = Math.round(performance.now() - windowStart);
     const left = deadline - performance.now();
     if (left <= 0) {
       if (attempts.length === 0) attempts.push({ ok: false, reason: "late", elapsedMs: 0, atMs });
@@ -388,20 +399,31 @@ async function expectHealthy(
     const a = await healthOk(port, budget);
     const closed = performance.now() > deadline;
     const late = (a.ok && closed) || (a.reason === "timeout" && budget < HTTP_REQUEST_TIMEOUT);
-    attempts.push(late ? { ...a, ok: false, reason: "late", atMs } : { ...a, atMs });
-    if (attempts[attempts.length - 1]!.ok) break;
+    const rec = late ? { ...a, ok: false, reason: "late", atMs } : { ...a, atMs };
+    attempts.push(rec);
+    if (rec.ok) break;
+    if (followUp && rec.reason !== "timeout" && rec.reason !== "late") {
+      intolerable = rec;
+      break;
+    }
     await sleep(Math.max(0, Math.min(HEALTH_POLL_INTERVAL, deadline - performance.now())));
   }
   const last = attempts[attempts.length - 1]!;
-  if (process.env.HEALTH_MEASURE_FILE) fs.appendFileSync(process.env.HEALTH_MEASURE_FILE, JSON.stringify({ why, ok: last.ok, attempts }) + "\n");
-  if (last.ok && attempts.length > 1) process.stderr.write(`SLOW-HEALTH ${why}: ${attempts.length - 1} failed attempt(s) before a 200: ${showAttempts(attempts)}\n`);
-  expect(last.ok, `${why}: no /health 200 within ${HEALTH_POLL_BOUND} ms of the listening line; attempts: ${showAttempts(attempts)}\n${detail}`).toBe(true);
+  if (process.env.HEALTH_MEASURE_FILE) fs.appendFileSync(process.env.HEALTH_MEASURE_FILE, JSON.stringify({ why, ok: last.ok, gapMs: Math.round(pollStart - readyAt), attempts }) + "\n");
+  if (last.ok && attempts.length > 1) process.stderr.write(`SLOW-HEALTH ${why}: ${attempts.length - 1} failed attempt(s) before a 200 (${gap}): ${showAttempts(attempts)}\n`);
+  if (intolerable) {
+    expect.fail(`${why}: a follow-up /health check tolerates only timeouts, and got ${intolerable.reason} (${gap}); attempts: ${showAttempts(attempts)}\n${detail}`);
+  }
+  expect(last.ok, `${why}: no /health 200 within ${bound} ms of the window's start (${gap}); attempts: ${showAttempts(attempts)}\n${detail}`).toBe(true);
   const gone = alive?.() ?? null;
   expect(gone, `${why}: the 200 came, but the process that should have answered had already exited (${gone}): someone else answered\n${detail}`).toBeNull();
   return attempts;
 }
 
-/** A racer is alive while its own child has not exited: null, or what ended it. */
+/**
+ * A racer is alive while its own child has not exited: null, or what ended it. A snapshot: a child that exits right
+ * after this check is a known limit of a liveness check (named, not closed).
+ */
 const stillRunning = (p: Proc) => (): string | null => {
   const x = p.exited();
   return x ? `exited (code ${x.code}, signal ${x.signal})` : null;
@@ -631,7 +653,7 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
     await expectOwner(owner, "the owner");
     const c = await startDaemon(sb, "envwasm", "envwasm-contender");
     await expectRefusedContender(c, "the env-wasm contender on an owned RLYW DB");
-    await expectHealthy(owner.port!, performance.now(), `the owner still answers after the refusal`, describeProc(owner), stillRunning(owner));
+    await expectHealthy(owner.port!, performance.now(), `the owner still answers after the refusal`, describeProc(owner), stillRunning(owner), { mode: "follow-up" });
     expectCleanStop(owner, await stop(owner));
     expect(hex(readStamp(sb))).toBe(hex(STAMP_WASM));
   }, 45_000);
@@ -668,7 +690,7 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
         expectRefusedExit(s, r, "the stdio server on an owned RLYW DB");
         expect(s.stderr(), `the stdio refusal names the single-process rule\n${describeProc(s)}`).toMatch(/another relay process owns this wasm DB; wasm is single-process/);
         expect(s.stderr(), `no HTTP hint implying a daemon\n${describeProc(s)}`).not.toMatch(HTTP_HINT);
-        await expectHealthy(owner.port!, performance.now(), `the owner still answers after the stdio refusal`, describeProc(owner), stillRunning(owner));
+        await expectHealthy(owner.port!, performance.now(), `the owner still answers after the stdio refusal`, describeProc(owner), stillRunning(owner), { mode: "follow-up" });
         expectCleanStop(owner, await stop(owner));
       } else {
         // No owner live: this stdio server takes the lock and IS the owner: it answers the tool call.
@@ -690,7 +712,7 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
 
     const n = await startDaemon(sb, "native", "native-contender");
     await expectRefusedContender(n, "the native daemon while an owner is live");
-    await expectHealthy(owner.port!, performance.now(), `the owner still answers after the native refusal`, describeProc(owner), stillRunning(owner));
+    await expectHealthy(owner.port!, performance.now(), `the owner still answers after the native refusal`, describeProc(owner), stillRunning(owner), { mode: "follow-up" });
     expectCleanStop(owner, await stop(owner));
     expect(hex(readStamp(sb)), "the stamp after the native refusal").toBe(hex(STAMP_WASM));
   }, 45_000);
@@ -710,7 +732,7 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
       ["owner", "native-owner-contender-owner"],
     ]);
     await Promise.all(contenders.map((c) => expectRefusedContender(c, `${c.label} while the native-configured owner runs`)));
-    await expectHealthy(n.port!, performance.now(), `the native-configured owner still answers after the refusals`, describeProc(n), stillRunning(n));
+    await expectHealthy(n.port!, performance.now(), `the native-configured owner still answers after the refusals`, describeProc(n), stillRunning(n), { mode: "follow-up" });
 
     expectCleanStop(n, await stop(n));
     expect(hex(readStamp(sb)), "a native-configured owner leaves the stamp RLYW").toBe(hex(STAMP_WASM));
@@ -753,7 +775,7 @@ describe("INV-DB-01 single owner (black box: real relay processes only)", () => 
     const cr = await waitExit(c, EXIT_DEADLINE);
     expectRefusedExit(c, cr, "a contender while the owner runs");
     expect(c.stderr()).toMatch(OWNER_CAUSE);
-    await expectHealthy(a.port!, performance.now(), `the first owner still answers`, describeProc(a), stillRunning(a));
+    await expectHealthy(a.port!, performance.now(), `the first owner still answers`, describeProc(a), stillRunning(a), { mode: "follow-up" });
 
     expectCleanStop(a, await stop(a));
     const b = await startDaemon(sb, "owner", "owner-b");
@@ -948,7 +970,7 @@ describe("the /health instrument names every attempt's outcome (controls)", () =
     try {
       const attempts = await expectHealthy(st.port, performance.now(), "ctl-slow");
       expect(attempts.map((a) => a.reason)).toEqual(["timeout", "timeout", "status 200"]);
-      expect(written.join(""), "the earlier failures are SAID").toMatch(/SLOW-HEALTH ctl-slow: 2 failed attempt\(s\) before a 200: .*timeout.*timeout.*status 200/);
+      expect(written.join(""), "the earlier failures are SAID").toMatch(/SLOW-HEALTH ctl-slow: 2 failed attempt\(s\) before a 200 \(gap \d+ms from the listening line to the first attempt\): .*timeout.*timeout.*status 200/);
     } finally {
       process.stderr.write = orig;
       await st.close();
@@ -961,7 +983,7 @@ describe("the /health instrument names every attempt's outcome (controls)", () =
       const t0 = performance.now();
       const err = await expectHealthy(st.port, t0, "ctl-never").then(() => null, (e: Error) => e);
       expect(err, "the check failed").not.toBeNull();
-      expect(String(err?.message)).toMatch(/ctl-never: no \/health 200 within 5000 ms of the listening line; attempts: \+0ms timeout/);
+      expect(String(err?.message)).toMatch(/ctl-never: no \/health 200 within 5000 ms of the window's start \(gap \d+ms from the listening line to the first attempt\); attempts: \+0ms timeout/);
       expect(String(err?.message).match(/timeout/g)?.length, "every attempt is listed, each a timeout").toBeGreaterThanOrEqual(3);
       expect(performance.now() - t0, "bounded: not much past the window").toBeLessThan(HEALTH_POLL_BOUND + HTTP_REQUEST_TIMEOUT + 1_000);
     } finally {
