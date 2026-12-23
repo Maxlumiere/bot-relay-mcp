@@ -10,7 +10,7 @@
  * "Required tarball files missing: docs/agents/external-cli-setup.md" for a file that was in the tarball. The check was
  * `! printf '%s' "$pack_out" | grep -q "<path>"` under `set -o pipefail`: once the listing outgrew the pipe's buffer,
  * GNU grep -q matched and exited early, printf died writing the rest, and pipefail turned the MATCH into "missing".
- * (macOS's grep reads to the end, so a Mac never saw it: MEASURED 0 of 20 locally.)
+ * It reproduces on macOS too (bash 3.2 with /usr/bin/grep); only a grep that reads to the end (ugrep) hides it.
  *
  * The rows run the script's own npm_pack_contents function (read from the script, so the row follows any edit to it)
  * under the script's own `set -o pipefail`, with a stub `npm` that prints the listing.
@@ -75,5 +75,19 @@ describe("pre-publish gate: npm pack contents under pipefail", () => {
   it("a SMALL listing with the file: present (the known-good twin)", () => {
     const r = runWithListing(listing("docs/agents/external-cli-setup.md", 3));
     expect(r.status, r.out).toBe(0);
+    expect(r.out, "it says it checked (a no-op cannot pass this)").toMatch(/npm pack carries 1 required cross-linked doc/);
+  });
+
+  // Codex #573 R1: the match was TEXTUAL, so the path anywhere in the output passed. The listing is now PARSED, and only an
+  // exact files[].path counts; output that is not a listing FAILS, named (never a SKIP).
+  it.each([
+    ["output that is not JSON, holding the quoted path", 'not JSON "docs/agents/external-cli-setup.md"'],
+    ["JSON whose files[] is empty, the path only in another field", '[{"files":[],"note":"docs/agents/external-cli-setup.md"}]'],
+    ["an empty answer", ""],
+    ["JSON that is not a listing", '{"files":"docs/agents/external-cli-setup.md"}'],
+  ])("%s: the step FAILS, named", (_label, out) => {
+    const r = runWithListing(out);
+    expect(r.status, `must fail\n${r.out}`).toBe(1);
+    expect(r.out, "named, never a SKIP").not.toMatch(/SKIP/);
   });
 });
