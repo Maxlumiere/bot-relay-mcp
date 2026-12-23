@@ -57,8 +57,10 @@ const WINDOWS_TOOLS = {
   reg: ["System32", "reg.exe"],
   powershell: ["System32", "WindowsPowerShell", "v1.0", "powershell.exe"],
   tar: ["System32", "tar.exe"],
-  // #107: the spawn driver's cmd sub-driver and `relay open` (never by bare name: Windows looks in the working folder first).
+  // #107: the spawn driver's cmd sub-driver (never by bare name: Windows looks in the working folder first).
   cmd: ["System32", "cmd.exe"],
+  // #107 (Codex R1 B1): `relay open` hands the URL to url.dll's FileProtocolHandler: no shell parses it.
+  rundll32: ["System32", "rundll32.exe"],
 } as const;
 
 /** The FHS directories a Linux system tool may come from: a CLOSED list (ruled 20 Oct). */
@@ -222,22 +224,33 @@ function windowsBinary(name: SystemBinaryName, env: Record<string, string | unde
   return exe;
 }
 
-/** The filesystem call pathProgram makes: a seam for tests (no real Windows tree on a POSIX runner). */
-export type PathProgramStat = (p: string) => "file" | "link" | "other" | null;
-const realPathProgramStat: PathProgramStat = (p) => {
-  try {
-    const st = fs.statSync(p, { throwIfNoEntry: false });
-    if (st) return st.isFile() ? "file" : "other";
-  } catch {
-    // Windows: an app execution alias (WindowsApps\wt.exe) cannot be opened for stat; lstat reads the link itself.
-  }
-  try {
-    const l = fs.lstatSync(p, { throwIfNoEntry: false });
-    if (!l) return null;
-    return l.isFile() ? "file" : l.isSymbolicLink() ? "link" : "other";
-  } catch {
-    return null;
-  }
+/** The filesystem calls pathProgram makes: a seam for tests (no real Windows tree on a POSIX runner). */
+export interface PathProgramFs {
+  /** What `p` is, following links: a regular file, a link that cannot be followed (Windows: an app alias), other, or absent. */
+  stat(p: string): "file" | "link" | "other" | null;
+  /** The canonical path (links and junctions resolved). THROWS when it cannot be resolved. */
+  realpath(p: string): string;
+  /** A link's own target. THROWS when `p` is not a readable link. */
+  readlink(p: string): string;
+}
+const realPathProgramFs: PathProgramFs = {
+  stat: (p) => {
+    try {
+      const st = fs.statSync(p, { throwIfNoEntry: false });
+      if (st) return st.isFile() ? "file" : "other";
+    } catch {
+      // Windows: an app execution alias (WindowsApps\wt.exe) cannot be opened for stat; lstat reads the link itself.
+    }
+    try {
+      const l = fs.lstatSync(p, { throwIfNoEntry: false });
+      if (!l) return null;
+      return l.isFile() ? "file" : l.isSymbolicLink() ? "link" : "other";
+    } catch {
+      return null;
+    }
+  },
+  realpath: (p) => fs.realpathSync.native(p),
+  readlink: (p) => fs.readlinkSync(p),
 };
 
 /**
@@ -247,30 +260,85 @@ const realPathProgramStat: PathProgramStat = (p) => {
  *   - Only ABSOLUTE PATH entries are walked. Windows: drive-rooted only (`C:\...`); a relative or empty entry, a
  *     root-relative `\dir`, a UNC `\\server\share` and the `\\?\` / `\\.\` device forms are SKIPPED, never probed.
  *     One pair of quotes around an entry is removed first, as Windows does. POSIX: entries starting with `/`.
+ *   - REAL paths are judged (Codex #567 R1 B2): an entry whose realpath EQUALS or is UNDER the realpath of the
+ *     process's working folder (`cwd`, where Windows resolves bare names) is skipped, e.g. a node_modules\.bin of an
+ *     untrusted repo, or a junction into it. "Under" does not apply when the working folder is a drive or file-system
+ *     root (every entry would be under it); "equal" still does. The candidate's realpath must be drive-rooted
+ *     (Windows: not UNC or a device path) and not in the working folder either, and THE REALPATH IS RETURNED, so the
+ *     program spawned is the one checked. A realpath that fails (absent, denied, a loop) skips that entry.
+ *   - Windows app execution aliases (WindowsApps\wt.exe) cannot be opened, so their realpath fails: the alias's own
+ *     link target is read and judged instead, and the alias path is returned (the OS maps it to that target).
  *   - The name is matched EXACTLY. Windows: it must end in `.exe`, and there is no PATHEXT expansion. A `.cmd` or
  *     `.bat` of the same stem is never returned: spawning a batch file goes through cmd.exe's parser (the Node
  *     batch-file argument-injection class).
- *   - The first entry holding a regular file (or, on Windows, a link such as the WindowsApps app execution alias) wins.
- * Returns null when no entry has it. The boundary is the same OS user (as for SystemRoot): PATH is the user's own.
- * `env`, `platform` and `stat` are seams for tests; production passes none.
+ * Returns null when no entry passes; never a bare name. The boundary is the same OS user (as for SystemRoot): PATH is
+ * the user's own. Named limit: the check and the spawn are not atomic; changing a PATH directory between them needs
+ * write access to it, which is outside #107 (an untrusted working folder, not an untrusted PATH).
+ * `env`, `platform`, `fsApi` and `cwd` are seams for tests; production passes none.
  */
 export function pathProgram(
   name: string,
   env: Record<string, string | undefined> = process.env,
   platform: NodeJS.Platform = process.platform,
-  stat: PathProgramStat = realPathProgramStat,
+  fsApi: PathProgramFs = realPathProgramFs,
+  cwd: string = process.cwd(),
 ): string | null {
   const win = platform === "win32";
+  const P = win ? path.win32 : path.posix;
   if (!name || /[\\/]/.test(name) || name === "." || name === "..") throw new SystemBinaryError(`pathProgram: "${name}" is not a bare program name`);
   if (win && !/\.exe$/i.test(name)) throw new SystemBinaryError(`pathProgram: "${name}" must name an .exe exactly on Windows (no PATHEXT expansion: a .cmd/.bat goes through cmd.exe)`);
+  /** A real path the walk may use: drive-rooted on Windows (so never UNC or a device path), absolute on POSIX. */
+  const rooted = (p: string): boolean => (win ? /^[A-Za-z]:\\/.test(p) : p.startsWith("/"));
+  const canon = (p: string): string => {
+    const t = win ? p.replace(/\//g, "\\").toLowerCase() : p;
+    return t.length > (win ? 3 : 1) ? t.replace(win ? /\\+$/ : /\/+$/, "") : t;
+  };
+  let realCwd: string;
+  try {
+    realCwd = canon(fsApi.realpath(cwd));
+  } catch {
+    realCwd = canon(P.resolve(cwd));
+  }
+  const cwdIsRoot = win ? /^[a-z]:\\?$/.test(realCwd) : realCwd === "/";
+  const inCwd = (real: string): boolean => {
+    const r = canon(real);
+    return r === realCwd || (!cwdIsRoot && r.startsWith(realCwd + (win ? "\\" : "/")));
+  };
   // process.env is case-insensitive on Windows; a plain object (a test's env) is not.
   const raw = win ? (env.Path ?? env.PATH ?? Object.entries(env).find(([k]) => k.toLowerCase() === "path")?.[1]) : env.PATH;
   for (const part of (raw ?? "").split(win ? ";" : ":")) {
     const dir = win && part.length >= 2 && part.startsWith('"') && part.endsWith('"') ? part.slice(1, -1) : part;
     if (win ? !/^[A-Za-z]:\\/.test(dir.replace(/\//g, "\\")) : !dir.startsWith("/")) continue;
-    const candidate = win ? path.win32.join(dir, name) : path.posix.join(dir, name);
-    const kind = stat(candidate);
-    if (kind === "file" || (win && kind === "link")) return candidate;
+    let realDir: string;
+    try {
+      realDir = fsApi.realpath(dir);
+    } catch {
+      continue;
+    }
+    if (!rooted(realDir) || inCwd(realDir)) continue;
+    const candidate = P.join(dir, name);
+    const kind = fsApi.stat(candidate);
+    if (kind !== "file" && !(win && kind === "link")) continue;
+    let real: string | null = null;
+    try {
+      real = fsApi.realpath(candidate);
+    } catch {
+      real = null;
+    }
+    if (real !== null) {
+      if (!rooted(real) || inCwd(real)) continue;
+      return real;
+    }
+    if (!(win && kind === "link")) continue;
+    // An app execution alias: judge its link target, spawn the alias.
+    let target: string;
+    try {
+      target = fsApi.readlink(candidate);
+    } catch {
+      continue;
+    }
+    if (!rooted(target) || inCwd(target)) continue;
+    return candidate;
   }
   return null;
 }

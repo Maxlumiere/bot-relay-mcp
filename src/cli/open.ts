@@ -11,7 +11,7 @@
  * probes the daemon, and shells to the platform-native opener:
  *   darwin  → open <url>
  *   linux   → xdg-open <url>  (or $BROWSER if set)
- *   win32   → start "" <url>  (via cmd.exe /c)
+ *   win32   → rundll32 url.dll,FileProtocolHandler <url>  (no shell; #107)
  *
  * Daemon-down is a warning, not a hard failure: the URL prints to
  * stdout + the browser still opens (operator can start the daemon,
@@ -82,8 +82,8 @@ export function pickDriver(
   platform: NodeJS.Platform,
   url: string,
   env = process.env,
-  /** #107: the system cmd.exe's absolute path (a seam for tests; production: systemBinary). */
-  systemCmd: () => string = () => systemBinary("cmd", env, "win32"),
+  /** #107: the system rundll32.exe's absolute path (a seam for tests; production: systemBinary). */
+  systemRundll32: () => string = () => systemBinary("rundll32", env, "win32"),
 ): OpenDriver {
   if (platform === "darwin") {
     return { command: "open", args: [url] };
@@ -91,9 +91,11 @@ export function pickDriver(
   if (platform === "win32") {
     // `start` is a cmd built-in; `""` is the title placeholder so the URL
     // isn't mis-parsed as the window title.
-    // #107: cmd.exe by its ABSOLUTE path under %SystemRoot%\System32. Never the bare name: Windows looks for it in
-    // the working folder first. A SystemRoot that cannot be validated THROWS (SystemBinaryError), caught by run().
-    return { command: systemCmd(), args: ["/c", "start", "", url] };
+    // #107 (Codex R1 B1): NO shell. `cmd /c start "" <url>` let a "&" in the URL end the command and start another
+    // (found in the working folder first). rundll32 hands the rest of its command line, the URL, to url.dll's
+    // FileProtocolHandler, which opens it with the default browser; nothing parses it as a command. rundll32 by its
+    // ABSOLUTE path under %SystemRoot%\System32; a SystemRoot that cannot be validated THROWS, caught by run().
+    return { command: systemRundll32(), args: ["url.dll,FileProtocolHandler", url] };
   }
   // Linux / BSDs: prefer $BROWSER when set, else xdg-open.
   if (env.BROWSER && env.BROWSER.length > 0) {
@@ -118,15 +120,22 @@ export async function run(argv: string[]): Promise<number> {
   let host: string;
   let port: number;
   if (args.url) {
-    url = args.url;
+    let u: URL;
     try {
-      const u = new URL(url);
-      host = u.hostname || "127.0.0.1";
-      port = u.port ? parseInt(u.port, 10) : (u.protocol === "https:" ? 443 : 80);
+      u = new URL(args.url);
     } catch {
       process.stderr.write(`relay open: invalid --url value: ${args.url}\n`);
       return 1;
     }
+    // #107 (Codex R1 B1): a web page only. The opener hands the URL to the OS's default handler, which for file: or an
+    // app scheme can START A PROGRAM. And the NORMALIZED form is what is opened, never the string as typed.
+    if (u.protocol !== "http:" && u.protocol !== "https:") {
+      process.stderr.write(`relay open: --url must be an http or https URL (got ${u.protocol})\n`);
+      return 1;
+    }
+    url = u.href;
+    host = u.hostname || "127.0.0.1";
+    port = u.port ? parseInt(u.port, 10) : (u.protocol === "https:" ? 443 : 80);
   } else {
     try {
       const { loadConfig } = await import("../config.js");

@@ -9,16 +9,21 @@
   folder it was opened in, such as a cloned repository, so a program of the same name planted there would have run as
   you. The relay now starts each one by an absolute path:
   - `powershell.exe` and `cmd.exe` from `%SystemRoot%\System32`;
-  - `wt.exe` and the fleet view's `node` from PATH, walking only drive-rooted entries. The working folder, relative
-    entries, UNC entries and `\\?\` forms are skipped. Only the exact `.exe` is taken: a `.cmd` or `.bat` of the same
-    name is never run.
+  - `wt.exe` and the fleet view's `node` from PATH, walking only drive-rooted entries. Relative entries, UNC entries
+    and `\\?\` forms are skipped, and so is any entry whose real path is the working folder or inside it (a junction
+    into it included). What is started is the program's real path. Only the exact `.exe` is taken: a `.cmd` or `.bat`
+    of the same name is never run.
 
   This covers spawn_agent (each terminal, and the `powershell.exe` it starts inside), the spawn probe (it no longer
-  runs `where` through a shell), the fleet view's node check, the dashboard's "Raise terminal" action and `relay open`.
+  runs `where` through a shell), the fleet view's node check and the dashboard's "Raise terminal" action.
+- **Security (Windows, `relay open`):** the URL no longer goes through `cmd /c start`, where a `&` in it could start a
+  second command. It is handed to the system `rundll32` (url.dll), which no shell parses. On every OS, `--url` must now
+  be `http` or `https`, and the normalized URL is what is opened: the OS handler can start a program for other
+  schemes.
   macOS and Linux are unchanged: there, a bare name is not looked up in the working folder.
 - **Fixed (Windows, `RELAY_TERMINAL_APP=cmd`):** the spawned terminal hands PowerShell its script as `-EncodedCommand`
-  and no longer runs `cd /D "<folder>"`. A folder whose name holds `&`, `%` or `^` is now entered literally; before,
-  cmd split the command or expanded `%...%`. A command that would pass cmd's 8191-character line limit is refused, with
+  and no longer runs `cd /D "<folder>"`, so cmd parses no folder name. The driver enters a folder whose name holds `&`,
+  `%` or `^` literally if it is ever given one; spawn_agent's public `cwd` rule still refuses those characters. A command that would pass cmd's 8191-character line limit is refused, with
   a pointer to `RELAY_TERMINAL_APP=powershell`.
 
 ### `@hono/node-server` 1.19.20

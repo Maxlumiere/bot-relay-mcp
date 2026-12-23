@@ -141,7 +141,7 @@ const ALLOWLIST: Record<string, string> = {
   "src/spawn/dispatcher.ts::defaultHasBinary::probe": "POSIX only: a `command -v` probe through /bin/sh (is the user's terminal app installed; asks PATH by design). Windows asks windowsProgram, no shell (#107)",
   "src/spawn/dispatcher.ts::spawnAgent::cmd.exec": "launches the user's terminal / agent CLI (spawn_agent): deliberate; on Windows an absolute path from ctx.resolveProgram (#107)",
   "src/focus/dispatcher.ts::runCommand::exec": "the dashboard's 'Raise terminal' desktop action (osascript/wmctrl/powershell): not a security decision; Windows powershell by absolute path (#107)",
-  "src/cli/open.ts::run::driver.command": "opens the dashboard in the user's browser: deliberate; Windows cmd.exe by absolute path (#107)",
+  "src/cli/open.ts::run::driver.command": "opens the dashboard in the user's browser: deliberate; Windows rundll32 by absolute path, no shell (#107)",
 };
 
 /**

@@ -34,7 +34,7 @@ export const windowsDriver: FocusDriver = {
     const script =
       `$w = New-Object -ComObject WScript.Shell; ` +
       `$ok = $w.AppActivate('${safe}'); ` +
-      `if ($ok) { exit 0 } else { Write-Error "no matching window titled ${safe}"; exit 1 }`;
+      `if ($ok) { exit 0 } else { Write-Error 'no matching window titled ${safe}'; exit 1 }`; // single quotes: safe is escaped for them (Codex #567 R1 nit)
     return {
       exec: powershell,
       args: ["-NoProfile", "-NonInteractive", "-Command", script],
