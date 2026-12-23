@@ -59,7 +59,17 @@ const cp = require("child_process");
 const pids = [];
 const realSpawn = cp.spawn;
 const calls = [];
-cp.spawn = function (...a) { calls.push({ file: a[0], args: Array.isArray(a[1]) ? a[1] : [] }); const c = realSpawn.apply(this, a); if (c && c.pid) pids.push(c.pid); return c; };
+const { EventEmitter } = require("events");
+// SEC107_LAUNCH_STANDIN=1 (the relay open row): a launch of anything but a SHELL is recorded and NOT started. A real
+// browser launch on the runner held a file in the worker's temp folder and broke its teardown (EBUSY; MEASURED, run
+// 51260460602, where it ran no plant). A shell (cmd.exe) is still started for real, so the row can still fail on the
+// defect: a shell is what parses the URL as commands.
+const standIn = (file) => process.env.SEC107_LAUNCH_STANDIN === "1" && !/^cmd(\\.exe)?$/i.test(path.basename(String(file)));
+cp.spawn = function (...a) {
+  calls.push({ file: a[0], args: Array.isArray(a[1]) ? a[1] : [], started: !standIn(a[0]) });
+  if (standIn(a[0])) { const fake = new EventEmitter(); fake.unref = () => {}; fake.kill = () => true; return fake; }
+  const c = realSpawn.apply(this, a); if (c && c.pid) pids.push(c.pid); return c;
+};
 syncBuiltinESMExports();
 const [, , mode, distDir] = process.argv;
 const dist = (p) => pathToFileURL(path.join(distDir, p)).href;
@@ -330,12 +340,12 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
   /**
    * Codex #567 R1 B1: relay open, run for real from the planted folder, with a URL holding "&whoami". Through cmd's
    * `start`, the "&" would end the command and cmd would look for whoami in the working folder first. Nothing but the
-   * one launch may run, and it must carry the whole URL. (The launch opens the runner's default browser at a refused
-   * address; it is not a process this test can own.)
+   * one launch may run, and it must carry the whole URL. A launch of a non-shell program (the browser opener) is
+   * recorded, not started (see SEC107_LAUNCH_STANDIN); a shell is started for real, so the row can fail on the defect.
    */
   it("relay open with a URL holding &whoami, from the PLANTED folder: one launch carrying the WHOLE URL, and nothing else runs", async () => {
     const url = "http://127.0.0.1:9/&whoami";
-    const out = runChild("open-run", d.plantedCwd, { SEC107_URL: url });
+    const out = runChild("open-run", d.plantedCwd, { SEC107_URL: url, SEC107_LAUNCH_STANDIN: "1" });
     await settle(3_000);
     const calls = out.calls as Array<{ file: string; args: string[] }>;
     process.stderr.write(`[sec107] open-run: code ${JSON.stringify(out.code)}, calls ${JSON.stringify(calls)}\n`);
