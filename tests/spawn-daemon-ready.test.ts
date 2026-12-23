@@ -563,6 +563,90 @@ describe("item 9 (Codex #512 R1 P2): an UNSPECIFIED address is no destination", 
   }, 20_000);
 });
 
+describe("item 9 CONTENDER MODE: processes MEANT to exit (spawnContenders)", () => {
+  type Rec = { child: ChildProcess; mode: string };
+  const kids: ChildProcess[] = [];
+  afterEach(() => {
+    for (const k of kids.splice(0)) if (k.exitCode === null && k.signalCode === null) k.kill("SIGKILL");
+  });
+  /** A fake contender on `port`, in the mode `modeOf(port)` gives. */
+  const starter = (modeOf: (port: number) => string) => (port: number, host: string): Rec => {
+    const mode = modeOf(port);
+    const child = spawn(process.execPath, [FAKE], { env: { ...fakeEnv(mode), RELAY_HTTP_PORT: String(port), RELAY_HTTP_HOST: host }, stdio: ["ignore", "pipe", "pipe"] });
+    kids.push(child);
+    return { child, mode };
+  };
+  /** Ports in a fixed order: `picks` first, then fresh ones. */
+  const queue = (picks: number[]) => async (): Promise<number> => picks.shift() ?? getFreePort();
+
+  it("READY on its own line, an exit is an OUTCOME (never retried, never thrown), and the daemon's own EADDRINUSE is flagged", async () => {
+    const hold = http.createServer();
+    await new Promise<void>((r) => hold.listen(0, "127.0.0.1", () => r()));
+    const held = (hold.address() as import("node:net").AddressInfo).port;
+    const [a, b] = [await getFreePort(), await getFreePort()];
+    const modes = new Map([[a, "ok"], [b, "exit"], [held, "ok"]]);
+    const tracker = trackHelperTimers();
+    let out: Awaited<ReturnType<typeof SDR.spawnContenders<Rec>>>;
+    try {
+      out = await SDR.spawnContenders(3, starter((p) => modes.get(p) ?? "ok"), { pickPort: queue([a, b, held]), timeoutMs: 10_000 });
+    } finally {
+      tracker.restore();
+      hold.close();
+    }
+    expect(out.map((o) => [o.port, o.kind])).toEqual([[a, "ready"], [b, "exited"], [held, "exited"]]);
+    const [r, x, u] = out;
+    expect(r!.kind === "ready" && r!.baseUrl).toBe(`http://127.0.0.1:${a}`);
+    expect(x!.kind === "exited" && [x!.code, x!.inUse]).toEqual([7, false]);
+    expect(x!.kind === "exited" && x!.stderr).toMatch(/FIXTURE-BOOM/);
+    expect(u!.kind === "exited" && [u!.code, u!.inUse], "the held port: the daemon's own main-listener EADDRINUSE").toEqual([1, true]);
+    expect(tracker.created(), "helper timers observed (the deadline)").toBeGreaterThanOrEqual(1);
+    expect(tracker.outstanding(), "timers the helper armed and neither fired nor cleared").toEqual([]);
+  }, 30_000);
+
+  it("BACK TO BACK: every contender is started before any await (no microtask runs between the starts)", async () => {
+    let between = false;
+    let n = 0;
+    const out = await SDR.spawnContenders(3, (port, host) => {
+      if (n++ === 0) queueMicrotask(() => (between = true));
+      else expect(between, `contender ${n} started after a microtask ran`).toBe(false);
+      return starter(() => "exit")(port, host);
+    });
+    expect(n).toBe(3);
+    expect(out.map((o) => o.kind)).toEqual(["exited", "exited", "exited"]);
+  }, 30_000);
+
+  it("a contender neither ready nor exited by the deadline is KILLED and the call throws, naming its stderr; no timer is left", async () => {
+    const tracker = trackHelperTimers();
+    let err: unknown;
+    try {
+      await SDR.spawnContenders(1, starter(() => "silent"), { timeoutMs: 1_500 });
+    } catch (e) {
+      err = e;
+    } finally {
+      tracker.restore();
+    }
+    expect(err).toBeInstanceOf(SDR.ContenderTimeoutError);
+    expect(String(err)).toMatch(/1 of 1 contender\(s\) neither ready nor exited within 1500ms \(killed\)/);
+    expect(kids[0]!.exitCode !== null || kids[0]!.signalCode !== null, "the contender was killed").toBe(true);
+    expect(tracker.created(), "helper timers observed (the deadline, then the bounded wait)").toBeGreaterThanOrEqual(2);
+    expect(tracker.outstanding()).toEqual([]);
+  }, 30_000);
+
+  it("a contender that cannot be SPAWNED is an exit outcome carrying the spawn error, never a hang or a throw", async () => {
+    const [o] = await SDR.spawnContenders(1, () => {
+      const child = spawn(path.join(os.tmpdir(), "no-such-binary-for-spawn-contenders"), [], { stdio: ["ignore", "pipe", "pipe"] });
+      kids.push(child);
+      return { child, mode: "missing" };
+    }, { timeoutMs: 10_000 });
+    expect(o!.kind).toBe("exited");
+    expect(o!.kind === "exited" && [o!.inUse, o!.stderr]).toEqual([false, expect.stringMatching(/\[spawn error\] .*ENOENT/)]);
+  }, 30_000);
+
+  it("a line about ANOTHER port is not ready: the contender times out, it is never counted ready", async () => {
+    await expect(SDR.spawnContenders(1, starter(() => "wrong-line"), { timeoutMs: 1_500 })).rejects.toBeInstanceOf(SDR.ContenderTimeoutError);
+  }, 30_000);
+});
+
 describe("item 9: the stderr capture is bounded (the tail is kept)", () => {
   it("a child that writes 256 KiB before its line: ready, and stderr() holds at most STDERR_TAIL bytes, ending with the line", async () => {
     const r = await attempt({ args: [FAKE], env: fakeEnv("flood"), timeoutMs: 10_000 });
@@ -820,34 +904,42 @@ const STAYS = new Map<string, Stays>([
       why: "three DEAD ports, on purpose: the rows where no relay daemon may answer (DEGRADED naming \"daemon unreachable\", twice, and MUTE when a louder dead config path is present). Its daemon rows start through spawnDaemonReady. A foreign listener that took a dead port does NOT always make these rows fail. One that accepts and never answers is, to the hook, an unreachable daemon, so the two DEGRADED rows then test the same path. The MUTE row asserts only MUTE, which the dead config path decides whatever answers on the port, so with any listener there it passes without its \"daemon down\" half being exercised: a NAMED LIMIT, not a guarantee. Review R1 (#542) corrected an earlier claim that a listener could only make these rows fail.",
     },
   ],
+  [
+    "tests/v2-16-4-codex-coldstart-launch-register.test.ts",
+    {
+      calls: 1,
+      sites: [
+        {
+          test: "(T1) daemon DOWN → wrapper still exec's Codex promptly, inherited marker cleared, none exported",
+          call: "const deadPort = await getFreePort(); // nothing listening",
+          next: "await pointRecordAt(h, deadPort);",
+        },
+      ],
+      why: "a DEAD port on purpose: row T1 points the Codex launcher at a port where no daemon listens and asserts it still execs promptly with no session marker. Its daemon starts through spawnDaemonReady; T2 and T3 bind their own servers on port 0. A foreign listener that took the dead port can make T1 FAIL (a relay that registers exports a marker) or pass by another path (a hung or non-relay listener exercises the bounded-timeout path that T2 covers, not connection-refused): a NAMED LIMIT, not a guarantee.",
+    },
+  ],
+  [
+    "tests/f1-286-codex-r1.test.ts",
+    {
+      calls: 1,
+      sites: [
+        {
+          test: "(a) config resolves, but the configured DB is missing: the hook ends before the read, so NOT HEALTHY",
+          call: "RELAY_HTTP_PORT: String(await getFreePort()),",
+          next: "}),",
+        },
+      ],
+      why: "a port with NO daemon, on purpose, and never contacted: row (a) runs the SessionStart hook against a configured DB that is missing. The hook takes its no-usable-DB branch (hooks/check-relay.sh): the mail decision, relay pending (src/cli/pending.ts), fails locally on the missing DB, and the hook ends before liveness and registration, the parts that would use the port (READ, review R1 #547). A listener on the port cannot change the row. Its daemon rows start through spawnDaemonReady.",
+    },
+  ],
 ]);
 
 /**
  * Not migrated yet: PR-2 (as ruled, 270a2988: after item 8 has landed), split by file group (2a: the owner-door files;
- * 2b: the three that proceeded past their readiness deadline; 2c: the hooks files). The tether and autowake files and
- * the rest follow. Each entry leaves this list when its group migrates.
+ * 2b: the three that proceeded past their readiness deadline; 2c: the hooks files; 2d: the tether and autowake files).
+ * The rest follow. Each entry leaves this list when its group migrates.
  */
 const UNMIGRATED = new Set([
-  "tests/chaos.test.ts",
-  "tests/f1-286-codex-r1.test.ts",
-  "tests/inv-db-01-single-owner-blackbox.test.ts", // 2d: its racers are MEANT to exit (losers), which spawnDaemonReady treats as a failure
-  "tests/sec-20-revoked-cannot-send.test.ts",
-  "tests/transport-http-config-warn.test.ts",
-  "tests/v0-4-1-tether-auto-reconnect.test.ts",
-  "tests/v2-16-0-fresh-install-smoke.test.ts",
-  "tests/v2-16-1-autowake-token-reconnect.test.ts",
-  "tests/v2-16-3-codex-tether-handshake.test.ts",
-  "tests/v2-16-4-codex-coldstart-launch-register.test.ts",
-  "tests/v2-24-2-relay-send-operator-auth.test.ts",
-  "tests/v2-4-2-tty-guard.test.ts",
-  "tests/v2-6-2-recovery-flow.test.ts",
-  "tests/v2-6-tether-broadcast-trace.test.ts",
-  "tests/v2-7-tether-cross-process-notification.test.ts",
-  "tests/v2-7-tether-reaper-idle-sse.test.ts",
-  "tests/v2-7-tether-sse-keepalive-integration.test.ts",
-  "tests/v2-9-0-autowake-headless-push-smoke.test.ts",
-  "tests/v2-9-1-autowake-server-close-recursion.test.ts",
-  "tests/webhook-delivery-busy.test.ts",
 ]);
 
 /**
@@ -855,12 +947,7 @@ const UNMIGRATED = new Set([
  * a server another process binds, and leaves this list when it moves to spawnDaemonReady (or its own entry says why it
  * stays). EXACT both ways, like UNMIGRATED.
  */
-const UNMIGRATED_LOCAL = new Set([
-  "tests/adr-0047-deploy-check.test.ts",
-  "tests/adr-0048-deploy-gate.test.ts",
-  "tests/helpers/relay-http-harness.ts",
-  "tests/v2-5-mcp-subscriptions-http.test.ts",
-]);
+const UNMIGRATED_LOCAL = new Set<string>([]);
 
 function walk(dir: string, out: string[] = []): string[] {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {

@@ -50,7 +50,7 @@ import { fileURLToPath } from "url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import cp from "child_process";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
@@ -60,19 +60,6 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
 
-async function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/health`);
-      if (r.ok) return;
-    } catch {
-      /* not up yet */
-    }
-    await new Promise((res) => setTimeout(res, 50));
-  }
-  throw new Error(`HTTP daemon at :${port} did not become healthy within ${timeoutMs}ms`);
-}
 
 // WAIT-BUDGET waiter (issue #210). `timeoutMs` is how long we are WILLING TO WAIT for
 // cross-process / SSE delivery — it is NOT a latency SLA. Every caller asserts delivery
@@ -91,7 +78,7 @@ async function waitForCount(
 }
 
 interface DaemonHandle {
-  proc: cp.ChildProcessWithoutNullStreams;
+  proc: cp.ChildProcess;
   port: number;
   dbPath: string;
   root: string;
@@ -100,7 +87,6 @@ interface DaemonHandle {
 }
 
 async function startDaemon(label: string, pollMs = 50): Promise<DaemonHandle> {
-  const PORT = await getFreePort();
   const ROOT = path.join(os.tmpdir(), `v2-7-tether-xproc-${label}-${process.pid}-${Date.now()}`);
   if (fs.existsSync(ROOT)) fs.rmSync(ROOT, { recursive: true, force: true });
   fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
@@ -111,12 +97,13 @@ async function startDaemon(label: string, pollMs = 50): Promise<DaemonHandle> {
     `missing ${DIST_INDEX} — run \`npm run build\` first`,
   ).toBe(true);
 
-  const proc = cp.spawn("node", [DIST_INDEX], {
+  // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+  // a daemon that never comes up fails here with its stderr (the helper already killed it).
+  const started = await spawnDaemonReady({
+    args: [DIST_INDEX],
     env: {
       ...process.env,
       RELAY_TRANSPORT: "http",
-      RELAY_HTTP_PORT: String(PORT),
-      RELAY_HTTP_HOST: "127.0.0.1",
       RELAY_HOME: ROOT,
       RELAY_DB_PATH: dbPath,
       RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
@@ -130,15 +117,18 @@ async function startDaemon(label: string, pollMs = 50): Promise<DaemonHandle> {
       // so surface debug-level lines for this test.
       RELAY_LOG_LEVEL: "debug",
     },
-    stdio: ["ignore", "pipe", "pipe"],
+  }).catch((err: unknown) => {
+    fs.rmSync(ROOT, { recursive: true, force: true });
+    throw err;
   });
+  const proc = started.child;
+  const PORT = started.port;
 
-  let stderrBuf = "";
-  proc.stderr.on("data", (chunk: Buffer) => {
+  let stderrBuf = started.stderr();
+  proc.stderr!.on("data", (chunk: Buffer) => {
     stderrBuf += chunk.toString("utf-8");
   });
 
-  await waitForHealth(PORT, 8000);
 
   return {
     proc,
@@ -266,7 +256,7 @@ describe("v2.7 / Tether Phase 3d — cross-process notification delivery", () =>
     } finally {
       await daemon.kill();
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("same-process sender + subscriber gets EXACTLY ONE notification per send_message (dedup)", async () => {
     const daemon = await startDaemon("dedup", 50);
@@ -347,7 +337,7 @@ describe("v2.7 / Tether Phase 3d — cross-process notification delivery", () =>
     } finally {
       await daemon.kill();
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 
   it("mixed traffic — external writer bumps data_version, tail dedups same-process row by id", async () => {
     const daemon = await startDaemon("mixed", 50);
@@ -429,5 +419,5 @@ describe("v2.7 / Tether Phase 3d — cross-process notification delivery", () =>
     } finally {
       await daemon.kill();
     }
-  }, 25_000);
+  }, 25_000 + SPAWN_READY_WORST_MS);
 });

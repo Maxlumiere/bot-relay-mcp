@@ -64,9 +64,9 @@
     "node": ">=22.0.0"
   },
   "dependencies": {
-    "@modelcontextprotocol/node": "~2.1.2",
+    "@modelcontextprotocol/node": "~2.1.3",
     "@modelcontextprotocol/sdk": "~1.32.0",
-    "@modelcontextprotocol/server": "~2.4.0",
+    "@modelcontextprotocol/server": "~2.6.0",
     "ajv": "^8.20.0",
     "bcryptjs": "^3.0.3",
     "better-sqlite3": "^13.0.3",
@@ -83,7 +83,8 @@
     "fast-check": "^4.7.0",
     "typescript": "^7.0.2",
     "typescript-legacy": "npm:typescript@^6.0.0",
-    "vitest": "^5.0.3"
+    "vitest": "^5.0.3",
+    "yaml": "2.9.1"
   },
   "optionalDependencies": {
     "sql.js": "^1.14.1"

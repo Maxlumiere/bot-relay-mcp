@@ -26,11 +26,11 @@ import { describe, it, expect, afterAll } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { spawn, spawnSync, type ChildProcess } from "child_process";
+import { spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
 import bcrypt from "bcryptjs";
 import Database from "better-sqlite3";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
@@ -44,25 +44,11 @@ const SEAMED_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "v2160-seamed-"));
 const HOOK = path.join(budgetTree(SEAMED_ROOT, path.join(REPO_ROOT, "hooks"), path.join(REPO_ROOT, "bin")), "check-relay.sh");
 afterAll(() => fs.rmSync(SEAMED_ROOT, { recursive: true, force: true }));
 
-async function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/health`);
-      if (r.ok) return;
-    } catch {
-      /* not up */
-    }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error(`daemon :${port} not healthy in ${timeoutMs}ms`);
-}
 
 describe("v2.16.0 — fresh-install smoke (adoption acceptance bar)", () => {
   it("one command → correct Claude config → daemon → hook → vault matches DB hash; re-run is a no-op", async () => {
     expect(fs.existsSync(DIST_INDEX), "run npm run build first").toBe(true);
     const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "v2160-fresh-"));
-    const port = await getFreePort();
     const dbPath = path.join(ROOT, "relay.db");
     const configPath = path.join(ROOT, "config.json");
     const claudeJson = path.join(ROOT, ".claude.json");
@@ -80,6 +66,18 @@ describe("v2.16.0 — fresh-install smoke (adoption acceptance bar)", () => {
     let daemon: ChildProcess | null = null;
 
     try {
+      // ---- 0. The daemon FIRST, ready on its OWN listening line for its own port (item 9): its own EADDRINUSE is
+      // retried on a fresh port, and everything after talks to the port it is listening on, never a port picked earlier
+      // and bound later. The install order (init, then daemon) is not what this row tests (READ):
+      //   - the daemon's port comes from RELAY_HTTP_PORT, which overrides the config file's http_port (src/config.ts,
+      //     loadConfig's env merge). The helper sets it, so the daemon never reads the port init writes;
+      //   - `relay init --port` does not probe the port on this path: its only probe (probeHealth) is reached through
+      //     installDaemon, which RELAY_SKIP_DAEMON=1 skips (src/cli/init.ts).
+      // A daemon that never comes up fails here with its stderr (the finally below removes ROOT).
+      const started = await spawnDaemonReady({ args: [DIST_INDEX], env: { ...env, RELAY_TRANSPORT: "http" } });
+      daemon = started.child;
+      const port = started.port;
+
       // ---- 1. Fresh init on an empty HOME --------------------------------
       const r1 = spawnSync(
         "node",
@@ -133,12 +131,7 @@ describe("v2.16.0 — fresh-install smoke (adoption acceptance bar)", () => {
       expect(st2.hooks.Stop).toBeDefined(); // canary event kept
       expect(st2.hooks.SessionStart.length).toBe(1); // no duplicate SessionStart hook
 
-      // ---- 3. Daemon reachable → shipped hook → vault matches DB hash -----
-      daemon = spawn("node", [DIST_INDEX], {
-        env: { ...env, RELAY_TRANSPORT: "http", RELAY_HTTP_PORT: String(port), RELAY_HTTP_HOST: "127.0.0.1" },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      await waitForHealth(port, 8000);
+      // ---- 3. Daemon reachable (step 0) → shipped hook → vault matches DB hash -----
 
       // Run the SHIPPED hook WITHOUT RELAY_AGENT_NAME — it must resolve the
       // agent from config.default_agent_name, register over HTTP, and write the
@@ -177,5 +170,5 @@ describe("v2.16.0 — fresh-install smoke (adoption acceptance bar)", () => {
     } finally {
       await stopAndRemove([daemon], ROOT); // a daemon never started is skipped; ROOT is removed after its exit
     }
-  }, 40_000);
+  }, 40_000 + SPAWN_READY_WORST_MS);
 });

@@ -30,6 +30,7 @@ import {
   tearDownDaemon,
   type DaemonHandle,
 } from "./helpers/relay-http-harness.js";
+import { SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { resolveWakeTargetByPid, parseAgentBinding } from "../extensions/vscode/src/pid-binding.js";
 import { mintHeaders } from "./_helpers/mint.js";
 
@@ -192,7 +193,7 @@ describe("PID-handshake — governance (dispatcher name-auth, real daemon)", () 
 
   beforeEach(async () => {
     daemon = await spawnDaemon();
-  }, 20_000);
+  }, 20_000 + SPAWN_READY_WORST_MS);
   afterEach(async () => {
     if (daemon) await tearDownDaemon(daemon);
   });
@@ -237,7 +238,7 @@ describe("PID-handshake — round-trip + host-scoping invariant (real daemon)", 
   let daemon: DaemonHandle;
   beforeEach(async () => {
     daemon = await spawnDaemon();
-  }, 20_000);
+  }, 20_000 + SPAWN_READY_WORST_MS);
   afterEach(async () => {
     if (daemon) await tearDownDaemon(daemon);
   });

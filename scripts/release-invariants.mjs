@@ -36,7 +36,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { collectPools, loadRegistry, mustFailIds, validateRegistry } from "./release-registry.mjs";
+import { collectPools, isSmoke, loadRegistry, mustFailIds, smokesNotRun, validateRegistry } from "./release-registry.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const [mode, target] = process.argv.slice(2);
@@ -143,7 +143,7 @@ tgz = path.resolve(tgz);
 if (!fs.existsSync(tgz)) fault(`no such tarball: ${tgz}`);
 
 const installReport = path.join(work, "install.json");
-const { vitest, byId: status, fileFaults } = runSuite("vitest.release.config.ts", [], { RELAY_RELEASE_TGZ: tgz, RELAY_RELEASE_REPORT: installReport });
+const { vitest, byId: status, fileFaults } = runSuite("vitest.release.config.ts", [], { RELAY_RELEASE_TGZ: tgz, RELAY_RELEASE_REPORT: installReport, RELAY_RELEASE_MODE: mode });
 if (!fs.existsSync(installReport)) fault(`the suite installed nothing (vitest exit ${vitest.status})`);
 const install = JSON.parse(fs.readFileSync(installReport, "utf-8"));
 
@@ -155,6 +155,7 @@ out(`  integrity  ${install.integrity}`);
 out(`  build      ${install.build ? `${install.build.commit ?? "no commit"}${install.build.dirty ? " (dirty)" : ""} build_id ${install.build.build_id}` : "unstamped"}`);
 out(`  version    ${install.version} (a label, never the identity)`);
 out(`  deps       sha256 ${install.depsDigest} (npm ls --json --all)`);
+out(`  resolved   ${Object.entries(install.resolved).map(([n, v]) => `${n}@${v.join("+") || "none"}`).join("  ")}`);
 out(`  os         ${platform} / node ${process.version} / vitest exit ${vitest.status}`);
 out();
 const flush = () => process.stdout.write(`\n${lines.join("\n")}\n`);
@@ -196,6 +197,15 @@ out(`  waivers: ${waivers.length}${waivers.length ? `\n    ${waivers.join("\n   
 
 let code;
 if (mode === "candidate") {
+  // The smokes: no invariant, but the candidate must WORK. Each is shown; one that failed fails the run (vitest's exit), and
+  // one that did not run is a harness fault, never a silent pass.
+  const smokes = [...status].filter(([id]) => isSmoke(id));
+  for (const [id, r] of smokes) out(`  ${r.status === "passed" ? "WORKS   " : r.status === "failed" ? "BROKEN  " : "not run "}  ${id.split("::").slice(1).join("::")}`);
+  const notRun = smokesNotRun(pools.releaseTests, status, process.env.RELAY_RELEASE_SELFTEST === "1");
+  if (notRun.length) {
+    flush();
+    fault(`a smoke of the installed package did not run:\n  ${notRun.join("\n  ")}`);
+  }
   code = violated === 0 && vitest.status === 0 ? 0 : 1;
   out(`VERDICT: ${code === 0 ? "PASS" : "FAIL"} (${violated} invariant(s) violated${vitest.status !== 0 && violated === 0 ? "; the suite itself failed" : ""})`);
 } else {

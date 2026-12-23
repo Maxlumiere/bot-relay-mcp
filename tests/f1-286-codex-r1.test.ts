@@ -24,6 +24,7 @@ import os from "os";
 import { spawn, spawnSync, execFileSync } from "child_process";
 import { fileURLToPath, pathToFileURL } from "url";
 import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders, mintSecretFor } from "./_helpers/mint.js";
 import { ownRecordedPid, signalOwnedPid, type OwnedPid } from "./_helpers/recorded-pid.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
@@ -119,18 +120,6 @@ function baseEnv(home: string, over: Record<string, string>, clockFrom: Record<s
   return env;
 }
 
-async function waitForHealth(port: number, ms: number): Promise<void> {
-  const t = Date.now();
-  while (Date.now() - t < ms) {
-    try {
-      if ((await fetch(`http://127.0.0.1:${port}/health`)).ok) return;
-    } catch {
-      /* not yet */
-    }
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  throw new Error(`daemon :${port} not healthy`);
-}
 
 beforeAll(() => {
   fs.rmSync(ROOT, { recursive: true, force: true });
@@ -162,28 +151,28 @@ describe("#286 R1 #1 — SessionStart is HEALTHY only after the mail read comple
   });
 
   it("(b) killed while the mail read stalls → the EXIT verdict is NOT HEALTHY (daemon up, registration fine)", async () => {
-    const port = await getFreePort();
     const home = path.join(ROOT, "home-b");
     fs.mkdirSync(path.join(home, "agents"), { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(home, ".claude.json"), JSON.stringify({ mcpServers: OK_ENTRY }));
     const dbPath = path.join(home, "relay.db");
-    const daemon = spawn(REAL_NODE, [DIST_INDEX], {
+    // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+    // a daemon that never comes up fails here with its stderr (afterAll removes ROOT).
+    const started = await spawnDaemonReady({
+      args: [DIST_INDEX],
       env: {
         ...process.env,
         RELAY_TRANSPORT: "http",
-        RELAY_HTTP_PORT: String(port),
-        RELAY_HTTP_HOST: "127.0.0.1",
         RELAY_HOME: home,
         RELAY_DB_PATH: dbPath,
         RELAY_CONFIG_PATH: path.join(home, "config.json"),
         RELAY_AGENT_TOKEN: "",
         RELAY_AGENT_NAME: "",
       },
-      stdio: ["ignore", "ignore", "ignore"],
     });
+    const daemon = started.child;
+    const port = started.port;
     const marker = path.join(ROOT, "stall-b.pid");
     try {
-      await waitForHealth(port, 8000);
       const child = spawn("bash", [SEAMED_HOOK], {
         env: baseEnv(home, {
           RELAY_AGENT_NAME: "r1b-unique",
@@ -212,7 +201,7 @@ describe("#286 R1 #1 — SessionStart is HEALTHY only after the mail read comple
     } finally {
       daemon.kill("SIGKILL");
     }
-  }, 40_000);
+  }, 40_000 + SPAWN_READY_WORST_MS);
 
   it("(c) a stalled mail read hits the deadline and is REPORTED, never endless", () => {
     const home = path.join(ROOT, "home-c");
@@ -290,26 +279,25 @@ describe("#286 R1 #6 and the task renderer — nothing contradictory or unrender
 
 // --- daemon helpers for #2 / #5 -----------------------------------------------------
 async function startDaemon(label: string): Promise<{ port: number; home: string; dbPath: string; kill: () => void }> {
-  const port = await getFreePort();
   const home = path.join(ROOT, "daemon-" + label);
   fs.mkdirSync(path.join(home, "agents"), { recursive: true, mode: 0o700 });
   const dbPath = path.join(home, "relay.db");
-  const d = spawn(REAL_NODE, [DIST_INDEX], {
+  // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+  // a daemon that never comes up fails here with its stderr (afterAll removes ROOT).
+  const started = await spawnDaemonReady({
+    args: [DIST_INDEX],
     env: {
       ...process.env,
       RELAY_TRANSPORT: "http",
-      RELAY_HTTP_PORT: String(port),
-      RELAY_HTTP_HOST: "127.0.0.1",
       RELAY_HOME: home,
       RELAY_DB_PATH: dbPath,
       RELAY_CONFIG_PATH: path.join(home, "config.json"),
       RELAY_AGENT_TOKEN: "",
       RELAY_AGENT_NAME: "",
     },
-    stdio: ["ignore", "ignore", "ignore"],
   });
-  await waitForHealth(port, 8000);
-  return { port, home, dbPath, kill: () => d.kill("SIGKILL") };
+  const d = started.child;
+  return { port: started.port, home, dbPath, kill: () => d.kill("SIGKILL") };
 }
 async function tool(port: number, name: string, args: Record<string, unknown>, extra: Record<string, string> = {}): Promise<any> {
   const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
@@ -369,7 +357,7 @@ describe("#286 R1 #2 (ruling) — a failed local read is DEGRADED, and there is 
     } finally {
       d.kill();
     }
-  }, 40_000);
+  }, 40_000 + SPAWN_READY_WORST_MS);
 });
 
 describe("#286 R1 #5 (ruling) — SessionStart honours exit 3: the labeled remote path, like PostToolUse and Stop", () => {
@@ -394,7 +382,7 @@ describe("#286 R1 #5 (ruling) — SessionStart honours exit 3: the labeled remot
     } finally {
       d.kill();
     }
-  }, 40_000);
+  }, 40_000 + SPAWN_READY_WORST_MS);
 });
 
 describe("#286 R1 #7 (ruling) — the verdict words are ONE closed set, documented once, used by every hook", () => {
@@ -617,7 +605,7 @@ describe("#286 D2 — SessionStart: a remote-only fresh install, and a path guar
     } finally {
       d.kill();
     }
-  }, 40_000);
+  }, 40_000 + SPAWN_READY_WORST_MS);
 
   it("a configured DB whose PARENT DIRECTORY is absent → relay pending exit 1 → DEGRADED, never a mute '/relay.db' exit", () => {
     const home = path.join(ROOT, "home-d2b");

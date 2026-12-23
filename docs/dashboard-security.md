@@ -6,7 +6,7 @@ The built-in HTML dashboard (`GET /`, `GET /dashboard`) and its JSON feed (`GET 
 
 Every dashboard request passes through `dashboardHostCheck`. If the `Host` header doesn't match the allowlist, the relay returns **421 Misdirected Request**. A DNS-rebinding attack — attacker.com flipped to 127.0.0.1 on a victim browser — still sends `Host: attacker.com` to the server, so this check catches the class.
 
-**Default allowlist (when `RELAY_DASHBOARD_HOSTS` is unset):** hostname part of `Host` must be `127.0.0.1`, `localhost`, or `[::1]` / `::1`. Port is ignored — the relay accepts whatever port it's bound to.
+**Default allowlist (when `RELAY_DASHBOARD_HOSTS` is unset):** hostname part of `Host` must be `127.0.0.1`, `localhost`, or `[::1]`. The port is not compared — the relay accepts whatever port it's bound to — but it must be digits, possibly empty, with a value of at most 65535 (the relay's own limit), or the `Host` is refused with 421.
 
 **Override:** `RELAY_DASHBOARD_HOSTS=<comma-list>` matches the full `host[:port]` string verbatim (case-insensitive). Useful for reverse-proxy setups where the dashboard sits behind a public hostname.
 

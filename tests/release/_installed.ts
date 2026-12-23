@@ -87,10 +87,10 @@ export interface HttpDaemon {
  * OWN listening line for its own host and port (never on whatever answers /health there), retried on a fresh port after
  * its own EADDRINUSE, and a daemon that does not come up in 20 s fails with its stderr. `httpSecret` sets the HTTP
  * transport secret (RELAY_HTTP_SECRET), so authMiddleware is live; `rpc` sends no credential, so a test with a secret
- * makes its own requests.
+ * makes its own requests. `pkg`: another installed copy of the package (the smoke's self-test breaks one).
  */
-export async function startHttpDaemon(sb: Sandbox, opts: { httpSecret?: string } = {}): Promise<HttpDaemon> {
-  const { pkg } = installed();
+export async function startHttpDaemon(sb: Sandbox, opts: { httpSecret?: string; pkg?: string } = {}): Promise<HttpDaemon> {
+  const pkg = opts.pkg ?? installed().pkg;
   const dashboardSecret = crypto.randomBytes(24).toString("hex");
   // A default-paths sandbox gets its settings from the env only: writing a config file would create the relay home
   // ourselves (and its mode would be ours, not the relay's). The port is not known before the start (the helper picks
