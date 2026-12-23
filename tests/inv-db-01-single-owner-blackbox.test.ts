@@ -1022,8 +1022,15 @@ describe("the /health instrument names every attempt's outcome (controls)", () =
       // The listening line was 6 s ago (a slow LOSER's exit spent it): the window still opens when the poll starts.
       const attempts = await expectHealthy(st.port, performance.now() - 6_000, "ctl-gap");
       expect(attempts.map((a) => a.reason)).toEqual(["status 200"]);
-      const err = await expectHealthy(st.port, performance.now() - 6_000, "ctl-gap-fail", "", undefined, { bound: 1 }).then(() => null, (e: Error) => e);
-      expect(String(err?.message), "the gap from the listening line to the first attempt is printed").toMatch(/gap \d{4,}ms from the listening line to the first attempt/);
+      // The failure line carries the gap too. A stub that never answers makes the failure certain: with an
+      // instant 200 on a reused keep-alive connection, even a 1 ms bound passed on a fast Linux runner (run 51318306768).
+      const silent = await stub(null);
+      try {
+        const err = await expectHealthy(silent.port, performance.now() - 6_000, "ctl-gap-fail", "", undefined, { bound: 300 }).then(() => null, (e: Error) => e);
+        expect(String(err?.message), "the gap from the listening line to the first attempt is printed").toMatch(/gap \d{4,}ms from the listening line to the first attempt/);
+      } finally {
+        await silent.close();
+      }
     } finally {
       await st.close();
     }
