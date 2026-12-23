@@ -144,8 +144,8 @@ export function withSystemSpawnDeadline<T>(ms: number, fn: () => T): T {
     systemSpawnDeadlineMs = previous;
   }
 }
-/** TESTS ONLY: a stand-in for spawnSystem (null: the real one). */
-export const fsPermsSeamsForTests: { spawn: typeof spawnSystem | null } = { spawn: null };
+/** TESTS ONLY: a stand-in for spawnSystem, and the platform runSystem judges by (null: the real ones). */
+export const fsPermsSeamsForTests: { spawn: typeof spawnSystem | null; platform: NodeJS.Platform | null } = { spawn: null, platform: null };
 const runSystem: typeof spawnSystem = (name, args, opts) =>
   (fsPermsSeamsForTests.spawn ?? spawnSystem)(name, args, systemSpawnDeadlineMs === null ? opts : { ...opts, timeout: Math.max(1, systemSpawnDeadlineMs - Date.now()) });
 
