@@ -1,0 +1,1077 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * ADR-0056 §2.4, THE CHECKPOINT WORKER (src/checkpoint-worker.ts, src/checkpoint-worker-thread.ts; rulings afb2520b,
+ * d3c4beb2, c4a0e9d8; review R1). The worker thread runs the COMPILED body (dist/checkpoint-worker-thread.js: a
+ * worker_thread cannot load TypeScript), so these rows need a build. The daemon connection here is the test's own,
+ * opened through openNativeDb like the daemon's. Runs on Linux and macOS (the macOS PR subset takes this file).
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { openNativeDb, openReadOnly, type CompatDatabase } from "../src/sqlite-compat.js";
+import { nativeHandleCount, readDriverHeader } from "../src/db-header.js";
+import { CHECKPOINT_WORKER_DEFAULTS, checkpointHealth, loadedSqliteBinary, setProcessCheckpointWorker, startCheckpointWorker, STARVED_WINDOW_MS, type CheckpointWorker } from "../src/checkpoint-worker.js";
+import { checkpointsVerdict } from "../src/cli/doctor.js";
+import { publicHealthFields } from "../src/public-health.js";
+import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
+import { log } from "../src/logger.js";
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const FIX = path.join(REPO, "tests", "fixtures", "checkpoint-worker");
+const DIST_WORKER = path.join(REPO, "dist", "checkpoint-worker-thread.js");
+// Ruling 764022c2: the trigger is size only, so the rows' small WALs need a small T (8 pages) to be checkpointed at all.
+const FAST = { workerUrl: DIST_WORKER, tickMs: 20, thresholdPages: 8, backoffMs: 50 };
+
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const c of cleanups.splice(0).reverse()) await c();
+});
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function until(f: () => boolean | Promise<boolean>, ms = 10_000, what: string | (() => string) = "condition"): Promise<void> {
+  const end = Date.now() + ms;
+  while (!(await f())) {
+    if (Date.now() > end) throw new Error(`timed out after ${ms} ms waiting for: ${typeof what === "function" ? what() : what}`);
+    await sleep(10);
+  }
+}
+/** A temp directory removed after the row. */
+function tempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+/** A temp database in WAL, opened like the daemon's (the one native construction). Closed after the row. */
+function daemonDb(): { db: CompatDatabase; file: string } {
+  const file = path.join(tempDir("ckpt-worker-"), "relay.db");
+  const db = openNativeDb(file, {}, readDriverHeader(file)) as unknown as CompatDatabase;
+  db.pragma("journal_mode = WAL");
+  db.exec("CREATE TABLE t (x)");
+  cleanups.push(() => {
+    if ((db as unknown as { open: boolean }).open) db.close();
+  });
+  return { db, file };
+}
+const autockpt = (db: CompatDatabase) => Number(db.pragma("wal_autocheckpoint", { simple: true }));
+const jsl = (db: CompatDatabase) => Number(db.pragma("journal_size_limit", { simple: true }));
+const write = (db: CompatDatabase, n: number) => {
+  const ins = db.prepare("INSERT INTO t VALUES (?)");
+  for (let i = 0; i < n; i++) ins.run(i);
+};
+function started(db: CompatDatabase, opts = {}): CheckpointWorker {
+  const w = startCheckpointWorker(db, { ...FAST, ...opts });
+  cleanups.push(() => w.stop());
+  return w;
+}
+/**
+ * The daemon connection behind a proxy that can REFUSE chosen pragma statements (a planted failure), and that records
+ * every pragma statement it was given, in order.
+ */
+function plantPragma(db: CompatDatabase, refused: RegExp): { db: CompatDatabase; on: () => void; off: () => void; calls: string[] } {
+  let refusing = false;
+  const calls: string[] = [];
+  const wrapped = new Proxy(db as object, {
+    get(target, prop, recv) {
+      if (prop === "pragma") {
+        return (src: string, o?: unknown) => {
+          calls.push(src);
+          if (refusing && refused.test(src)) throw new Error(`planted: ${src} fails`);
+          return (target as CompatDatabase).pragma(src, o);
+        };
+      }
+      const v = Reflect.get(target, prop, recv);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  }) as CompatDatabase;
+  return { db: wrapped, on: () => void (refusing = true), off: () => void (refusing = false), calls };
+}
+/** Every log line at `level` while `fn` runs (the logger's own calls, spied). */
+function spyLog(level: "warn" | "info"): { lines: () => string[]; restore: () => void } {
+  const spy = vi.spyOn(log, level);
+  cleanups.push(() => spy.mockRestore());
+  return { lines: () => spy.mock.calls.map((c) => c.map(String).join(" ")), restore: () => spy.mockRestore() };
+}
+/** The relay's own db module on a temp database (native), restored after the row: the close paths' rows. */
+async function relayDb(): Promise<{ dbm: typeof import("../src/db.js"); file: string }> {
+  const dir = tempDir("ckpt-relaydb-");
+  const prev = [process.env.RELAY_DB_PATH, process.env.RELAY_SQLITE_DRIVER];
+  process.env.RELAY_DB_PATH = path.join(dir, "relay.db");
+  process.env.RELAY_SQLITE_DRIVER = "native"; // an earlier row's conversion (to wasm, of ITS temp DB) must not decide it
+  const dbm = await import("../src/db.js");
+  cleanups.push(() => {
+    [process.env.RELAY_DB_PATH, process.env.RELAY_SQLITE_DRIVER] = prev;
+  });
+  await dbm.initializeDb();
+  cleanups.push(() => {
+    try {
+      dbm.closeDb({ forExit: true });
+    } catch {
+      /* already closed */
+    }
+  });
+  return { dbm, file: process.env.RELAY_DB_PATH };
+}
+/**
+ * A POSIX FIFO (thread-hang-native.mjs blocks opening it). `releaseAfterStop()` registers its release AFTER the worker's
+ * own stop was registered, so it runs FIRST (cleanups run in reverse): opening the FIFO for writing releases the
+ * blocked call, and only then can the worker's termination, and so its stop, complete.
+ */
+function hangFifo(): { releaseAfterStop: () => void } {
+  const fifo = path.join(tempDir("ckpt-fifo-"), "hang.fifo");
+  execFileSync("mkfifo", [fifo]);
+  const prev = process.env.CKPT_HANG_FIFO;
+  process.env.CKPT_HANG_FIFO = fifo;
+  cleanups.push(() => void (process.env.CKPT_HANG_FIFO = prev));
+  const release = () => {
+    try {
+      fs.closeSync(fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK)); // ENXIO: no reader left
+    } catch {
+      /* no reader: nothing blocked */
+    }
+  };
+  return { releaseAfterStop: () => void cleanups.push(release) };
+}
+/**
+ * A conversion of a temp DB whose config write lands in the DB's OWN temp dir. Since #555 a DB outside every instance
+ * declares its driver only in the config named by the configPath argument (RELAY_CONFIG_PATH alone is refused), so the
+ * row passes it; RELAY_CONFIG_PATH names the same file, so nothing in this process reads another config.
+ */
+async function convertTempDb(file: string): Promise<{ converted: boolean } | { refused: string }> {
+  const { convertJournal } = await import("../src/convert-journal.js");
+  const prev = process.env.RELAY_CONFIG_PATH;
+  process.env.RELAY_CONFIG_PATH = path.join(path.dirname(file), "config.json");
+  try {
+    return { converted: (await convertJournal({ to: "wasm", dbPath: file, configPath: process.env.RELAY_CONFIG_PATH })).converted === true };
+  } catch (err) {
+    return { refused: (err as Error).message };
+  } finally {
+    process.env.RELAY_CONFIG_PATH = prev;
+  }
+}
+/**
+ * The BUSY holder (fixtures/checkpoint-worker/hold-checkpoint-lock.mjs) holding the lock. Ruling cf2539e2: an expired
+ * wait is a FIXTURE_FAULT that names the holder's last step (its STARTED / STEP markers), never a bare timeout.
+ */
+async function holderHolding(file: string, waitMs: string): Promise<ReturnType<typeof child>> {
+  const holder = child([path.join(FIX, "hold-checkpoint-lock.mjs"), file, waitMs]);
+  try {
+    await holder.waitFor("HOLDING", 15_000);
+  } catch {
+    const out = holder.output();
+    const steps = out.split("\n").filter((l) => /^(STARTED|STEP |FAULT |NEVER-HELD)/.test(l));
+    throw new Error(`FIXTURE_FAULT (the BUSY holder): no HOLDING within 15 s; it stopped after: ${steps.length ? steps[steps.length - 1] : "(nothing: it never printed STARTED)"}; its markers: ${steps.join(" | ") || "(none)"}`);
+  }
+  return holder;
+}
+/** A child process; killed and AWAITED after the row (never an rm under a running process). */
+function child(args: string[]): { proc: ChildProcess; waitFor: (s: string, ms?: number) => Promise<void>; output: () => string } {
+  const proc = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "inherit"] });
+  let out = "";
+  proc.stdout!.on("data", (d) => (out += d));
+  cleanups.push(async () => {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      const gone = new Promise((r) => proc.once("exit", r));
+      proc.kill("SIGKILL");
+      await gone;
+    }
+  });
+  return { proc, waitFor: (s, ms = 15_000) => until(() => out.includes(s), ms, `the child to print ${s} (it printed: ${out})`), output: () => out };
+}
+
+describe("the checkpoint worker: its connection, the daemon connection, and the in-process count (ADR-0056 §2.4)", { timeout: 30_000 }, () => {
+  it("the build carries the worker's thread body (these rows run the compiled file)", () => {
+    expect(fs.existsSync(DIST_WORKER), `${DIST_WORKER}: run npm run build`).toBe(true);
+  });
+
+  it("SCOPE: the worker's connection reads checkpoint_fullfsync 1, fullfsync 1, busy_timeout 0; the daemon connection reads wal_autocheckpoint 0 while it runs, 1000 after stop", async () => {
+    const { db } = daemonDb();
+    expect(autockpt(db)).toBe(1000);
+    const w = started(db);
+    await until(() => w.state() === "running", 10_000, "the worker running");
+    expect(w.workerPragmas()).toMatchObject({ checkpoint_fullfsync: 1, fullfsync: 1, busy_timeout: 0, wal_autocheckpoint: 0 });
+    expect(autockpt(db), "the daemon connection checkpoints nothing itself while the worker is healthy").toBe(0);
+    expect(jsl(db), "ruling 764022c2: the daemon connection's -wal is truncated to its content after each restart").toBe(0);
+    await w.stop();
+    expect([w.state(), autockpt(db)]).toEqual(["stopped", 1000]);
+  });
+
+  it("RESERVE, THEN OPEN (ruling (2)): the main thread counts the worker's connection BEFORE the worker starts, and releases it exactly once", async () => {
+    const { db, file } = daemonDb();
+    expect(nativeHandleCount(file)).toBe(1);
+    const w = started(db);
+    expect(nativeHandleCount(file), "reserved synchronously, before the worker could open").toBe(2);
+    await until(() => w.state() === "running");
+    expect(nativeHandleCount(file)).toBe(2);
+    await w.stop();
+    expect(nativeHandleCount(file), "released once").toBe(1);
+    await w.stop();
+    expect(nativeHandleCount(file), "a second stop releases nothing more").toBe(1);
+  });
+
+  it("HEADER PROVENANCE (review R1 B8): the start reads the header through the daemon connection, never by an fs open of the database", async () => {
+    const { db, file } = daemonDb();
+    const spy = vi.spyOn(fs, "openSync");
+    try {
+      const w = started(db);
+      const dbOpens = spy.mock.calls.filter((c) => typeof c[0] === "string" && path.resolve(c[0]).startsWith(file));
+      expect(dbOpens, "no fs open of the database family during the start").toEqual([]);
+      await until(() => w.state() === "running");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("A1 IDLE: once the writes stop and their checkpoint ran, further ticks run NO checkpoint at all (no PASSIVE, so no sync), each accounted as idle or below T", async () => {
+    const { db } = daemonDb();
+    const w = started(db);
+    await until(() => w.state() === "running");
+    write(db, 300);
+    await until(async () => ((await w.stats())?.backfills ?? 0) >= 1, 10_000, "a backfill on the worker");
+    const before = (await w.stats())!;
+    await until(async () => ((await w.stats())?.ticks ?? 0) >= before.ticks + 15, 10_000, "15 more ticks");
+    const after = (await w.stats())!;
+    // (a) THE PROPERTY: no checkpoint attempted at all (no PASSIVE, so no sync) while nothing was written.
+    expect([after.checkpoints, after.skippedBusy, after.errors], "no checkpoint ran or was attempted while nothing was written").toEqual([before.checkpoints, before.skippedBusy, before.errors]);
+    // (b) THE ACCOUNTING (ruling fd2f1ff6): every one of those ticks ran nothing, and says why: IDLE (the -wal unchanged
+    // since the last checkpoint that ran) or BELOW T (changed, under the threshold: MEASURED in a full-suite run, the
+    // commit after an emptying checkpoint truncates the -wal, so later ticks see it changed and small). None unaccounted.
+    const ticks = after.ticks - before.ticks;
+    expect(after.idle - before.idle + (after.belowT - before.belowT), `${ticks} ticks: idle + below T`).toBe(ticks);
+    expect([after.errors, after.starved]).toEqual([0, 0]);
+  });
+
+  it("EMPTIED (ruling df893e97): with no reader, a backfill that leaves nothing unbackfilled is counted, never more than the backfills; the stop line names the count", async () => {
+    const { db } = daemonDb();
+    const w = started(db);
+    await until(() => w.state() === "running");
+    write(db, 300);
+    await until(async () => ((await w.stats())?.emptied ?? 0) >= 1, 10_000, "an emptying checkpoint");
+    const s = (await w.stats())!;
+    expect(s.emptied, JSON.stringify(s)).toBeLessThanOrEqual(s.backfills);
+    const info = vi.spyOn(log, "info").mockImplementation(() => undefined);
+    try {
+      await w.stop();
+      const line = info.mock.calls.map((c) => String(c[0])).find((m) => m.startsWith("[checkpoint-worker] stopped: "));
+      expect(line, "the stop line").toMatch(/^\[checkpoint-worker\] stopped: \d+ checkpoints \(\d+ backfilled, (\d+) emptied the WAL\)/);
+      expect(Number(/(\d+) emptied the WAL/.exec(line!)![1])).toBeGreaterThanOrEqual(s.emptied);
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it("A1 THE SIZE TRIGGER: a WAL that passes T pages is checkpointed at once (there is no period)", async () => {
+    const { db } = daemonDb();
+    const w = started(db, { thresholdPages: 16 });
+    await until(() => w.state() === "running");
+    const t0 = Date.now();
+    db.exec("CREATE TABLE big (b BLOB)");
+    db.prepare("INSERT INTO big VALUES (?)").run(Buffer.alloc(128 * 1024, 7)); // > 16 pages of WAL
+    await until(async () => ((await w.stats())?.checkpoints ?? 0) >= 1, 5_000, "a checkpoint once past T");
+    expect(Date.now() - t0, "within a few ticks").toBeLessThan(5_000);
+  });
+
+  /**
+   * Review R2 (a flake): MEASURED (21 Dec), the holder's pending RESTART holds the WRITE lock as well as the
+   * checkpointer lock, so no write of the daemon's lands while it holds (a write batch waited 3251 ms), and a worker
+   * already running could take the holder's own frames before the lock was held (the old row's busy skip depended on
+   * that race). So the worker STARTS only after the holder printed HOLDING (its probe saw the lock held): its first look
+   * at the WAL, already past T, finds the lock held.
+   */
+  it("A1 BUSY is a SKIP (ruling (1)): another process holding the checkpointer lock makes the worker skip, never an error or starvation", async () => {
+    const { db, file } = daemonDb();
+    const holder = await holderHolding(file, "3000"); // HOLDING: the holder's own probe SAW the checkpointer lock held
+    const w = started(db);
+    await until(() => w.state() === "running");
+    await until(async () => ((await w.stats())?.skippedBusy ?? 0) >= 1, 10_000, "a BUSY skip");
+    const s = (await w.stats())!;
+    expect([s.errors, s.starved]).toEqual([0, 0]);
+    await holder.waitFor("DONE", 10_000);
+  });
+
+  it("A2 DEATH: the worker killed → wal_autocheckpoint 1000 again and the count RELEASED while it restarts (B6); then restarted, counted and 0 again", async () => {
+    const { db: raw, file } = daemonDb();
+    // Review R2 (a flake): the restarting state is transient, so it is RECORDED where it happens (the restore's own
+    // pragma call, with the handle count at that moment), never polled against a deadline.
+    const at: Array<{ src: string; count: number }> = [];
+    const p = plantPragma(raw, /^$/);
+    const db = new Proxy(p.db as object, {
+      get(target, prop, recv) {
+        if (prop === "pragma") return (src: string, o?: unknown) => (at.push({ src, count: nativeHandleCount(file) }), (target as CompatDatabase).pragma(src, o));
+        const v = Reflect.get(target, prop, recv);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    }) as CompatDatabase;
+    const w = started(db, { backoffMs: 400 });
+    await until(() => w.state() === "running");
+    await w._killForTests();
+    await until(() => w.launches().length === 2 && w.state() === "running", 10_000, "restarted and running again");
+    const restore = at.find((x) => x.src === "wal_autocheckpoint = 1000");
+    expect(restore, JSON.stringify(at)).toBeDefined();
+    expect(restore!.count, "the worker's handle was released BEFORE the restore (it had exited)").toBe(1);
+    expect(at.filter((x) => x.src === "wal_autocheckpoint = 0").length, "0 again on the restart").toBe(2);
+    expect([autockpt(raw), nativeHandleCount(file)]).toEqual([0, 2]);
+  });
+
+  it("A2 BACKOFF (B2): a worker that dies at once is relaunched after base, then double, then capped", async () => {
+    const { db } = daemonDb();
+    const w = started(db, { workerUrl: path.join(FIX, "thread-exit.mjs"), backoffMs: 150, backoffCapMs: 300 });
+    await until(() => w.launches().length >= 4, 10_000, "four launches");
+    // Review R2 (a flake): the DECIDED delays are the observable (base, doubled, capped), never the scheduler's timing;
+    // the wall gaps are only bounded below by them (a timer never fires early).
+    expect(w.backoffs().slice(0, 3), "base, then double, then capped at 300 (never 600)").toEqual([150, 300, 300]);
+    const t = w.launches();
+    for (let i = 0; i < 3; i++) expect(t[i + 1] - t[i], `launch gap ${i + 1}`).toBeGreaterThanOrEqual(w.backoffs()[i] - 5);
+    expect(autockpt(db), "every death restored the main thread's autocheckpoint").toBe(1000);
+  });
+
+  it("A2 A FAILED START restores 1000 (B1): a thread body that cannot load leaves the daemon checkpointing on its own", async () => {
+    const { db, file } = daemonDb();
+    const w = started(db, { workerUrl: path.join(FIX, "no-such-body.mjs"), backoffMs: 5_000 });
+    await until(() => w.state() === "restarting", 5_000, "the failed start handled");
+    expect(autockpt(db)).toBe(1000);
+    expect(nativeHandleCount(file), "the reservation released").toBe(1);
+  });
+
+  it("A2 A HUNG worker (no heartbeat for hangMs) is terminated, and the daemon checkpoints on its own again", async () => {
+    const { db, file } = daemonDb();
+    const w = started(db, { workerUrl: path.join(FIX, "thread-hang.mjs"), hangMs: 300, backoffMs: 60_000 });
+    await until(() => w.state() === "running", 10_000, "the hanging body reported open");
+    expect([autockpt(db), nativeHandleCount(file)]).toEqual([0, 2]);
+    await until(() => w.state() === "restarting", 5_000, "the hang detected");
+    expect(autockpt(db)).toBe(1000);
+    await until(() => nativeHandleCount(file) === 1, 5_000, "the hung thread gone, its reservation released");
+  });
+
+  it("A2 A FAILED RESTORE is not hidden: the state is 'unprotected' and the health field says none", async () => {
+    const { db } = daemonDb();
+    let refuseRestore = false;
+    const wrapped = new Proxy(db as object, {
+      get(target, prop, recv) {
+        if (prop === "pragma") {
+          return (src: string, o?: unknown) => {
+            if (refuseRestore && /wal_autocheckpoint = 1000/.test(src)) throw new Error("planted: the restore fails");
+            return (target as CompatDatabase).pragma(src, o);
+          };
+        }
+        const v = Reflect.get(target, prop, recv);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    }) as CompatDatabase;
+    const w = started(wrapped, { backoffMs: 60_000 });
+    await until(() => w.state() === "running");
+    refuseRestore = true;
+    await w._killForTests();
+    await until(() => w.state() === "unprotected", 5_000, "unprotected");
+    setProcessCheckpointWorker(w);
+    try {
+      expect(checkpointHealth()).toBe("none");
+    } finally {
+      setProcessCheckpointWorker(null);
+      refuseRestore = false;
+    }
+  });
+
+  it("REFUSED (B1): a REAL wasm connection starts nothing, counts nothing, and touches no pragma", async () => {
+    const dir = tempDir("ckpt-wasm-");
+    const file = path.join(dir, "relay.db");
+    const n = openNativeDb(file, {}, readDriverHeader(file));
+    n.exec("CREATE TABLE t (x)");
+    n.close();
+    const wasm = await openReadOnly(file, "wasm");
+    cleanups.push(() => wasm.close());
+    const w = startCheckpointWorker(wasm, FAST);
+    expect([w.state(), w.launches().length]).toEqual(["refused", 0]);
+    expect(w.why()).toMatch(/not native/);
+    await w.stop();
+  });
+
+  it("REFUSED UNDER CONVERSION at start (A4, B1; ruling (4)): another process holding the single-owner lock", async () => {
+    const { db, file } = daemonDb();
+    const holder = child([path.join(FIX, "hold-owner-lock.mjs"), file]);
+    await holder.waitFor("HELD");
+    const w = startCheckpointWorker(db, FAST);
+    expect(w.state()).toBe("refused");
+    expect(w.why()).toMatch(/single-owner lock is held by another process/);
+    expect(autockpt(db)).toBe(1000);
+    holder.proc.stdin!.write("release\n");
+    await holder.waitFor("RELEASED");
+  });
+
+  it("A5 BINARY IDENTITY: the worker loads the main thread's own SQLite binary; one that cannot be named is refused", async () => {
+    expect(loadedSqliteBinary()).toMatch(/better[-_]sqlite3.*\.node$/i);
+    const { db } = daemonDb();
+    const w = startCheckpointWorker(db, { ...FAST, nativeBinding: null });
+    expect([w.state(), w.why()]).toEqual(["refused", expect.stringMatching(/could not be named/)]);
+  });
+
+  it("STARVATION (B5): a pinned reader → EXACTLY one report per run of attempts, its RESTART tried and its result named (busy), and the daemon never blocked", async () => {
+    const { db, file } = daemonDb();
+    write(db, 10);
+    const reader = openNativeDb(file, {}, readDriverHeader(file)) as unknown as CompatDatabase;
+    cleanups.push(() => reader.close());
+    reader.exec("BEGIN");
+    reader.prepare("SELECT count(*) FROM t").get(); // a read snapshot: frames after it cannot be backfilled
+    cleanups.push(() => {
+      if (reader.inTransaction) reader.exec("COMMIT");
+    });
+    const w = started(db, { starveBytes: 16 * 4096, starveAttempts: 3 });
+    await until(() => w.state() === "running");
+    let slowest = 0;
+    for (let i = 0; i < 60 && w.starvations() === 0; i++) {
+      const t = performance.now();
+      write(db, 20);
+      slowest = Math.max(slowest, performance.now() - t);
+      await sleep(30);
+    }
+    await until(() => w.starvations() >= 1, 10_000, "a starvation report");
+    const s = (await w.stats())!;
+    // Review R2: EXACTLY one report, on both sides (a doubled report that bumps both counters must not pass), and
+    // every report read, never only the first.
+    expect([w.starvations(), s.starved], "one report for one run of attempts").toEqual([1, 1]);
+    for (const r of w.starvationReports()) {
+      expect(r).toMatchObject({ attempts: 3, restart: "busy" });
+      expect(r.unbackfilledBytes).toBeGreaterThan(16 * 4096);
+    }
+    expect(s.emptied, "a pinned reader: no checkpoint emptied the WAL").toBe(0);
+    expect(slowest, "a daemon write batch never waits on the worker").toBeLessThan(1_000);
+  });
+
+  it("SHUTDOWN (A3, B7): stop() during a restart's backoff, and later: no relaunch, the count released, 1000", async () => {
+    const { db, file } = daemonDb();
+    const w = started(db, { backoffMs: 200 });
+    await until(() => w.state() === "running");
+    await w._killForTests();
+    await until(() => w.state() === "restarting");
+    await w.stop();
+    const launches = w.launches().length;
+    await sleep(600); // past the 200 ms restart deadline
+    expect([w.state(), w.launches().length, nativeHandleCount(file), autockpt(db)]).toEqual(["stopped", launches, 1, 1000]);
+  });
+
+  it("SHUTDOWN (A3): once the PROCESS is shutting down, a death schedules no restart", async () => {
+    const { db } = daemonDb();
+    let down = false;
+    const w = started(db, { backoffMs: 50, shuttingDown: () => down });
+    await until(() => w.state() === "running");
+    down = true;
+    await w._killForTests();
+    await sleep(300);
+    expect(w.launches().length, "no relaunch after the death").toBe(1);
+  });
+
+  it("SHUTDOWN: the worker stops first, then the daemon's close is the last close: the WAL is gone", async () => {
+    const { db, file } = daemonDb();
+    const w = started(db);
+    await until(() => w.state() === "running");
+    write(db, 100);
+    await w.stop();
+    db.close();
+    expect(fs.existsSync(`${file}-wal`)).toBe(false);
+  });
+});
+
+/**
+ * RULING 764022c2: THE TRIGGER IS SIZE ONLY. A checkpoint runs when the WAL holds at least `thresholdPages` (T) pages, never
+ * on a period, so a sparse load pays no WAL restart (each restart is a header F_FULLFSYNC on the daemon's MAIN thread) and a
+ * dense one pays at most 1 per T frames. `journal_size_limit = 0` on the daemon connection makes the -wal file's size track
+ * its content after each restart, so the size signal stays true cycle after cycle.
+ *
+ * The workload is DETERMINISTIC: each commit rewrites one row of a one-row table, ONE frame (calibrated in the row: the
+ * WAL of 10 such commits, from empty, is exactly 10 frames). RESTARTS are counted by the test itself, independently of
+ * the worker: with the limit at 0 each restart truncates the -wal at its first commit, so it shows as the file SHRINKING
+ * at that commit (the driver stats the -wal after EVERY commit: ruling f87fab6c). The worker's own
+ * counts are not the measure: MEASURED, a checkpoint that runs while the writer appends reports the WAL emptied when it
+ * is not, and the next checkpoint backfills the rest, so `backfills` and `emptied` can exceed the restarts (they bound
+ * them from above, which is what the count bar's main-thread row needs).
+ */
+describe("SIZE-ONLY TRIGGER (ruling 764022c2): sparse loads checkpoint nothing, dense loads at most once per T frames, the -wal file does not ratchet", { timeout: 60_000 }, () => {
+  const PAGE_FRAME = 4096 + 24;
+  /** A daemon connection with the one-row table, its WAL emptied, and the one-frame-per-commit premise MEASURED. */
+  function oneFrameDb(): { db: CompatDatabase; file: string; commit: () => void } {
+    const { db, file } = daemonDb();
+    expect(Number(db.pragma("page_size", { simple: true }))).toBe(4096);
+    db.exec("CREATE TABLE u (x INTEGER NOT NULL)");
+    db.prepare("INSERT INTO u VALUES (0)").run();
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    expect(fs.statSync(`${file}-wal`).size, "the WAL emptied before the calibration").toBe(0);
+    const upd = db.prepare("UPDATE u SET x = ? WHERE rowid = 1");
+    let n = 0;
+    const commit = () => void upd.run(++n);
+    for (let i = 0; i < 10; i++) commit();
+    expect(fs.statSync(`${file}-wal`).size, "CALIBRATION: 10 commits wrote exactly 10 frames").toBe(32 + 10 * PAGE_FRAME);
+    return { db, file, commit };
+  }
+  /** `frames` one-frame commits in chunks of `chunk`, a pause after each: the largest -wal size seen, and the restarts (the file shrank). */
+  /**
+   * The -wal is stat'ed after EVERY commit (ruling f87fab6c: a timer poll could miss a shrink that regrew past the old
+   * size, an under-count that would fail OPEN). With the limit at 0 the first commit after a restart truncates the file,
+   * so each restart is seen at its own commit. And no commit can hide one: each grows the file by at most ONE frame
+   * (asserted on every commit that did not shrink it), far below T pages.
+   */
+  async function dense(file: string, commit: () => void, frames: number, T: number, w: CheckpointWorker, chunk = 8): Promise<{ maxWal: number; restarts: number }> {
+    expect(1, "a commit (one frame) is smaller than T pages").toBeLessThan(T);
+    let maxWal = 0;
+    let restarts = 0;
+    let prev = fs.statSync(`${file}-wal`).size;
+    for (let done = 0; done < frames; ) {
+      for (let i = 0; i < chunk && done < frames; i++, done++) {
+        commit();
+        const size = fs.statSync(`${file}-wal`).size;
+        if (size < prev) restarts++;
+        else expect(size - prev, `commit ${done + 1} grew the -wal by more than one frame`).toBeLessThanOrEqual(PAGE_FRAME);
+        prev = size;
+        maxWal = Math.max(maxWal, size);
+      }
+      // Review R2 (a flake): after each chunk the driver WAITS for two of the worker's ticks (observable: its own tick
+      // count, read from the worker), so a whole tick ran after the chunk and its checkpoint, if due, completed. The
+      // -wal then grows by at most one chunk between two of the worker's evaluations, whatever the scheduling.
+      const t0 = (await w.stats())!.ticks;
+      await until(async () => ((await w.stats())?.ticks ?? 0) >= t0 + 2, 10_000, "two worker ticks after the chunk");
+    }
+    return { maxWal, restarts };
+  }
+  /** The RATCHET rows' ONE predicate (review R2: the row and its known-bad judge the same thing). */
+  const RATCHET_BOUND = (T: number) => 32 + (T + 32) * PAGE_FRAME; // T pages, one chunk (8) between evaluations, a margin
+  const RATCHET_MAX_BACKFILLS = (cycles: number) => cycles + 2; // one per T frames, the calibration's, and one more
+  const ratchet = (maxWal: number, backfills: number, T: number, cycles: number) => ({ grew: maxWal > RATCHET_BOUND(T), tooMany: backfills > RATCHET_MAX_BACKFILLS(cycles) });
+
+  it("SPARSE: bursts of 1-5 frames, each followed by an idle of more than 3 old periods → NO checkpoint at all (no restart)", async () => {
+    const { db, commit } = oneFrameDb();
+    const w = started(db, { thresholdPages: 1000 });
+    await until(() => w.state() === "running");
+    for (const burst of [1, 5, 3, 2, 4, 1, 5]) {
+      for (let i = 0; i < burst; i++) commit();
+      await sleep(350); // 3 of the old 100 ms test periods, and a margin
+    }
+    const s = (await w.stats())!;
+    expect([s.checkpoints, s.backfills], JSON.stringify(s)).toEqual([0, 0]);
+  });
+
+  it("SPARSE KNOWN-BAD: the same load with a period trigger restored checkpoints (each such backfill lets the next write restart the WAL)", async () => {
+    const { db, commit } = oneFrameDb();
+    const w = started(db, { thresholdPages: 1000, _periodMsForTests: 100 });
+    await until(() => w.state() === "running");
+    for (const burst of [1, 5, 3, 2, 4, 1, 5]) {
+      for (let i = 0; i < burst; i++) commit();
+      await sleep(350);
+    }
+    expect((await w.stats())!.backfills).toBeGreaterThanOrEqual(1);
+  });
+
+  it("DENSE: 10 T frames written steadily → at most 1 WAL restart per T frames (+1); the worker's emptied count bounds them", async () => {
+    const T = 64;
+    const { db, file, commit } = oneFrameDb();
+    const w = started(db, { thresholdPages: T });
+    await until(() => w.state() === "running");
+    const { restarts } = await dense(file, commit, 10 * T, T, w);
+    const s = (await w.stats())!;
+    expect(restarts, `${restarts} restarts for 10 T frames (+ the 10 calibration frames); ${JSON.stringify(s)}`).toBeLessThanOrEqual(10 + 1);
+    expect(restarts, "the trigger fires on a dense load").toBeGreaterThanOrEqual(5);
+    expect(s.emptied, "the worker's emptied count is an upper bound on the restarts").toBeGreaterThanOrEqual(restarts);
+  });
+
+  it("RATCHET: across 8 dense cycles the -wal file stays within T pages plus one tick's growth and a margin", async () => {
+    const T = 64;
+    const { db, file, commit } = oneFrameDb();
+    const w = started(db, { thresholdPages: T });
+    await until(() => w.state() === "running");
+    const { maxWal, restarts } = await dense(file, commit, 8 * T, T, w);
+    const s = (await w.stats())!;
+    expect(ratchet(maxWal, s.backfills, T, 8), `largest -wal ${maxWal} bytes (bound ${RATCHET_BOUND(T)}), backfills ${s.backfills}; ${JSON.stringify(s)}`).toEqual({ grew: false, tooMany: false });
+    expect(restarts, "8 cycles ran").toBeGreaterThanOrEqual(6);
+  });
+
+  it("RATCHET KNOWN-BAD: journal_size_limit left unset → the file keeps its high-water size, so the size signal fails (the file grows past the bound, or the trigger fires far more than once per T frames)", async () => {
+    const T = 64;
+    const { db, file, commit } = oneFrameDb();
+    const w = started(db, { thresholdPages: T, _journalSizeLimitForTests: null });
+    await until(() => w.state() === "running");
+    expect(jsl(db), "the known-bad leaves the daemon connection's limit unset").toBe(-1);
+    const { maxWal } = await dense(file, commit, 8 * T, T, w);
+    const s = (await w.stats())!;
+    const { grew, tooMany } = ratchet(maxWal, s.backfills, T, 8);
+    process.stderr.write(`RATCHET KNOWN-BAD: largest -wal ${maxWal} bytes (bound ${RATCHET_BOUND(T)}), backfills ${s.backfills} for 8 T frames\n`);
+    // MEASURED (macOS, 20 Dec): the form that fires is the second. The file keeps its high-water size (72 frames for
+    // T = 64), so the absolute trigger sees T pages on every changed tick: 58 emptying checkpoints for 8 T frames.
+    expect(grew || tooMany, `largest -wal ${maxWal}, backfills ${s.backfills}`).toBe(true);
+  });
+});
+
+describe("the worker's connection never lets the daemon's close be the last (rulings d3c4beb2 (a)/(b), c4a0e9d8)", { timeout: 60_000 }, () => {
+  /**
+   * Another PROCESS (the measured 2×2's shape): a daemon connection and its worker; frames, the worker's checkpoint, then
+   * the DAEMON connection closes first. Right after: which side files remain, and whether a conversion from here proceeds.
+   */
+  async function readRow(skipRead: boolean, command = "write-and-close-daemon", tickMs = 20): Promise<{ sides: string[]; converted: boolean }> {
+    const dir = tempDir("ckpt-readrow-");
+    const file = path.join(dir, "relay.db");
+    await import("../src/convert-journal.js"); // warmed BEFORE the close (no import delay after it)
+    const prev = [process.env.HOLD_SKIP_READ, process.env.HOLD_TICK_MS];
+    process.env.HOLD_SKIP_READ = skipRead ? "1" : "0";
+    process.env.HOLD_TICK_MS = String(tickMs);
+    const h = child([path.join(FIX, "hold.mjs"), file]);
+    [process.env.HOLD_SKIP_READ, process.env.HOLD_TICK_MS] = prev;
+    await h.waitFor("READY");
+    h.proc.stdin!.write(`${command}\n`);
+    await h.waitFor("DAEMON-CLOSED");
+    const sides = ["-wal", "-shm"].filter((x) => fs.existsSync(file + x));
+    const r = await convertTempDb(file);
+    return { sides, converted: "converted" in r && r.converted };
+  }
+  // Ruling 5011a88b, pre-registered: the window BEFORE the worker's first checkpoint (no write after it reported open,
+  // and its first tick held back), where only the read at open can anchor its connection.
+  it("READ ROW: before the worker's first checkpoint, the daemon closing FIRST leaves -wal and -shm, and a conversion is refused", async () => {
+    expect(await readRow(false, "close-daemon-now", 60_000)).toEqual({ sides: ["-wal", "-shm"], converted: false });
+  });
+  it("READ ROW KNOWN-BAD: the same window with the read skipped: the -wal and -shm are gone and the conversion proceeds", async () => {
+    expect(await readRow(true, "close-daemon-now", 60_000)).toEqual({ sides: [], converted: true });
+  });
+  it("ANCHORED BY CHECKPOINT (not a guard of its own): after a backfilling checkpoint, even a worker that skipped its read keeps the files", async () => {
+    expect(await readRow(true)).toEqual({ sides: ["-wal", "-shm"], converted: false });
+  });
+});
+
+describe("ORDER (ruling c4a0e9d8 (b)): every daemon-close path stops the worker first, pinned on the call order", { timeout: 30_000 }, () => {
+  it("closeDb() runs the worker's synchronous stop BEFORE the daemon connection's close; KNOWN-BAD: without the hook, the close comes first", async () => {
+    const dir = tempDir("ckpt-order-");
+    const prev = [process.env.RELAY_DB_PATH, process.env.RELAY_SQLITE_DRIVER];
+    process.env.RELAY_DB_PATH = path.join(dir, "relay.db");
+    // native, explicitly: an earlier row's conversion (to wasm, of ITS temp DB) must not decide this process's driver
+    process.env.RELAY_SQLITE_DRIVER = "native";
+    const dbm = await import("../src/db.js");
+    cleanups.push(() => {
+      [process.env.RELAY_DB_PATH, process.env.RELAY_SQLITE_DRIVER] = prev;
+    });
+    const sequence = async (withHook: boolean): Promise<string[]> => {
+      await dbm.initializeDb();
+      const db = dbm.getDb();
+      const seq: string[] = [];
+      const w = startCheckpointWorker(db, FAST);
+      await until(() => w.state() === "running", 10_000, () => `the worker running (state ${w.state()}: ${w.why()})`);
+      const unhook = dbm.registerBeforeCloseDb(() => {
+        if (withHook) {
+          w.stopSync();
+          seq.push(`worker-stopped:${w.state()}`);
+        }
+      });
+      const close = db.close.bind(db);
+      let recorded = false;
+      (db as { close: () => void }).close = () => {
+        if (!recorded) seq.push(`daemon-close:worker-${w.state()}`);
+        recorded = true;
+        close();
+      };
+      dbm.closeDb();
+      unhook();
+      await w.stop();
+      return seq;
+    };
+    expect(await sequence(true)).toEqual(["worker-stopped:stopped", "daemon-close:worker-stopped"]);
+    expect(await sequence(false), "KNOWN-BAD: the close path without the stop").toEqual(["daemon-close:worker-running"]);
+  });
+
+  it("EXECUTED WIRING (B8): a spawned daemon reports checkpoints=worker on /health, and its shutdown stops the worker before the database closes", async () => {
+    const dir = tempDir("ckpt-daemon-");
+    const d = await spawnDaemonReady({
+      args: [path.join(REPO, "dist", "index.js")],
+      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HOME: dir, RELAY_DB_PATH: path.join(dir, "relay.db"), RELAY_CONFIG_PATH: path.join(dir, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
+    });
+    const exited = new Promise((r) => d.child.once("exit", r));
+    cleanups.push(async () => {
+      if (d.child.exitCode === null) {
+        d.child.kill("SIGKILL");
+        await exited;
+      }
+    });
+    await until(async () => (await (await fetch(`${d.baseUrl}/health`)).json()).checkpoints === "worker", 10_000, "/health checkpoints=worker");
+    d.child.kill("SIGTERM");
+    await exited;
+    const err = d.stderr();
+    const stopAt = err.indexOf("[shutdown] checkpoint worker stopped");
+    const closeAt = err.indexOf("[shutdown] database closed");
+    expect(stopAt, err.slice(-1500)).toBeGreaterThan(-1);
+    expect(closeAt).toBeGreaterThan(stopAt);
+  });
+});
+
+describe("CONCURRENCY INTEGRITY (ruling d3c4beb2 (c)): the daemon writing while the worker checkpoints continuously, on Linux and macOS", { timeout: 60_000 }, () => {
+  it("integrity_check ok, every row's hash read back, backfills > 0; CONTROL: a planted mismatch is flagged by the same read-back", async () => {
+    const { db } = daemonDb();
+    db.exec("CREATE TABLE c (id INTEGER PRIMARY KEY, v TEXT NOT NULL, h INTEGER NOT NULL)");
+    const w = started(db, { tickMs: 2, thresholdPages: 16 });
+    await until(() => w.state() === "running");
+    const hash = (s: string) => {
+      let h = 0;
+      for (const ch of s) h = (h * 31 + ch.charCodeAt(0)) | 0;
+      return h;
+    };
+    const ins = db.prepare("INSERT INTO c (v, h) VALUES (?, ?)");
+    const upd = db.prepare("UPDATE c SET v = ?, h = ? WHERE id = ?");
+    const expected = new Map<number, number>();
+    let n = 0;
+    const end = Date.now() + 4_000;
+    while (Date.now() < end) {
+      db.transaction(() => {
+        for (let i = 0; i < 20; i++, n++) {
+          const v = `row-${n}-${"x".repeat(200 + (n % 300))}`;
+          expected.set(Number(ins.run(v, hash(v)).lastInsertRowid), hash(v));
+        }
+        if (n > 100) {
+          const id = 1 + ((n * 7919) % (n - 50));
+          const v = `upd-${n}-${"y".repeat(100 + (n % 200))}`;
+          upd.run(v, hash(v), id);
+          expected.set(id, hash(v));
+        }
+      })();
+      if (n % 2_000 === 0) await new Promise((r) => setImmediate(r));
+    }
+    const stats = (await w.stats())!;
+    await w.stop();
+    const readBack = () => {
+      let bad = 0;
+      for (const r of db.prepare("SELECT id, v, h FROM c").iterate() as Iterable<{ id: number; v: string; h: number }>) if (hash(r.v) !== r.h || expected.get(r.id) !== r.h) bad++;
+      return bad;
+    };
+    expect(db.pragma("integrity_check", { simple: true })).toBe("ok");
+    expect(readBack(), `${n} rows written`).toBe(0);
+    expect(Number((db.prepare("SELECT count(*) AS c FROM c").get() as { c: number }).c)).toBe(expected.size);
+    expect([stats.backfills > 0, stats.errors]).toEqual([true, 0]);
+    db.prepare("UPDATE c SET h = h + 1 WHERE id = 1").run(); // CONTROL: one planted mismatch
+    expect(readBack(), "the read-back sees a planted mismatch").toBe(1);
+  });
+});
+
+describe("where this process's checkpoints run: the public health field `checkpoints` (an enum)", () => {
+  it("RULING 11e9fcb4 (2): main-thread ONLY when the daemon connection's autocheckpoint is CONFIRMED on; worker / starved only when it is confirmed off AND a running worker beats; anything else (a stale beat, a worker not running, a failed restore) → none", () => {
+    const now = 1_000_000;
+    const fake = (o: Partial<{ state: string; starved: number | null; beat: number | null; main: boolean; confirmed: boolean }>) =>
+      ({ state: () => o.state ?? "running", lastStarvedAt: () => o.starved ?? null, lastBeatAt: () => (o.beat === undefined ? now : o.beat), mainThreadCheckpoints: () => o.main ?? false, autocheckpointConfirmed: () => o.confirmed ?? true, hangMs: () => 10_000 }) as unknown as CheckpointWorker;
+    const at = (w: CheckpointWorker | null) => {
+      setProcessCheckpointWorker(w);
+      return checkpointHealth(now);
+    };
+    try {
+      expect(at(null)).toBe("main-thread");
+      expect(at(fake({ main: true })), "the daemon connection checkpoints (confirmed)").toBe("main-thread");
+      expect(at(fake({ main: true, state: "restarting" })), "a death, its restore confirmed").toBe("main-thread");
+      expect(at(fake({ main: true, beat: now - 10_001 })), "a hang, its restore confirmed").toBe("main-thread");
+      expect(at(fake({ beat: now - 10_001 })), "a stale beat with autocheckpoint OFF: nothing checkpoints").toBe("none");
+      expect(at(fake({ state: "restarting" })), "no worker running with autocheckpoint OFF").toBe("none");
+      expect(at(fake({ main: false, confirmed: false, state: "stopped" })), "a failed restore on stop").toBe("none");
+      expect(at(fake({}))).toBe("worker");
+      expect(at(fake({ starved: now - STARVED_WINDOW_MS + 1 }))).toBe("starved");
+      expect(at(fake({ starved: now - STARVED_WINDOW_MS }))).toBe("worker");
+      expect(at(fake({ state: "unprotected", confirmed: false }))).toBe("none");
+      setProcessCheckpointWorker(null);
+      expect(["worker", "starved", "main-thread", "none"]).toContain(publicHealthFields({ transport: "http", authRequired: false }).checkpoints);
+    } finally {
+      setProcessCheckpointWorker(null);
+    }
+  });
+});
+
+describe("a conversion while a server process and its worker run is refused, across processes (ruling (4); READ: convert-journal.ts:278-293)", { timeout: 60_000 }, () => {
+  it("refused while a server process's daemon connection AND its worker hold the file", async () => {
+    const dir = tempDir("ckpt-convert-");
+    const file = path.join(dir, "relay.db");
+    const h = child([path.join(FIX, "hold.mjs"), file]);
+    await h.waitFor("READY");
+    const r = await convertTempDb(file);
+    expect("refused" in r && r.refused, JSON.stringify(r)).toMatch(/in use by another process|side files are beside the DB|Another process has it open/);
+    h.proc.stdin!.write("stop\n");
+    await h.waitFor("STOPPED");
+  });
+});
+
+/**
+ * REVIEW R2 (ruling 11e9fcb4): the close order, the health field, the trigger, the
+ * stop paths, the size limit, and the binary's identity. Each row names its point of the ruling.
+ */
+describe("REVIEW R2 (ruling 11e9fcb4): the close order past the synchronous bound (1)", { timeout: 60_000 }, () => {
+  /** A worker whose thread hangs (it never beats, never answers stop), started on the relay's own daemon connection. */
+  async function hungOn(dbm: typeof import("../src/db.js"), opts = {}): Promise<CheckpointWorker> {
+    const w = startCheckpointWorker(dbm.getDb(), { ...FAST, workerUrl: path.join(FIX, "thread-hang.mjs"), hangMs: 60_000, syncStopMs: 200, ...opts });
+    cleanups.push(() => w.stop());
+    await until(() => w.state() === "running", 10_000, () => `the hanging body running (${w.state()}: ${w.why()})`);
+    return w;
+  }
+  it("closeDb() WITHOUT forExit while a hung worker holds its connection is REFUSED by name, BEFORE the daemon connection closes: it stays open and answers, autocheckpoint is 1000 again, and the reservation stays until the thread is gone", async () => {
+    const { dbm, file } = await relayDb();
+    const w = await hungOn(dbm);
+    const unhook = dbm.registerBeforeCloseDb(() => w.stopSync());
+    cleanups.push(unhook);
+    expect(() => dbm.closeDb()).toThrow(/refused.*checkpoint worker.*still open|DB_CLOSE_REFUSED/i);
+    expect(nativeHandleCount(file), "the reservation is the truth about the handle: still held while the thread lives").toBe(2);
+    expect(dbm.getDb().prepare("SELECT 1 AS one").get(), "the daemon connection stays open and usable").toEqual({ one: 1 });
+    expect(autockpt(dbm.getDb()), "(c) restored before returning").toBe(1000);
+    await until(() => nativeHandleCount(file) === 1, 10_000, "the terminated thread gone, and only then released");
+    expect(() => dbm.closeDb(), "the retry closes: the worker is gone").not.toThrow();
+  });
+
+  it("KNOWN-BAD (release before the exit, the reviewed stopSync): the same close goes through while the hung thread is still alive", async () => {
+    const { dbm, file } = await relayDb();
+    const w = await hungOn(dbm, { _releaseBeforeExitForTests: true });
+    const unhook = dbm.registerBeforeCloseDb(() => w.stopSync());
+    cleanups.push(unhook);
+    expect(() => dbm.closeDb()).not.toThrow();
+    expect(nativeHandleCount(file), "released while the thread had not exited: the count lies").toBe(0);
+  });
+
+  it("a RESTORE in a process whose hung worker holds the database: refused by name, the database untouched, the daemon connection still answers", async () => {
+    const { dbm, file } = await relayDb();
+    dbm.getDb().exec("CREATE TABLE IF NOT EXISTS restore_probe (x)");
+    dbm.getDb().prepare("INSERT INTO restore_probe VALUES (1)").run();
+    const { exportRelayState, importRelayState } = await import("../src/backup.js");
+    const archive = (await exportRelayState({ destinationPath: path.join(path.dirname(file), "before.tar.gz") })).archive_path;
+    dbm.getDb().prepare("INSERT INTO restore_probe VALUES (2)").run(); // a row the archive does not have
+    const w = await hungOn(dbm);
+    const unhook = dbm.registerBeforeCloseDb(() => w.stopSync());
+    cleanups.push(unhook);
+    await expect(importRelayState(archive, { force: true })).rejects.toThrow(/refused/i);
+    expect(dbm.getDb().prepare("SELECT count(*) AS n FROM restore_probe").get(), "untouched (both rows), and answering").toEqual({ n: 2 });
+  });
+
+  it("closeDb({ forExit: true }) (the shutdown DB phase only): the close goes on, with a WARN naming the worker's connection; autocheckpoint restored first", async () => {
+    const { dbm } = await relayDb();
+    const w = await hungOn(dbm);
+    const unhook = dbm.registerBeforeCloseDb(() => w.stopSync());
+    cleanups.push(unhook);
+    const warns = spyLog("warn");
+    const daemon = dbm.getDb();
+    expect(() => dbm.closeDb({ forExit: true })).not.toThrow();
+    expect((daemon as unknown as { open: boolean }).open, "closed").toBe(false);
+    expect(warns.lines().join("\n")).toMatch(/checkpoint[- ]worker.*connection.*(did not close|still open)/i);
+  });
+
+  it("a hung worker at SHUTDOWN: the process closes the database, WARNs, and exits 0 within the shutdown bound", async () => {
+    const dir = tempDir("ckpt-shutdown-");
+    const proc = spawn(process.execPath, [path.join(FIX, "shutdown-hung.mjs")], {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, RELAY_DB_PATH: path.join(dir, "relay.db"), RELAY_HOME: dir, RELAY_CONFIG_PATH: path.join(dir, "config.json"), RELAY_SQLITE_DRIVER: "native", RELAY_SHUTDOWN_DEADLINE_MS: "5000" },
+    });
+    let out = "";
+    let err = "";
+    proc.stdout!.on("data", (d) => (out += d));
+    proc.stderr!.on("data", (d) => (err += d));
+    const exited = new Promise<number | null>((r) => proc.once("exit", (code) => r(code)));
+    cleanups.push(async () => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.kill("SIGKILL");
+        await exited;
+      }
+    });
+    await until(() => out.includes("READY") || out.includes("NOT-RUNNING"), 15_000, () => `READY (out: ${out}; err: ${err.slice(-800)})`);
+    expect(out, err.slice(-800)).toContain("READY");
+    const t0 = Date.now();
+    const code = await Promise.race([exited, sleep(5_000).then(() => "timeout" as const)]);
+    expect(code, err.slice(-1500)).toBe(0);
+    expect(Date.now() - t0, "within the shutdown bound").toBeLessThan(5_000);
+    expect(err).toMatch(/checkpoint[- ]worker.*connection.*(did not close|still open)/i);
+    expect(err).toMatch(/\[shutdown\] database closed/);
+  });
+});
+
+describe("REVIEW R2 (ruling 11e9fcb4): a hung worker's health is its CONFIRMED pragma state (2)", { timeout: 60_000 }, () => {
+  it.runIf(process.platform !== "win32")("a worker hung in a NATIVE call (terminate cannot end it yet): autocheckpoint 1000 AT ONCE on detection, while the thread is still alive, and the health field says main-thread", async () => {
+    const fifo = hangFifo();
+    const { db, file } = daemonDb();
+    const warns = spyLog("warn");
+    const w = started(db, { workerUrl: path.join(FIX, "thread-hang-native.mjs"), hangMs: 300, backoffMs: 60_000 });
+    fifo.releaseAfterStop();
+    await until(() => w.state() === "running", 10_000, "the hanging body reported open");
+    await until(() => warns.lines().some((l) => /no heartbeat/.test(l)), 10_000, "the hang detected");
+    await sleep(100); // the thread is blocked in the kernel: it cannot have exited
+    expect(nativeHandleCount(file), "the thread has not exited (its reservation stands)").toBe(2);
+    expect(autockpt(db), "restored at detection, without waiting for the exit").toBe(1000);
+    setProcessCheckpointWorker(w);
+    try {
+      expect(checkpointHealth()).toBe("main-thread");
+    } finally {
+      setProcessCheckpointWorker(null);
+    }
+  });
+
+  it.runIf(process.platform !== "win32")("the same hang with the restore FAILING: unprotected, and the health field says none", async () => {
+    const fifo = hangFifo();
+    const { db: raw } = daemonDb();
+    const p = plantPragma(raw, /wal_autocheckpoint = 1000/);
+    const warns = spyLog("warn");
+    const w = started(p.db, { workerUrl: path.join(FIX, "thread-hang-native.mjs"), hangMs: 300, backoffMs: 60_000 });
+    fifo.releaseAfterStop();
+    await until(() => w.state() === "running", 10_000, "the hanging body reported open");
+    p.on();
+    await until(() => warns.lines().some((l) => /no heartbeat/.test(l)), 10_000, "the hang detected");
+    setProcessCheckpointWorker(w);
+    try {
+      expect([w.state(), checkpointHealth()]).toEqual(["unprotected", "none"]);
+    } finally {
+      setProcessCheckpointWorker(null);
+      p.off();
+    }
+  });
+});
+
+describe("REVIEW R2 (ruling 11e9fcb4): relay doctor judges every value of the health field (3)", () => {
+  it.each([
+    ["worker", "PASS"],
+    [undefined, "PASS"],
+    ["starved", "WARN"],
+    ["main-thread", "WARN"],
+    ["none", "FAIL"],
+    ["some-future-value", "WARN"],
+    [42, "WARN"],
+  ] as const)("checkpoints=%s → %s", (cp, status) => {
+    expect(checkpointsVerdict(cp).status).toBe(status);
+  });
+  it("none names what it means: nothing checkpoints, the WAL grows without bound", () => {
+    expect(checkpointsVerdict("none").note).toMatch(/nothing checkpoints/i);
+  });
+});
+
+describe("REVIEW R2 (ruling 11e9fcb4): the -wal's stat and the trigger (4, 5)", { timeout: 60_000 }, () => {
+  it("an injected EACCES on the -wal's stat → ONE report (rate-limited per code), and the tick goes on as CHANGED: a checkpoint is attempted", async () => {
+    const { db } = daemonDb();
+    write(db, 300); // a WAL past T, so a checkpoint has work
+    const warns = spyLog("warn");
+    const w = started(db, { _walStatFaultForTests: "EACCES" });
+    await until(() => w.state() === "running");
+    await until(async () => ((await w.stats())?.ticks ?? 0) >= 10, 10_000, "ten ticks");
+    const s = (await w.stats())!;
+    const reports = warns.lines().filter((l) => /EACCES/.test(l));
+    expect(reports.length, warns.lines().join("\n")).toBe(1);
+    expect(s.checkpoints, JSON.stringify(s)).toBeGreaterThanOrEqual(1);
+  });
+
+  it("ENOENT (no -wal) is an EMPTY WAL: no report, no checkpoint", async () => {
+    const { db } = daemonDb();
+    const warns = spyLog("warn");
+    const w = started(db, { _walStatFaultForTests: "ENOENT" });
+    await until(() => w.state() === "running");
+    await until(async () => ((await w.stats())?.ticks ?? 0) >= 10, 10_000, "ten ticks");
+    expect([(await w.stats())!.checkpoints, warns.lines().filter((l) => /ENOENT|-wal/.test(l))]).toEqual([0, []]);
+  });
+
+  it("a WAL ALREADY past T when the worker starts is checkpointed on its first ticks, with no further write", async () => {
+    const { db } = daemonDb();
+    db.pragma("wal_autocheckpoint = 0"); // the frames stay in the WAL
+    write(db, 300);
+    const w = started(db);
+    await until(() => w.state() === "running");
+    await until(async () => ((await w.stats())?.backfills ?? 0) >= 1, 5_000, "a backfill without any new write");
+  });
+
+  it("after a BUSY skip, the next tick RETRIES with no new write; N busy skips in a row past T give ONE warning (not starvation, not health)", async () => {
+    const { db, file } = daemonDb();
+    const holder = await holderHolding(file, "1500"); // the holder's frames put the WAL past T; its RESTART holds the lock (and the writers)
+    const warns = spyLog("warn");
+    const w = started(db, { starveAttempts: 3 });
+    await until(() => w.state() === "running");
+    await until(async () => ((await w.stats())?.skippedBusy ?? 0) >= 4, 10_000, "four busy skips");
+    const b0 = (await w.stats())!.backfills;
+    await holder.waitFor("DONE", 10_000);
+    await until(async () => ((await w.stats())?.backfills ?? 0) > b0, 5_000, "a retry that backfills, with no write since the skips");
+    const lockWarns = warns.lines().filter((l) => /checkpoint lock.*held elsewhere/i.test(l));
+    expect(lockWarns.length, warns.lines().join("\n")).toBe(1);
+    const s = (await w.stats())!;
+    expect([s.starved, s.errors]).toEqual([0, 0]);
+  });
+});
+
+describe("REVIEW R2 (ruling 11e9fcb4): a failed restore on stop stays visible (6); the size limit (7)", { timeout: 60_000 }, () => {
+  for (const how of ["stop", "stopSync"] as const) {
+    it(`${how}() with the restore FAILING: state unprotected, a WARN, and the health field says none`, async () => {
+      const { db: raw } = daemonDb();
+      const p = plantPragma(raw, /wal_autocheckpoint = 1000/);
+      const w = started(p.db);
+      await until(() => w.state() === "running");
+      const warns = spyLog("warn");
+      p.on();
+      if (how === "stop") await w.stop();
+      else w.stopSync();
+      setProcessCheckpointWorker(w);
+      try {
+        expect([w.state(), checkpointHealth()]).toEqual(["unprotected", "none"]);
+        expect(warns.lines().join("\n")).toMatch(/wal_autocheckpoint/);
+      } finally {
+        setProcessCheckpointWorker(null);
+        p.off();
+      }
+    });
+  }
+
+  it("journal_size_limit = 0 FAILING: the worker still runs, ONE warning, why() names it; and it is set ONCE per daemon connection, never again on a restart", async () => {
+    const { db: raw } = daemonDb();
+    const p = plantPragma(raw, /journal_size_limit = 0/);
+    p.on();
+    const warns = spyLog("warn");
+    const w = started(p.db, { backoffMs: 50 });
+    await until(() => w.state() === "running");
+    expect(w.why() ?? "", "why() names the failure while it runs").toMatch(/journal_size_limit|size limit/i);
+    await w._killForTests();
+    await until(() => w.launches().length === 2 && w.state() === "running", 10_000, "restarted");
+    expect(p.calls.filter((c) => /journal_size_limit/.test(c)).length, p.calls.join(" | ")).toBe(1);
+    expect(warns.lines().filter((l) => /size limit|journal_size_limit/i.test(l)).length).toBe(1);
+  });
+});
+
+describe("REVIEW R2 (ruling 11e9fcb4): ONE SQLite in the process, proved before the database is opened (8)", { timeout: 60_000 }, () => {
+  it("a planted SECOND binding (a copy of the .node at another path): refused BEFORE any database open", async () => {
+    const dir = tempDir("ckpt-binding-");
+    const file = path.join(dir, "relay.db");
+    const proc = spawn(process.execPath, [path.join(FIX, "binding-copy.mjs"), file, path.join(dir, "better_sqlite3.node")], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    proc.stdout!.on("data", (d) => (out += d));
+    proc.stderr!.on("data", (d) => (err += d));
+    const code = await new Promise<number | null>((r) => proc.once("exit", r));
+    const line = out.trim().split("\n").pop() ?? "";
+    expect(code, `${out}\n${err.slice(-1500)}`).toBe(0);
+    const r = JSON.parse(line) as { state: string; why: string | null; pragmas: unknown; mapped: number };
+    expect([r.state, r.pragmas], line).toEqual(["refused", null]);
+    // The premise, read AT the check (the refusal names what it saw): two mappings, the copy among them. Not read after
+    // it: MEASURED, the copy is unmapped again once the refused thread has exited (mapped reads 1 by then).
+    expect(r.why).toMatch(/maps 2 better-sqlite3 binaries .*exactly one/);
+    expect(r.why, "the copy is one of the two (its temp dir, whatever form of the path the loader reports)").toContain(path.basename(dir));
+  });
+
+  it("a worker whose SQLite source id is not the daemon's: refused, and never told to open the database", async () => {
+    const { db } = daemonDb();
+    const warns = spyLog("warn");
+    const w = started(db, { workerUrl: path.join(FIX, "thread-wrong-identity.mjs") });
+    await until(() => w.state() === "refused", 5_000, () => `refused (state ${w.state()})`);
+    expect(w.why()).toMatch(/another SQLite|not the daemon's/i);
+    await sleep(100);
+    expect(warns.lines().filter((l) => /FIXTURE: the controller sent go/.test(l))).toEqual([]);
+  });
+
+  it("a NON-NATIVE header (another application id, read through the daemon connection): refused, nothing started", async () => {
+    const { db } = daemonDb();
+    db.pragma("application_id = 12345");
+    const w = startCheckpointWorker(db, FAST);
+    cleanups.push(() => w.stop());
+    expect([w.state(), w.launches().length]).toEqual(["refused", 0]);
+    expect(w.why()).toMatch(/not native/);
+  });
+});
+
+describe("REVIEW R2: the defaults are pinned, and the thread reads the database exactly once at open", () => {
+  it("the defaults (rulings afb2520b, 764022c2): T 1000 pages, 10 attempts, a 1 s backoff capped at 60 s; and they are what a worker started without options runs with", async () => {
+    expect(CHECKPOINT_WORKER_DEFAULTS).toEqual({ tickMs: 250, thresholdPages: 1_000, starveBytes: 16 * 1024 * 1024, starveAttempts: 10, backoffMs: 1_000, backoffCapMs: 60_000, hangMs: 10_000, syncStopMs: 2_000 });
+    const { db } = daemonDb();
+    const w = startCheckpointWorker(db, { workerUrl: DIST_WORKER });
+    cleanups.push(() => w.stop());
+    expect(w.config()).toEqual(CHECKPOINT_WORKER_DEFAULTS);
+  });
+
+  it("READ AT OPEN: the thread body has exactly ONE statement prepared on its database connection, and it is the read", () => {
+    const code = fs.readFileSync(path.join(REPO, "src", "checkpoint-worker-thread.ts"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+    const prepared = [...code.matchAll(/\bdb\.prepare\(([^)]*)\)/g)].map((m) => m[1]);
+    expect(prepared).toEqual(['"SELECT 1 FROM sqlite_schema"']);
+  });
+});

@@ -3,12 +3,15 @@ name: Release security gate
 # The RELEASE SECURITY GATE (security/invariants.json): the PACKED, INSTALLED package against its own security
 # invariants, on ubuntu, macOS and Windows. Its own workflow, because a `paths:` filter applies to a whole workflow:
 #   - pull requests that change the GATE ITSELF (its tests, config, runner, registry rules and data, the tripwire it
-#     runs under, or this file) prove it on all three OSes before merge;
-#   - every main push (post-merge drift) and every `v*` tag (a tag is a publish) run it too.
+#     runs under, or this file) prove it on all three OSes before merge; so do those that change package.json or
+#     package-lock.json, because they change what an install resolves;
+#   - every main push (post-merge drift) and every `v*` tag (a tag is a publish) run it too;
+#   - every night on main: an install resolves the newest versions its ranges allow, so it can break with no commit here.
+# It also runs the SMOKE of the installed package (tests/release/smoke-*.release.ts): it starts, and both /mcp doors serve.
 # Every other pull request gets the ubuntu candidate through ci.yml's smoke job (scripts/pre-publish-check.sh).
 # Every mode first validates the registry (scripts/release-registry.mjs). The registry's in-process tests run here too.
 # The KNOWN-BAD control (the registry's latest must still fail its pinned harms, or the suite went blind) runs on
-# ubuntu for main pushes, tags and manual runs; a pull request touching the gate runs it too.
+# ubuntu for main pushes, tags, nightly and manual runs, and for every pull request that starts this workflow.
 on:
   push:
     branches: [main]
@@ -16,14 +19,19 @@ on:
   pull_request:
     branches: ['**']
     paths:
+      - 'package.json'
+      - 'package-lock.json'
       - 'tests/release/**'
       - 'vitest.release.config.ts'
       - 'scripts/release-invariants.mjs'
       - 'scripts/release-registry.mjs'
       - 'security/**'
       - 'tests/security-registry.test.ts'
+      - 'tests/release-clean-room.test.ts'
       - 'tests/_setup/**'
       - '.github/workflows/release-gate.yml'
+  schedule:
+    - cron: '23 4 * * *'
   workflow_dispatch:
 
 jobs:
@@ -53,10 +61,13 @@ jobs:
 
       - name: Candidate (this tree, packed and installed)
         shell: bash
+        env:
+          # The smoke's known-bad (a broken copy of the install must turn it red): one OS is enough.
+          RELAY_RELEASE_SELFTEST: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
         run: node scripts/release-invariants.mjs candidate --pack
 
       # The registry's IN-PROCESS tests that apply to this OS, each required to PASS (an id the registry names is not
-      # taken on trust that some other job runs it). Runs wherever this workflow does: gate PRs, main pushes, tags.
+      # taken on trust that some other job runs it). Runs wherever this workflow does: gate PRs, main pushes, tags, nightly.
       - name: In-process invariants (registry-driven)
         shell: bash
         run: node scripts/release-invariants.mjs in-process
