@@ -546,6 +546,14 @@ jobs:
       - name: Build
         run: npm run build
 
+      # PROBE (not for merge): the owner read under concurrent PowerShell starts, alone, then beside the argv observer.
+      - name: "PROBE: the owner read under concurrent PowerShell starts (alone)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/windows-owner-read-probe.test.ts --reporter=verbose
+      - name: "PROBE: the same, beside the argv observer's file"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/windows-owner-read-probe.test.ts tests/argv-sampler.test.ts --reporter=verbose
+
       - name: Registration secret + owner-only ACLs + the operator tripwire (Windows parity)
         run: npx vitest run tests/instance-sqlite-driver.test.ts tests/db-driver-header.test.ts tests/inv-db-01-header-no-fs.test.ts tests/wasm-persist-no-loss.test.ts tests/sec-23-backup-secrets.test.ts tests/pr-d-stdio-perms.test.ts tests/pr-d-mint-gate.test.ts tests/pr-d-init-mint.test.ts tests/pr-d-no-open-mint-in-tests.test.ts tests/pr-d-pair-private-write.test.ts tests/operator-tripwire.test.ts tests/operator-path-scan.test.ts tests/vitest-configs-extend-base.test.ts tests/sec-22-system-binaries.test.ts tests/sec-22-clean-env.test.ts tests/backup-archive.test.ts tests/path-walk.test.ts tests/path-walk-verdict-scan.test.ts --reporter=verbose
 
