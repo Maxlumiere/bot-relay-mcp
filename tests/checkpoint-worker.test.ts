@@ -302,16 +302,29 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     return { row: JSON.parse(m![1]) as { busy: number; log: number }, tries: Number(m![3]), first: m![4]!, out };
   }
 
-  it("the BUSY holder, its RESTART refused at once: another connection holds the checkpointer lock as it begins; it retries and still reaches HOLDING, in at least 2 tries", async () => {
-    const { file } = daemonDb();
-    const holder = child([path.join(FIX, "hold-checkpoint-lock.mjs"), file, "1500"], { HOLDER_CLASH_MS: "1500" });
-    const r = await threadReturned(holder, 15_000);
-    if (r.first !== "refused") {
-      throw new Error(`CLASH MISSED: the thread's first RESTART was not refused (the blocker's hold had ended when the gate opened); this run proves nothing about the retry\n${r.out}`);
+  /** Review R2 (#578): a MISSED clash (a stall of over 1.5 s between the hold SEEN and the thread's first try) is the
+   * only outcome run again, with a fresh DB and holder, up to this many attempts; every other failure fails at once. */
+  const CLASH_ATTEMPTS = 3;
+  it("the BUSY holder, its RESTART refused at once: another connection holds the checkpointer lock as it begins; it retries and still reaches HOLDING, in at least 2 tries", { timeout: CLASH_ATTEMPTS * 20_000 }, async () => {
+    const missed: string[] = [];
+    for (let attempt = 1; attempt <= CLASH_ATTEMPTS; attempt++) {
+      const { file } = daemonDb();
+      const holder = child([path.join(FIX, "hold-checkpoint-lock.mjs"), file, "1500"], { HOLDER_CLASH_MS: "1500" });
+      const r = await threadReturned(holder, 15_000);
+      if (r.first !== "refused") {
+        // the clash itself was missed: this attempt proves nothing about the retry, so the scenario runs again
+        const line = /STEP thread-returned [^\n]*/.exec(r.out)?.[0] ?? "(no line)";
+        missed.push(`attempt ${attempt}: ${line}`);
+        console.log(`CLASH MISSED, attempt ${attempt} of ${CLASH_ATTEMPTS}: ${line}`);
+        continue;
+      }
+      // a clash met: every check below fails AT ONCE (never retried)
+      expect(r.tries, `the refused RESTART was retried (attempt ${attempt})\n${r.out}`).toBeGreaterThanOrEqual(2);
+      expect(r.row.log, `the RESTART that returned really ran (log -1 is the refusal)\n${r.out}`).not.toBe(-1);
+      expect(r.out, "the holder reached HOLDING").toContain("HOLDING");
+      return;
     }
-    expect(r.tries, `the refused RESTART was retried\n${r.out}`).toBeGreaterThanOrEqual(2);
-    expect(r.row.log, `the RESTART that returned really ran (log -1 is the refusal)\n${r.out}`).not.toBe(-1);
-    expect(r.out, "the holder reached HOLDING").toContain("HOLDING");
+    throw new Error(`CLASH MISSED in all ${CLASH_ATTEMPTS} attempts: the thread's first RESTART was never refused (the blocker's hold had ended when the gate opened); these runs prove nothing about the retry\n${missed.join("\n")}`);
   });
 
   it("the BUSY holder's FAILURE path names the thread's result: every try refused (a database not in WAL mode: log -1), the lock never held: its row, ms and tries are printed BEFORE NEVER-HELD", async () => {
@@ -328,7 +341,8 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     expect(line, `... BEFORE NEVER-HELD\n${out}`).toBeLessThan(out.indexOf("NEVER-HELD"));
     const m = /STEP thread-returned (\{[^\n]*\}) after ([\d.]+) ms, (\d+) tries, first (\w+)/.exec(out)!;
     expect((JSON.parse(m[1]!) as { log: number }).log, "every try read log -1").toBe(-1);
-    expect(Number(m[3]), "it was retried until its bound").toBeGreaterThanOrEqual(2);
+    expect(Number(m[3]), "it was retried").toBeGreaterThanOrEqual(2);
+    expect(Number(m[2]), "... until its bound (RESTART_TRIES_MS, 5000 ms)").toBeGreaterThanOrEqual(5_000);
   });
 
   /**
