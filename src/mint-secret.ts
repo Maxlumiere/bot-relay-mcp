@@ -81,6 +81,11 @@ const windowsChainCache = new Map<string, string[]>();
  * integer milliseconds, so a change inside one millisecond would keep the key (and a stale verdict).
  */
 export const chainCacheKey = (p: string, st: { ino: bigint; ctimeNs: bigint; mtimeNs: bigint }): string => `${p}\0${st.ino}\0${st.ctimeNs}\0${st.mtimeNs}`;
+/**
+ * TESTS ONLY: how many chain elements were read UNCACHED (each one a synchronous ACL read). Nothing in src reads it;
+ * the rows count the reads a /health pays (tests/first-health-warm.test.ts).
+ */
+export const windowsChainReadsForTests = { uncached: 0 };
 function windowsFaults(p: string): string[] {
   let st: fs.BigIntStats;
   try {
@@ -91,6 +96,7 @@ function windowsFaults(p: string): string[] {
   const key = chainCacheKey(p, st);
   const hit = windowsChainCache.get(key);
   if (hit) return hit;
+  windowsChainReadsForTests.uncached++;
   let faults: string[];
   try {
     faults = windowsForeignAllowSids(p).map((sid) => `${p}: an allow ACE for ${sid} (only this user, and SYSTEM, may hold one; owner probe: ${windowsOwnerProbeNote})`);
