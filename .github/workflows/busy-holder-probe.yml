@@ -1,7 +1,8 @@
 name: BUSY holder probe (temporary, scratch branch only)
 
-# How often tests/fixtures/checkpoint-worker/hold-checkpoint-lock.mjs ends NEVER-HELD, alone, on Linux, per Node, and
-# how its RESTART ended when it did (an instrumented copy). Measured, never a gate. Never merged.
+# How often the BUSY holder ends NEVER-HELD, alone, on Linux, per Node. Run 1 (8bde97d1) measured the fixture as
+# shipped and an instrumented copy (0 in 300 each, on every Node). Run 2: the FIXED fixture (#578's 31c8de03, copied as
+# probe/hold-checkpoint-lock-fixed.mjs), 200 runs. Measured, never a gate. Never merged.
 on:
   push:
     branches: [probe/busy-holder]
@@ -11,7 +12,7 @@ permissions:
 
 jobs:
   probe:
-    name: busy holder x300 on Node ${{ matrix.node }}
+    name: fixed busy holder x200 on Node ${{ matrix.node }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -32,8 +33,5 @@ jobs:
         run: npm ci
       - name: Runner image
         run: echo "RUNNER IMAGE ${ImageOS:-?} ${ImageVersion:-?} | node $(node --version) | commit $(git rev-parse HEAD)"
-      - name: The fixture as it is, 300 runs
-        run: node probe/holder-loop.mjs fixture tests/fixtures/checkpoint-worker/hold-checkpoint-lock.mjs 300 300
-      - name: The instrumented copy, 300 runs
-        if: ${{ !cancelled() }}
-        run: node probe/holder-loop.mjs instrumented probe/hold-checkpoint-lock-instrumented.mjs 300 300
+      - name: The FIXED fixture, 200 runs
+        run: node probe/holder-loop.mjs fixed probe/hold-checkpoint-lock-fixed.mjs 200 300
