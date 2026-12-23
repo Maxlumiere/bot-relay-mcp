@@ -15,6 +15,7 @@ import { mintMode } from "./mint-gate.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
 import { RESOLVER_REVISION } from "./resolve-instance.js";
 import { VERSION } from "./version.js";
+import { checkpointHealth } from "./checkpoint-worker.js";
 
 export function publicHealthFields(opts: { transport: "http" | "stdio"; authRequired: boolean }) {
   return {
@@ -40,5 +41,9 @@ export function publicHealthFields(opts: { transport: "http" | "stdio"; authRequ
     // "will markers actually be written?". `relay watch` reads it to assert the wake path END TO END instead of
     // echoing its own env. Reachability alone is not proof; this field is what makes the assertion honest.
     filesystem_markers: markersEnabled(),
+    // ADR-0056 §2.4: where this process's WAL checkpoints run, an enum: "worker" (off the main thread), "starved" (the
+    // worker ran, but a reader kept the WAL from being backfilled within the last 10 minutes), "main-thread" (no worker:
+    // SQLite's own autocheckpoint, on the loop; wasm, a refused start, or a restart in progress). `relay doctor` reads it.
+    checkpoints: checkpointHealth(),
   };
 }
