@@ -33,6 +33,89 @@
 # whole string.
 relay_whole_match() { [[ "$1" =~ $2 ]]; }
 
+# --- ANSWER TEXT ON STDOUT ----------------------------------------------------
+# A SessionStart hook's stdout is the session's context, and its lines begin with "[RELAY]". Text taken from an ANSWER
+# (the relay CLI's stdout, a DB row, the session payload) reaches it only as: a value from a closed list, an integer, a
+# name held to the relay's own agent-name pattern, or a FIXED text chosen here. Never the answer's own words. A line that
+# does not fit is withheld and that is SAID. tests/hook-answer-strings.test.ts holds these lists to src/.
+#
+# RELAY_AGENT_NAME_CHARS: the characters of src/types.ts AGENT_NAME_PATTERN (1 to 64 of them). The functions that match
+# it run in a subshell under LC_ALL=C: in another locale bash can read A-Z as more than ASCII.
+RELAY_AGENT_NAME_CHARS='A-Za-z0-9_.-'
+
+# relay_res_reason_text REASON — the FIXED text for a resolver fault. REASON only selects it.
+relay_res_reason_text() {
+  local t
+  case "$1" in
+    *"node not found"*) t="node not found (the relay CLI runs on node)" ;;
+    *"no relay CLI beside this hook"*) t="no relay CLI beside this hook" ;;
+    *"no time budget left to ask the resolver"*) t="no time budget left to ask the resolver" ;;
+    *"could not create a private temp file"*) t="could not create a private temp file to ask the resolver" ;;
+    "relay where timed out"*) t="relay where timed out" ;;
+    "relay where gave "* | "relay where reported "*) t="relay where gave no valid answer" ;;
+    *"instance resolution is ambiguous"*) t="ambiguous: instances exist and none is selected. Set RELAY_INSTANCE_ID, or run \`relay use-instance <id>\` (\`relay list-instances\` lists them)" ;;
+    *"outside the approved roots"*) t="the relay path is outside the approved roots. Use a path under your home directory or a temp directory" ;;
+    *"is a symbolic link, which is not allowed below the relay home"*) t="the instance directory is a symbolic link, which is not allowed below the relay home" ;;
+    *"does not exist: "*"holds no "*) t="the selected instance was never created. Run \`relay use-instance <id>\` for one that exists (\`relay list-instances\` lists them)" ;;
+    *"names an invalid instance id"* | *"RELAY_INSTANCE_ID "*" is invalid: "*) t="the selected instance id is not a valid one" ;;
+    *) t="the resolver reported a fault" ;;
+  esac
+  printf '%s. Run `relay where` for the details.' "$t"
+}
+
+# relay_known_error_code CODE — CODE when it is one of the relay's own (RELAY_REPLY_ERROR_CODES), else "unknown-error".
+relay_known_error_code() {
+  case "$1" in
+    "" | *[!A-Z0-9_]*) printf 'unknown-error'; return ;;
+  esac
+  case " $RELAY_REPLY_ERROR_CODES " in
+    *" $1 "*) printf '%s' "$1" ;;
+    *) printf 'unknown-error' ;;
+  esac
+}
+
+# relay_bind_line_ok LINE — is LINE exactly the announcement `relay bind` prints (src/cli/bind.ts)? The conversation id
+# comes from the session payload, so it is held to an id's characters.
+relay_bind_line_ok() (
+  LC_ALL=C
+  name="[$RELAY_AGENT_NAME_CHARS]{1,64}"
+  relay_whole_match "$1" "^\[RELAY\] bound ($name|an unnamed window) to conversation [A-Za-z0-9_.:-]{1,128} \((created|refreshed|superseded-and-created), via (clear-carry|fork|launch-intent|transient), window pid [0-9]{1,10} on this host\)\$"
+)
+
+# relay_doorbell_filter — stdin: what `relay doorbell status --hook` printed. Prints its lines (at most 7) that are
+# exactly one of the shapes src/cli/doorbell.ts hookLines builds; anything else is withheld, and said ONCE.
+relay_doorbell_filter() (
+  LC_ALL=C
+  name="[$RELAY_AGENT_NAME_CHARS]{1,64}"
+  int='[0-9]{1,15}'
+  age='[0-9]{1,15}[smhd]'
+  schema="not an object|unexpected field|missing (version|optIn|wake|pairWakesPerHour)|version must be 1|optIn is not a list|optIn\[$int\] is not an agent name|wake is not a list|wake\[$int\] must have exactly from and to|wake\[$int\]\.from is not an agent name or \*|wake\[$int\]\.to is not (an agent name|opted in)|pairWakesPerHour must be an integer from $int to $int|a duplicate key"
+  why="not the open relay's instance|missing|a link|not a regular file|unreadable|mode too open \(must be 0600\)|not owned by this user|too large|changed while being read|not UTF-8|not JSON|schema: ($schema)"
+  stuck="$name \($int pending, oldest $age\)"
+  held="$name $int, oldest $age"
+  re="^\[RELAY\] (doorbell policy: policy_invalid \(($why)\): no agent can be woken(; live watches that cannot wake: $stuck(, $stuck)*)?"
+  re="$re|doorbell policy: mail held \(no standing to wake\): $held(; $held)*"
+  re="$re|doorbell: waiting for a writer for $age: no relay process holds the DB \(daemon down\? journal mode\?\)"
+  re="$re|doorbell: (healthy|stale|not-installed|disabled), build (CURRENT|STALE|UNKNOWN|INSTALL INCONSISTENT|unknown), (ok|waiting-for-writer|log-full|failing|no condition): $int open escalations?"
+  re="$re|  - $name: (agent_unresponsive|id_stuck), open $age"
+  re="$re|  \+$int more)\$"
+  n=0
+  withheld=0
+  line=""
+  while [ "$n" -lt 7 ] && { IFS= read -r line || [ -n "$line" ]; }; do
+    if relay_whole_match "$line" "$re"; then
+      printf '%s\n' "$line"
+      n=$((n + 1))
+    elif [ -n "$line" ]; then
+      withheld=1
+    fi
+    line=""
+  done
+  if [ "$withheld" -eq 1 ]; then
+    printf '%s\n' "[RELAY] doorbell: a status line was withheld (it is not one the relay prints). Run \`relay doorbell status\`."
+  fi
+)
+
 # The resolution cache (RELAY_RES_*, exported so this process's $( ) subshells reuse it) is THIS process's own: one
 # inherited from a parent (another hook, another shell) is discarded when the helpers are first sourced here, and
 # re-resolved on demand. The marker is NOT exported, so a child process discards an inherited cache too; a second

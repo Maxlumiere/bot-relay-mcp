@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### An answer's text never starts a line of its own at session start
+
+- **Fixed (security):** the SessionStart hook (`hooks/check-relay.sh`) prints into the agent's context. Six places printed
+  text from an answer there with no check, or with only a check for the `[RELAY]` prefix, so that text could pass as the
+  hook's own verdict line: the resolver's fault reason and its flat-DB warning, the window's bind announcement, the
+  doorbell lines, the opt-in team map, and the register reply's `error_code`. Each is now a value from a closed list, an
+  integer, a name held to the relay's agent-name pattern, or a fixed text.
+- **Changed:** a resolver fault shows a fixed text that names the fix, then points at `relay where`; the resolver's own
+  words go to stderr. An `error_code` the relay does not have reads `unknown-error`.
+- **New lines:** a bind announcement or doorbell line that is not one the relay prints is withheld, and a fixed line says
+  so. The team map counts the names it withheld.
+- **Not covered:** the free text inside the verdict line's own reason, and the DB path in the WRONG INSTANCE banner.
+
 ### `@hono/node-server` 1.19.20
 
 - **Security:** the `@hono/node-server` override floor rises to `^1.19.20` in both manifests. 1.19.20 fixes six advisories.

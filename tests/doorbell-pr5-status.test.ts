@@ -315,7 +315,7 @@ describe("the SessionStart hook (the real check-relay.sh)", () => {
     expect(fs.readdirSync(mk).filter((f) => f.startsWith("leak."))).toEqual([]);
     expect(r.stdout).toMatch(/VERDICT=DEGRADED reason="[^"]*doorbell status: could not create a private temp file/);
   });
-  it("HARM (#304 R1 F8a): the hook relays ONLY [RELAY]-prefixed lines, at most 7, whatever the CLI prints (an injection boundary)", () => {
+  it("HARM (#304 R1 F8a): the hook relays ONLY the relay's own doorbell lines, at most 7, whatever the CLI prints (an injection boundary)", () => {
     // A seamed copy whose linked bin/ is replaced by a stub bin/ (unlink removes the link, never its target).
     const hook = seamedCopy(path.join(home, "stub"));
     const copy = path.dirname(path.dirname(hook));
@@ -325,14 +325,14 @@ describe("the SessionStart hook (the real check-relay.sh)", () => {
       path.join(copy, "bin", "relay"),
       `if (process.argv[2] === "doorbell") {\n` +
         `  for (let i = 0; i < 3; i++) console.log("INJECTED not-prefixed " + i);\n` +
-        `  for (let i = 0; i < 10; i++) console.log("[RELAY] doorbell stub line " + i);\n` +
+        `  for (let i = 0; i < 10; i++) console.log("[RELAY]   - stub-" + i + ": id_stuck, open 60m");\n` +
         `  process.exit(0);\n}\n` +
         `const r = require("child_process").spawnSync(process.execPath, [${JSON.stringify(path.join(REPO, "bin", "relay"))}, ...process.argv.slice(2)], { stdio: "inherit" });\n` +
         `process.exit(r.status ?? 1);\n`,
     );
     const r = spawnSync("bash", [hook], { env: { ...process.env, HOME: home, RELAY_AGENT_NAME: "fx-probe", RELAY_DB_PATH: dbPath, RELAY_HTTP_PORT: "1", RELAY_WAKE_COVERAGE_STATUS_PATH: path.join(home, "wc.json"), RELAY_TEST_CLOCK: "0" }, encoding: "utf8", timeout: 20_000 });
     expect(r.stdout).not.toContain("INJECTED");
-    expect(r.stdout.split("\n").filter((l) => l.startsWith("[RELAY] doorbell stub line"))).toHaveLength(7);
+    expect(r.stdout.split("\n").filter((l) => l.startsWith("[RELAY]   - stub-"))).toHaveLength(7);
   });
   it("HARM (#304 R2 #1): a CLI that floods its output INSIDE its budget cannot stall the hook afterwards: the filter reads a BOUNDED input", () => {
     // 1,000,000 rejected lines, written well within the step's watchdog. Unbounded, the filter
@@ -343,14 +343,14 @@ describe("the SessionStart hook (the real check-relay.sh)", () => {
     fs.symlinkSync(path.join(REPO, "dist"), path.join(copy, "dist"));
     fs.writeFileSync(
       path.join(copy, "bin", "relay"),
-      `if (process.argv[2] === "doorbell") { process.stdout.write("[RELAY] doorbell flood head\\n" + "noise line\\n".repeat(1000000)); process.exit(0); }\n` +
+      `if (process.argv[2] === "doorbell") { process.stdout.write("[RELAY]   - flood-head: id_stuck, open 60m\\n" + "noise line\\n".repeat(1000000)); process.exit(0); }\n` +
         `const r = require("child_process").spawnSync(process.execPath, [${JSON.stringify(path.join(REPO, "bin", "relay"))}, ...process.argv.slice(2)], { stdio: "inherit" });\n` +
         `process.exit(r.status ?? 1);\n`,
     );
     const t0 = Date.now();
     const r = spawnSync("bash", [path.join(copy, "hooks", "check-relay.sh")], { env: { ...process.env, HOME: home, RELAY_AGENT_NAME: "fx-probe", RELAY_DB_PATH: dbPath, RELAY_HTTP_PORT: "1", RELAY_WAKE_COVERAGE_STATUS_PATH: path.join(home, "wc.json") }, encoding: "utf8", timeout: 40_000 });
     const elapsed = Date.now() - t0;
-    expect(r.stdout).toContain("[RELAY] doorbell flood head"); // precondition: the step ran and read the output
+    expect(r.stdout).toContain("[RELAY]   - flood-head: id_stuck, open 60m"); // precondition: the step ran and read the output
     expect(r.stdout).toMatch(/\[RELAY\] VERDICT=/);
     expect(elapsed, `the hook took ${elapsed} ms`).toBeLessThan(10_000); // inside the hook's one budget
   }, 60_000);

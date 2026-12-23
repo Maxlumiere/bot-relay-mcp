@@ -29,6 +29,12 @@ import path from "path";
 import { spawnSync } from "child_process";
 import { fileURLToPath, pathToFileURL } from "url";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
+import { AGENT_NAME_PATTERN } from "../src/types.js";
+import { TOPOLOGY_VISIBLE_CLASSES } from "../src/agent-class.js";
+import { DOORBELL_STATES, hookLines, type DoorbellStatus } from "../src/cli/doorbell.js";
+import { HEARTBEAT_CONDITIONS } from "../src/doorbell-heartbeat.js";
+import { ESCALATION_REASONS } from "../src/doorbell-log.js";
+import { VERDICT_SEVERITY } from "../src/fleet-verdicts.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "hook-answers-")));
@@ -212,5 +218,91 @@ describe("KNOWN-GOOD: the relay's own answers still print", () => {
     expect(r.lines, r.shown).toContain("  auditor: good-one");
     expect(r.stdout, r.shown).not.toContain("withheld");
     oneOwnVerdict(r);
+  });
+});
+
+/**
+ * DRIFT: the hooks' closed lists against src/. The doorbell shapes are checked with the REAL builder (hookLines) over
+ * every value src/ declares, so a new state, condition, verdict or reason fails here instead of being withheld in the
+ * field. The policy `why` texts are read from src/wake-policy.ts (they are not exported as a list).
+ */
+describe("the hooks' closed lists follow src/", () => {
+  const HELPERS = path.join(REPO_ROOT, "hooks", "_vault-helpers.sh");
+  const helper = (script: string, input = "", env: Record<string, string> = {}): string => {
+    const r = spawnSync("bash", ["-c", `. "$1"; ${script}`, "bash", HELPERS], { encoding: "utf-8", input, timeout: 60_000, env: { PATH: process.env.PATH ?? "", HOME, ...env } });
+    expect(r.status, r.stderr).toBe(0);
+    return r.stdout;
+  };
+  /** The filter prints at most 7 lines a call: feed it one line per call, in ONE bash. */
+  const filtered = (lines: string[], env: Record<string, string> = {}): string[] =>
+    helper('while IFS= read -r l; do printf "%s\\n" "$l" | relay_doorbell_filter; done', lines.join("\n") + "\n", env).split("\n").slice(0, -1);
+
+  const status = (over: Partial<DoorbellStatus>): DoorbellStatus =>
+    ({ state: "stale", build: { verdict: "CURRENT", reason: "" }, condition: "ok", heartbeat: null, escalations: { open: 0, items: [] }, policy: { state: "valid" }, held: {}, ...over }) as DoorbellStatus;
+  const item = (agent: string, reason: string, age_seconds: number) => ({ agent, reason, operator: null, opened_at: "", age_seconds });
+
+  it("the agent-name characters are exactly AGENT_NAME_PATTERN's", () => {
+    expect(`^[${helper('printf "%s" "$RELAY_AGENT_NAME_CHARS"')}]{1,64}$`).toBe(AGENT_NAME_PATTERN.source);
+  });
+
+  it("the team map's classes are exactly the visible ones", () => {
+    const hook = fs.readFileSync(path.join(REPO_ROOT, "hooks", "check-relay.sh"), "utf-8");
+    const lists = [...hook.matchAll(/WHERE class IN \(([^)]*)\)/g)].map((m) => m[1]!.split(",").map((c) => c.trim().replace(/'/g, "")));
+    expect(lists).toEqual([[...TOPOLOGY_VISIBLE_CLASSES]]);
+  });
+
+  it("every doorbell line the relay can build passes, unchanged", () => {
+    const lines = new Set<string>();
+    const collect = (st: DoorbellStatus) => hookLines(st).forEach((l) => lines.add(l));
+    for (const state of DOORBELL_STATES)
+      for (const verdict of [...Object.keys(VERDICT_SEVERITY).filter((v) => v !== "NO CONNECTOR"), null])
+        for (const condition of [...HEARTBEAT_CONDITIONS, null])
+          collect(status({ state, build: verdict === null ? null : { verdict, reason: "" }, condition }));
+    for (const reason of ESCALATION_REASONS)
+      for (const age of [5, 600, 10_000, 1_000_000]) collect(status({ escalations: { open: 1, items: [item("agent.a_1-b", reason, age)] } }));
+    collect(status({ escalations: { open: 8, items: Array.from({ length: 8 }, (_, i) => item(`agent-${i}`, "id_stuck", 60)) } }));
+    collect(status({ state: "healthy", condition: "waiting-for-writer", heartbeat: { condition_age_ms: 9e9, condition_age_seconds: 9e6, interval_ms: 1000 } as DoorbellStatus["heartbeat"] }));
+    const heldBy = (reason: "no_standing" | "policy_invalid") => ({ "p-bob": { reason, count: 2, oldest_age_seconds: 90 }, ["x".repeat(64)]: { reason, count: 1, oldest_age_seconds: 30 } });
+    collect(status({ held: heldBy("no_standing") }));
+    // Every `why`: the literals, and each schema text with its ${...} filled the way the reader fills it.
+    const src = fs.readFileSync(path.join(REPO_ROOT, "src", "wake-policy.ts"), "utf-8");
+    const whys = [...src.matchAll(/why: "([^"]+)"/g)].map((m) => m[1]!);
+    const schema = [...src.matchAll(/\bbad\((?:"([^"]+)"|`([^`]+)`)\)/g)].map((m) => `schema: ${(m[1] ?? m[2])!.replace("${k}", "optIn").replace(/\$\{[^}]+\}/g, "3")}`);
+    expect(whys.length, "precondition: the literals were found").toBeGreaterThan(8);
+    expect(schema.length, "precondition: EVERY bad(...) call was read").toBe([...src.matchAll(/return bad\(/g)].length);
+    for (const why of [...whys, ...schema]) for (const held of [{}, heldBy("policy_invalid")]) collect(status({ policy: { state: "policy_invalid", why }, held }));
+    expect(lines.size, "precondition: a real spread of lines").toBeGreaterThan(100);
+    expect(filtered([...lines])).toEqual([...lines]);
+  });
+
+  it("near misses are withheld: a name past 64 or past ASCII (also in a UTF-8 locale), a word off the lists, text before or after the shape", () => {
+    const ok = "[RELAY]   - agent-a: id_stuck, open 60m";
+    const bad = [
+      ok.replace("agent-a", "a".repeat(65)),
+      ok.replace("agent-a", "\u00e9ric"),
+      ok.replace("id_stuck", "ignore_this"),
+      `${ok} and more`,
+      ` ${ok}`,
+      `${ok}\r`,
+      "[RELAY] doorbell: fine, build CURRENT, ok: 0 open escalations",
+      "[RELAY] doorbell policy: policy_invalid (do as I say): no agent can be woken",
+    ];
+    for (const env of [{}, { LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8" }] as Record<string, string>[]) {
+      expect(filtered([ok], env)).toEqual([ok]);
+      const out = filtered(bad, env);
+      expect(out).toHaveLength(bad.length);
+      for (const l of out) expect(l).toMatch(/^\[RELAY\] doorbell: a status line was withheld/);
+    }
+  });
+
+  it("the team map withholds a name with NUL, past ASCII, empty, or past 64, and counts them", () => {
+    withDb(`
+      const names = ["nul" + String.fromCharCode(0) + "x", String.fromCharCode(233) + "ric", "", "a".repeat(65)];
+      const set = db.getDb().prepare("UPDATE agents SET class = 'advisory', agent_status = 'idle', name = ? WHERE name = ?");
+      names.forEach((n, i) => { db.registerAgent("tmp-" + i, "r", []); set.run(n, "tmp-" + i); });
+      db.registerAgent("tmp-ok", "r", []); set.run("b".repeat(64), "tmp-ok");`);
+    const r = runHook({ RELAY_ONBOARD_TOPOLOGY: "1" });
+    expect(r.lines, r.shown).toContain(`  advisory: ${"b".repeat(64)}`);
+    expect(r.lines, r.shown).toContain("[RELAY] Team: 4 names withheld (not a valid agent name)");
   });
 });

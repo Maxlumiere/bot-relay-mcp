@@ -364,10 +364,10 @@ if [ -z "$DB_PATH" ]; then
   RELAY_LOCAL_DB_STATE="unresolved"
   # Held to a safe character set: the reason lands inside the one-line verdict.
   RELAY_LOCAL_DB_WHY="instance resolution failed: $(printf '%s' "${RELAY_RES_REASON:-unknown}" | tr -cd 'A-Za-z0-9 _./:()=,-' | cut -c1-200)"
-  # LOUD, to the agent (stdout is its context) and the operator: the resolver's
-  # own reason names the fix (for example `relay use-instance <id>`). One line:
-  # the resolver's --fields answer carries no line break.
-  echo "[RELAY] instance resolution FAILED: ${RELAY_RES_REASON:-unknown}" | tee /dev/stderr
+  # LOUD, to the agent (stdout is its context): a FIXED text the reason selects, naming the fix (for example
+  # `relay use-instance <id>`). The reason itself quotes paths and ids, so its own words go to the operator (stderr) only.
+  echo "[RELAY] instance resolution FAILED: $(relay_res_reason_text "${RELAY_RES_REASON:-}")"
+  echo "[RELAY] instance resolution FAILED: ${RELAY_RES_REASON//[[:cntrl:]]/?}" >&2
 fi
 
 # --- SELF-DIAGNOSING MUTE DETECTION -----------------------------------------
@@ -402,7 +402,7 @@ if [ "${RELAY_RES_KIND:-}" = flat ] && [ -n "${RELAY_RES_WARNING:-}" ]; then
     echo "[RELAY] *** WRONG INSTANCE — DO NOT PROCEED AS CONNECTED ***"
     echo "[RELAY] Relay tools may work, but this session resolved the LEGACY database:"
     echo "[RELAY]     using     : $DB_PATH"
-    echo "[RELAY]     resolver  : $RELAY_RES_WARNING"
+    echo "[RELAY]     resolver  : the flat DB is in use although instances exist (\`relay where\` prints the resolver's own warning)"
     echo "[RELAY] Your real mailbox lives under an instance directory, so your inbox will"
     echo "[RELAY] read EMPTY no matter how much mail is sent to you. This is silent message"
     echo "[RELAY] loss, not a quiet inbox."
@@ -1406,7 +1406,7 @@ if [ "${RELAY_LIVENESS_CUT:-0}" = 1 ] && command -v relay_verdict_raise >/dev/nu
       CODE:MINT_SECRET_REQUIRED)
         relay_verdict_raise "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$RELAY_MINT_SECRET_FILE\"" ;;
       CODE:*)
-        relay_verdict_raise "REGISTER_FAILED" "register_agent returned an error (error_code ${RELAY_REG_DECODED#CODE:})" " agent=\"$AGENT_NAME\"" ;;
+        relay_verdict_raise "REGISTER_FAILED" "register_agent returned an error (error_code $(relay_known_error_code "${RELAY_REG_DECODED#CODE:}"))" " agent=\"$AGENT_NAME\"" ;;
       none)
         relay_verdict_raise "REGISTER_FAILED" "register_agent returned an error (error_code none)" " agent=\"$AGENT_NAME\"" ;;
       *)
@@ -1489,14 +1489,13 @@ if [ -n "$RELAY_HOOK_PAYLOAD" ]; then
   fi
 
   if [ "$RELAY_BIND_RC" -eq 0 ]; then
-    # One line, already shaped as "[RELAY] bound <who> to conversation <id> (...)".
-    # Collapse any stray CR/LF so a crafted conversation title can never inject an
-    # extra stdout line into the verdict-only contract (same guard the wake-coverage
-    # line applies at this boundary).
-    RELAY_BIND_LINE=$(printf '%s' "$RELAY_BIND_OUT" | tr '\r\n' '  ')
-    case "$RELAY_BIND_LINE" in
-      "[RELAY]"*) printf '%s\n' "$RELAY_BIND_LINE" ;;
-    esac
+    # Printed only when it is EXACTLY the relay's announcement: the conversation id in it is the session payload's, and
+    # a "[RELAY] VERDICT=..." line has the right prefix too. The bind itself succeeded, so a withheld line says that.
+    if relay_bind_line_ok "$RELAY_BIND_OUT"; then
+      printf '%s\n' "$RELAY_BIND_OUT"
+    else
+      printf '%s\n' "[RELAY] bound: this window's binding was recorded; its announcement was withheld (it is not one the relay prints)."
+    fi
   else
     # Loud, never silent — the operator sees WHY this window was not recorded.
     [ -n "$RELAY_BIND_ERR" ] && printf '%s\n' "$RELAY_BIND_ERR" >&2
@@ -1654,14 +1653,7 @@ else
           # RELAY_DOORBELL_MAX_BYTES and RELAY_DOORBELL_MAX_LINES of it, so a CLI that floods its
           # output inside its budget cannot stall this hook afterwards (#304 R2 #1). Real output
           # is at most 7 short lines.
-          head -c "$RELAY_DOORBELL_MAX_BYTES" "$RELAY_DOORBELL_OUT" 2>/dev/null | head -n "$RELAY_DOORBELL_MAX_LINES" | {
-            RELAY_DOORBELL_N=0
-            while IFS= read -r RELAY_DOORBELL_LINE && [ "$RELAY_DOORBELL_N" -lt 7 ]; do
-              case "$RELAY_DOORBELL_LINE" in
-                "[RELAY]"*) printf '%s\n' "$RELAY_DOORBELL_LINE"; RELAY_DOORBELL_N=$((RELAY_DOORBELL_N + 1)) ;;
-              esac
-            done
-          }
+          head -c "$RELAY_DOORBELL_MAX_BYTES" "$RELAY_DOORBELL_OUT" 2>/dev/null | head -n "$RELAY_DOORBELL_MAX_LINES" | relay_doorbell_filter
           ;;
         3) : ;;
         124) relay_verdict_raise "DEGRADED" "doorbell status timed out after ${RELAY_STEP_SECS}s" " agent=\"${AGENT_NAME:-}\"" other ;;
@@ -1683,14 +1675,25 @@ fi
 # `discover_agents view='topology'`. Visible classes mirror
 # TOPOLOGY_VISIBLE_CLASSES in src/agent-class.ts (SSOT); transient + unclassified
 # are excluded by omission from the IN-list.
+# A name is printed only when it fits the relay's own agent-name pattern (RELAY_AGENT_NAME_CHARS, 1 to 64 characters; the
+# byte length equals the character length, so no NUL and nothing past ASCII). Any other is COUNTED, never shown.
 if [ "${RELAY_ONBOARD_TOPOLOGY:-0}" = "1" ] && relay_hook_db_native_ok && relay_budget_for "the team map read" 1 margin; then
-  TOPOLOGY=$(relay_run_capture "$RELAY_STEP_SECS" /dev/stdin sqlite3 "$DB_PATH" <<'SQL' 2>/dev/null
-SELECT '  ' || class || ': ' || GROUP_CONCAT(name, ', ')
-FROM agents
-WHERE class IN ('orchestrator','builder','advisory','auditor')
-  AND agent_status NOT IN ('offline','closed','abandoned','stale')
-GROUP BY class
-ORDER BY CASE class WHEN 'orchestrator' THEN 0 WHEN 'builder' THEN 1 WHEN 'advisory' THEN 2 WHEN 'auditor' THEN 3 ELSE 4 END;
+  TOPOLOGY=$(relay_run_capture "$RELAY_STEP_SECS" /dev/stdin sqlite3 "$DB_PATH" <<SQL 2>/dev/null
+WITH team AS (
+  SELECT name, class,
+    (length(CAST(name AS BLOB)) = length(name) AND length(name) BETWEEN 1 AND 64 AND name NOT GLOB '*[^${RELAY_AGENT_NAME_CHARS}]*') AS ok
+  FROM agents
+  WHERE class IN ('orchestrator','builder','advisory','auditor')
+    AND agent_status NOT IN ('offline','closed','abandoned','stale')
+)
+SELECT line FROM (
+  SELECT CASE class WHEN 'orchestrator' THEN 0 WHEN 'builder' THEN 1 WHEN 'advisory' THEN 2 ELSE 3 END AS pos,
+    '  ' || class || ': ' || GROUP_CONCAT(name, ', ') AS line
+  FROM team WHERE ok GROUP BY class
+  UNION ALL
+  SELECT 4, '[RELAY] Team: ' || n || CASE n WHEN 1 THEN ' name' ELSE ' names' END || ' withheld (not a valid agent name)'
+  FROM (SELECT COUNT(*) AS n FROM team WHERE NOT ok) WHERE n > 0
+) ORDER BY pos;
 SQL
 )
   RELAY_READ_RC=$?
