@@ -179,13 +179,16 @@ describe("the listening line comes after the registration secret's chain is read
 describe("ruling 11eac91d (review R1): the warm-up is BOUNDED, and a bounded read never caches a failure", () => {
   type Spawn = NonNullable<(typeof fsPerms.fsPermsSeamsForTests)["spawn"]>;
   /** Every tool HANGS: a real sleeping process run with the timeout it was given; given none, an 8 s cap, recorded. */
-  const hangingTools = (): { unbounded: string[]; stub: Spawn } => {
+  /** `timeouts`: the timeout each call was handed, in order (null: none), so a row can see the stub RAN, and how. */
+  const hangingTools = (): { unbounded: string[]; timeouts: Array<number | null>; stub: Spawn } => {
     const unbounded: string[] = [];
+    const timeouts: Array<number | null> = [];
     const stub = ((name: string, _args: string[], opts: { timeout?: number }) => {
+      timeouts.push(opts.timeout ?? null);
       if (opts.timeout === undefined) unbounded.push(name);
       return spawnSync(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { encoding: "utf-8", windowsHide: true, timeout: opts.timeout ?? 8_000 });
     }) as unknown as Spawn;
-    return { unbounded, stub };
+    return { unbounded, timeouts, stub };
   };
   /** Every cache a fresh process starts without: the SID, the owner token, the chain verdicts. */
   const forgetAll = () => {
@@ -199,7 +202,7 @@ describe("ruling 11eac91d (review R1): the warm-up is BOUNDED, and a bounded rea
   });
 
   it.skipIf(!WIN)("f. WINDOWS: every tool hangs from the record's publication to the line: no unbounded run, the named warning, then the line", async () => {
-    const { unbounded, stub } = hangingTools();
+    const { unbounded, timeouts, stub } = hangingTools();
     const { events } = await start({
       // the record is written (its own ACL calls are a later item); the ready step has not begun
       onRecorded: () => {
@@ -211,8 +214,11 @@ describe("ruling 11eac91d (review R1): the warm-up is BOUNDED, and a bounded rea
       },
       timeoutMs: 60_000,
     });
-    console.log(`ROW f: unbounded runs between the record and the line: [${unbounded.join(", ")}]; events: ${events.map((e) => e.slice(0, 160)).join(" | ")}`);
+    console.log(`ROW f: unbounded runs between the record and the line: [${unbounded.join(", ")}]; timeouts handed out: [${timeouts.join(", ")}]; events: ${events.map((e) => e.slice(0, 160)).join(" | ")}`);
+    expect(timeouts.length, "the hanging stub really ran (the warm-up spawned a tool through it)").toBeGreaterThan(0);
     expect(unbounded, "a tool ran with no bound between the record and the line").toEqual([]);
+    // ONE shared budget: each call is handed what is LEFT of the same deadline, so the timeouts never grow
+    for (let i = 1; i < timeouts.length; i++) expect(timeouts[i]!, `call ${i + 1}'s timeout vs call ${i}'s: [${timeouts.join(", ")}]`).toBeLessThanOrEqual(timeouts[i - 1]!);
     const warn = events.findIndex((e) => /^WARN .*did not finish within 2000 ms/.test(e));
     const line = events.findIndex((e) => e.startsWith("LINE "));
     expect(warn, `the named warning\n${events.join("\n")}`).toBeGreaterThanOrEqual(0);
@@ -220,7 +226,7 @@ describe("ruling 11eac91d (review R1): the warm-up is BOUNDED, and a bounded rea
   }, 90_000);
 
   it.skipIf(!WIN)("g. WINDOWS, not poisoned: every cache cleared, the warm-up expires; with the real tools back, the next /health says secret, with no restart", async () => {
-    const { stub } = hangingTools();
+    const { timeouts, stub } = hangingTools();
     const { port } = await start({
       onRecorded: () => {
         forgetAll();
@@ -231,6 +237,7 @@ describe("ruling 11eac91d (review R1): the warm-up is BOUNDED, and a bounded rea
       },
       timeoutMs: 60_000,
     });
+    expect(timeouts.length, "the hanging stub really ran: the warm-up DID expire on it").toBeGreaterThan(0);
     expect(await health(port), "the next /health after an expired warm-up").toEqual({ status: 200, mint: "secret" });
   }, 90_000);
 
