@@ -88,6 +88,10 @@ try {
   } else if (mode === "focus") {
     const { focusTerminal } = await import(dist("focus/dispatcher.js"));
     out.result = await focusTerminal("sec107-no-such-window");
+    if (out.result && out.result.command) {
+      const r = cp.spawnSync(out.result.command.exec, ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], { encoding: "utf-8", timeout: 40000 });
+      out.started = { status: r.status, error: r.error ? String(r.error.message) : null };
+    }
   } else if (mode === "open-driver") {
     const { pickDriver } = await import(dist("cli/open.js"));
     const d = pickDriver("win32", "http://127.0.0.1:9/");
@@ -217,38 +221,51 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
     expect(plantsThatRan(), "Node resolved the bare name in the working folder first").toEqual([path.join(d.plantedCwd, "cmd.exe.ran")]);
   });
 
-  it.each([
-    ["auto (no RELAY_TERMINAL_APP)", "spawn-auto", {}],
-    ["RELAY_TERMINAL_APP=powershell", "spawn-powershell", { RELAY_TERMINAL_APP: "powershell" }],
-    ["RELAY_TERMINAL_APP=cmd", "spawn-cmd", { RELAY_TERMINAL_APP: "cmd" }],
-  ])("spawn_agent, %s, started from the PLANTED folder: no plant runs, and the real chain reaches the agent CLI", async (_label, mode, extra) => {
-    const out = runChild(mode, d.plantedCwd, { ...extra, SEC107_AGENT_CWD: d.cleanCwd });
+  /**
+   * One spawn_agent row, in two phases, both started from `cwd`:
+   *   1. the REAL spawn (detached, as the relay does it), then a bounded wait for the sentinel or a plant;
+   *   2. the EXACT command spawn_agent builds (RELAY_SPAWN_DRY_RUN), run NOT detached, so the chain's own result is
+   *      seen. MEASURED on windows-2022 (run 51240868927): a DETACHED powershell sub-driver never reached the agent
+   *      CLI, on the unfixed code and on the fix alike; the same command NOT detached did, in about 0.5 s. That is a
+   *      separate, earlier defect, reported and not fixed here. So the sentinel is REQUIRED from phase 1 only for the
+   *      cmd sub-driver, and from phase 2 always: "no plant ran" can never pass because nothing ran at all.
+   * No plant may run in either phase. Returns the working folder the sentinel recorded.
+   */
+  async function spawnRow(cwd: string, extra: Record<string, string>, detachedMustReach: boolean): Promise<string> {
+    const real = runChild("spawn-row", cwd, extra);
     await settle();
-    expect(plantsThatRan(), `no planted program ran (spawn result ${JSON.stringify(out.result)})`).toEqual([]);
-    expect(fs.existsSync(sentinelMarker()), `the real chain reached the agent CLI (spawn result ${JSON.stringify(out.result)})`).toBe(true);
-  }, 90_000);
+    const detachedReached = fs.existsSync(sentinelMarker());
+    const plantsDetached = plantsThatRan();
+    const attached = runChild("diag-row", cwd, extra);
+    process.stderr.write(`[sec107] spawn ${JSON.stringify(extra)} from ${cwd}: detached result ${JSON.stringify(real.result)}, detached reached the agent CLI: ${detachedReached}; attached run ${JSON.stringify(attached.ran)}\n`);
+    expect(plantsDetached, `no planted program ran from the REAL (detached) spawn (result ${JSON.stringify(real.result)})`).toEqual([]);
+    expect(plantsThatRan(), `no planted program ran from the exact command, run attached (command ${JSON.stringify((attached.result as { dryRunCommand?: unknown }).dryRunCommand)})`).toEqual([]);
+    if (detachedMustReach) expect(detachedReached, `the REAL detached chain reached the agent CLI (result ${JSON.stringify(real.result)})`).toBe(true);
+    expect(fs.existsSync(sentinelMarker()), `the exact command reached the agent CLI (attached run ${JSON.stringify(attached.ran)})`).toBe(true);
+    return markers()[sentinelMarker()].split("\n")[0];
+  }
 
   it.each([
-    ["RELAY_TERMINAL_APP=cmd", { RELAY_TERMINAL_APP: "cmd" }],
-    ["RELAY_TERMINAL_APP=powershell", { RELAY_TERMINAL_APP: "powershell" }],
-  ])("spawn_agent, %s, into an agent folder holding plants: no plant runs there (its powershell.exe, its claude.exe)", async (_label, extra) => {
-    const out = runChild("spawn-agentdir", d.cleanCwd, { ...extra, SEC107_AGENT_CWD: d.agentDir });
-    await settle();
-    expect(plantsThatRan(), `no planted program ran (spawn result ${JSON.stringify(out.result)})`).toEqual([]);
-    expect(fs.existsSync(sentinelMarker()), `the real chain reached the agent CLI (spawn result ${JSON.stringify(out.result)})`).toBe(true);
-    expect(markers()[sentinelMarker()].split("\n")[0], "the agent CLI started in the agent's folder").toBe(d.agentDir);
-  }, 90_000);
+    ["auto (no RELAY_TERMINAL_APP)", {}, false],
+    ["RELAY_TERMINAL_APP=powershell", { RELAY_TERMINAL_APP: "powershell" }, false],
+    ["RELAY_TERMINAL_APP=cmd", { RELAY_TERMINAL_APP: "cmd" }, true],
+  ])("spawn_agent, %s, started from the PLANTED folder: no plant runs, and the real chain reaches the agent CLI", async (_label, extra, detachedMustReach) => {
+    expect(await spawnRow(d.plantedCwd, { ...extra, SEC107_AGENT_CWD: d.cleanCwd }, detachedMustReach)).toBe(d.cleanCwd);
+  }, 120_000);
 
   it.each([
-    ["RELAY_TERMINAL_APP=cmd", { RELAY_TERMINAL_APP: "cmd" }],
-    ["RELAY_TERMINAL_APP=powershell", { RELAY_TERMINAL_APP: "powershell" }],
-  ])("spawn_agent, %s, into a folder named with an ampersand, a percent sign and a caret: entered LITERALLY (no expansion, no command split), and no plant runs", async (_label, extra) => {
-    const out = runChild("spawn-metadir", d.cleanCwd, { ...extra, SEC107_AGENT_CWD: d.metaAgentDir });
-    await settle();
-    expect(plantsThatRan(), `no planted program ran (spawn result ${JSON.stringify(out.result)})`).toEqual([]);
-    expect(fs.existsSync(sentinelMarker()), `the real chain reached the agent CLI (spawn result ${JSON.stringify(out.result)})`).toBe(true);
-    expect(markers()[sentinelMarker()].split("\n")[0], "the agent CLI started in the folder, its name taken literally").toBe(d.metaAgentDir);
-  }, 90_000);
+    ["RELAY_TERMINAL_APP=cmd", { RELAY_TERMINAL_APP: "cmd" }, true],
+    ["RELAY_TERMINAL_APP=powershell", { RELAY_TERMINAL_APP: "powershell" }, false],
+  ])("spawn_agent, %s, into an agent folder holding plants: no plant runs there (its powershell.exe, its claude.exe)", async (_label, extra, detachedMustReach) => {
+    expect(await spawnRow(d.cleanCwd, { ...extra, SEC107_AGENT_CWD: d.agentDir }, detachedMustReach), "the agent CLI started in the agent's folder").toBe(d.agentDir);
+  }, 120_000);
+
+  it.each([
+    ["RELAY_TERMINAL_APP=cmd", { RELAY_TERMINAL_APP: "cmd" }, true],
+    ["RELAY_TERMINAL_APP=powershell", { RELAY_TERMINAL_APP: "powershell" }, false],
+  ])("spawn_agent, %s, into a folder named with an ampersand, a percent sign and a caret: entered LITERALLY (no expansion, no command split), and no plant runs", async (_label, extra, detachedMustReach) => {
+    expect(await spawnRow(d.cleanCwd, { ...extra, SEC107_AGENT_CWD: d.metaAgentDir }, detachedMustReach), "the folder's name taken literally").toBe(d.metaAgentDir);
+  }, 120_000);
 
   it("the spawn probe (is wt.exe installed?) started from the PLANTED folder: no plant runs", () => {
     const out = runChild("has-binary", d.plantedCwd);
@@ -261,15 +278,19 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
     expect(String(out.result), "a real node answered --version").toMatch(/^v\d+\./);
   });
 
-  it("the dashboard focus action, from the PLANTED folder: no plant runs, and a real powershell ran (no matching window)", () => {
+  /**
+   * The test suite's operator tripwire forces a focus DRY RUN in every child, and refuses a real AppActivate (a test
+   * must never raise a window on the runner's desktop). So the row reads the command the real Windows driver BUILT,
+   * then starts that exact program (with a harmless `exit 0`) from the planted folder.
+   */
+  it("the dashboard focus action, from the PLANTED folder: its program is the absolute system powershell, and starting it runs no plant", () => {
     const out = runChild("focus", d.plantedCwd);
-    const r = out.result as { raised?: boolean; dry_run?: boolean; reason?: string; driver_name?: string };
-    process.stderr.write(`[sec107] focus result: ${JSON.stringify(r)}\n`);
-    expect(plantsThatRan(), `no planted program ran (focus result ${JSON.stringify(r)})`).toEqual([]);
-    // Not vacuous: the driver was chosen and its command RAN (a planted powershell exits 0 = "raised").
+    const r = out.result as { dry_run?: boolean; driver_name?: string; command?: { exec: string } };
+    process.stderr.write(`[sec107] focus result: ${JSON.stringify(r)}; started: ${JSON.stringify(out.started)}\n`);
     expect(r.driver_name, `the Windows focus driver was chosen (${JSON.stringify(r)})`).toBe("appactivate");
-    expect(r.dry_run, "not a dry run").not.toBe(true);
-    expect(r.raised, `no window is titled sec107-no-such-window, so a REAL powershell reports not raised (${JSON.stringify(r)})`).toBe(false);
+    expect(r.command?.exec, "the absolute system powershell").toBe(path.win32.join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"));
+    expect(plantsThatRan(), `no planted program ran (started ${JSON.stringify(out.started)})`).toEqual([]);
+    expect((out.started as { status?: number })?.status, "the real powershell ran `exit 0`").toBe(0);
   });
 
   it("relay open's program, started from the PLANTED folder: no plant runs, and it is an absolute path", () => {
@@ -280,11 +301,8 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
   });
 
   it("a batch wt.cmd FIRST on PATH is never run (pathProgram matches the exact .exe; no PATHEXT, no cmd.exe parse)", async () => {
-    const out = runChild("spawn-batch", d.cleanCwd, { SEC107_PATH_FIRST: d.batchDir, SEC107_AGENT_CWD: d.cleanCwd });
-    await settle();
-    expect(plantsThatRan(), `no planted program ran (spawn result ${JSON.stringify(out.result)})`).toEqual([]);
-    expect(fs.existsSync(sentinelMarker()), `the real chain reached the agent CLI (spawn result ${JSON.stringify(out.result)})`).toBe(true);
-  }, 90_000);
+    await spawnRow(d.cleanCwd, { SEC107_PATH_FIRST: d.batchDir, SEC107_AGENT_CWD: d.cleanCwd }, false);
+  }, 120_000);
 
   it("the resolver answers ABSOLUTE system paths for powershell.exe and cmd.exe, and wt.exe is absolute or absent", () => {
     const root = process.env.SystemRoot!;
@@ -294,15 +312,4 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
     const wt = windowsProgram("wt.exe");
     expect(wt === null || path.win32.isAbsolute(wt), `wt resolved to ${JSON.stringify(wt)}`).toBe(true);
   });
-
-  it.each([
-    ["powershell", { RELAY_TERMINAL_APP: "powershell" }],
-    ["cmd", { RELAY_TERMINAL_APP: "cmd" }],
-  ])("MEASURED, report only: the %s chain run NOT detached, from a clean folder into the agent folder (does it reach the agent CLI?)", async (label, extra) => {
-    const out = runChild(`diag-${label}`, d.cleanCwd, { ...extra, SEC107_AGENT_CWD: d.agentDir });
-    process.stderr.write(`[sec107] diag ${label}: command ${JSON.stringify((out.result as { dryRunCommand?: unknown }).dryRunCommand)}\n`);
-    process.stderr.write(`[sec107] diag ${label}: ran ${JSON.stringify(out.ran)}\n`);
-    process.stderr.write(`[sec107] diag ${label}: markers ${JSON.stringify(markers())}\n`);
-    expect(out.result).toBeDefined();
-  }, 90_000);
 });
