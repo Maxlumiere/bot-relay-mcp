@@ -2,13 +2,18 @@ name: A1 IDLE final-text probe (temporary, scratch branch only)
 
 # The REAL A1 IDLE rows (this branch's test file, the PR's final text), repeated on macos-latest: the main row 200 times
 # alone, the forced row 30 times beside the macOS PR subset. Only `repeats` (and, for B, `.only`) is patched in, on the
-# runner. Measured, never a gate. Never merged.
+# runner. The verdict is vitest's JSON report; the printed lines are counted with colours off and stripped. Measured,
+# never a gate. Never merged.
 on:
   push:
     branches: [probe/a1-idle-final]
 
 permissions:
   contents: read
+
+env:
+  NO_COLOR: '1'
+  FORCE_COLOR: '0'
 
 jobs:
   probe:
@@ -32,25 +37,15 @@ jobs:
       - name: A. the main row, 200 times, alone (the step never fails)
         run: |
           python3 probe/add_repeats.py tests/checkpoint-worker.test.ts main 199
-          npx vitest run tests/checkpoint-worker.test.ts -t "A1 IDLE: at most one checkpoint" --reporter=verbose > "$RUNNER_TEMP/a.out" 2>&1 || echo "RUN EXIT $?"
-          echo "== A: runs printed: $(grep -c '^A1 IDLE: checkpoints after the last write' "$RUNNER_TEMP/a.out")"
-          grep '^A1 IDLE: checkpoints after the last write' "$RUNNER_TEMP/a.out" | sed -E 's/\(S0 ([0-9]+), S1 ([0-9]+), S2 ([0-9]+)\)/S0>=1:\1/; s/S0>=1:0$/S0=0/; s/S0>=1:[0-9]+$/S0>=1/' | sort | uniq -c
-          grep -E "(✓|×) .*A1 IDLE: at most one|Tests +[0-9]|AssertionError|EVERY TICK|AT MOST ONE|THEN NO" "$RUNNER_TEMP/a.out" | head -20
+          npx vitest run tests/checkpoint-worker.test.ts -t "A1 IDLE: at most one checkpoint" --silent=false --reporter=verbose --reporter=json --outputFile.json="$RUNNER_TEMP/a.json" > "$RUNNER_TEMP/a.raw" 2>&1 || echo "RUN EXIT $?"
+          sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/a.raw" > "$RUNNER_TEMP/a.out"
+          python3 probe/report.py "$RUNNER_TEMP/a.json" "$RUNNER_TEMP/a.out" "A1 IDLE: at most one checkpoint" "A1 IDLE: checkpoints after the last write"
           git checkout -- tests/checkpoint-worker.test.ts
       - name: B. the forced row, 30 times, beside the macOS PR subset (the step never fails)
         run: |
           python3 probe/add_repeats.py tests/checkpoint-worker.test.ts forced 29
-          python3 - <<'EOF'
-          import pathlib
-          p = pathlib.Path("tests/checkpoint-worker.test.ts")
-          s = p.read_text()
-          old = 'it("A1 IDLE, a checkpoint IN the burst:'
-          assert s.count(old) == 1
-          p.write_text(s.replace(old, 'it.only("A1 IDLE, a checkpoint IN the burst:'))
-          EOF
+          python3 probe/add_only.py tests/checkpoint-worker.test.ts
           list=$(node scripts/ci-macos-pr-subset.mjs)
-          npx vitest run --allowOnly $list tests/checkpoint-worker.test.ts --reporter=verbose > "$RUNNER_TEMP/b.out" 2>&1 || echo "RUN EXIT $?"
-          echo "== B: runs printed: $(grep -c '^A1 IDLE, a checkpoint in the burst: checkpoints after the last write' "$RUNNER_TEMP/b.out")"
-          grep '^A1 IDLE, a checkpoint in the burst: checkpoints after the last write' "$RUNNER_TEMP/b.out" | sed -E 's/^.*write: ([0-9]+) .*$/after the last write: \1/' | sort | uniq -c
-          grep -E "(✓|×) .*A1 IDLE, a checkpoint IN the burst|AssertionError: (EVERY TICK|AT MOST ONE|THEN NO|A CHECKPOINT AFTER|A BACKFILL|NO SKIP|NO ERROR)" "$RUNNER_TEMP/b.out" | head -20
-          echo "== B: the subset's own result (load only, not judged):"; grep -E "Test Files|Tests  " "$RUNNER_TEMP/b.out" | tail -2
+          npx vitest run --allowOnly $list tests/checkpoint-worker.test.ts --silent=false --reporter=verbose --reporter=json --outputFile.json="$RUNNER_TEMP/b.json" > "$RUNNER_TEMP/b.raw" 2>&1 || echo "RUN EXIT $?"
+          sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/b.raw" > "$RUNNER_TEMP/b.out"
+          python3 probe/report.py "$RUNNER_TEMP/b.json" "$RUNNER_TEMP/b.out" "A1 IDLE, a checkpoint IN the burst" "A1 IDLE, a checkpoint in the burst: checkpoints after the last write"
