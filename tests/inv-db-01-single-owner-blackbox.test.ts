@@ -766,3 +766,77 @@ describe("item 9: the contender mode's controls (a foreign listener on a racer's
     }
   }, 45_000);
 });
+
+/**
+ * The /health instrument's own controls (design ruling on the Windows /health red: a single-shot probe with a 1 s
+ * timeout that dropped its reason made "bug or race" undecidable). Each probe must NAME what happened: a status, a
+ * timeout, a refusal or a body that is not JSON, with its latency.
+ */
+describe("the /health instrument names every attempt's outcome (controls)", () => {
+  /** A listener on 127.0.0.1 that answers each request with `handler` (or never, when null). */
+  async function stub(handler: ((res: http.ServerResponse) => void) | null): Promise<{ port: number; close: () => Promise<void> }> {
+    const sockets = new Set<import("node:net").Socket>();
+    const server = http.createServer((_req, res) => {
+      if (handler) handler(res);
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    return {
+      port: (server.address() as AddressInfo).port,
+      close: () => new Promise<void>((r) => { for (const s of sockets) s.destroy(); server.close(() => r()); }),
+    };
+  }
+
+  it("KNOWN-BAD: a stub on the port that NEVER answers: the probe reports a TIMEOUT, with its latency", async () => {
+    const st = await stub(null);
+    try {
+      const a = (await healthOk(st.port)) as unknown as { ok: boolean; reason: string; elapsedMs: number };
+      expect(a.ok).toBe(false);
+      expect(a.reason).toBe("timeout");
+      expect(a.elapsedMs).toBeGreaterThanOrEqual(HTTP_REQUEST_TIMEOUT - 50);
+    } finally {
+      await st.close();
+    }
+  });
+
+  it("a stub answering 500: the probe reports the STATUS", async () => {
+    const st = await stub((res) => { res.statusCode = 500; res.end("{}"); });
+    try {
+      const a = (await healthOk(st.port)) as unknown as { ok: boolean; reason: string };
+      expect([a.ok, a.reason]).toEqual([false, "status 500"]);
+    } finally {
+      await st.close();
+    }
+  });
+
+  it("a stub answering 200 with a body that is not JSON: the probe reports a PARSE ERROR", async () => {
+    const st = await stub((res) => { res.statusCode = 200; res.end("not json"); });
+    try {
+      const a = (await healthOk(st.port)) as unknown as { ok: boolean; reason: string };
+      expect([a.ok, a.reason]).toEqual([false, "parse-error"]);
+    } finally {
+      await st.close();
+    }
+  });
+
+  it("a closed port: the probe reports REFUSED", async () => {
+    const st = await stub(null);
+    const port = st.port;
+    await st.close();
+    const a = (await healthOk(port)) as unknown as { ok: boolean; reason: string };
+    expect([a.ok, a.reason]).toEqual([false, "refused"]);
+  });
+
+  it("a stub answering 200 with JSON: ok, status 200 (the known-good twin)", async () => {
+    const st = await stub((res) => { res.statusCode = 200; res.end("{\"ok\":true}"); });
+    try {
+      const a = (await healthOk(st.port)) as unknown as { ok: boolean; reason: string };
+      expect([a.ok, a.reason]).toEqual([true, "status 200"]);
+    } finally {
+      await st.close();
+    }
+  });
+});
