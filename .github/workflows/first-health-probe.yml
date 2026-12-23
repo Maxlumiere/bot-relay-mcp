@@ -1,0 +1,39 @@
+name: First /health probe (temporary, scratch branch only)
+
+# What /health costs right after the daemon's listening line, on Windows (and Linux as the control), on the main this
+# branch starts from. Measured, never a gate. Never merged.
+on:
+  push:
+    branches: [probe/win-first-health]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: first /health on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Runner image
+        shell: bash
+        run: echo "RUNNER IMAGE ${ImageOS:-?} ${ImageVersion:-?} | commit $(git rev-parse HEAD)"
+      - name: The probe
+        run: npx vitest run tests/probe-first-health.test.ts --reporter=verbose
