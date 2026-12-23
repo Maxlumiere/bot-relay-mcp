@@ -170,8 +170,8 @@ async function holderHolding(file: string, waitMs: string): Promise<ReturnType<t
   return holder;
 }
 /** A child process; killed and AWAITED after the row (never an rm under a running process). */
-function child(args: string[]): { proc: ChildProcess; waitFor: (s: string, ms?: number) => Promise<void>; output: () => string } {
-  const proc = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "inherit"] });
+function child(args: string[], env?: Record<string, string>): { proc: ChildProcess; waitFor: (s: string, ms?: number) => Promise<void>; output: () => string } {
+  const proc = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "inherit"], ...(env ? { env: { ...process.env, ...env } } : {}) });
   let out = "";
   proc.stdout!.on("data", (d) => (out += d));
   cleanups.push(async () => {
@@ -274,6 +274,26 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     db.prepare("INSERT INTO big VALUES (?)").run(Buffer.alloc(128 * 1024, 7)); // > 16 pages of WAL
     await until(async () => ((await w.stats())?.checkpoints ?? 0) >= 1, 5_000, "a checkpoint once past T");
     expect(Date.now() - t0, "within a few ticks").toBeLessThan(5_000);
+  });
+
+  /**
+   * The BUSY holder's own RESTART can be REFUSED AT ONCE (ruling 96ef90a2): SQLite takes the checkpointer lock with no
+   * busy handler (sqlite3WalCheckpoint: "Even if there is a busy-handler configured, it will not be invoked in this
+   * case"), so a RESTART that begins while another connection holds that lock (the holder's own PASSIVE probe, a moment
+   * at a time) returns {busy 1, log -1} in 0 ms, and the lock is never held: NEVER-HELD (CI, 23 Dec). FORCED here: the
+   * fixture's HOLDER_CLASH_MS makes another connection hold the lock as its RESTART begins. It must still reach HOLDING,
+   * its RESTART retried (at least 2 tries) and the one that returned really run (log is not -1).
+   */
+  it("the BUSY holder, its RESTART refused at once: another connection holds the checkpointer lock as it begins; it retries and still reaches HOLDING, in at least 2 tries", async () => {
+    const { file } = daemonDb();
+    const holder = child([path.join(FIX, "hold-checkpoint-lock.mjs"), file, "1500"], { HOLDER_CLASH_MS: "400" });
+    await holder.waitFor("STEP thread-returned", 15_000);
+    const out = holder.output();
+    expect(out, "the holder reached HOLDING").toContain("HOLDING");
+    const m = /STEP thread-returned (\{[^\n]*\}) after ([\d.]+) ms, (\d+) tries/.exec(out);
+    expect(m, `the holder names how its RESTART returned\n${out}`).not.toBeNull();
+    expect(Number(m![3]), `the refused RESTART was retried\n${out}`).toBeGreaterThanOrEqual(2);
+    expect((JSON.parse(m![1]) as { log: number }).log, "the RESTART that returned really ran (log -1 is the refusal)").not.toBe(-1);
   });
 
   /**
