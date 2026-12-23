@@ -27,7 +27,7 @@ import { spawn, spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath, pathToFileURL } from "url";
 import { createRequire } from "module";
 import type { AddressInfo } from "node:net";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { sandboxEnv } from "./_helpers/sandbox-env.js";
 
 const require = createRequire(import.meta.url);
@@ -115,19 +115,20 @@ function seedWith(c: Case, url: string, js = ""): { token: string; webhookId: st
 }
 const seed = (c: Case, url: string, js = ""): string => seedWith(c, url, js).token;
 async function startDaemon(c: Case): Promise<{ child: ChildProcess; port: number; stderr: () => string }> {
-  const port = await getFreePort();
-  const child = spawn(process.execPath, [DIST_INDEX], {
-    env: baseEnv(c, { RELAY_TRANSPORT: "http", RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(port) }),
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+  // a daemon that never comes up fails here with its stderr (the helper already killed it).
+  const started = await spawnDaemonReady({ args: [DIST_INDEX], env: baseEnv(c, { RELAY_TRANSPORT: "http" }) });
+  const child = started.child;
+  const port = started.port;
   procs.push(child);
-  let err = "";
+  // The stderr: the helper's capture up to readiness (its last 64 KiB), then every later chunk.
+  let err = started.stderr();
   child.stderr!.on("data", (d: Buffer) => (err += d));
+  // Its owner endpoint record is written after the listening line: wait for it (bounded), as before.
   const end = Date.now() + 30_000;
   while (Date.now() < end) {
     if (child.exitCode !== null) break;
-    const ok = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.ok, () => false);
-    if (ok && fs.existsSync(c.record)) return { child, port, stderr: () => err };
+    if (fs.existsSync(c.record)) return { child, port, stderr: () => err };
     await new Promise((r) => setTimeout(r, 100));
   }
   throw new Error(`the daemon did not come up (exit ${child.exitCode}):\n${err}`);
@@ -264,7 +265,7 @@ describe("webhook_prelog_failures in relay doctor (the built daemon)", () => {
     const anon = await relayDoctor(c, d.port);
     expect(anon.stdout).toMatch(/WARN webhook pre-log failures: not checked: health_check's detail needs an agent token/);
     expect(d.child.exitCode).toBeNull();
-  }, 90_000);
+  }, 90_000 + SPAWN_READY_WORST_MS);
 });
 
 describe("a webhook delivery whose log write stays busy past busy_timeout", () => {
@@ -286,7 +287,7 @@ describe("a webhook delivery whose log write stays busy past busy_timeout", () =
     const r = logRows(c);
     expect(r, JSON.stringify(r)).toHaveLength(1);
     expect(r[0]!.terminal_status === "delivered" || isDue(r[0]!), JSON.stringify(r)).toBe(true);
-  }, 60_000);
+  }, 60_000 + SPAWN_READY_WORST_MS);
 
   it("the POST fails (reset), then scheduling its retry is busy: the daemon stays up", async () => {
     const c = newCase("err-busy");
@@ -306,7 +307,7 @@ describe("a webhook delivery whose log write stays busy past busy_timeout", () =
     const r = logRows(c);
     expect(r, JSON.stringify(r)).toHaveLength(1);
     expect(isDue(r[0]!), JSON.stringify(r)).toBe(true);
-  }, 60_000);
+  }, 60_000 + SPAWN_READY_WORST_MS);
 
   it("a due RETRY is delivered, then recording its outcome is busy: the daemon stays up", async () => {
     const c = newCase("retry-busy");
@@ -351,5 +352,5 @@ describe("a webhook delivery whose log write stays busy past busy_timeout", () =
     // ends right: the seeded retry row itself is still non-terminal and claimed, so it is due again once its lease ends
     const row = logRows(c).find((x) => x.id === logId);
     expect(row && row.terminal_status === null && row.claim_expires_at !== null && row.retry_count >= 1, JSON.stringify(logRows(c))).toBe(true);
-  }, 60_000);
+  }, 60_000 + SPAWN_READY_WORST_MS);
 });

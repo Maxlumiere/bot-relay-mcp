@@ -327,3 +327,119 @@ export async function spawnDaemonReady(opts: SpawnDaemonReadyOptions): Promise<R
     lastTail, ctx.n, ctx.ports,
   );
 }
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// CONTENDER MODE (item 9, the single-owner races): processes that are MEANT to exit
+// ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * One contender's outcome (spawnContenders). READY: its OWN listening line for its own host:port arrived while it was
+ * alive. EXITED: it exited first. The helper classifies an exit only as far as it can: `inUse` is its own main-listener
+ * EADDRINUSE (mainListenerInUse). The caller classifies the rest from `stderr` (an owner-lock loss, for one).
+ */
+export type ContenderOutcome<T> =
+  | { kind: "ready"; rec: T; port: number; baseUrl: string }
+  | { kind: "exited"; rec: T; port: number; code: number | null; signal: NodeJS.Signals | null; inUse: boolean; stderr: string };
+
+/** Contenders still neither ready nor exited at the deadline: they were killed; their stderr is in the message. */
+export class ContenderTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ContenderTimeoutError";
+  }
+}
+
+/**
+ * CONTENDER MODE: `n` processes, each on its OWN fresh port (picked here, all distinct), started by the caller's
+ * `start(port, host)` back to back with no await between them (a real race). The caller's start SPAWNS the child in
+ * that call (its stderr piped; never a child spawned earlier, whose events may already have fired) and keeps its own
+ * records. The helper only listens.
+ *
+ * Each contender resolves READY on its own listening line (readinessScanner) while alive, or EXITED with its code,
+ * signal, stderr tail and `inUse`. It is never retried and never thrown, because an exit is an expected outcome here,
+ * unlike spawnDaemonReady. A contender neither ready nor exited by `timeoutMs` is killed (SIGKILL, then a bounded
+ * wait), and the call rejects with ContenderTimeoutError naming every stderr. No timer of the helper's stays armed
+ * after it settles.
+ */
+export async function spawnContenders<T extends { child: ChildProcess }>(
+  n: number,
+  start: (port: number, host: string) => T,
+  opts: { host?: string; timeoutMs?: number; pickPort?: () => Promise<number> } = {},
+): Promise<Array<ContenderOutcome<T>>> {
+  const host = opts.host ?? "127.0.0.1";
+  const refused = hostRefusal(host);
+  if (refused) throw new SpawnDaemonError(`spawnContenders: ${refused}`, "", 0, []);
+  const timeoutMs = opts.timeoutMs ?? SPAWN_READY_TIMEOUT_MS;
+  const pickPort = opts.pickPort ?? getFreePort;
+  const ports: number[] = [];
+  while (ports.length < n) {
+    const p = await pickPort();
+    if (!ports.includes(p)) ports.push(p);
+  }
+  // Back to back: every start before any await.
+  const recs = ports.map((port) => start(port, host));
+  const baseHost = host.includes(":") ? `[${host}]` : host;
+
+  const settled: Array<ContenderOutcome<T> | null> = recs.map(() => null);
+  const tails = recs.map(() => new ByteTail(STDERR_TAIL));
+  const cleanups: Array<() => void> = [];
+  const each = recs.map(
+    (rec, i) =>
+      new Promise<void>((done) => {
+        const child = rec.child;
+        const port = ports[i]!;
+        const scanner = readinessScanner(host, port);
+        const decoder = new StringDecoder("utf8");
+        const finish = (o: ContenderOutcome<T>): void => {
+          if (settled[i]) return;
+          settled[i] = o;
+          cleanup();
+          done();
+        };
+        const onData = (chunk: Buffer): void => {
+          tails[i]!.push(chunk);
+          if (scanner.push(decoder.write(chunk)) && child.exitCode === null && child.signalCode === null) {
+            finish({ kind: "ready", rec, port, baseUrl: `http://${baseHost}:${port}` });
+          }
+        };
+        // 'close', not 'exit': it fires once stderr is drained, so the outcome carries everything the child said.
+        const onClose = (code: number | null, signal: NodeJS.Signals | null): void => {
+          const stderr = tails[i]!.text();
+          finish({ kind: "exited", rec, port, code, signal, inUse: mainListenerInUse(stderr, host, port, code, signal), stderr });
+        };
+        const onError = (err: Error): void => {
+          finish({ kind: "exited", rec, port, code: null, signal: null, inUse: false, stderr: `${tails[i]!.text()}\n[spawn error] ${err.message}` });
+        };
+        const cleanup = (): void => {
+          child.stderr?.off("data", onData);
+          child.off("close", onClose);
+          child.off("error", onError);
+        };
+        cleanups.push(cleanup);
+        child.stderr?.on("data", onData);
+        child.once("close", onClose);
+        child.once("error", onError);
+        // No "already exited" shortcut: an exit is not a close (stderr may still be draining), and `start` spawns the
+        // child in its own call, so none of its events has fired before these listeners are attached.
+      }),
+  );
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<"timeout">((res) => {
+    timer = helperTimers.setTimeout(() => res("timeout"), timeoutMs);
+  });
+  const result = await Promise.race([Promise.all(each).then(() => "all" as const), deadline]);
+  helperTimers.clearTimeout(timer!);
+  if (result === "all") return settled as Array<ContenderOutcome<T>>;
+
+  // The deadline: kill every contender still unsettled, wait (bounded) for each, and say what each said.
+  const late = recs.map((rec, i) => ({ rec, i })).filter(({ i }) => settled[i] === null);
+  for (const { rec } of late) rec.child.kill("SIGKILL");
+  await Promise.all(late.map(({ rec }) => closedWithin(rec.child, SPAWN_READY_KILL_WAIT_MS)));
+  for (const c of cleanups) c();
+  throw new ContenderTimeoutError(
+    `spawnContenders: ${late.length} of ${n} contender(s) neither ready nor exited within ${timeoutMs}ms (killed): ` +
+      late.map(({ i }) => `${host}:${ports[i]}: ${tails[i]!.text() || "(no stderr)"}`).join(" | "),
+  );
+}

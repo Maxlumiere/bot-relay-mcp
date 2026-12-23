@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### A daemon that says it is listening is ready for the hooks
+
+- **Fixed:** the daemon logged `HTTP server listening on ...` before it wrote its owner record, which the hooks need to
+  register an agent. A session that started in between was not registered. It now binds, writes the record, then logs the
+  line. When 127.0.0.1 cannot reach the listener, the line waits for the record of the local listener opened for the hooks.
+- **Changed:** if the record cannot be written, the relay still serves, and the line ends with
+  `; owner record NOT written: <reason>`.
+- **Fixed:** when the session-start hook skips a registration because there is no owner record, its verdict says so
+  (`registration skipped: no owner record`, or that the daemon is unreachable). For a new agent it used to blame a wrong
+  instance's database; for an agent already registered it gave no reason for the skip.
+
+### The extension's packaging tool resolves `parse5` 8.1.1
+
+- **Security:** the VS Code extension's lockfile moves `parse5` from 8.0.1 to 8.1.1 (HIGH GHSA-wp8c-jm64-5g84, a denial
+  of service through incorrect low-surrogate pairing, `>=7.0.0 <8.1.1`), with `entities` 9.0.0, which 8.1.1 requires.
+  `parse5` comes in through `@vscode/vsce`, the packaging tool, whose own range (`^8.0.1`) admits the fix: no override.
+  Development only: neither package is in the extension's bundle or in the npm package.
+
 ### `@hono/node-server` 1.19.20
 
 - **Security:** the `@hono/node-server` override floor rises to `^1.19.20` in both manifests. 1.19.20 fixes six advisories.
@@ -11,6 +29,25 @@
   GHSA-v2xw-v38h-4hcm and GHSA-vpwj-rpc9-pr89, concern `serveStatic`, which nothing here loads.
 - **Who gets it:** the override applies to this repository and to a relay run from it. An npm install of the package
   resolves `@hono/node-server` through the MCP SDK's own range instead, which takes the newest 2.x.
+
+### One copy of the modern MCP server package
+
+- **Fixed (before any release):** `@modelcontextprotocol/server` rises to `~2.6.0` and `@modelcontextprotocol/node` to `~2.1.3`,
+  together. An install of the unreleased package resolved two copies of the first, 2.4.0 and 2.6.0, because the second had
+  moved its peer range. The published 4.0.0 has neither package.
+- **Added:** the release gate refuses an install that holds two copies.
+- **New in the tree:** `@opentelemetry/api`, a dependency of server 2.6. The SDK uses it only when a server asks for
+  telemetry; the relay does not.
+
+### Malformed Host headers are refused cleanly
+
+- **Fixed:** every door with the Host check (all HTTP routes except `/health`, and the dashboard WebSocket) answers a
+  malformed Host with the relay's own 421. The shape is a name or a bracketed IPv6 literal, then optionally a colon and a
+  port of digits, at most 65535 (the limit is ours; the RFC grammar has none). The shape is checked before the allowlist.
+- **Unchanged:** an accepted name or bracketed IPv6 literal, alone, with a port up to 65535, or with an empty port
+  (`localhost:`). A name you list in `RELAY_HTTP_ALLOWED_HOSTS` is matched exactly as you wrote it; its characters are not
+  checked.
+- **Newly refused:** an IPv6 literal without brackets followed by a port, which is not a valid Host. Write `[::1]:3777`.
 
 ### `relay convert-journal` writes only the database's own config, or one you name
 
