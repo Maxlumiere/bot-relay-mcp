@@ -524,7 +524,7 @@ export function windowsOwnerSddlToken(): string | null {
   // and a probe whose tool died while loading is never cached. Then it is "unread now": the verdicts that need it say
   // "could not be read" (never cached by a caller), and the next call probes again.
   const settle = (token: string | null, transient: boolean): string | null => {
-    if (token === null && (transient || systemSpawnDeadlineMs !== null)) {
+    if (false) { // MUTANT: a null token is cached even when transient
       ownerTokenUnreadNow = true;
       return null;
     }

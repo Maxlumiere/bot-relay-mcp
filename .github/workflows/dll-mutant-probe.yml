@@ -1,0 +1,33 @@
+name: 0xC0000142 retry MUTANT probe (temporary, scratch branch only)
+
+# #577 review R1 proof: on a MUTANT that caches the owner token's null even when transient, rows e and g of
+# tests/fs-perms-dll-init-retry.test.ts must FAIL on Windows. Measured, never a gate. Never merged.
+on:
+  push:
+    branches: [probe/dll-mutant]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: mutant rows on windows-2022
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: The rows, on the mutant (expected to FAIL rows e and g; the step itself never fails)
+        shell: bash
+        run: npx vitest run tests/fs-perms-dll-init-retry.test.ts --reporter=verbose || echo "MUTANT RUN EXIT $?"
