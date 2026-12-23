@@ -1811,6 +1811,14 @@ describe("the timing-bar decision rule (pure; always runs; not matched by the is
     expect(v.verdict, v.why).toBe("NOT_EVALUATED");
     expect(v.why).toMatch(/^HOST-IO NOT_EVALUATED: /);
     expect(v.why, "both of round 3's breaches are exempt").toMatch(/round 3 \/health 522\.9 ms.*HOST-IO NOT_EVALUATED: every one of 12 conclusive samples.*round 3 loop-delay 514\.0 ms.*HOST-IO NOT_EVALUATED: every one of 12 conclusive samples/);
+    // ruling 95c96a05 (4): a FREEZE in another round makes the bar FAIL; its line still names round 3's drop, and never
+    // carries the tripwire's text (the tripwire counts "HOST-IO NOT_EVALUATED" lines)
+    const frozen = readings.map((r, i) => (i === 5 ? { ...r, eldMax: 600, breaches: [{ from: S + 60_000, to: S + 60_600, kind: "loop-delay" as const }] } : r));
+    const f = ceilingVerdict("A/A control vs control", frozen, hostIo);
+    expect(f.verdict, f.why).toBe("FAIL");
+    expect(f.why).toMatch(/round 6 loop-delay 600\.0 ms/);
+    expect(f.why).toMatch(/another breach met the host-I\/O conditions: round 3 \/health 522\.9 ms.*R running at 515 ms, dropped/);
+    expect(f.why).not.toContain("HOST-IO NOT_EVALUATED");
   });
   it("T-A BREACH DIAGNOSTICS (review R1): EVERY breached reading of EVERY arm gets a line with its round and counters, whatever the verdict picks: a covered auth breach beside a FAIL, and a control-arm breach the ceiling never judges", () => {
     const r = (o: Partial<Reading> = {}): Reading => ({ healthMax: 30, eldMax: 20, eldHist: 20, mainGapCount: 0, tickerBusy: 0, shed: 0, breaches: [], sentinelGaps: [], sentinelMax: 0, loadGapMax: 0, gcMax: 0, windowFrom: 0, ...o });
