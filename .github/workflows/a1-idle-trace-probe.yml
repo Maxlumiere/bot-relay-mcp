@@ -1,0 +1,53 @@
+name: A1 IDLE trace probe (temporary, scratch branch only)
+
+# Measures where the checkpoint worker's first checkpoint lands relative to the A1 IDLE row's write burst on a
+# macOS runner: the burst's duration and each run's class. Measured, never a gate. Never merged.
+on:
+  push:
+    branches: [probe/a1-idle-trace]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: A1 IDLE trace on macos-latest
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Build, then the traced thread copy
+        run: |
+          npm run build
+          python3 probe/a1_trace_patch.py .
+      - name: A. the traced row ALONE, 200 runs (the step never fails)
+        run: |
+          mkdir -p "$RUNNER_TEMP/alone"
+          A1_OUT="$RUNNER_TEMP/alone" A1_RUNS=200 npx vitest run tests/zz-a1-trace.test.ts || echo "RUN EXIT $?"
+          echo "== ALONE"; python3 probe/a1_classify.py "$RUNNER_TEMP/alone"
+      - name: B. the traced row BESIDE the macOS PR subset (its real load), 200 runs (the step never fails)
+        run: |
+          mkdir -p "$RUNNER_TEMP/loaded"
+          list=$(node scripts/ci-macos-pr-subset.mjs)
+          A1_OUT="$RUNNER_TEMP/loaded" A1_RUNS=200 npx vitest run $list tests/zz-a1-trace.test.ts > "$RUNNER_TEMP/loaded.out" 2>&1 || echo "RUN EXIT $?"
+          echo "== LOADED"; python3 probe/a1_classify.py "$RUNNER_TEMP/loaded"
+          python3 - "$RUNNER_TEMP/loaded" <<'EOF'
+          import sys, pathlib
+          d = pathlib.Path(sys.argv[1])
+          s = (d / "summary.txt").read_text() if (d / "summary.txt").exists() else ""
+          fails = [l.split(":")[0].split()[1] for l in s.splitlines() if "FAIL" in l]
+          for r in fails[:3]:
+              print(f"== FAILED RUN {r}")
+              lines = [l for l in (d / f"run-{r}.log").read_text().splitlines() if "size=0 mtime=-1" not in l]
+              print("\n".join(lines[:14]))
+          EOF
