@@ -228,47 +228,56 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
   });
 
   /**
-   * A1 IDLE (ruling da9d462c). THE PROPERTY: a tick that STARTS after the last write reads the final -wal; if it
-   * checkpoints, `last` is that final state, so every later tick is idle or below T. So AT MOST ONE checkpoint can start
-   * after the last write, THEN NONE. MEASURED (macOS, 23-24 Dec; CI macOS job 158958534298 failed the old row with
-   * [2, 0, 0] for [1, 0, 0]) that one is either the burst's TAIL (a checkpoint ran on part of a burst that outlasted a
-   * tick) or a no-op PASSIVE (a tick read the -wal mid-burst, its PASSIVE then covered all of it, and `last` kept the
+   * A1 IDLE (ruling da9d462c; review R1). THE PROPERTY: a tick that STARTS after the last write reads the final -wal;
+   * when its stats and checkpoint succeed, `last` is that final state, so every later tick is idle or below T (a busy
+   * skip or an error retries on the next tick; an unreadable -wal checkpoints on every tick). So AT MOST ONE checkpoint
+   * can start after the last write, THEN NONE. MEASURED (macOS, 23-24 Dec; CI macOS job 158958534298 failed the old row
+   * with [2, 0, 0] for [1, 0, 0]) that one is either the burst's TAIL (a checkpoint ran on part of a burst that outlasted
+   * a tick) or a no-op PASSIVE (a tick read the -wal mid-burst, its PASSIVE then covered all of it, and `last` kept the
    * earlier read). Both are by design; a second one would be a worker defect.
    *   S0: the worker's stats read AT ONCE after the last write (it answers between ticks, so a tick running when the
    *       writes ended is already in S0). S1: once two more ticks started (one ran whole after S0). S2: 15 ticks after S1.
+   *   `mid` (optional): stats read inside the burst; then at least one checkpoint must start after it by S1.
    * One judge, each failed rule named.
    */
   type IdleStats = NonNullable<Awaited<ReturnType<CheckpointWorker["stats"]>>>;
-  function idleJudge(s0: IdleStats, s1: IdleStats, s2: IdleStats): { extra: number; faults: string[] } {
+  function idleJudge(s0: IdleStats, s1: IdleStats, s2: IdleStats, mid?: IdleStats): { extra: number; faults: string[] } {
     const extra = s1.checkpoints - s0.checkpoints;
     const faults: string[] = [];
     if (extra > 1) faults.push(`AT MOST ONE CHECKPOINT AFTER THE LAST WRITE: ${extra} started after it`);
     if (s2.checkpoints !== s1.checkpoints) faults.push(`THEN NO CHECKPOINT: ${s2.checkpoints - s1.checkpoints} in ${s2.ticks - s1.ticks} ticks with nothing written (no PASSIVE, so no sync)`);
     if (s1.backfills < 1) faults.push(`A BACKFILL by S1: ${s1.backfills}`);
+    if (mid && s1.checkpoints - mid.checkpoints < 1) faults.push(`A CHECKPOINT AFTER THE BURST'S FIRST PART by S1: ${s1.checkpoints - mid.checkpoints} (the rest of the burst was never checkpointed)`);
     if (s2.skippedBusy !== s0.skippedBusy || s2.errors !== s0.errors) faults.push(`NO SKIP OR ERROR after the last write: skips ${s0.skippedBusy} → ${s1.skippedBusy} → ${s2.skippedBusy}, errors ${s0.errors} → ${s1.errors} → ${s2.errors}`);
-    // THE ACCOUNTING (ruling fd2f1ff6): every tick after S1 ran nothing, and says why: IDLE (the -wal unchanged since the
-    // last checkpoint that ran) or BELOW T (changed, under the threshold: MEASURED in a full-suite run, the commit after
-    // an emptying checkpoint truncates the -wal, so later ticks see it changed and small). None unaccounted.
-    const ticks = s2.ticks - s1.ticks;
-    const accounted = s2.idle - s1.idle + (s2.belowT - s1.belowT);
-    if (accounted !== ticks) faults.push(`EVERY TICK ACCOUNTED (idle + below T): ${accounted} of ${ticks}`);
+    // THE ACCOUNTING (ruling fd2f1ff6; review R1, ruling 025a3ad2): every tick from S0 says what it did. A tick ends as
+    // IDLE (the -wal unchanged since the last checkpoint that ran), BELOW T (changed, under the threshold: MEASURED in a
+    // full-suite run, the commit after an emptying checkpoint truncates the -wal, so later ticks see it changed and
+    // small), a checkpoint, a busy skip or an error; the rule above demands no skip and no error. None unaccounted.
+    const ticks = s2.ticks - s0.ticks;
+    const accounted = s2.idle - s0.idle + (s2.belowT - s0.belowT) + (s2.checkpoints - s0.checkpoints);
+    if (accounted !== ticks) faults.push(`EVERY TICK FROM S0 ACCOUNTED (idle + below T + checkpoints): ${accounted} of ${ticks}`);
     if (s2.errors !== 0 || s2.starved !== 0) faults.push(`NO ERROR, NO STARVATION: errors ${s2.errors}, starved ${s2.starved}`);
     return { extra, faults };
   }
-  /** `burst` writes (and returns after its last write); then S0, S1, S2 as above, judged. Prints the extra count. */
-  async function idleRun(w: CheckpointWorker, label: string, burst: () => Promise<void> | void): Promise<{ extra: number; faults: string[] }> {
-    await burst();
+  /**
+   * `burst` writes (and returns after its last write, with the stats it read inside the burst, if any); then S0, S1, S2
+   * as above, judged. Prints the count of checkpoints after the last write. `boundMs`: each of its two waits' bound (8 s
+   * by default, so a row's 10 s start, its burst and both waits stay inside the describe's 30 s, and a slow run fails on
+   * a named bound, never on the generic timeout).
+   */
+  async function idleRun(w: CheckpointWorker, label: string, burst: () => Promise<IdleStats | void> | void, boundMs = 8_000): Promise<{ extra: number; faults: string[] }> {
+    const mid = (await burst()) ?? undefined;
     const s0 = (await w.stats())!;
-    await until(async () => ((await w.stats())?.ticks ?? 0) >= s0.ticks + 2, 10_000, "two ticks after the last write");
+    await until(async () => ((await w.stats())?.ticks ?? 0) >= s0.ticks + 2, boundMs, "two ticks after the last write");
     const s1 = (await w.stats())!;
-    await until(async () => ((await w.stats())?.ticks ?? 0) >= s1.ticks + 15, 10_000, "15 more ticks");
+    await until(async () => ((await w.stats())?.ticks ?? 0) >= s1.ticks + 15, boundMs, "15 more ticks");
     const s2 = (await w.stats())!;
-    const r = idleJudge(s0, s1, s2);
-    console.log(`${label}: checkpoints after the last write: ${r.extra} (S0 ${s0.checkpoints}, S1 ${s1.checkpoints}, S2 ${s2.checkpoints})`);
+    const r = idleJudge(s0, s1, s2, mid);
+    console.log(`${label}: checkpoints after the last write: ${r.extra} (${mid ? `mid ${mid.checkpoints}, ` : ""}S0 ${s0.checkpoints}, S1 ${s1.checkpoints}, S2 ${s2.checkpoints})`);
     return r;
   }
 
-  it("A1 IDLE: at most one checkpoint after the last write, then none (no PASSIVE, so no sync), every tick accounted as idle or below T", async () => {
+  it("A1 IDLE: at most one checkpoint after the last write, then none (no PASSIVE, so no sync), every tick accounted", async () => {
     const { db } = daemonDb();
     const w = started(db);
     await until(() => w.state() === "running");
@@ -277,19 +286,30 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
   });
 
   /**
-   * The burst's TAIL, forced: the burst's first half is checkpointed for certain before its second half is written; ticks
-   * of 200 ms keep the next tick well after the second half. One checkpoint (the tail) then starts after the last write,
-   * and none after it. (The old row took its baseline on "a backfill", between the two, and failed here every time.)
+   * The burst's TAIL, forced: the burst's first half is checkpointed for certain before its second half is written. The
+   * rest must then be checkpointed (at least one checkpoint after the first half's, by S1: one may land inside the second
+   * half, so it may start before S0), and at most one starts after the last write, then none. (The old row took its
+   * baseline on "a backfill", between the two, and failed here every time.) Ticks of 200 ms keep the next tick well after
+   * the second half. Review R1 (ruling 025a3ad2): each wait in the burst and the run gets 20 s (15 ticks are 3 s); with
+   * the 10 s start that is 70 s, inside the row's own 90 s, so a slow run fails on a named bound. The stats inside the
+   * burst are read right before the second write, with no await between them.
    */
-  it("A1 IDLE, a checkpoint IN the burst: at most one checkpoint after the last write (the tail), then none", async () => {
+  it("A1 IDLE, a checkpoint IN the burst: the rest is checkpointed, at most one checkpoint after the last write, then none", { timeout: 90_000 }, async () => {
     const { db } = daemonDb();
     const w = started(db, { tickMs: 200 });
     await until(() => w.state() === "running");
-    const r = await idleRun(w, "A1 IDLE, a checkpoint in the burst", async () => {
-      write(db, 150);
-      await until(async () => ((await w.stats())?.backfills ?? 0) >= 1, 10_000, "a checkpoint on the burst's first half");
-      write(db, 150);
-    });
+    const r = await idleRun(
+      w,
+      "A1 IDLE, a checkpoint in the burst",
+      async () => {
+        write(db, 150);
+        await until(async () => ((await w.stats())?.backfills ?? 0) >= 1, 20_000, "a checkpoint on the burst's first half");
+        const mid = (await w.stats())!;
+        write(db, 150);
+        return mid;
+      },
+      20_000,
+    );
     expect(r.faults, r.faults.join("\n")).toEqual([]);
   });
 
