@@ -29,6 +29,7 @@ import os from "os";
 import path from "path";
 import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
+import { windowsProgram } from "../src/system-binary.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."); // never URL.pathname: it keeps %20
 const WIN = process.platform === "win32";
@@ -103,6 +104,8 @@ interface Dirs {
   metaAgentDir: string;
   /** A PATH folder holding the sentinel claude.exe. */
   sentinelDir: string;
+  /** A folder put FIRST on PATH, holding a batch wt.cmd (never run: a batch file goes through cmd.exe's parser). */
+  batchDir: string;
   child: string;
   home: string;
 }
@@ -117,7 +120,7 @@ function killTree(pid: number): void {
 /** Every ".ran" marker under the test's folders, as "<folder>\<plant>" → its content. */
 function markers(): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const dir of [d.plantedCwd, d.cleanCwd, d.agentDir, d.metaAgentDir, d.sentinelDir]) {
+  for (const dir of [d.plantedCwd, d.cleanCwd, d.agentDir, d.metaAgentDir, d.sentinelDir, d.batchDir]) {
     for (const f of fs.readdirSync(dir)) if (f.endsWith(".ran")) out[path.join(dir, f)] = fs.readFileSync(path.join(dir, f), "utf-8");
   }
   return out;
@@ -133,7 +136,7 @@ function childEnv(extra: Record<string, string>): Record<string, string> {
     if (v === undefined || /^path$/i.test(k) || /^RELAY_/.test(k)) continue;
     env[k] = v;
   }
-  env.Path = `${d.sentinelDir};${process.env.Path ?? process.env.PATH ?? ""}`;
+  env.Path = `${extra.SEC107_PATH_FIRST ? `${extra.SEC107_PATH_FIRST};` : ""}${d.sentinelDir};${process.env.Path ?? process.env.PATH ?? ""}`;
   env.RELAY_HOME = d.home;
   env.RELAY_CONFIG_PATH = path.join(d.home, "config.json");
   return { ...env, ...extra };
@@ -171,10 +174,12 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
       agentDir: path.join(root, "agent"),
       metaAgentDir: path.join(root, "ag&ent%PATH%^dir"),
       sentinelDir: path.join(root, "sentinel"),
+      batchDir: path.join(root, "batch"),
       child: path.join(root, "child.mjs"),
       home: path.join(root, "home"),
     };
-    for (const dir of [d.plantedCwd, d.cleanCwd, d.agentDir, d.metaAgentDir, d.sentinelDir, d.home]) fs.mkdirSync(dir, { recursive: true });
+    for (const dir of [d.plantedCwd, d.cleanCwd, d.agentDir, d.metaAgentDir, d.sentinelDir, d.batchDir, d.home]) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(d.batchDir, "wt.cmd"), '@echo off\r\necho %CD%> "%~dp0wt.cmd.ran"\r\n');
     fs.writeFileSync(d.child, CHILD_MJS);
     const src = path.join(root, "planted.cs");
     const exe = path.join(root, "planted.exe");
@@ -255,5 +260,21 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
     expect(plantsThatRan(), `no planted program ran (command ${JSON.stringify(out.command)})`).toEqual([]);
     expect(path.win32.isAbsolute(String(out.command)), `an absolute program path (got ${JSON.stringify(out.command)})`).toBe(true);
     expect(out.status, "the real cmd.exe ran /c exit 0").toBe(0);
+  });
+
+  it("a batch wt.cmd FIRST on PATH is never run (pathProgram matches the exact .exe; no PATHEXT, no cmd.exe parse)", async () => {
+    const out = runChild("spawn-batch", d.cleanCwd, { SEC107_PATH_FIRST: d.batchDir, SEC107_AGENT_CWD: d.cleanCwd });
+    await settle();
+    expect(plantsThatRan(), `no planted program ran (spawn result ${JSON.stringify(out.result)})`).toEqual([]);
+    expect(fs.existsSync(sentinelMarker()), `the real chain reached the agent CLI (spawn result ${JSON.stringify(out.result)})`).toBe(true);
+  }, 90_000);
+
+  it("the resolver answers ABSOLUTE system paths for powershell.exe and cmd.exe, and wt.exe is absolute or absent", () => {
+    const root = process.env.SystemRoot!;
+    expect(windowsProgram("powershell.exe")).toBe(path.win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"));
+    expect(windowsProgram("cmd.exe")).toBe(path.win32.join(root, "System32", "cmd.exe"));
+    // wt.exe: the user's own program from PATH's drive-rooted entries (null on a runner without Windows Terminal).
+    const wt = windowsProgram("wt.exe");
+    expect(wt === null || path.win32.isAbsolute(wt), `wt resolved to ${JSON.stringify(wt)}`).toBe(true);
   });
 });

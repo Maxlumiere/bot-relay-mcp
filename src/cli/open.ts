@@ -19,6 +19,7 @@
  */
 import net from "net";
 import { spawn } from "child_process";
+import { systemBinary } from "../system-binary.js";
 
 interface Args {
   url: string | null;
@@ -77,14 +78,22 @@ export interface OpenDriver {
   args: string[];
 }
 
-export function pickDriver(platform: NodeJS.Platform, url: string, env = process.env): OpenDriver {
+export function pickDriver(
+  platform: NodeJS.Platform,
+  url: string,
+  env = process.env,
+  /** #107: the system cmd.exe's absolute path (a seam for tests; production: systemBinary). */
+  systemCmd: () => string = () => systemBinary("cmd", env, "win32"),
+): OpenDriver {
   if (platform === "darwin") {
     return { command: "open", args: [url] };
   }
   if (platform === "win32") {
     // `start` is a cmd built-in; `""` is the title placeholder so the URL
     // isn't mis-parsed as the window title.
-    return { command: "cmd.exe", args: ["/c", "start", "", url] };
+    // #107: cmd.exe by its ABSOLUTE path under %SystemRoot%\System32. Never the bare name: Windows looks for it in
+    // the working folder first. A SystemRoot that cannot be validated THROWS (SystemBinaryError), caught by run().
+    return { command: systemCmd(), args: ["/c", "start", "", url] };
   }
   // Linux / BSDs: prefer $BROWSER when set, else xdg-open.
   if (env.BROWSER && env.BROWSER.length > 0) {
@@ -148,8 +157,8 @@ export async function run(argv: string[]): Promise<number> {
     );
   }
 
-  const driver = pickDriver(process.platform, url);
   try {
+    const driver = pickDriver(process.platform, url); // inside the try: a SystemRoot it cannot validate throws (#107)
     const child = spawn(driver.command, driver.args, {
       stdio: "ignore",
       detached: true,

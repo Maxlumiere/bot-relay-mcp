@@ -416,6 +416,7 @@ describe("v2.1.6 — kickstart prompt nudge", () => {
 
     const ctx = {
       hasBinary: () => true,
+      resolveProgram: (n: string) => `C:\\Mock\\${n}`,
       terminalOverride: null,
     } as any;
     const input = {

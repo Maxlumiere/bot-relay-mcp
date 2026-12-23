@@ -135,11 +135,13 @@ describe.runIf(process.platform === "win32")("SEC-22 (Windows): the host id (Mac
  */
 const ALLOWLIST: Record<string, string> = {
   // DELIBERATE: the user's own programs, found the way the user's shell finds them; not a security or liveness decision.
-  "src/fleet-system.ts::<module>::\"node\"": "reports the user's own node on PATH (fleet view): deliberate",
-  "src/spawn/dispatcher.ts::defaultHasBinary::probe": "a `command -v` probe: is the user's terminal app installed (asks PATH by design)",
-  "src/spawn/dispatcher.ts::spawnAgent::cmd.exec": "launches the user's terminal / agent CLI (spawn_agent): deliberate",
-  "src/focus/dispatcher.ts::runCommand::exec": "the dashboard's 'Raise terminal' desktop action (osascript/wmctrl/powershell): not a security decision",
-  "src/cli/open.ts::run::driver.command": "opens the dashboard in the user's browser: deliberate",
+  // #107: on Windows none of these is a BARE name (Windows looks in the working folder first): each Windows program is
+  // an absolute path (windowsProgram / pathProgram / systemBinary). tests/sec-107-windows-cwd-plant.test.ts measures it.
+  "src/fleet-system.ts::<module>::node": "reports the user's own node on PATH (fleet view): deliberate; an absolute path from pathProgram (#107)",
+  "src/spawn/dispatcher.ts::defaultHasBinary::probe": "POSIX only: a `command -v` probe through /bin/sh (is the user's terminal app installed; asks PATH by design). Windows asks windowsProgram, no shell (#107)",
+  "src/spawn/dispatcher.ts::spawnAgent::cmd.exec": "launches the user's terminal / agent CLI (spawn_agent): deliberate; on Windows an absolute path from ctx.resolveProgram (#107)",
+  "src/focus/dispatcher.ts::runCommand::exec": "the dashboard's 'Raise terminal' desktop action (osascript/wmctrl/powershell): not a security decision; Windows powershell by absolute path (#107)",
+  "src/cli/open.ts::run::driver.command": "opens the dashboard in the user's browser: deliberate; Windows cmd.exe by absolute path (#107)",
 };
 
 /**

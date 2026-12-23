@@ -57,6 +57,8 @@ const WINDOWS_TOOLS = {
   reg: ["System32", "reg.exe"],
   powershell: ["System32", "WindowsPowerShell", "v1.0", "powershell.exe"],
   tar: ["System32", "tar.exe"],
+  // #107: the spawn driver's cmd sub-driver and `relay open` (never by bare name: Windows looks in the working folder first).
+  cmd: ["System32", "cmd.exe"],
 } as const;
 
 /** The FHS directories a Linux system tool may come from: a CLOSED list (ruled 20 Oct). */
@@ -218,6 +220,76 @@ function windowsBinary(name: SystemBinaryName, env: Record<string, string | unde
   }
   if (!st || !st.isFile()) throw new SystemBinaryError(`cannot locate the system ${name}: ${exe} is not a regular file`);
   return exe;
+}
+
+/** The filesystem call pathProgram makes: a seam for tests (no real Windows tree on a POSIX runner). */
+export type PathProgramStat = (p: string) => "file" | "link" | "other" | null;
+const realPathProgramStat: PathProgramStat = (p) => {
+  try {
+    const st = fs.statSync(p, { throwIfNoEntry: false });
+    if (st) return st.isFile() ? "file" : "other";
+  } catch {
+    // Windows: an app execution alias (WindowsApps\wt.exe) cannot be opened for stat; lstat reads the link itself.
+  }
+  try {
+    const l = fs.lstatSync(p, { throwIfNoEntry: false });
+    if (!l) return null;
+    return l.isFile() ? "file" : l.isSymbolicLink() ? "link" : "other";
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * #107: the absolute path of one of the USER'S OWN programs (not a system tool), found on PATH the way the user's
+ * shell finds it, MINUS the working folder. Node on Windows (libuv's search_path) looks for a bare program name in the
+ * working folder BEFORE PATH, so the relay never spawns a bare name: it spawns what this returns.
+ *   - Only ABSOLUTE PATH entries are walked. Windows: drive-rooted only (`C:\...`); a relative or empty entry, a
+ *     root-relative `\dir`, a UNC `\\server\share` and the `\\?\` / `\\.\` device forms are SKIPPED, never probed.
+ *     One pair of quotes around an entry is removed first, as Windows does. POSIX: entries starting with `/`.
+ *   - The name is matched EXACTLY. Windows: it must end in `.exe`, and there is no PATHEXT expansion. A `.cmd` or
+ *     `.bat` of the same stem is never returned: spawning a batch file goes through cmd.exe's parser (the Node
+ *     batch-file argument-injection class).
+ *   - The first entry holding a regular file (or, on Windows, a link such as the WindowsApps app execution alias) wins.
+ * Returns null when no entry has it. The boundary is the same OS user (as for SystemRoot): PATH is the user's own.
+ * `env`, `platform` and `stat` are seams for tests; production passes none.
+ */
+export function pathProgram(
+  name: string,
+  env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
+  stat: PathProgramStat = realPathProgramStat,
+): string | null {
+  const win = platform === "win32";
+  if (!name || /[\\/]/.test(name) || name === "." || name === "..") throw new SystemBinaryError(`pathProgram: "${name}" is not a bare program name`);
+  if (win && !/\.exe$/i.test(name)) throw new SystemBinaryError(`pathProgram: "${name}" must name an .exe exactly on Windows (no PATHEXT expansion: a .cmd/.bat goes through cmd.exe)`);
+  // process.env is case-insensitive on Windows; a plain object (a test's env) is not.
+  const raw = win ? (env.Path ?? env.PATH ?? Object.entries(env).find(([k]) => k.toLowerCase() === "path")?.[1]) : env.PATH;
+  for (const part of (raw ?? "").split(win ? ";" : ":")) {
+    const dir = win && part.length >= 2 && part.startsWith('"') && part.endsWith('"') ? part.slice(1, -1) : part;
+    if (win ? !/^[A-Za-z]:\\/.test(dir.replace(/\//g, "\\")) : !dir.startsWith("/")) continue;
+    const candidate = win ? path.win32.join(dir, name) : path.posix.join(dir, name);
+    const kind = stat(candidate);
+    if (kind === "file" || (win && kind === "link")) return candidate;
+  }
+  return null;
+}
+
+/**
+ * #107: a program a Windows spawn site starts, by ABSOLUTE path, or null when there is none. powershell.exe and
+ * cmd.exe are system tools (systemBinary: %SystemRoot%\System32, SystemRoot validated); anything else (wt.exe, the
+ * Windows Terminal app execution alias in the user's WindowsApps folder) is the user's own program (pathProgram).
+ * Never a bare name, so never the working folder's copy.
+ */
+export function windowsProgram(name: string, env: Record<string, string | undefined> = process.env): string | null {
+  const system: Record<string, WindowsToolName> = { "powershell.exe": "powershell", "cmd.exe": "cmd" };
+  try {
+    const tool = system[name.toLowerCase()];
+    return tool ? systemBinary(tool, env, "win32") : pathProgram(name, env, "win32");
+  } catch (err) {
+    if (err instanceof SystemBinaryError) return null;
+    throw err;
+  }
 }
 
 /**

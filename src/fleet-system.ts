@@ -13,7 +13,7 @@
 import fs from "fs";
 import http from "http";
 import { spawnSync } from "child_process";
-import { spawnSystem } from "./system-binary.js";
+import { spawnSystem, pathProgram } from "./system-binary.js";
 import { buildProcessTable } from "./liveness.js";
 import { readInstalled, type SystemDeps } from "./fleet-verdicts.js";
 
@@ -74,7 +74,12 @@ export const realSystemDeps: SystemDeps = {
       req.on("error", (err) => resolve({ ok: false, error: err.message }));
     }),
   nodeOnPath: () => {
-    const r = spawnSync("node", ["--version"], { encoding: "utf-8", timeout: CMD_TIMEOUT_MS });
+    // #107: "the node on PATH" by an absolute path from PATH's absolute entries (pathProgram), never the bare name:
+    // Windows looks for a bare name in the working folder first. Still the user's PATH node, not process.execPath:
+    // the fleet view compares it with the node each daemon runs.
+    const node = pathProgram(process.platform === "win32" ? "node.exe" : "node");
+    if (node === null) return null;
+    const r = spawnSync(node, ["--version"], { encoding: "utf-8", timeout: CMD_TIMEOUT_MS });
     const v = (r.stdout ?? "").trim();
     return r.status === 0 && /^v\d/.test(v) ? v : null;
   },

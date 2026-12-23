@@ -14,7 +14,7 @@
  *
  * C1.1  pickDriver('darwin')  → open <url>
  * C1.2  pickDriver('linux')   → xdg-open <url> (or $BROWSER when set)
- * C1.3  pickDriver('win32')   → cmd.exe /c start "" <url>
+ * C1.3  pickDriver('win32')   → <%SystemRoot%\System32\cmd.exe> /c start "" <url> (#107: never the bare name)
  * C1.4  --url rejects invalid URLs.
  * C1.5  --help returns 0 + prints usage.
  */
@@ -41,10 +41,15 @@ describe("v2.2.2 C1 — relay open driver selection", () => {
     expect(d.args).toEqual(["http://127.0.0.1:3777/"]);
   });
 
-  it("(C1.3) win32 → cmd.exe /c start \"\" <url>", () => {
-    const d = pickDriver("win32", "http://127.0.0.1:3777/");
-    expect(d.command).toBe("cmd.exe");
+  it("(C1.3) win32 → the system cmd.exe by ABSOLUTE path /c start \"\" <url> (#107)", () => {
+    const sys = "C:\\Windows\\System32\\cmd.exe";
+    const d = pickDriver("win32", "http://127.0.0.1:3777/", process.env, () => sys);
+    expect(d.command).toBe(sys);
     expect(d.args).toEqual(["/c", "start", "", "http://127.0.0.1:3777/"]);
+  });
+
+  it("(C1.3b) win32 with no system cmd.exe (SystemRoot invalid) THROWS a named error, never the bare name (#107)", () => {
+    expect(() => pickDriver("win32", "http://127.0.0.1:3777/", { SystemRoot: "relative" })).toThrow(/SystemRoot invalid/);
   });
 
   it("(C1.4) --url rejects an invalid URL and exits non-zero", async () => {

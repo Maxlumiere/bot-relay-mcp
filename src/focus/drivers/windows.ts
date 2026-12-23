@@ -20,10 +20,13 @@ export const windowsDriver: FocusDriver = {
   platform: "win32",
 
   canHandle(ctx: FocusDriverContext): boolean {
-    return ctx.hasBinary("powershell.exe");
+    // #107: by its absolute path under %SystemRoot%\System32, never a bare name (the working folder comes first).
+    return ctx.resolveProgram("powershell.exe") !== null;
   },
 
-  buildCommand(title: string, _ctx: FocusDriverContext): FocusCommand {
+  buildCommand(title: string, ctx: FocusDriverContext): FocusCommand {
+    const powershell = ctx.resolveProgram("powershell.exe");
+    if (powershell === null) throw new Error("powershell.exe not found under %SystemRoot%\\System32");
     const safe = escapeSingleQuotesPowershell(title);
     // -NoProfile keeps PowerShell startup < 200ms (skips user profile
     // script). -NonInteractive prevents prompts. -Command lets us embed
@@ -33,7 +36,7 @@ export const windowsDriver: FocusDriver = {
       `$ok = $w.AppActivate('${safe}'); ` +
       `if ($ok) { exit 0 } else { Write-Error "no matching window titled ${safe}"; exit 1 }`;
     return {
-      exec: "powershell.exe",
+      exec: powershell,
       args: ["-NoProfile", "-NonInteractive", "-Command", script],
     };
   },

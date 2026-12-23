@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Windows: programs are started by absolute path, never from the working folder
+
+- **Security (Windows):** Node on Windows looks for a bare program name in the working folder before PATH. The relay
+  started `wt.exe`, `powershell.exe`, `cmd.exe` and `node` by bare name. An MCP client often starts the relay in the
+  folder it was opened in, such as a cloned repository, so a program of the same name planted there would have run as
+  you. The relay now starts each one by an absolute path:
+  - `powershell.exe` and `cmd.exe` from `%SystemRoot%\System32`;
+  - `wt.exe` and the fleet view's `node` from PATH, walking only drive-rooted entries. The working folder, relative
+    entries, UNC entries and `\\?\` forms are skipped. Only the exact `.exe` is taken: a `.cmd` or `.bat` of the same
+    name is never run.
+
+  This covers spawn_agent (each terminal, and the `powershell.exe` it starts inside), the spawn probe (it no longer
+  runs `where` through a shell), the fleet view's node check, the dashboard's "Raise terminal" action and `relay open`.
+  macOS and Linux are unchanged: there, a bare name is not looked up in the working folder.
+- **Fixed (Windows, `RELAY_TERMINAL_APP=cmd`):** the spawned terminal hands PowerShell its script as `-EncodedCommand`
+  and no longer runs `cd /D "<folder>"`. A folder whose name holds `&`, `%` or `^` is now entered literally; before,
+  cmd split the command or expanded `%...%`. A command that would pass cmd's 8191-character line limit is refused, with
+  a pointer to `RELAY_TERMINAL_APP=powershell`.
+
 ### `@hono/node-server` 1.19.20
 
 - **Security:** the `@hono/node-server` override floor rises to `^1.19.20` in both manifests. 1.19.20 fixes six advisories.
