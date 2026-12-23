@@ -1790,6 +1790,28 @@ describe("the timing-bar decision rule (pure; always runs; not matched by the is
     const other = rd({ eldMax: 600, breaches: [loop(50_000, 600)] });
     expect(ceilingVerdict("t", [freeze, other], ev()).verdict).toBe("FAIL");
   });
+  it("THE CEILING's HOST-I/O EXEMPTION, REPLAYED (ruling b01a19dc): job 158538364355's A/A control, round 3 (/health 522.9 ms, loop-delay 514.0 ms; 12 fsync samples in state D on the daemon's -wal, then R running at 515 ms of a 520 ms stall) reads NOT_EVALUATED as HOST-IO, not FAIL", () => {
+    // The auth arm's nine rounds as the job's BAR line printed them; the sentinel's max gap was 0.0 in every round.
+    const health = [24.5, 25.1, 522.9, 36.8, 25.0, 40.7, 24.3, 24.1, 46.3];
+    const eld = [7.5, 8.7, 514.0, 18.4, 26.9, 31.8, 15.6, 14.7, 27.7];
+    const S = 1798024903485;
+    const WAL = "/tmp/pr-b-c0vEOC/relay.db-wal";
+    // The log prints the breaches' LENGTHS, not where they start: both are placed at the stall's start (any placement
+    // overlapping the stall by 23 ms or more reads the same).
+    const readings = health.map((h, i) => ({
+      healthMax: h,
+      eldMax: eld[i]!,
+      breaches: i === 2 ? [{ from: S, to: S + 522.9, kind: "/health" as const }, { from: S, to: S + 514.0, kind: "loop-delay" as const }] : [],
+      sentinelGaps: [],
+    }));
+    const d = (atMs: number) => ({ atMs, state: "D", syscall: "fsync", wchan: "jbd2_log_wait_commit", fdTarget: WAL });
+    const samples = [...[153, 183, 214, 244, 273, 304, 334, 364, 395, 424, 455, 485].map(d), { atMs: 515, state: "R", syscall: "running", wchan: "0" }];
+    const hostIo: HostIoEvidence = { offcpu: { supported: true, records: [{ startedAtMs: S, durationMs: 520, samples, ioSomeAvg10: 55.89 }] }, dbFiles: ["/tmp/pr-b-c0vEOC/relay.db", WAL], countBar: { verdict: "PASS" } };
+    const v = ceilingVerdict("A/A control vs control", readings, hostIo);
+    expect(v.verdict, v.why).toBe("NOT_EVALUATED");
+    expect(v.why).toMatch(/^HOST-IO NOT_EVALUATED: /);
+    expect(v.why, "both of round 3's breaches are exempt").toMatch(/round 3 \/health 522\.9 ms.*HOST-IO NOT_EVALUATED: every one of 12 conclusive samples.*round 3 loop-delay 514\.0 ms.*HOST-IO NOT_EVALUATED: every one of 12 conclusive samples/);
+  });
   it("T-A BREACH DIAGNOSTICS (review R1): EVERY breached reading of EVERY arm gets a line with its round and counters, whatever the verdict picks: a covered auth breach beside a FAIL, and a control-arm breach the ceiling never judges", () => {
     const r = (o: Partial<Reading> = {}): Reading => ({ healthMax: 30, eldMax: 20, eldHist: 20, mainGapCount: 0, tickerBusy: 0, shed: 0, breaches: [], sentinelGaps: [], sentinelMax: 0, loadGapMax: 0, gcMax: 0, windowFrom: 0, ...o });
     const p1: ProcCounters = { volCs: 1, invCs: 11, cpuMs: 111, wallMs: 700 };

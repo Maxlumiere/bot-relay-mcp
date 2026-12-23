@@ -162,3 +162,71 @@ describe("review R1 (#546) B3: the count verdict is bound to THIS invocation of 
     for (const e of [countEnv, barsEnv]) expect([e.RELAY_FSYNC_COUNT_VERDICT, e.RELAY_FSYNC_COUNT_NONCE, e.RELAY_FSYNC_COUNT_HEAD]).toEqual(["/new/v.json", "n-3", "h-3"]);
   });
 });
+
+describe("ruling b01a19dc: the stall's LAST conclusive sample may be dropped when it is R running within 30 ms of the stall's end", () => {
+  // Job 158538364355 (run 51319327863), the A/A control, round 3, as its OFFCPU line printed it: 12 samples fsync in
+  // state D on the daemon's -wal (wchan jbd2_log_wait_commit), then "515ms R running" in a 520 ms stall. INFERRED (not
+  // measured): the 515 ms sample is the thread waking as the fsync returns. The line prints no wchan for that sample
+  // ("0" or empty); the rule never reads it.
+  const S = 1798024903485;
+  const LOG_WAL = "/tmp/pr-b-c0vEOC/relay.db-wal";
+  const LOG_FILES = ["/tmp/pr-b-c0vEOC/relay.db", LOG_WAL];
+  const AT = [153, 183, 214, 244, 273, 304, 334, 364, 395, 424, 455, 485];
+  const d = (atMs: number): ThreadSample => ({ atMs, state: "D", syscall: "fsync", wchan: "jbd2_log_wait_commit", fdTarget: LOG_WAL });
+  const run = (atMs: number): ThreadSample => ({ atMs, state: "R", syscall: "running", wchan: "0" });
+  const logSamples = (): ThreadSample[] => [...AT.map(d), run(515)];
+  const ev = (ss: ThreadSample[], o: Partial<StallRecord> = {}): HostIoEvidence => ({
+    offcpu: { supported: true, records: [{ startedAtMs: S, durationMs: 520, samples: ss, ioSomeAvg10: 55.89, ...o }] },
+    dbFiles: LOG_FILES,
+    countBar: { verdict: "PASS" },
+  });
+  // The log prints the breaches' LENGTHS (/health 522.9 ms, loop-delay 514.0 ms), not where they start: both are placed
+  // at the stall's start (any placement overlapping the stall by 23 ms or more reads the same).
+  const health = { from: S, to: S + 522.9 };
+  const loopDelay = { from: S, to: S + 514.0 };
+  const at = (ss: ThreadSample[], o: Partial<StallRecord> = {}) => hostIoExemption(health, [], CEILING, ev(ss, o));
+
+  it("RED, the log replayed: both breaches exempt, HOST-IO NOT_EVALUATED, the dropped sample named and labelled INFERRED", () => {
+    for (const b of [health, loopDelay]) {
+      const v = hostIoExemption(b, [], CEILING, ev(logSamples()));
+      expect(v.exempt, v.why).toBe(true);
+      expect(v.why).toMatch(/^HOST-IO NOT_EVALUATED: every one of 12 conclusive samples is fsync in state D on the relay database \(\/tmp\/pr-b-c0vEOC\/relay\.db-wal\); io "some avg10" at the first sample 55\.89 >= T = 5; the count bar is PASS/);
+      expect(v.why).toMatch(/the stall at 1798024903485 \(520 ms\): its last sample, R running at 515 ms, dropped \(within 30 ms of the stall's end; INFERRED: the thread waking as the fsync returns\)/);
+    }
+  });
+
+  it("the window is [durationMs - 30, durationMs], both ends included: 490 and 520 drop; 489 and 521 do not", () => {
+    const last = (atMs: number) => at([...AT.map(d), run(atMs)]);
+    expect([last(490).exempt, last(520).exempt]).toEqual([true, true]);
+    for (const ms of [489, 521]) {
+      const v = last(ms);
+      expect(v.exempt, `R running at ${ms} ms`).toBe(false);
+      expect(v.why).toMatch(/\(a\) the stall at 1798024903485 \(520 ms\): 1 of 13 conclusive samples are not fsync in state D on this daemon's database \(first: R running\)/);
+    }
+  });
+
+  it.each([
+    ["R running MID-stall (and the last one R running too)", [...AT.slice(0, 6).map(d), run(320), ...AT.slice(6).map(d), run(515)], /\(a\) the stall at 1798024903485 \(520 ms\): its last sample, R running at 515 ms, dropped .*: 1 of 13 conclusive samples are not fsync in state D on this daemon's database \(first: R running\)/],
+    ["R running MID-stall, the last sample D", [...AT.slice(0, 6).map(d), run(320), ...AT.slice(6).map(d)], /\(a\) the stall at 1798024903485 \(520 ms\): 1 of 13 conclusive samples are not fsync .*\(first: R running\)/],
+    ["TWO trailing R running (only one may drop)", [...AT.slice(0, 11).map(d), run(485), run(515)], /\(a\) the stall at 1798024903485 \(520 ms\): its last sample, R running at 515 ms, dropped .*: 1 of 12 conclusive samples are not fsync .*\(first: R running\)/],
+    ["the last R running EARLIER than durationMs - 30", [...AT.slice(0, 11).map(d), run(485)], /\(a\) the stall at 1798024903485 \(520 ms\): 1 of 12 conclusive samples are not fsync .*\(first: R running\)/],
+    ["the last sample in futex (state S)", [...AT.map(d), { atMs: 515, state: "S", syscall: "futex", wchan: "futex_wait_queue" }], /\(a\) the stall at 1798024903485 \(520 ms\): 1 of 13 conclusive samples are not fsync .*\(first: S futex\)/],
+    ["the last sample R but IN fsync (not running)", [...AT.map(d), { ...d(515), state: "R" }], /\(a\) the stall at 1798024903485 \(520 ms\): 1 of 13 conclusive samples are not fsync .*\(first: R fsync/],
+    ["ONE D plus a trailing R running (the floor of 2 is counted after the drop)", [d(153), run(515)], /\(a\) the stall at 1798024903485 \(520 ms\): its last sample, R running at 515 ms, dropped .*has 1 conclusive samples, fewer than 2/],
+  ])("KNOWN-BAD, still FAIL: %s", (_name, ss, re) => {
+    const v = at(ss as ThreadSample[]);
+    expect(v.exempt, v.why).toBe(false);
+    expect(v.why).toMatch(re as RegExp);
+  });
+
+  it("an INCONCLUSIVE sample after it does not hide the rule: the R running is still the LAST CONCLUSIVE sample, dropped once", () => {
+    const v = at([...logSamples(), { ...run(519), inconclusive: true }]);
+    expect(v.exempt, v.why).toBe(true);
+  });
+
+  it("(d) is unchanged: the dropped sample's stall inside a much longer breach explains nothing", () => {
+    const v = hostIoExemption({ from: S, to: S + 1200 }, [], CEILING, ev(logSamples()));
+    expect(v.exempt).toBe(false);
+    expect(v.why).toMatch(/\(d\) 680\.0 ms of the 1200\.0 ms breach is covered by neither the sentinel nor the fsync stall\(s\) \(>= 500\)/);
+  });
+});
