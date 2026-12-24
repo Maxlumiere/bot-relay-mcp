@@ -110,7 +110,7 @@ describe("v2.6.1 — spawn-flow self-bootstrap (regression for v2.1 Phase 4j pas
     const cmd = buildSpawnCommand(
       { name: "env-child", role: "r", capabilities: [] } as any,
       undefined,
-      { hasBinary: () => true, terminalOverride: null },
+      { hasBinary: () => true, resolveProgram: () => null, terminalOverride: null },
       "linux"
     );
     expect(cmd.env.RELAY_AGENT_TOKEN).toBeUndefined();
@@ -123,7 +123,7 @@ describe("v2.6.1 — spawn-flow self-bootstrap (regression for v2.1 Phase 4j pas
     const cmd = buildSpawnCommand(
       { name: "mac-child", role: "r", capabilities: [], cwd: "/tmp" } as any,
       undefined,
-      { hasBinary: () => true, terminalOverride: null },
+      { hasBinary: () => true, resolveProgram: () => null, terminalOverride: null },
       "darwin"
     );
     expect(cmd.exec).toMatch(/bin\/spawn-agent\.sh$/);
@@ -139,7 +139,7 @@ describe("v2.6.1 — spawn-flow self-bootstrap (regression for v2.1 Phase 4j pas
     const cmd = buildSpawnCommand(
       { name: "lin-child", role: "r", capabilities: [], cwd: "/tmp" } as any,
       undefined,
-      { hasBinary: (n) => n === "xterm", terminalOverride: null },
+      { hasBinary: (n) => n === "xterm", resolveProgram: () => null, terminalOverride: null },
       "linux"
     );
     // The minted plaintext token MUST NOT appear in argv (would expose via

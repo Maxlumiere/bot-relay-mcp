@@ -71,9 +71,11 @@ TypeScript-native driver. Tries three terminal hosts in order.
 
 | Sub-driver | When | Invocation |
 |---|---|---|
-| `wt.exe` | Windows Terminal (Win10 21H2+, Win11 default) | `wt.exe -d <cwd> claude` |
-| `powershell.exe` | PowerShell, any Windows | `powershell.exe -NoExit -Command "Set-Location -LiteralPath '<cwd>'; claude"` |
-| `cmd.exe` | Legacy fallback, always present | `cmd.exe /K "cd /D <cwd> && claude"` |
+| `wt.exe` | Windows Terminal (Win10 21H2+, Win11 default) | `<wt.exe> -d <cwd> <powershell.exe> -NoExit -Command "[vault prelude] Set-Location -LiteralPath '<cwd>'; claude"` |
+| `powershell.exe` | PowerShell, any Windows | `<powershell.exe> -NoExit -Command "[vault prelude] Set-Location -LiteralPath '<cwd>'; claude"` |
+| `cmd.exe` | Legacy fallback, always present | `<cmd.exe> /K <powershell.exe> -NoExit -EncodedCommand <the same script, base64 UTF-16LE>` |
+
+**Programs by absolute path (#107):** each `<program>` above is an absolute path, never a bare name, because Windows looks for a bare name in the working folder before PATH. `powershell.exe` and `cmd.exe` come from `%SystemRoot%\System32`. `wt.exe` comes from PATH, walking only drive-rooted entries: the working folder, relative and UNC entries are skipped, and only the exact `wt.exe` is taken (never a `wt.cmd` or `wt.bat`). The cmd sub-driver passes the script encoded, so cmd parses no folder name: a folder named with `&`, `%` or `^` is entered literally.
 
 `-NoExit` / `/K` keep the terminal window open after `claude` finishes — matches the other-platform convention where the emulator stays around as a workbench window.
 
@@ -201,7 +203,7 @@ RELAY_FOCUS_DRY_RUN=1 node -e '
 
 **"No terminal emulator found" (Linux)** — install one of `gnome-terminal`, `konsole`, `xterm`, or `tmux`. If you're on a container image / minimal VM, tmux is the lightest option (~1MB).
 
-**"No terminal available" (Windows)** — `wt.exe`, `powershell.exe`, AND `cmd.exe` were all missing from PATH. This should be impossible on a standard Windows install; check your PATH integrity or reinstall PowerShell.
+**"No terminal available" (Windows)** — every sub-driver needs `powershell.exe` under `%SystemRoot%\System32\WindowsPowerShell\v1.0`, plus `wt.exe` on PATH or `cmd.exe` under `%SystemRoot%\System32`. This should be impossible on a standard Windows install; check `SystemRoot` (a drive-rooted path such as `C:\Windows`) or reinstall PowerShell.
 
 **Override is ignored** — your `RELAY_TERMINAL_APP` value is not on the allowlist. Check the stderr log for the fallback warning and compare to the allowlist at the top of this doc.
 

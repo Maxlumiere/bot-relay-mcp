@@ -453,8 +453,11 @@ export interface FleetSnapshot {
   bindings: BindingView[];
   daemon: DaemonView;
   installed: (installDir: string) => InstalledFacts;
-  /** `node --version` of the node on PATH, or null when unreadable. */
-  nodeOnPath: string | null;
+  /**
+   * `node --version` of the node on PATH, or null when unreadable; {cannotJudge} when the PATH walk failed closed
+   * (#107: the working folder's realpath could not be read), which is said, never shown as "no node on PATH".
+   */
+  nodeOnPath: string | null | { cannotJudge: string };
 }
 
 /**
@@ -573,7 +576,9 @@ export function judgeFleet(s: FleetSnapshot, fsx: ClassifyFs = realClassifyFs): 
   const entries = new Map<string, ConnectorEntry>();
   const warningsFor = (facts: LoadedFacts | null, installDir: string | null): string[] => {
     const w: string[] = [];
-    if (facts?.node && s.nodeOnPath && facts.node !== s.nodeOnPath) {
+    if (facts?.node && s.nodeOnPath && typeof s.nodeOnPath === "object") {
+      w.push(`the node on PATH cannot be judged: ${s.nodeOnPath.cannotJudge}`);
+    } else if (facts?.node && s.nodeOnPath && facts.node !== s.nodeOnPath) {
       w.push(`it runs node ${facts.node}; the node on PATH is ${s.nodeOnPath}`);
     }
     if (installDir && daemonDir && installDir !== daemonDir.dir) {
@@ -795,7 +800,7 @@ export interface SystemDeps {
   portListeners(port: number): number[] | { error: string };
   /** The daemon's /health JSON, or {error}. */
   health(port: number): Promise<{ ok: true; body: unknown } | { ok: false; error: string }>;
-  nodeOnPath(): string | null;
+  nodeOnPath(): string | null | { cannotJudge: string };
   installed(dir: string): InstalledFacts;
   /** The kernel probe for a pid (liveness.probePid); injectable. Default: the real probe. */
   pidState?(pid: number): PidState;
