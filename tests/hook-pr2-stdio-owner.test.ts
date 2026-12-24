@@ -318,13 +318,67 @@ describe.skipIf(WIN_NO_BASH_HOOKS)("hook PR 2: the hooks read a stdio owner's ma
     const c = newCase(`stdio-${hook.split(".")[0]}`);
     const { token } = seedWasmDb(c, `pr2 stdio mail for ${hook}`);
     const o = await startStdioOwner(c);
-    const r = await runHook(c, hook, { RELAY_AGENT_TOKEN: token }, inputFor(hook));
+    // This row is about the mail, not a step's own cap: with the clock held at 0 and a 30 s budget, the caps are the only
+    // thing a slow runner could still trip.
+    const r = await runHook(c, hook, { RELAY_AGENT_TOKEN: token, RELAY_TEST_OWN_CAP: "20" }, inputFor(hook));
     expect(r.sqliteCalls).toEqual([]);
     expect(r.out, `${r.out}\n${o.stderr()}`).toMatch(new RegExp(`pr2 stdio mail for ${hook.replace(".", "\\.")}|${SENDER}`));
     expect(onlyJsonRpc(o.stdout()), `the stdio owner's stdout holds only JSON-RPC frames:\n${o.stdout()}`).toBe(true);
     expect(r.out, "the peek's stored anchor is never rendered (only the self-heal reads it)").not.toMatch(/"anchor"|agent_pid/);
     await stop(o.child);
   }, 120_000);
+
+  /**
+   * A PATH whose python3 does `act` (bash) at the ONE step that reads the owner's answer, and is the real one for every
+   * other step. The step is known by its own text: the Stop hook's summary script, the PostToolUse hook's notice script.
+   */
+  const summaryPython = (c: Case, act: string): string => {
+    const real = spawnSync("bash", ["-c", "command -v python3"], { encoding: "utf-8" }).stdout.trim();
+    expect(real, "precondition: a python3 on PATH").not.toBe("");
+    const dir = fs.mkdtempSync(path.join(c.home, "summary-python3-"));
+    fs.writeFileSync(
+      path.join(dir, "python3"),
+      `#!/bin/bash\ncase "$*" in *'msgs = d["messages"]'*|*'src = os.environ.get("SRC", "")'*) echo x >> ${JSON.stringify(summaryCalls(c))}; ${act} ;; esac\nexec ${JSON.stringify(real)} "$@"\n`,
+      { mode: 0o755 }
+    );
+    return `${dir}:${STUBS}:${process.env.PATH ?? ""}`;
+  };
+  const summaryCalls = (c: Case) => path.join(c.home, "summary-calls");
+
+  const WHY = {
+    cut: /the owner answer summary timed out after \d+s/,
+    skipped: /no time budget left for the owner answer summary/,
+    unreadable: /the owner door answer could not be read/,
+  };
+  describe.each(["stop-check.sh", "post-tool-use-check.sh"])("%s: the owner ANSWERED, but its answer was not read → the verdict names which of the three it was", (hook) => {
+    it.each([
+      // `act` "" = the reading step must not run at all; "not json" = the hook's own reader gets an answer that does not parse
+      ["cut", "sleep 10", {}],
+      ["skipped", "", { RELAY_TEST_STARVE: "the owner answer summary" }],
+      ["unreadable", "exec <<< 'not json'", {}],
+    ] as [keyof typeof WHY, string, Record<string, string>][])("%s", async (kind, act, extra) => {
+      const c = newCase(`summary-${kind}`);
+      const { token } = seedWasmDb(c, "pr2 summary mail");
+      const o = await startStdioOwner(c);
+      const r = await runHook(c, hook, { RELAY_AGENT_TOKEN: token, PATH: summaryPython(c, act || ":"), ...extra }, inputFor(hook));
+      expect(r.peekCalls, `precondition: the owner was asked\n${r.out}`).toBe(1);
+      expect(fs.existsSync(summaryCalls(c)), `the reading step ${act ? "ran" : "did not run"}\n${r.out}`).toBe(act !== "");
+      const verdicts = r.out.split("\n").filter((l) => l.startsWith("[RELAY] VERDICT="));
+      expect(verdicts, r.out).toHaveLength(1);
+      expect(verdicts[0]).toMatch(/^\[RELAY\] VERDICT=CANNOT-JUDGE /);
+      expect(verdicts[0]).toMatch(WHY[kind]);
+      expect(r.out).toMatch(new RegExp(`mail not read: ${WHY[kind].source}\\. Mail may be waiting: call get_messages\\.`));
+      for (const [other, re] of Object.entries(WHY)) if (other !== kind) expect(verdicts[0], `not the words for "${other}"`).not.toMatch(re);
+      expect(r.out, "no mail is claimed as shown").not.toMatch(/pr2 summary mail/);
+      await stop(o.child);
+    }, 120_000);
+
+    // The cap is pinned in the SOURCE: a row that raced a slow python3 against it would fail on a slow runner.
+    it("its cap is 2 s, as the other python3 parse of an owner answer", () => {
+      const src = fs.readFileSync(path.join(REPO, "hooks", hook), "utf-8");
+      expect(src.match(/relay_budget_for "the owner answer summary" \d+ margin/g)).toEqual(['relay_budget_for "the owner answer summary" 2 margin']);
+    });
+  });
 
   it("the owner EXITED (its record left behind) → no `http`, a named skip, never sqlite3", async () => {
     const c = newCase("stdio-exited");
