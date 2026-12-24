@@ -22,7 +22,7 @@ import type { Server as HttpServer } from "http";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { startArgvSampler, argvSamplerProbe, argvVerdict } from "./_helpers/argv-sampler.js";
 import { reportCoverageGap } from "./_helpers/coverage-gap.js";
-import { raceNoteSpawn, raceNotesIn, raceReport } from "./_helpers/race-note.mjs";
+import { describeRacer, raceNoteSpawn, raceNotesIn, raceReport } from "./_helpers/race-note.mjs";
 
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pr-d-")));
 process.env.RELAY_DB_PATH = path.join(ROOT, "relay.db");
@@ -291,21 +291,22 @@ describe("the daemon's start (Q4, Q5, Q8)", () => {
   });
 });
 
-/** One racing process: it waits for `go`, then makes sure the secret exists and reads it. `plant` (tests only): JS run before the wait. */
-function raceChild(dir: string, plant = ""): string {
+/** One racing process: it waits for `go`, then makes sure the secret exists and reads it. `plant` (the rows below only): JS run at that point. */
+function raceChild(dir: string, plant: { first?: string; tools?: string; afterGo?: string } = {}): string {
   const dist = (f: string) => JSON.stringify(pathToFileURL(path.resolve("dist", f)).href);
   const helper = JSON.stringify(new URL("./_helpers/race-note.mjs", import.meta.url).href);
   // Windows: a system tool that fails says so on stderr, and whether PowerShell had reached our script (it changes no result).
-  const notes = `if (process.platform === "win32") { const seams = (await import(${dist("fs-perms.js")})).fsPermsSeamsForTests; let inner = (await import(${dist("system-binary.js")})).spawnSystem; ${plant} seams.spawn = (await import(${helper})).raceNoteSpawn(inner, (l) => process.stderr.write(l)); }`;
-  return `const { ensureMintSecret, readMintSecret } = await import(${dist("mint-secret.js")}); ${notes} const go = Number(process.argv[1]); while (Date.now() < go) {} try { ensureMintSecret(${JSON.stringify(dir)}); console.log("OK " + readMintSecret(${JSON.stringify(dir)})); } catch (e) { console.log("ERR " + e.message); }`;
+  const notes = `if (process.platform === "win32") { const seams = (await import(${dist("fs-perms.js")})).fsPermsSeamsForTests; let inner = (await import(${dist("system-binary.js")})).spawnSystem; ${plant.tools ?? ""} seams.spawn = (await import(${helper})).raceNoteSpawn(inner, (l) => process.stderr.write(l)); }`;
+  return `${plant.first ?? ""} const { ensureMintSecret, readMintSecret } = await import(${dist("mint-secret.js")}); ${notes} const go = Number(process.argv[1]); while (Date.now() < go) {} ${plant.afterGo ?? ""} try { ensureMintSecret(${JSON.stringify(dir)}); console.log("OK " + readMintSecret(${JSON.stringify(dir)})); } catch (e) { console.log("ERR " + e.message); }`;
 }
-const runRaceChild = (code: string, go: string) =>
+const runRaceChild = (code: string, go: string, program = process.execPath) =>
   new Promise<{ out: string; err: string }>((resolve) => {
-    const p = spawn(process.execPath, ["--no-warnings", "--input-type=module", "-e", code, go], { stdio: ["ignore", "pipe", "pipe"] });
+    const p = spawn(program, ["--no-warnings", "--input-type=module", "-e", code, go], { stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     let err = "";
     p.stdout.on("data", (d: Buffer) => (out += d));
     p.stderr.on("data", (d: Buffer) => (err += d));
+    p.on("error", () => {});
     p.on("close", () => resolve({ out: out.trim(), err }));
   });
 
@@ -325,7 +326,7 @@ describe("the secret file under concurrency", () => {
       const outs = ran.map((x) => x.out);
       const files = fs.existsSync(path.join(dir, "secrets")) ? fs.readdirSync(path.join(dir, "secrets")) : [];
       const good = outs.every((o) => o.startsWith("OK ")) && new Set(outs).size === 1 && files.join() === "mint.secret";
-      const why = `round ${round}: ${outs.join("\n")}${good ? "" : `\n${await raceReport({ from: Number(go), to, stderrs: ran.map((x) => x.err) })}`}`;
+      const why = `round ${round}:\n${ran.map((x, i) => describeRacer(i + 1, x)).join("\n")}${good ? "" : `\n${await raceReport({ from: Number(go), to, stderrs: ran.map((x) => x.err) })}`}`;
       expect(outs.filter((o) => !o.startsWith("OK ")), why).toEqual([]);
       expect(new Set(outs).size, why).toBe(1);
       expect(files, why).toEqual(["mint.secret"]);
@@ -413,6 +414,37 @@ describe("the race row's note: had our script started when PowerShell failed?", 
     expect(report).toMatch(/RACE-NOTE \{.*"started":false/);
   }, 60_000);
 
+  const raced = async (plant: Parameters<typeof raceChild>[1]) => describeRacer(8, await runRaceChild(raceChild(fs.mkdtempSync(path.join(ROOT, "racer-")), plant), "0"));
+
+  it("a racer that exits by itself with a code and no output is reported with that code and the LAST stage it reached", async () => {
+    expect(await raced({ first: "process.exit(7);" })).toMatch(/^racer 8: no output, exit 7 \(0x7\), \d+ ms, last stage none, stderr empty$/);
+    expect(await raced({ afterGo: "process.exit(7);" })).toMatch(/^racer 8: no output, exit 7 \(0x7\), \d+ ms, last stage go, stderr empty$/);
+    const died = { out: "", err: "", code: 3221225794, signal: null, spawnError: null, ms: 12 };
+    expect(describeRacer(8, died)).toBe("racer 8: no output, exit 3221225794 (0xC0000142), 12 ms, last stage none, stderr empty");
+  }, 60_000);
+
+  it("a good racer is reported with its answer and stage read; the secret is never on its stderr", async () => {
+    const dir = fs.mkdtempSync(path.join(ROOT, "racer-"));
+    const r = await runRaceChild(raceChild(dir), "0");
+    expect(r.out, r.err).toMatch(/^OK \S{20,}$/);
+    expect(describeRacer(1, r)).toMatch(/^racer 1: OK \S+, exit 0 \(0x0\), \d+ ms, last stage read, /);
+    expect(r.err).toMatch(/loaded[^]*go[^]*made[^]*read/);
+    expect(r.err).not.toContain(r.out.slice(3));
+  }, 60_000);
+
+  it("a racer's stderr is in its line: the first 2,000 characters, then the end, without the note and stage lines", async () => {
+    const line = await raced({ first: `process.stderr.write("the first words " + "x".repeat(5000) + '\\nRACE-NOTE {"a":1}\\nthe last words\\n'); await new Promise((r) => setTimeout(r, 200)); process.exit(1);` });
+    expect(line).toMatch(/^racer 8: no output, exit 1 \(0x1\), \d+ ms, last stage none, stderr: the first words /);
+    expect(line).toMatch(/the last words$/);
+    expect(line).not.toContain("RACE-NOTE");
+    expect(line.length).toBeLessThan(2_700);
+  }, 60_000);
+
+  it("a racer that could not be started, and one ended by a signal, are reported as that", async () => {
+    expect(describeRacer(4, await runRaceChild("", "0", path.join(ROOT, "no-such-program")))).toMatch(/^racer 4: no output, not started \(.*ENOENT.*\), \d+ ms, last stage none, stderr empty$/);
+    expect(describeRacer(5, { out: "", err: "", code: null, signal: "SIGKILL", spawnError: null, ms: 3 })).toBe("racer 5: no output, signal SIGKILL, 3 ms, last stage none, stderr empty");
+  }, 60_000);
+
   it.runIf(process.platform === "win32")("Windows, the REAL PowerShell: a planted silent exit 1 before and after STARTED, and a good read with the same owner", () => {
     // `inner` gets the script as the wrapper made it: drop all of it, or stop it right after its first statement.
     const planted = (edit: (script: string) => string): Spawn =>
@@ -432,7 +464,7 @@ describe("the race row's note: had our script started when PowerShell failed?", 
     const dir = fs.mkdtempSync(path.join(ROOT, "race-note-"));
     const from = Date.now();
     const plant = `const real = inner; inner = (t, a, o) => real(t, t === "powershell" ? a.map((x, i) => (a[i - 1] === "-Command" ? "exit 1" : x)) : a, o);`;
-    const r = await runRaceChild(raceChild(dir, plant), "0");
+    const r = await runRaceChild(raceChild(dir, { tools: plant }), "0");
     expect(r.out, r.err).toMatch(/^ERR .*powershell exit 1 \(0x1\)/s);
     const report = await raceReport({ from, to: Date.now(), stderrs: [r.err] });
     expect(report).toMatch(/RACE-NOTE \{"tool":"powershell".*"started":false/);

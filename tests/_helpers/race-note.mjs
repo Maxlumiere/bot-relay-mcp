@@ -66,3 +66,6 @@ function events(log, from, to) {
   if (r.status !== 0) return `  could not be read (status ${r.status}): ${(r.stderr || r.error?.message || "").trim()}`;
   return r.stdout.trim().slice(0, 40_000) || "  (none)";
 }
+
+/** One racer of a failed round, for the assertion message. Today: its stdout, and nothing else. */
+export const describeRacer = (_n, r) => r.out;
