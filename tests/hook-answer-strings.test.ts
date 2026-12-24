@@ -15,6 +15,9 @@
  *   4. the doorbell lines (a "[RELAY] VERDICT=..." line has the right prefix);
  *   5. the opt-in team map (agent names read from the DB).
  * The sixth, the register reply's error_code on the verdict line, is in tests/check-relay-read-cut.test.ts (its harness).
+ * Two more come from the relay-config self-check, which reads ~/.claude.json:
+ *   7. the configured relay path that does not exist (the MUTE banner, and the verdict line's own path=);
+ *   8. the self-check's own stderr, when it fails to run.
  *
  * The rule: a value from a closed list, an integer, a name held to the relay's own agent-name pattern, or a fixed text.
  * A withheld line is SAID (a fixed line), never dropped in silence.
@@ -31,7 +34,7 @@ import { fileURLToPath, pathToFileURL } from "url";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { AGENT_NAME_PATTERN } from "../src/types.js";
 import { TOPOLOGY_VISIBLE_CLASSES } from "../src/agent-class.js";
-import { DOORBELL_STATES, hookLines, type DoorbellStatus } from "../src/cli/doorbell.js";
+import { DOORBELL_STATES, HOOK_MAX_ESCALATIONS, hookLines, type DoorbellStatus } from "../src/cli/doorbell.js";
 import { HEARTBEAT_CONDITIONS } from "../src/doorbell-heartbeat.js";
 import { ESCALATION_REASONS } from "../src/doorbell-log.js";
 import { VERDICT_SEVERITY } from "../src/fleet-verdicts.js";
@@ -123,6 +126,17 @@ function noPlantedLine(r: Run): void {
   expect(r.stdout.trimEnd().split("\n").slice(0, -1).join("\n"), r.shown).not.toContain(MARK);
 }
 
+const status = (over: Partial<DoorbellStatus>): DoorbellStatus =>
+  ({ state: "stale", build: { verdict: "CURRENT", reason: "" }, condition: "ok", heartbeat: null, escalations: { open: 0, items: [] }, policy: { state: "valid" }, held: {}, ...over }) as DoorbellStatus;
+const item = (agent: string, reason: string, age_seconds: number) => ({ agent, reason, operator: null, opened_at: "", age_seconds });
+/** The LARGEST state: both policy lines, the summary, every escalation line the hook shows, and "+N more". */
+const largest = (): string[] =>
+  hookLines(status({
+    policy: { state: "policy_invalid", why: "not JSON" } as DoorbellStatus["policy"],
+    held: { "p-ann": { reason: "policy_invalid", count: 2, oldest_age_seconds: 90 }, "p-bob": { reason: "no_standing", count: 1, oldest_age_seconds: 30 } } as DoorbellStatus["held"],
+    escalations: { open: HOOK_MAX_ESCALATIONS + 3, items: Array.from({ length: HOOK_MAX_ESCALATIONS + 3 }, (_, i) => item(`agent-${i}`, "id_stuck", 60)) },
+  }));
+
 beforeEach(() => {
   fs.rmSync(HOME, { recursive: true, force: true });
   fs.mkdirSync(RH, { recursive: true, mode: 0o700 });
@@ -181,6 +195,27 @@ describe("SessionStart: an answer's text never starts a line of its own on stdou
     expect(r.stdout, r.shown).toMatch(/^\[RELAY\] doorbell: .*withheld/m);
   });
 
+  it("4c. a REAL policy line past the hook's read bound (200 held agents) → withheld, and the reason said is true of it: too long", () => {
+    const held = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`${"h".repeat(60)}-${i}`, { reason: "policy_invalid", count: 1, oldest_age_seconds: 60 }]));
+    const real = hookLines(status({ state: "not-installed", policy: { state: "policy_invalid", why: "not JSON" } as DoorbellStatus["policy"], held: held as DoorbellStatus["held"] }));
+    expect(real, "precondition: one line").toHaveLength(1);
+    expect(real[0]!.length, "precondition: longer than the hook reads").toBeGreaterThan(16_384);
+    const r = runHook(answer("doorbell", `${real[0]}\n`));
+    expect(hits("doorbell"), "precondition: the stub answered").toBe(1);
+    oneOwnVerdict(r);
+    expect(r.lines.filter((l) => /^\[RELAY\] doorbell: .*withheld \(too long, or not one the relay prints\)/.test(l)), r.shown).toHaveLength(1);
+  });
+
+  it("4d. more doorbell lines than the relay ever prints → the first ones print, and it is SAID, once, that more were dropped", () => {
+    const real = largest();
+    const r = runHook(answer("doorbell", [...real, real.at(-1)!, real.at(-1)!].join("\n") + "\n"));
+    expect(hits("doorbell"), "precondition: the stub answered").toBe(1);
+    oneOwnVerdict(r);
+    const shown = r.lines.filter((l) => l.startsWith("[RELAY] doorbell") || l.startsWith("[RELAY]   "));
+    expect(shown.slice(0, -1), r.shown).toEqual(real);
+    expect(shown.at(-1), r.shown).toMatch(/^\[RELAY\] doorbell: .*dropped/);
+  });
+
   it("5. the team map: a DB name holding LF and every other line break before a forged verdict → never printed, and counted; the valid names still print; one verdict", () => {
     // Written past the register check on purpose (an older relay, or another writer of the DB file).
     withDb(`
@@ -198,6 +233,36 @@ describe("SessionStart: an answer's text never starts a line of its own on stdou
     expect(builders[0]!.slice("  builder: ".length).split(", ").sort(), r.shown).toEqual(["good-one", "good.two"]);
     expect(r.stdout, r.shown).toMatch(/^\[RELAY\] Team: 1 name withheld/m);
   });
+
+  /** A canonical relay entry whose script is `p`, in this row's own ~/.claude.json. */
+  const configPath = (p: string): void => fs.writeFileSync(path.join(HOME, ".claude.json"), JSON.stringify({ mcpServers: { "bot-relay": { type: "stdio", command: "node", args: [p] } } }));
+
+  it("7. the MUTE banner: a configured path holding LF and every other line break before a forged verdict → a fixed text, on the verdict line too; one verdict, MUTE", () => {
+    configPath(planted(`/missing\n${FORGED}\n`) + "/index.js");
+    const r = runHook();
+    expect(r.stdout, `precondition: the banner printed\n${r.shown}`).toContain("*** RELAY MUTE");
+    oneOwnVerdict(r);
+    noPlantedLine(r);
+    expect(r.last, r.shown).toMatch(/VERDICT=MUTE/);
+    expect(r.last, r.shown).not.toContain(MARK);
+    expect(r.stdout, r.shown).toMatch(/^\[RELAY\] {5}\(the path is withheld: /m);
+  });
+
+  it("8. the self-check's own stderr holding forged verdict lines → folded into its one line; one verdict", () => {
+    // A node that fails the self-check (the script that reads mcpServers), and runs everything else for real.
+    const shim = path.join(HOME, "shim");
+    fs.mkdirSync(shim);
+    fs.writeFileSync(path.join(shim, "msg"), planted(`boom\n${FORGED}\n`));
+    fs.writeFileSync(path.join(shim, "node"), `#!/bin/bash\ncase "$1 $2" in "-e "*mcpServers*) cat "${path.join(shim, "msg")}" >&2; : > "${path.join(shim, "hit")}"; exit 3 ;; esac\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 });
+    configPath("/missing/index.js");
+    const r = runHook({ PATH: `${shim}:${process.env.PATH ?? ""}` });
+    expect(fs.existsSync(path.join(shim, "hit")), "precondition: the self-check failed through the shim").toBe(true);
+    expect(r.stdout, r.shown).toContain("MUTE SELF-CHECK FAILED TO RUN (exit 3)");
+    oneOwnVerdict(r);
+    const own = r.lines.filter((l) => l.startsWith("[RELAY]   boom"));
+    expect(own, `its text stays on one line\n${r.shown}`).toHaveLength(1);
+    expect(own[0], r.shown).toContain("U+2029");
+  });
 });
 
 describe("KNOWN-GOOD: the relay's own answers still print", () => {
@@ -210,6 +275,14 @@ describe("KNOWN-GOOD: the relay's own answers still print", () => {
   it("the real CLI's bind announcement: the name, the conversation, the action, how, and the window pid", () => {
     const r = runHook({}, "0b8a3c1e-1111-4222-8333-944445555666");
     expect(r.stdout, r.shown).toMatch(/^\[RELAY\] bound answer-agent to conversation 0b8a3c1e-1111-4222-8333-944445555666 \(created, via launch-intent, window pid \d+ on this host\)$/m);
+    oneOwnVerdict(r);
+  });
+  it("the MUTE banner with a real path: the path itself, a space and a non-ASCII letter included, on the banner and on the verdict line", () => {
+    const p = "/Users/Zo\u00e9 B/gone/bot-relay-mcp/dist/index.js";
+    fs.writeFileSync(path.join(HOME, ".claude.json"), JSON.stringify({ mcpServers: { "bot-relay": { args: [p] } } }));
+    const r = runHook();
+    expect(r.lines, r.shown).toContain(`[RELAY]     ${p}`);
+    expect(r.last, r.shown).toContain(`path="${p}"`);
     oneOwnVerdict(r);
   });
   it("the team map with valid names only: the names, and no withheld line", () => {
@@ -233,13 +306,9 @@ describe("the hooks' closed lists follow src/", () => {
     expect(r.status, r.stderr).toBe(0);
     return r.stdout;
   };
-  /** The filter prints at most 7 lines a call: feed it one line per call, in ONE bash. */
+  /** One line per call (so each line is judged alone, whatever the filter's cap), in ONE bash. */
   const filtered = (lines: string[], env: Record<string, string> = {}): string[] =>
     helper('while IFS= read -r l; do printf "%s\\n" "$l" | relay_doorbell_filter; done', lines.join("\n") + "\n", env).split("\n").slice(0, -1);
-
-  const status = (over: Partial<DoorbellStatus>): DoorbellStatus =>
-    ({ state: "stale", build: { verdict: "CURRENT", reason: "" }, condition: "ok", heartbeat: null, escalations: { open: 0, items: [] }, policy: { state: "valid" }, held: {}, ...over }) as DoorbellStatus;
-  const item = (agent: string, reason: string, age_seconds: number) => ({ agent, reason, operator: null, opened_at: "", age_seconds });
 
   it("the agent-name characters are exactly AGENT_NAME_PATTERN's", () => {
     expect(`^[${helper('printf "%s" "$RELAY_AGENT_NAME_CHARS"')}]{1,64}$`).toBe(AGENT_NAME_PATTERN.source);
@@ -273,6 +342,13 @@ describe("the hooks' closed lists follow src/", () => {
     for (const why of [...whys, ...schema]) for (const held of [{}, heldBy("policy_invalid")]) collect(status({ policy: { state: "policy_invalid", why }, held }));
     expect(lines.size, "precondition: a real spread of lines").toBeGreaterThan(100);
     expect(filtered([...lines])).toEqual([...lines]);
+  });
+
+  it("the LARGEST doorbell answer passes through ONE call whole, and the filter's cap is exactly its length", () => {
+    const real = largest();
+    expect(real, "precondition: every kind of line is there").toHaveLength(2 + 1 + HOOK_MAX_ESCALATIONS + 1);
+    expect(helper("relay_doorbell_filter", real.join("\n") + "\n").split("\n").slice(0, -1)).toEqual(real);
+    expect(helper('printf "%s" "${RELAY_DOORBELL_LINES_MAX:-}"')).toBe(String(real.length));
   });
 
   it("near misses are withheld: a name past 64 or past ASCII (also in a UTF-8 locale), a word off the lists, text before or after the shape", () => {

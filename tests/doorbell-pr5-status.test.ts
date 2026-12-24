@@ -315,7 +315,7 @@ describe("the SessionStart hook (the real check-relay.sh)", () => {
     expect(fs.readdirSync(mk).filter((f) => f.startsWith("leak."))).toEqual([]);
     expect(r.stdout).toMatch(/VERDICT=DEGRADED reason="[^"]*doorbell status: could not create a private temp file/);
   });
-  it("HARM (#304 R1 F8a): the hook relays ONLY the relay's own doorbell lines, at most 7, whatever the CLI prints (an injection boundary)", () => {
+  it("HARM (#304 R1 F8a): the hook relays ONLY the relay's own doorbell lines, at most 9 (the most it ever prints), whatever the CLI prints (an injection boundary)", () => {
     // A seamed copy whose linked bin/ is replaced by a stub bin/ (unlink removes the link, never its target).
     const hook = seamedCopy(path.join(home, "stub"));
     const copy = path.dirname(path.dirname(hook));
@@ -332,7 +332,7 @@ describe("the SessionStart hook (the real check-relay.sh)", () => {
     );
     const r = spawnSync("bash", [hook], { env: { ...process.env, HOME: home, RELAY_AGENT_NAME: "fx-probe", RELAY_DB_PATH: dbPath, RELAY_HTTP_PORT: "1", RELAY_WAKE_COVERAGE_STATUS_PATH: path.join(home, "wc.json"), RELAY_TEST_CLOCK: "0" }, encoding: "utf8", timeout: 20_000 });
     expect(r.stdout).not.toContain("INJECTED");
-    expect(r.stdout.split("\n").filter((l) => l.startsWith("[RELAY]   - stub-"))).toHaveLength(7);
+    expect(r.stdout.split("\n").filter((l) => l.startsWith("[RELAY]   - stub-"))).toHaveLength(9);
   });
   it("HARM (#304 R2 #1): a CLI that floods its output INSIDE its budget cannot stall the hook afterwards: the filter reads a BOUNDED input", () => {
     // 1,000,000 rejected lines, written well within the step's watchdog. Unbounded, the filter
