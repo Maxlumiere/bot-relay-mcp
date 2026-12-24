@@ -25,6 +25,11 @@
   these characters in such a value now becomes `?`. The wake-coverage line stays on one line the same way.
 - **Changed:** the WRONG INSTANCE banner and the Stop hook's watch re-arm text withhold a DB path that is not one line,
   and say so.
+- **Fixed (security):** every other line the hooks print with a value in it, on stdout or stderr, is one line too, and
+  at most 2048 bytes. A longer one is cut and says so. A very long value could use up a hook's whole time.
+- **Changed:** the command shown to release a dead binding puts the path in single quotes, so a shell runs nothing in it.
+- **Fixed:** the Stop hook withheld its re-arm command for a path with a no-break space. It gives it now, and when it
+  withholds one it names the part: the DB path or the relay CLI's.
 - **Fixed:** a doorbell policy line that named very many agents was withheld whole as too long. It names at most five,
   then "+N more".
 - **Fixed:** when the relay process that owns a wasm database had answered, but the Stop or PostToolUse hook's own step

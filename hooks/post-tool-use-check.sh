@@ -118,9 +118,6 @@ if [ -f "$RELAY_VERDICT_DIR/_verdict.sh" ]; then
   . "$RELAY_VERDICT_DIR/_verdict.sh"
 fi
 
-if [[ "$0" != *"/bot-relay-mcp/hooks/"* ]]; then
-  printf '%s\n' "[bot-relay hook WARNING] \$0 does not contain '/bot-relay-mcp/hooks/' — the install path may be truncated. Quote the command string in .claude/settings.json if the path contains spaces. \$0='$0'" >&2
-fi
 
 AGENT_NAME="${RELAY_AGENT_NAME:-}"
 AGENT_TOKEN="${RELAY_AGENT_TOKEN:-}"
@@ -132,6 +129,9 @@ HTTP_HOST="${RELAY_HTTP_HOST:-127.0.0.1}"
 HOOKS_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=./_vault-helpers.sh
 . "$HOOKS_DIR/_vault-helpers.sh"
+if [[ "$0" != *"/bot-relay-mcp/hooks/"* ]]; then
+  relay_say "[bot-relay hook WARNING] \$0 does not contain '/bot-relay-mcp/hooks/' — the install path may be truncated. Quote the command string in .claude/settings.json if the path contains spaces. \$0='$0'" stderr
+fi
 # This hook's INSTALLED timeout in seconds. The source of truth is
 # src/agent-cli-profiles.ts (the Claude profile's hook list); a test holds the two
 # equal, so a budget change there cannot silently outrun the read deadline here.
@@ -518,9 +518,9 @@ print(json.dumps({
 # endpoint, or the steady state). The verdict is unchanged: the mail was read, and the self-heal is best-effort.
 liveness_heal_skipped() {
   if [ "$2" -eq 124 ]; then
-    printf '%s\n' "[bot-relay] liveness self-heal skipped: $1 did not finish within ${RELAY_STEP_SECS}s" >&2
+    relay_say "[bot-relay] liveness self-heal skipped: $1 did not finish within ${RELAY_STEP_SECS}s" stderr
   else
-    printf '%s\n' "[bot-relay] liveness self-heal skipped: $1 failed" >&2
+    relay_say "[bot-relay] liveness self-heal skipped: $1 failed" stderr
   fi
 }
 
@@ -850,7 +850,7 @@ case "$F1_RC" in
     if [ -n "${RELAY_HTTP_HOST:-}" ] && ! relay_bearer_allowed; then
       # Hook PR 3 (as ruled): a loopback bearer is refused (the port-theft class) unless it is a trusted tunnel.
       MODE=remote
-      printf '%s\n' "[RELAY] mail not read: $(relay_bearer_refusal). Mail may be waiting: call get_messages." >&2
+      relay_say "[RELAY] mail not read: $(relay_bearer_refusal). Mail may be waiting: call get_messages." stderr
     elif [ -n "${RELAY_HTTP_HOST:-}" ]; then
       MODE=remote
       # #433 R1: pinned to the checked address, no curl config, no proxy.
@@ -899,7 +899,7 @@ case "$F1_RC" in
           SUMMARY=""
           MODE=owner-unproved
           F1_ERR="${RELAY_OWNER_WHY:-the owner door answer could not be read}"
-          printf '%s\n' "[RELAY] mail not read: ${F1_ERR}. Mail may be waiting: call get_messages." >&2
+          relay_say "[RELAY] mail not read: ${F1_ERR}. Mail may be waiting: call get_messages." stderr
         fi
       else
         RELAY_BUDGET_SKIPPED="${RELAY_BUDGET_SKIPPED:-the owner door read}"

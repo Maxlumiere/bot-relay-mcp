@@ -152,15 +152,52 @@ relay_verdict_raise() {
 # only distort a field inside the one line, never add a line. So a VALUE (a path, a port, another program's text) is
 # put into a reason or a detail through relay_verdict_value, which takes its quotes too: it cannot end its own field.
 # tests/hook-answer-strings.test.ts row 17 holds every hook to that.
-relay_one_line() { # TEXT — sets RELAY_ONE_LINE (no subshell: the emitter runs in the exit trap)
-  RELAY_ONE_LINE="${1//[[:cntrl:]]/?}"
-  RELAY_ONE_LINE="${RELAY_ONE_LINE//$'\xc2\x85'/?}"
+#
+# ONE LINE, AND BOUNDED. relay_one_line CUTS first and replaces after: bash's replacement is slower than linear, and an
+# uncut 10,000-character value once took longer than a hook's whole timeout. The caps are bytes (LC_ALL=C, so one set of
+# characters serves every locale): a line, a reason or a detail 2048, a value 1024. A cut is SAID ("...(cut)").
+# relay_say is the ONE printer for a line that holds a value and is read by a person or an agent.
+# Both functions are also in _vault-helpers.sh, which other scripts source without this file (this one sets an EXIT
+# trap): tests/hook-answer-strings.test.ts holds the two copies equal, byte for byte.
+# They are for TEXT only: a function that RETURNS data (a path, a token, JSON) prints it unchanged.
+relay_one_line() { # TEXT [CAP] — sets RELAY_ONE_LINE (no subshell: the verdict emitter runs in the exit trap)
+  local LC_ALL=C cap="${2:-2048}" i=0
+  RELAY_ONE_LINE="$1"
+  if [ "${#RELAY_ONE_LINE}" -gt "$cap" ]; then
+    RELAY_ONE_LINE="${RELAY_ONE_LINE:0:$cap}"
+    # A cut never leaves half a character: its last one goes whole (up to 3 continuation bytes, then the lead byte).
+    while [ "$i" -lt 3 ]; do
+      case "$RELAY_ONE_LINE" in *[$'\x80'-$'\xbf']) RELAY_ONE_LINE="${RELAY_ONE_LINE%?}" ;; *) break ;; esac
+      i=$((i + 1))
+    done
+    case "$RELAY_ONE_LINE" in *[$'\xc0'-$'\xff']) RELAY_ONE_LINE="${RELAY_ONE_LINE%?}" ;; esac
+    RELAY_ONE_LINE="${RELAY_ONE_LINE}...(cut)"
+  fi
+  RELAY_ONE_LINE="${RELAY_ONE_LINE//[[:cntrl:]]/?}"
+  RELAY_ONE_LINE="${RELAY_ONE_LINE//$'\xc2'[$'\x80'-$'\x9f']/?}"
   RELAY_ONE_LINE="${RELAY_ONE_LINE//$'\xe2\x80\xa8'/?}"
   RELAY_ONE_LINE="${RELAY_ONE_LINE//$'\xe2\x80\xa9'/?}"
 }
-relay_verdict_value() { # VALUE — prints it with no line break and no double quote (each becomes "?")
+relay_say() { # LINE [stderr] — prints LINE as exactly one line, on stdout or on stderr
   relay_one_line "$1"
+  if [ "${2:-}" = stderr ]; then printf '%s\n' "$RELAY_ONE_LINE" >&2; else printf '%s\n' "$RELAY_ONE_LINE"; fi
+}
+relay_verdict_value() { # VALUE — prints it with no line break and no double quote (each becomes "?"), 1024 bytes at most
+  local LC_ALL=C
+  relay_one_line "$1" 1024
   printf '%s' "${RELAY_ONE_LINE//\"/?}"
+}
+relay_verdict_store() { # REASON DETAIL — stores both, each one line within its cap. A detail over it is withheld whole
+  # (cut, it would lose the quote that ends its last field).
+  local LC_ALL=C
+  relay_one_line "$1"
+  RELAY_VERDICT_REASON="$RELAY_ONE_LINE"
+  if [ "${#2}" -gt 2048 ]; then
+    RELAY_VERDICT_DETAIL=' detail="withheld: too long"'
+  else
+    relay_one_line "$2"
+    RELAY_VERDICT_DETAIL="$RELAY_ONE_LINE"
+  fi
 }
 relay_verdict_word_ok() {
   case "$1" in
@@ -175,10 +212,7 @@ relay_verdict_set() {
     _w="CANNOT-JUDGE"
   fi
   RELAY_VERDICT="$_w"
-  relay_one_line "$_r"
-  RELAY_VERDICT_REASON="$RELAY_ONE_LINE"
-  relay_one_line "$_d"
-  RELAY_VERDICT_DETAIL="$RELAY_ONE_LINE"
+  relay_verdict_store "$_r" "$_d"
 }
 
 # Single machine-parseable line so Tether, Sentinel, the server-side absence
@@ -197,13 +231,13 @@ relay_emit_verdict() {
   # FAIL CLOSED: without that function there is no way to tell the main shell, so nothing is emitted.
   if ! declare -F relay_in_main_shell >/dev/null 2>&1 || ! relay_in_main_shell; then return 0; fi
   # The line is checked again here: a direct assignment to the variables bypasses relay_verdict_set, so an unknown
-  # word is refused (CANNOT-JUDGE, naming it) and every line break is neutralised.
+  # word is refused (CANNOT-JUDGE, naming it), and the reason and the detail are held to one line and to their caps.
   if ! relay_verdict_word_ok "$RELAY_VERDICT"; then
     RELAY_VERDICT_REASON="invalid verdict word refused (${RELAY_VERDICT}): ${RELAY_VERDICT_REASON}"
     RELAY_VERDICT="CANNOT-JUDGE"
   fi
-  relay_one_line "[RELAY] VERDICT=${RELAY_VERDICT} reason=\"${RELAY_VERDICT_REASON}\"${RELAY_VERDICT_DETAIL}"
-  _relay_verdict_line="$RELAY_ONE_LINE"
+  relay_verdict_store "$RELAY_VERDICT_REASON" "$RELAY_VERDICT_DETAIL"
+  _relay_verdict_line="[RELAY] VERDICT=${RELAY_VERDICT} reason=\"${RELAY_VERDICT_REASON}\"${RELAY_VERDICT_DETAIL}"
   if [ "$RELAY_VERDICT_STREAM" = "stderr" ]; then
     printf '%s\n' "$_relay_verdict_line" >&2
   else

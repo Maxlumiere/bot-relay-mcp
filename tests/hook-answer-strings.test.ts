@@ -488,6 +488,8 @@ describe("SessionStart: an answer's text never starts a line of its own on stdou
       expect(Buffer.byteLength(v.out), "a value: 1024 bytes and the mark").toBeLessThanOrEqual(1024 + "...(cut)".length);
       const line = writer('relay_say "$V"', "x".repeat(5_000), LC_ALL!);
       expect(line.out, "a line: 2048 bytes and the mark").toBe(`${"x".repeat(2_048)}...(cut)\n`);
+      // The cap counts BYTES in every locale: 1,500 accented letters are 3,000 bytes, and 1,023 of them (after the "a") fit.
+      expect(writer('relay_say "$V"', `a${"\u00e9".repeat(1_500)}`, LC_ALL!).out, `${LC_ALL}: bytes, not characters`).toBe(`a${"\u00e9".repeat(1_023)}...(cut)\n`);
       // Stored through the setter, and by a direct assignment: the emitter holds both to the same caps.
       for (const how of ['relay_verdict_set DEGRADED "$V" " k=\\"$V\\""', 'RELAY_VERDICT=DEGRADED; RELAY_VERDICT_REASON="$V"; RELAY_VERDICT_DETAIL=" k=\\"$V\\""'])
         expect(writer(`${how}; relay_emit_verdict`, "r".repeat(5_000), LC_ALL!).out, how).toBe(`[RELAY] VERDICT=DEGRADED reason="${"r".repeat(2_048)}...(cut)" detail="withheld: too long"\n`);
@@ -630,6 +632,35 @@ describe("SessionStart: an answer's text never starts a line of its own on stdou
 });
 
 describe("KNOWN-GOOD: the relay's own answers still print", () => {
+  /** The Codex start hook in a folder of its own, its registration refused. No relay is reached: a curl stub answers. */
+  const codexRefused = (helpers: Record<string, string>) => {
+    const d = fs.mkdtempSync(path.join(ROOT, "alone-"));
+    const hook = path.join(d, "hooks", "codex", "start.sh");
+    fs.mkdirSync(path.dirname(hook), { recursive: true });
+    fs.mkdirSync(path.join(d, "bin"));
+    fs.copyFileSync(path.join(REPO_ROOT, "hooks", "codex", "codex-session-start.sh"), hook);
+    for (const [f, text] of Object.entries(helpers)) fs.writeFileSync(path.join(d, "hooks", f), text);
+    const answer = JSON.stringify({ result: { isError: true, content: [{ type: "text", text: '{"error_code": "MINT_SECRET_REQUIRED"}' }] } });
+    fs.writeFileSync(path.join(d, "bin", "curl"), `#!/bin/bash\nprintf '%s\\n' 'data: ${answer}'\n`, { mode: 0o755 });
+    const r = spawnSync("bash", [hook], { env: { HOME: d, RELAY_HOME: path.join(d, "r"), PATH: `${path.join(d, "bin")}:${process.env.PATH}`, RELAY_AGENT_NAME: AGENT, RELAY_HTTP_PORT: "9" }, input: "", encoding: "utf-8", timeout: 30_000 });
+    expect(r.status, r.stderr).toBe(0);
+    const context = /"additionalContext": ("(?:[^"\\]|\\.)*")/.exec(r.stdout)?.[1];
+    expect(context, `the agent's context is there: ${r.stdout}`).toBeDefined();
+    return JSON.parse(context!) as string;
+  };
+
+  it("31. the Codex start hook without its helper files, and a refused registration: the agent still gets its context, with the reason", () => {
+    expect(codexRefused({})).toContain("REGISTRATION FAILED: you can read mail but CANNOT SEND.");
+    expect(codexRefused({})).toContain("read from <relay instance dir>/secrets/mint.secret");
+  });
+
+  it("32. the same context, when the secret file's path holds every line break: it stays one line", () => {
+    const helpers = { "_verdict.sh": fs.readFileSync(path.join(REPO_ROOT, "hooks", "_verdict.sh"), "utf-8"), "_vault-helpers.sh": `relay_mint_secret_file() { printf '%s' '${planted("/r")}\n${FORGED}/mint.secret'; }\n` };
+    const context = codexRefused(helpers);
+    expect(context, "precondition: the path reached it").toContain(MARK);
+    expect(context.split(/[\r\n\v\f\u0085\u2028\u2029]/)).toHaveLength(1);
+  });
+
   it("the real CLI's AMBIGUOUS fault → the reason and its fix on stdout", () => {
     fs.mkdirSync(path.join(RH, "instances", "a"), { recursive: true });
     const r = runHook();

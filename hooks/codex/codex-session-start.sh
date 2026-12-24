@@ -212,16 +212,19 @@ if command -v relay_owner_tool >/dev/null 2>&1 && command -v relay_where_load >/
       http|sqlite3)
         if [ -n "${RELAY_RES_OWNER_ENDPOINT:-}" ]; then CODEX_ROUTE=door; else CODEX_WHY="this DB has no valid owner record: restart the relay daemon if it is running"; fi
         ;;
-      *) CODEX_WHY="the relay CLI's DB verdict (${RELAY_RES_HOOK_DB:-none}) has no owner door" ;;
+      *)
+        relay_one_line "${RELAY_RES_HOOK_DB:-none}" 1024 # it goes into the agent's context, not only to stderr
+        CODEX_WHY="the relay CLI's DB verdict ($RELAY_ONE_LINE) has no owner door"
+        ;;
     esac
   elif relay_trusted_tunnel; then
     CODEX_ROUTE=curl
-    printf '%s\n' "[RELAY] bearer to a trusted tunnel on 127.0.0.1:${HTTP_PORT}: if the tunnel drops, another local user could take that port." >&2
+    relay_say "[RELAY] bearer to a trusted tunnel on 127.0.0.1:${HTTP_PORT}: if the tunnel drops, another local user could take that port." stderr
   else
     CODEX_WHY="no local relay DB, and no declared remote RELAY_HTTP_HOST (${RELAY_TUNNEL_HINT})"
   fi
   if [ "$CODEX_ROUTE" = none ]; then
-    printf '%s\n' "[RELAY] no credential is sent this session start: ${CODEX_WHY}." >&2
+    relay_say "[RELAY] no credential is sent this session start: ${CODEX_WHY}." stderr
     RELAY_CTX_WARNING="NOT REGISTERED by this hook: ${CODEX_WHY}. You can read mail; register through your MCP connection. "
     emit_context_and_exit
   fi
@@ -320,7 +323,7 @@ if [ "$SKIP_REGISTER_HANDOFF" -eq 0 ]; then
     # PR-D: the registration secret, and the token, ride curl's config on STDIN (never argv, never env).
     # #433 R1 P1-2 (as ruled): a remote is presented ITS OWN registration secret only, never the local one.
     if [ -n "${RELAY_VAULT_SCOPE:-}" ] && command -v relay_mint_secret_curl_config >/dev/null 2>&1 && ! relay_mint_secret_curl_config >/dev/null 2>&1; then
-      printf '%s\n' "[RELAY] no registration secret for the remote relay: $(relay_remote_mint_hint)." >&2
+      relay_say "[RELAY] no registration secret for the remote relay: $(relay_remote_mint_hint)." stderr
     fi
     REG_BODY=$({ command -v relay_mint_secret_curl_config >/dev/null 2>&1 && relay_mint_secret_curl_config || true; relay_token_config || true; } | curl ${RELAY_CURL_REMOTE[@]+"${RELAY_CURL_REMOTE[@]}"} -s -m 4 -K - -X POST "http://${HTTP_HOST}:${HTTP_PORT}/mcp" \
       "${REG_HEADERS[@]}" \
@@ -355,7 +358,9 @@ if [ "$SKIP_REGISTER_HANDOFF" -eq 0 ]; then
       RELAY_MINT_SECRET_FILE=$(relay_mint_secret_file 2>/dev/null) || RELAY_MINT_SECRET_FILE="<relay instance dir>/secrets/mint.secret"
       command -v relay_verdict_set >/dev/null 2>&1 \
         && relay_verdict_set "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$(relay_verdict_value "$RELAY_MINT_SECRET_FILE")\""
-      RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. The relay needs its registration secret to register the new name \"${AGENT_NAME}\" (MINT_SECRET_REQUIRED), read from ${RELAY_MINT_SECRET_FILE}: tell the operator that file is missing or unreadable. "
+      RELAY_ONE_LINE="$RELAY_MINT_SECRET_FILE" # without the helper files this is the fixed text above
+      command -v relay_one_line >/dev/null 2>&1 && relay_one_line "$RELAY_MINT_SECRET_FILE" 1024
+      RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. The relay needs its registration secret to register the new name \"${AGENT_NAME}\" (MINT_SECRET_REQUIRED), read from ${RELAY_ONE_LINE}: tell the operator that file is missing or unreadable. "
     else
       command -v relay_verdict_set >/dev/null 2>&1 \
         && relay_verdict_set "REGISTER_FAILED" "register_agent returned an error (for example the name is held by another live agent)" " agent=\"$AGENT_NAME\""

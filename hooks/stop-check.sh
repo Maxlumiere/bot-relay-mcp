@@ -136,9 +136,6 @@ if [ -f "$RELAY_VERDICT_DIR/_verdict.sh" ]; then
   . "$RELAY_VERDICT_DIR/_verdict.sh"
 fi
 
-if [[ "$0" != *"/bot-relay-mcp/hooks/"* ]]; then
-  printf '%s\n' "[bot-relay hook WARNING] \$0 does not contain '/bot-relay-mcp/hooks/' — the install path may be truncated. Quote the command string in .claude/settings.json if the path contains spaces. \$0='$0'" >&2
-fi
 
 # v2.6.1 — vault helpers (token vault) sourced from a single file (functions
 # only: sourcing reads nothing, so stdin is still untouched). The DB path is NOT
@@ -147,6 +144,9 @@ fi
 HOOKS_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=./_vault-helpers.sh
 . "$HOOKS_DIR/_vault-helpers.sh"
+if [[ "$0" != *"/bot-relay-mcp/hooks/"* ]]; then
+  relay_say "[bot-relay hook WARNING] \$0 does not contain '/bot-relay-mcp/hooks/' — the install path may be truncated. Quote the command string in .claude/settings.json if the path contains spaces. \$0='$0'" stderr
+fi
 # This hook's INSTALLED timeout in seconds. The source of truth is
 # src/agent-cli-profiles.ts (the Claude profile's hook list); a test holds the two
 # equal. Every blocking call below, the stdin read first, takes its timeout from
@@ -517,7 +517,7 @@ case "$F1_RC" in
     if [ -n "${RELAY_HTTP_HOST:-}" ] && ! relay_bearer_allowed; then
       # Hook PR 3 (as ruled): a loopback bearer is refused (the port-theft class) unless it is a trusted tunnel.
       MODE=remote
-      printf '%s\n' "[RELAY] mail not read: $(relay_bearer_refusal). Mail may be waiting: call get_messages." >&2
+      relay_say "[RELAY] mail not read: $(relay_bearer_refusal). Mail may be waiting: call get_messages." stderr
     elif [ -n "${RELAY_HTTP_HOST:-}" ]; then
       MODE=remote
       # #433 R1: pinned to the checked address, no curl config, no proxy.
@@ -561,7 +561,7 @@ case "$F1_RC" in
           SUMMARY=""
           MODE=owner-unproved
           F1_ERR="${RELAY_OWNER_WHY:-the owner door answer could not be read}"
-          printf '%s\n' "[RELAY] mail not read: ${F1_ERR}. Mail may be waiting: call get_messages." >&2
+          relay_say "[RELAY] mail not read: ${F1_ERR}. Mail may be waiting: call get_messages." stderr
         fi
       else
         RELAY_BUDGET_SKIPPED="${RELAY_BUDGET_SKIPPED:-the owner door read}"
@@ -600,7 +600,7 @@ fi
 # LOUD, not silent, and no block: a wake the agent cannot act on would only steal
 # the turn boundary. The operator sees it on stderr; PostToolUse tells the agent.
 if [ "$MODE" = unreadable ]; then
-  printf '%s\n' "[RELAY] relay unreadable: could not read the local relay DB for ${AGENT_NAME}; mail may be waiting (run: relay pending ${AGENT_NAME})" >&2
+  relay_say "[RELAY] relay unreadable: could not read the local relay DB for ${AGENT_NAME}; mail may be waiting (run: relay pending ${AGENT_NAME})" stderr
 fi
 
 # --- The WATCH re-arm heal (doorbell PR 7, plan §v6.1 (4)) --------------------
@@ -687,10 +687,13 @@ except OSError:
         pass
     done()  # cannot bound it to once: no heal
 how = "is hung (it stopped checking)" if w == "stale" else "is not running"
+# A command is given as it is, or withheld: never altered. The characters are those hooks/_verdict.sh replaces (C0, DEL,
+# C1, U+2028, U+2029), and a byte that is not text (Python holds it as a lone surrogate).
+odd = re.compile("[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029\\ud800-\\udfff]")
+withheld = [n for n, v in (("DB path", os.environ["DB"]), ("relay CLI path", os.environ["CLI"])) if odd.search(v)]
 check = "RELAY_DB_PATH=%s %s watch %s --arm-check" % (shlex.quote(os.environ["DB"]), shlex.quote(os.environ["CLI"]), os.environ["AN"])
-if not (os.environ["DB"] + os.environ["CLI"]).isprintable():
-    # Not one line of printable text (a line or paragraph separator, a control or format character): named, never quoted.
-    check = "relay watch %s --arm-check with this window\u0027s own RELAY_DB_PATH (the DB path is withheld: it is not one line of printable text)" % os.environ["AN"]
+if withheld:
+    check = "relay watch %s --arm-check with this window\u0027s own RELAY_DB_PATH (the %s is withheld: a line break, a control character or a byte that is not text)" % (os.environ["AN"], " and the ".join(withheld))
 sys.stdout.write("[RELAY] Your relay watch %s: mail will not wake this session while you are idle. Re-arm it: run %s and, if it says arm, run the command it gives as a BACKGROUND task (run_in_background)." % (how, check))
 for fd in fds:
     os.close(fd)
