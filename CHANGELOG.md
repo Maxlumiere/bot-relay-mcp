@@ -17,6 +17,8 @@
   given `--db-path`; the same goes for `--config`. With no relative setting in the environment, a relative path typed on
   the command line works as before.
 - **An empty typed `--config` is refused** (`--config=` or `--config ""`; exit 2). It is not taken for a path.
+- **Changed:** the error for a config file or a keyring that cannot be read names the file or the setting and the reason,
+  and quotes nothing of the content. The same holds for `relay doctor`.
 
 ### Relay mail reaches a session inside a frame, under the relay's notice
 

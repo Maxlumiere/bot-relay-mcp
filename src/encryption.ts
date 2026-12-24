@@ -194,11 +194,8 @@ function loadKeyring(): Keyring | null {
     try {
       raw = fs.readFileSync(envPath, "utf-8");
     } catch (err) {
-      throw new Error(
-        `RELAY_ENCRYPTION_KEYRING_PATH="${envPath}": cannot read — ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      );
+      // The value is not shown: a base64 key can start with "/", so a key written here can look like a full path.
+      throw new Error(`RELAY_ENCRYPTION_KEYRING_PATH: cannot read the file it names (${(err as NodeJS.ErrnoException).code ?? "unknown error"})`);
     }
     let parsed: any;
     try {
