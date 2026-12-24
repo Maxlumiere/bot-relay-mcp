@@ -169,7 +169,7 @@ describe("a start timeout says where the child was", () => {
 
 describe("KNOWN-GOOD: a start that succeeds", () => {
   /** Every timer the helper arms, through its own exported seam. */
-  async function withTimers<T>(run: () => Promise<T>): Promise<{ value: T; outstanding: number; created: number }> {
+  async function withTimers<T>(run: () => Promise<T>, onArm: (ms: number) => number = (ms) => ms): Promise<{ value: T; outstanding: number; created: number }> {
     const orig = { ...SDR.helperTimers };
     const live = new Set<unknown>();
     let created = 0;
@@ -178,7 +178,7 @@ describe("KNOWN-GOOD: a start that succeeds", () => {
       const h = orig.setTimeout(() => {
         live.delete(h);
         fn();
-      }, ms);
+      }, onArm(ms));
       live.add(h);
       return h;
     };
@@ -193,13 +193,33 @@ describe("KNOWN-GOOD: a start that succeeds", () => {
       Object.assign(SDR.helperTimers, orig);
     }
   }
-  for (const [when, delay] of [["before half the deadline", 100], ["DURING the half-deadline reading", 2_100]] as const) {
-    it(`ready ${when}: resolves, carries no reading, and leaves no timer`, async () => {
-      const out = await withTimers(() => SDR.spawnDaemonReady({ args: [STUCK], env: env("late", { STUCK_DELAY_MS: String(delay) }), timeoutMs: 4_000 }));
-      started.push(out.value.child);
-      expect(out.created).toBeGreaterThan(0);
-      expect(out.outstanding, "a timer of the helper's is still armed").toBe(0);
-      expect(out.value.stderr()).not.toContain("--- reading");
-    }, 20_000);
-  }
+  it("ready before half the deadline: resolves, carries no reading, and leaves no timer", async () => {
+    const file = path.join(tmp(), "ready");
+    fs.writeFileSync(file, "");
+    const out = await withTimers(() => SDR.spawnDaemonReady({ args: [STUCK], env: env("late", { STUCK_READY_FILE: file }), timeoutMs: 10_000 }));
+    started.push(out.value.child);
+    expect(out.created).toBeGreaterThan(0);
+    expect(out.outstanding, "a timer of the helper's is still armed").toBe(0);
+    expect(out.value.stderr()).not.toContain("--- reading");
+  }, 20_000);
+
+  it("ready DURING the half-deadline reading: the same, and the reading is stopped", async () => {
+    const file = path.join(tmp(), "ready");
+    let held = 0;
+    // The reading's own timers are the short ones (a gap between two samples). The first one is held for 8 s, and only
+    // then may the child say it is ready: so it always does while that reading is under way.
+    const out = await withTimers(
+      () => SDR.spawnDaemonReady({ args: [STUCK], env: env("late", { STUCK_READY_FILE: file }), timeoutMs: 10_000 }),
+      (ms) => {
+        if (ms > 100) return ms;
+        held++;
+        fs.writeFileSync(file, "");
+        return 8_000;
+      },
+    );
+    started.push(out.value.child);
+    expect(held, "one reading was under way when the child became ready").toBe(1);
+    expect(out.outstanding, "the reading's timer is still armed").toBe(0);
+    expect(out.value.stderr()).not.toContain("--- reading");
+  }, 20_000);
 });

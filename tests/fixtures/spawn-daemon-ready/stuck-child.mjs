@@ -14,10 +14,12 @@ if (mode === "fifo") {
   const parent = process.ppid;
   setInterval(() => process.ppid !== parent && process.exit(0), 50);
 } else if (mode === "late") {
-  // Ready on its own line after STUCK_DELAY_MS.
-  setTimeout(() => {
+  // Ready on its own line once STUCK_READY_FILE exists.
+  const poll = setInterval(() => {
+    if (!fs.existsSync(process.env.STUCK_READY_FILE)) return;
+    clearInterval(poll);
     process.stderr.write(`${new Date().toISOString()} [bot-relay] [info] HTTP server listening on http://${process.env.RELAY_HTTP_HOST}:${process.env.RELAY_HTTP_PORT}\n`);
-  }, Number(process.env.STUCK_DELAY_MS));
+  }, 10);
   setInterval(() => {}, 1_000);
 } else {
   process.exit(9);

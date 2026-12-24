@@ -23,6 +23,9 @@
  *     bind, not a destination, and a more specific listener on the same port answers a connection to it.
  *   - A child that exits before it is ready: a throw carrying its stderr and exit code. A child that is not ready by
  *     timeoutMs: it is killed, then a throw carrying its stderr and pid.
+ *     The message also says where the child WAS: a reading (tests/_helpers/start-readings.ts) at half the deadline and
+ *     one at the deadline, before the kill, then the ms from SIGKILL to close. They report; the verdict is already
+ *     decided when the second one starts.
  *   - Retried on a FRESH port (maxAttempts in all, then a throw) ONLY when the child exits with status 1 after the
  *     daemon's own main-listener record for this host:port (src/index.ts, onMainListenError: a complete [error] record
  *     whose message is that line, its " To fix:" remedy allowed). Any other EADDRINUSE (a side listener's, a quote of
@@ -35,6 +38,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import net from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import { getFreePort } from "./port.js";
+import { READING_MAX_MS, startReading, type Reading } from "./start-readings.js";
 
 /** How much of a child's stderr is kept (the tail): enough for any failure, bounded for a chatty daemon. */
 export const STDERR_TAIL = 64 * 1024;
@@ -46,12 +50,12 @@ export const SPAWN_READY_MAX_ATTEMPTS = 3;
 export const SPAWN_READY_KILL_WAIT_MS = 5_000;
 /**
  * How long a start with the defaults can take, in all, before it resolves or rejects: each attempt's deadline, times
- * the attempts, plus the wait for a killed child after the last deadline (review R2, #542: an EADDRINUSE exit ends an
- * attempt before its deadline and is retried; a deadline ends the start, after that wait). The port picks and spawns
- * add a few milliseconds more. A test that starts a daemon with the defaults budgets this ON TOP of its own work, or
- * its own timeout can cut the start short and lose the child.
+ * the attempts, plus the last reading and the wait for a killed child after the last deadline (review R2, #542: an
+ * EADDRINUSE exit ends an attempt before its deadline and is retried; a deadline ends the start, after that wait). The
+ * port picks and spawns add a few milliseconds more. A test that starts a daemon with the defaults budgets this ON TOP
+ * of its own work, or its own timeout can cut the start short and lose the child.
  */
-export const SPAWN_READY_WORST_MS = SPAWN_READY_TIMEOUT_MS * SPAWN_READY_MAX_ATTEMPTS + SPAWN_READY_KILL_WAIT_MS;
+export const SPAWN_READY_WORST_MS = SPAWN_READY_TIMEOUT_MS * SPAWN_READY_MAX_ATTEMPTS + READING_MAX_MS + SPAWN_READY_KILL_WAIT_MS;
 
 export interface SpawnDaemonReadyOptions {
   /** The arguments after node (e.g. [dist/index.js]). The program is process.execPath (behind `wrapper`, if given). */
@@ -234,6 +238,17 @@ function closedWithin(child: ChildProcess, ms: number): Promise<void> {
   });
 }
 
+/** SIGKILL, then the bounded wait for the child to be gone: the line that says how long that took. */
+async function killAndTime(child: ChildProcess): Promise<string> {
+  const gone = (): boolean => child.exitCode !== null || child.signalCode !== null;
+  if (gone()) return "--- SIGKILL to close: not sent, the child exited by itself after the deadline";
+  const t0 = performance.now();
+  child.kill("SIGKILL");
+  await closedWithin(child, SPAWN_READY_KILL_WAIT_MS);
+  const ms = Math.round(performance.now() - t0);
+  return gone() ? `--- SIGKILL to close: ${ms} ms` : `--- SIGKILL to close: NOT closed after ${ms} ms`;
+}
+
 type Outcome = { kind: "ready"; child: ChildProcess; tail: () => string } | { kind: "in-use"; tail: string };
 
 /** One attempt on one port: ready, the main listener's EADDRINUSE (the child has exited), or a throw. */
@@ -253,6 +268,8 @@ function attemptOnce(opts: SpawnDaemonReadyOptions, host: string, port: number, 
     const done = (): void => {
       settled = true;
       helperTimers.clearTimeout(timer);
+      helperTimers.clearTimeout(halfTimer);
+      half?.cancel();
       child.off("close", onClose);
       child.off("error", onError);
     };
@@ -281,17 +298,25 @@ function attemptOnce(opts: SpawnDaemonReadyOptions, host: string, port: number, 
       const text = tail.text();
       reject(new SpawnDaemonError(withStderr(`spawnDaemonReady: could not start the child: ${err.message}`, text), text, ctx.n, ctx.ports, child.pid));
     };
+    const target = { pid: child.pid, wrapped: opts.wrapper !== undefined, dbPath: opts.env.RELAY_DB_PATH };
+    let half: Reading | undefined;
+    const halfTimer = helperTimers.setTimeout(() => {
+      half = startReading(`at half the deadline (${timeoutMs / 2} ms)`, target, helperTimers);
+    }, timeoutMs / 2);
     const timer = helperTimers.setTimeout(() => {
       if (settled) return;
       done();
-      // Kill it and wait for it to be gone (bounded, cleaned up either way), so a give-up never leaves a daemon behind.
-      child.kill("SIGKILL");
-      void closedWithin(child, SPAWN_READY_KILL_WAIT_MS).then(() => {
-        const text = tail.text();
-        reject(new SpawnDaemonError(
-          withStderr(`spawnDaemonReady: the child did not report listening on ${where} within ${timeoutMs} ms (killed)`, text),
-          text, ctx.n, ctx.ports, child.pid,
-        ));
+      // The verdict is decided. Say where the child is, then kill it and wait for it to be gone (bounded, cleaned up
+      // either way), so a give-up never leaves a daemon behind.
+      const last = startReading(`at the deadline (${timeoutMs} ms)`, target, helperTimers, () => {
+        void killAndTime(child).then((killed) => {
+          const text = tail.text();
+          const readings = [...(half?.lines() ?? []), ...last.lines(), killed].join("\n");
+          reject(new SpawnDaemonError(
+            withStderr(`spawnDaemonReady: the child did not report listening on ${where} within ${timeoutMs} ms (killed)\n${readings}`, text),
+            text, ctx.n, ctx.ports, child.pid,
+          ));
+        });
       });
     }, timeoutMs);
 
@@ -359,10 +384,11 @@ export class ContenderTimeoutError extends Error {
  * Each contender resolves READY on its own listening line (readinessScanner) while alive, or EXITED with its code,
  * signal, stderr tail and `inUse`. It is never retried and never thrown, because an exit is an expected outcome here,
  * unlike spawnDaemonReady. A contender neither ready nor exited by `timeoutMs` is killed (SIGKILL, then a bounded
- * wait), and the call rejects with ContenderTimeoutError naming every stderr. No timer of the helper's stays armed
- * after it settles.
+ * wait), and the call rejects with ContenderTimeoutError naming every stderr, and where each one was (the same two
+ * readings as spawnDaemonReady's; a record's own `dbPath`, if it has one, names the DB files to stat). No timer of the
+ * helper's stays armed after it settles.
  */
-export async function spawnContenders<T extends { child: ChildProcess }>(
+export async function spawnContenders<T extends { child: ChildProcess; dbPath?: string }>(
   n: number,
   start: (port: number, host: string) => T,
   opts: { host?: string; timeoutMs?: number; pickPort?: () => Promise<number> } = {},
@@ -384,6 +410,8 @@ export async function spawnContenders<T extends { child: ChildProcess }>(
   const settled: Array<ContenderOutcome<T> | null> = recs.map(() => null);
   const tails = recs.map(() => new ByteTail(STDERR_TAIL));
   const cleanups: Array<() => void> = [];
+  const halves: Array<Reading | undefined> = recs.map(() => undefined);
+  const targetOf = (i: number) => ({ pid: recs[i]!.child.pid, wrapped: false, dbPath: recs[i]!.dbPath });
   const each = recs.map(
     (rec, i) =>
       new Promise<void>((done) => {
@@ -394,6 +422,7 @@ export async function spawnContenders<T extends { child: ChildProcess }>(
         const finish = (o: ContenderOutcome<T>): void => {
           if (settled[i]) return;
           settled[i] = o;
+          halves[i]?.cancel();
           cleanup();
           done();
         };
@@ -425,21 +454,31 @@ export async function spawnContenders<T extends { child: ChildProcess }>(
       }),
   );
 
+  const halfTimer = helperTimers.setTimeout(() => {
+    recs.forEach((_, i) => {
+      if (settled[i] === null) halves[i] = startReading(`at half the deadline (${timeoutMs / 2} ms)`, targetOf(i), helperTimers);
+    });
+  }, timeoutMs / 2);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<"timeout">((res) => {
     timer = helperTimers.setTimeout(() => res("timeout"), timeoutMs);
   });
   const result = await Promise.race([Promise.all(each).then(() => "all" as const), deadline]);
   helperTimers.clearTimeout(timer!);
+  helperTimers.clearTimeout(halfTimer);
+  for (const h of halves) h?.cancel();
   if (result === "all") return settled as Array<ContenderOutcome<T>>;
 
-  // The deadline: kill every contender still unsettled, wait (bounded) for each, and say what each said.
+  // The deadline: read where every contender still unsettled is, kill it, wait (bounded), and say what each said.
   const late = recs.map((rec, i) => ({ rec, i })).filter(({ i }) => settled[i] === null);
-  for (const { rec } of late) rec.child.kill("SIGKILL");
-  await Promise.all(late.map(({ rec }) => closedWithin(rec.child, SPAWN_READY_KILL_WAIT_MS)));
+  const lasts = await Promise.all(late.map(({ i }) => new Promise<Reading>((done) => {
+    const last = startReading(`at the deadline (${timeoutMs} ms)`, targetOf(i), helperTimers, () => done(last));
+  })));
+  const killed = await Promise.all(late.map(({ rec }) => killAndTime(rec.child)));
   for (const c of cleanups) c();
   throw new ContenderTimeoutError(
     `spawnContenders: ${late.length} of ${n} contender(s) neither ready nor exited within ${timeoutMs}ms (killed): ` +
-      late.map(({ i }) => `${host}:${ports[i]}: ${tails[i]!.text() || "(no stderr)"}`).join(" | "),
+      late.map(({ i }) => `${host}:${ports[i]}: ${tails[i]!.text() || "(no stderr)"}`).join(" | ") +
+      late.map(({ rec, i }, k) => ["", `=== where ${host}:${ports[i]} was (pid ${rec.child.pid}) ===`, ...(halves[i]?.lines() ?? []), ...lasts[k]!.lines(), killed[k]!].join("\n")).join(""),
   );
 }
