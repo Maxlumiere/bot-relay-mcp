@@ -545,6 +545,19 @@ jobs:
 
       - name: Build
         run: npm run build
+      # PROBE ONLY (never merged): the /health instrument's Windows measurement (design ruling on the INV-DB-01
+      # /health red). Rows 2 and 3a, 20 times; every owner check's attempts go to health-measure.jsonl.
+      - name: "PROBE: INV-DB-01 rows 2 and 3a x20 with the /health instrument (measure only)"
+        if: ${{ !cancelled() }}
+        env:
+          HEALTH_MEASURE_FILE: health-measure.jsonl
+        run: |
+          for ($i = 1; $i -le 20; $i++) {
+            npx vitest run --config vitest.serial.config.ts tests/inv-db-01-single-owner-blackbox.test.ts --testNamePattern "one owner: 3 concurrent owner daemons|3a \(amended" --reporter=dot
+            Write-Host "PROBE run $i exit $LASTEXITCODE"
+          }
+          node tools/ci/health-measure-summary.mjs health-measure.jsonl
+          exit 0
 
       - name: Registration secret + owner-only ACLs + the operator tripwire (Windows parity)
         run: npx vitest run tests/instance-sqlite-driver.test.ts tests/db-driver-header.test.ts tests/inv-db-01-header-no-fs.test.ts tests/wasm-persist-no-loss.test.ts tests/sec-23-backup-secrets.test.ts tests/pr-d-stdio-perms.test.ts tests/pr-d-mint-gate.test.ts tests/pr-d-init-mint.test.ts tests/pr-d-no-open-mint-in-tests.test.ts tests/pr-d-pair-private-write.test.ts tests/operator-tripwire.test.ts tests/operator-path-scan.test.ts tests/vitest-configs-extend-base.test.ts tests/sec-22-system-binaries.test.ts tests/sec-22-clean-env.test.ts tests/backup-archive.test.ts tests/path-walk.test.ts tests/path-walk-verdict-scan.test.ts --reporter=verbose
