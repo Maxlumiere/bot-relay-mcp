@@ -14,7 +14,7 @@
  * there is no CI infrastructure for those platforms. See
  * docs/cross-platform-spawn.md.
  */
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { linuxDriver } from "../src/spawn/drivers/linux.js";
 import { windowsDriver } from "../src/spawn/drivers/windows.js";
 import { macosDriver } from "../src/spawn/drivers/macos.js";
@@ -968,6 +968,31 @@ describe("the detached-spawn fix: the Windows picker never returns powershell (a
         expect(cmd.exec, `installed ${JSON.stringify(installed)}, override ${override}`).not.toBe(PS);
       }
     }
+  });
+
+  /** The relay's log lines for one build: logger.ts writes them to stderr. */
+  function warnsFor(installed: string[], override: string | null): { driver: string; warns: string[] } {
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const cmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(installed, override));
+      return { driver: cmd.driverName, warns: spy.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("RELAY_TERMINAL_APP=powershell")) };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it.each([
+    ["cmd", ["wt.exe", "powershell.exe", "cmd.exe"]],
+    ["wt", ["wt.exe", "powershell.exe"]],
+  ])("RELAY_TERMINAL_APP=powershell: exactly one warning, and it names the program picked (%s)", (picked, installed) => {
+    const r = warnsFor(installed, "powershell");
+    expect(r.driver).toBe(picked);
+    expect(r.warns).toHaveLength(1);
+    expect(r.warns[0]).toContain(`started through ${picked},`);
+  });
+
+  it("no such warning for any other override", () => {
+    for (const o of [null, "wt", "cmd"]) expect(warnsFor(["wt.exe", "powershell.exe", "cmd.exe"], o).warns, String(o)).toEqual([]);
   });
 
   it("with powershell and cmd installed and no wt, the default pick is cmd (it starts powershell inside)", () => {
