@@ -24,6 +24,7 @@
  * through `TerminalApi` at construction.
  */
 
+import { pathSettingsStop } from "./path-settings-stop.js";
 import { RestartPolicy, type RestartDecision } from "./restart-policy.js";
 import { tetherTerminalName } from "./terminal-targeting.js";
 
@@ -283,6 +284,8 @@ export class AgentManager {
     // Validate via buildSpawnEnv before any side effect so a bad
     // spec never half-spawns a terminal.
     const env = buildSpawnEnv(spec, this.inheritedEnv);
+    const stop = pathSettingsStop(env);
+    if (stop !== null) throw new Error(stop);
     const cmd = buildShellCommand(spec);
 
     this.spec = spec;

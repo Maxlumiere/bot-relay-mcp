@@ -40,6 +40,7 @@ import {
   type TetherConfig,
 } from "./config.js";
 import { readVaultToken } from "./vault-path.js";
+import { pathSettingsStop } from "./path-settings-stop.js";
 import { wireTransportDiagnostics } from "./transport-diagnostics.js";
 import { WakeGate, subscribeInboxes, type WakeObservation } from "./inbox-subscription.js";
 import {
@@ -470,6 +471,14 @@ let connectionErrorState = false;
  * unit-test import path.
  */
 let reconnectSupervisor: ReconnectSupervisor | undefined;
+/** Shows why Tether stopped, and what to do. The settings are the user's own paths, never a credential. */
+function showPathSettingsStop(what: string, reason: string): void {
+  log(`${what} stopped: ${reason}`);
+  void vscode.window.showErrorMessage(
+    `Tether: ${what} stopped. ${reason}. Correct it where VS Code gets its environment, then restart VS Code.`,
+  );
+}
+
 function isInErrorState(): boolean {
   return connectionErrorState;
 }
@@ -908,6 +917,20 @@ export async function connect(config: TetherConfig): Promise<void> {
     }
     return;
   }
+  const stop = pathSettingsStop(process.env as Record<string, string | undefined>);
+  if (stop !== null) {
+    // NOT the error state: the environment stays as it is until VS Code restarts, so the supervisor must not retry,
+    // and "run Reconnect" is not the remedy.
+    resetErrorState();
+    stopHealthPoll(); // there is no connection to watch
+    showPathSettingsStop("connection", stop);
+    if (statusBarItem) {
+      statusBarItem.text = "Tether: stopped (path setting)";
+      statusBarItem.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
+      statusBarItem.show();
+    }
+    return;
+  }
   // v0.4.1 — a fresh connect intentionally tears down the OLD transport. Raise
   // the intentional-disconnect window (so the old transport's onclose is
   // swallowed, not treated as a drop) and stop the health-poll before the
@@ -1331,6 +1354,11 @@ function buildTerminalApi(): TerminalApi {
 export async function promptForAgentSpec(
   context: vscode.ExtensionContext,
 ): Promise<{ spec: AgentSpec; tokenWasStored: boolean } | null> {
+  const stop = pathSettingsStop(process.env as Record<string, string | undefined>);
+  if (stop !== null) {
+    showPathSettingsStop("spawn", stop);
+    return null;
+  }
   const name = await vscode.window.showInputBox({
     title: "Tether: Spawn Agent — agent name",
     prompt:
