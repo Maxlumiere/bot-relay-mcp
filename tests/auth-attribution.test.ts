@@ -156,7 +156,7 @@ describe("v2.1 Phase 4q MED #3 — audit + rate-limit attribution", () => {
     expect(attributions).not.toContain("someone-else");
   });
 
-  it("(4) LOW #6: dispatcher params_summary captures channel_name, target_agent_name, revoker_name, content_preview", async () => {
+  it("(4) LOW #6: dispatcher params_summary captures channel_name, target_agent_name, revoker_name, content_len", async () => {
     // This test verifies the extended keys list in server.ts paramsSummary.
     const adminTok = await register("adm-low6", ["admin", "channels"]);
     await register("victim-low6", []);
@@ -180,7 +180,7 @@ describe("v2.1 Phase 4q MED #3 — audit + rate-limit attribution", () => {
       agent_name: "adm-low6",
     }, adminTok);
 
-    // send_message → content_preview + content_len
+    // send_message → content_len
     await rpc("send_message", {
       from: "adm-low6",
       to: "peer-low6",
@@ -197,11 +197,59 @@ describe("v2.1 Phase 4q MED #3 — audit + rate-limit attribution", () => {
     expect(joined).toMatch(/revoker_name/);
     expect(joined).toMatch(/target_agent_name/);
     expect(joined).toMatch(/channel_name/);
-    expect(joined).toMatch(/content_preview/);
     expect(joined).toMatch(/content_len/);
-    // content_preview is truncated to 40 chars — the 50+ char content above
-    // should NOT appear in full.
-    expect(joined).not.toContain("should be truncated because content is long");
+    // The text itself is not in the row, not even its start.
+    expect(joined).not.toMatch(/content_preview|hello from LOW/);
+  });
+
+  /** The dispatcher's own rows for one tool, as stored (nothing decrypted), oldest first. */
+  const rawRows = (tool: string) =>
+    getDb()
+      .prepare("SELECT params_summary, params_json, error FROM audit_log WHERE tool = ? AND params_summary LIKE '{%' ORDER BY rowid")
+      .all(tool) as Array<{ params_summary: string; params_json: string | null; error: string | null }>;
+  /** Every 6 characters in a row of `secret` that `text` holds. */
+  const pieces = (text: string, secret: string) => Array.from({ length: secret.length - 5 }, (_, i) => secret.slice(i, i + 6)).filter((p) => text.includes(p));
+
+  it("(5) a register_webhook row names the webhook by its host: accepted, refused, and not parsed", async () => {
+    const tok = await register("hook-owner", ["webhooks"]);
+    const [user, pass, where, query] = ["uSeRqQzZyY", "pAsSwWxXvV", "PaThKkJjHhGg", "QuErYmMnNoOp"];
+    const call = (url: string) => rpc("register_webhook", { url, event: "message.sent" }, tok);
+    expect((await call(`https://${user}:${pass}@1.1.1.1/${where}?key=${query}`)).success).toBe(true);
+    expect((await call(`https://${user}:${pass}@169.254.169.254/${where}?key=${query}`)).success).toBe(false);
+    expect((await call(`https://[${where}`)).success).toBe(false);
+    const rows = rawRows("register_webhook");
+    expect(rows.map((r) => JSON.parse(r.params_summary))).toEqual([
+      { event: "message.sent", url_host: "1.1.1.1" },
+      { event: "message.sent", url_host: "169.254.169.254" },
+      { event: "message.sent", url_host: null },
+    ]);
+    for (const s of [user, pass, where, query]) expect(pieces(JSON.stringify(rows), s)).toEqual([]);
+  });
+
+  it("(6) with an encryption key, the rows of the three sending tools hold the length of the text and none of it", async () => {
+    process.env.RELAY_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
+    try {
+      const tok = await register("writer", ["channels", "broadcast"]);
+      await register("reader", []);
+      const text = "ZqXwVyKjHgFdSpOiUzTrEwQmNbLk";
+      await rpc("create_channel", { name: "c6", creator: "writer" }, tok);
+      const sent = [
+        await rpc("send_message", { from: "writer", to: "reader", content: text }, tok),
+        await rpc("broadcast", { from: "writer", content: text }, tok),
+        await rpc("post_to_channel", { channel_name: "c6", from: "writer", content: text }, tok),
+      ];
+      expect(sent.map((r) => r.success)).toEqual([true, true, true]);
+      // KNOWN-GOOD: the key is in use.
+      expect(getDb().prepare("SELECT content FROM messages LIMIT 1").pluck().get()).toMatch(/^enc/);
+      for (const tool of ["send_message", "broadcast", "post_to_channel"]) {
+        const rows = rawRows(tool);
+        expect(rows, tool).toHaveLength(1);
+        expect(JSON.parse(rows[0].params_summary).content_len, tool).toBe(text.length);
+        expect(pieces(JSON.stringify(rows), text), tool).toEqual([]);
+      }
+    } finally {
+      delete process.env.RELAY_ENCRYPTION_KEY;
+    }
   });
 
   it("(3) register_agent bootstrap audit: agent_name records the new name being registered", async () => {
