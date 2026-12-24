@@ -100,11 +100,13 @@ describe("the peek listener's port on the LAN address", () => {
   });
 
   it("a 200 while the two port numbers DIFFER: fails as an unidentified listener, its answer named", async () => {
-    const port = await listen(answering(200, '{"status":"ok","who":"another relay"}'));
+    const port = await listen(answering(200, '{"status":"ok","protocol_version":"1.0","who":"another relay"}'));
     const a = await lanPortAnswer({ lan: LOOP, peekPort: port, mainPort: port + 1 });
     expect(a.ok, a.line).toBe(false);
     expect(a.line).toMatch(/unidentified listener/);
     expect(a.line).toContain("another relay");
+    // The same answer passes on the same number: the port rule alone failed it.
+    expect((await lanPortAnswer({ lan: LOOP, peekPort: port, mainPort: port })).ok).toBe(true);
   });
 
   it("the same port number, but the 200 is not a relay's /health: fails as an unidentified listener", async () => {
