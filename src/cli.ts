@@ -21,6 +21,7 @@
  * This module is a PURE function — no I/O, no process.exit, no side effects.
  * The caller (src/index.ts) decides whether to log, exit, or mutate env.
  */
+import path from "path";
 import { VERSION } from "./version.js";
 
 export interface CliFlags {
@@ -240,7 +241,7 @@ export function applyCliToEnv(
   if (flags.host !== undefined) env.RELAY_HTTP_HOST = flags.host;
   sources.http_host = classify("http_host", "RELAY_HTTP_HOST", flags.host, "http_host");
 
-  if (flags.config !== undefined) env.RELAY_CONFIG_PATH = flags.config;
+  if (flags.config !== undefined) env.RELAY_CONFIG_PATH = path.resolve(flags.config); // typed, so it names the folder the operator is in
   sources.config_path = classify(
     "config_path",
     "RELAY_CONFIG_PATH",

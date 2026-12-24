@@ -428,6 +428,10 @@ export async function remoteToken(host: string, port: number, agent: string, opt
 export async function defaultEndpoint(): Promise<{ host: string; port: number }> {
   let host = "127.0.0.1";
   let port = 3777;
+  // A refused path setting must not become "the default relay": it stops here, before any request.
+  const { pathSettingFault } = await import("../instance.js");
+  const fault = pathSettingFault();
+  if (fault) throw new Error(fault);
   try {
     const { loadConfig } = await import("../config.js");
     const cfg = loadConfig();

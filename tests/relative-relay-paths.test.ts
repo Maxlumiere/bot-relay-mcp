@@ -4,11 +4,11 @@
 // See LICENSE for full terms.
 
 /**
- * RELAY_HOME, RELAY_DB_PATH and RELAY_ENCRYPTION_KEYRING_PATH must be absolute. Each process has its own working
+ * RELAY_HOME, RELAY_DB_PATH, RELAY_CONFIG_PATH and RELAY_ENCRYPTION_KEYRING_PATH must be absolute. Each process has its own working
  * folder, so a relative value names a DIFFERENT mailbox (or key file) in each one, and one that whoever wrote that
  * folder chose. A `~` that no shell expanded (a config file's env block) is relative too.
  *
- * What the operator TYPES on a command line (`--db-path ./copy.db`) is theirs and names the folder they are in: it keeps
+ * What the operator TYPES on a command line (`--db-path ./copy.db`, `--config ./c.json`) is theirs and names the folder they are in: it keeps
  * working, as the full path.
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
@@ -16,17 +16,23 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import crypto from "crypto";
-import { spawnSync } from "child_process";
+import http from "http";
+import { spawn, spawnSync } from "child_process";
 import { fileURLToPath } from "url";
-import { resolveInstance } from "../src/resolve-instance.js";
+import { relativeSettingFault, resolveInstance } from "../src/resolve-instance.js";
 import { assertInstanceResolution, botRelayRoot, describeInstanceResolution, flatConfigPath } from "../src/instance.js";
 import { _resetKeyringCacheForTests, encryptContent } from "../src/encryption.js";
+import { configPathOverride, getConfigPath, loadConfig } from "../src/config.js";
+import { configPathFor, resolveInstanceConfigPath } from "../src/instance.js";
+import { nativeOpenVerdict } from "../src/sqlite-compat.js";
+import { defaultEndpoint } from "../src/cli/relay-client.js";
+import { applyCliToEnv, parseCliFlags } from "../src/cli.js";
 
 const RELAY_BIN = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), "bin", "relay");
 const RELATIVE = ["state", "./state", "../state", "~/.bot-relay", "."];
 const KEYS = [
   "HOME", "USERPROFILE", "RELAY_HOME", "RELAY_DB_PATH", "RELAY_INSTANCE_ID", "RELAY_CONFIG_PATH", "RELAY_ALLOW_LEGACY_FALLBACK",
-  "RELAY_ENCRYPTION_KEYRING", "RELAY_ENCRYPTION_KEYRING_PATH", "RELAY_ENCRYPTION_KEY",
+  "RELAY_ENCRYPTION_KEYRING", "RELAY_ENCRYPTION_KEYRING_PATH", "RELAY_ENCRYPTION_KEY", "RELAY_HTTP_HOST", "RELAY_HTTP_PORT",
 ] as const;
 
 let dir: string;
@@ -120,6 +126,56 @@ describe("the resolver refuses a relative relay home or DB path", () => {
   });
 });
 
+describe("the config path must be absolute", () => {
+  it("every reader refuses a relative RELAY_CONFIG_PATH although the file is there, with no errno on the error", () => {
+    fs.writeFileSync(path.join(work, "state", "config.json"), "{}");
+    const flat = resolveInstance({ env: { HOME: home, USERPROFILE: home } });
+    process.env.RELAY_CONFIG_PATH = "state/config.json";
+    for (const read of [getConfigPath, configPathOverride, resolveInstanceConfigPath, () => configPathFor(flat), loadConfig]) {
+      let err: unknown = null;
+      try {
+        read();
+      } catch (e) {
+        err = e;
+      }
+      expect(String(err)).toMatch(/RELAY_CONFIG_PATH.*absolute/);
+      expect((err as { code?: unknown }).code, "an ENOENT or ENOTDIR here would read as 'no config', which allows a native open").toBeUndefined();
+    }
+    process.env.RELAY_CONFIG_PATH = path.join(work, "state", "config.json");
+    expect(getConfigPath()).toBe(process.env.RELAY_CONFIG_PATH);
+  });
+
+  it("a database is not opened natively while the config path is refused: what it declares is unknown", () => {
+    const db = path.join(work, "state", "relay.db");
+    expect(nativeOpenVerdict(db, "the control's open")).toEqual({ ok: true });
+    process.env.RELAY_CONFIG_PATH = "state/config.json";
+    expect(nativeOpenVerdict(db, "a native open")).toMatchObject({ ok: false, kind: "unreadable", message: expect.stringMatching(/RELAY_CONFIG_PATH.*absolute/) });
+  });
+
+  it("it does not move the database, so the resolver does not look at it", () => {
+    expect(resolveInstance({ env: { HOME: home, USERPROFILE: home, RELAY_CONFIG_PATH: "state/config.json" } }).kind).toBe("flat");
+  });
+
+  it("KNOWN-GOOD: a typed --config is handed on as the full path", () => {
+    const parsed = parseCliFlags(["--config", "./state/config.json"]);
+    applyCliToEnv(parsed.flags, process.env);
+    expect(process.env.RELAY_CONFIG_PATH).toBe(path.join(work, "state", "config.json"));
+    expect(getConfigPath()).toBe(path.join(work, "state", "config.json"));
+  });
+});
+
+describe("on Windows an absolute path names its drive or its share", () => {
+  it.each(["\\folder", "/folder", "C:folder", "folder", "\\"])("%s is refused", (v) => {
+    expect(relativeSettingFault("RELAY_HOME", v, "win32")).toMatch(/RELAY_HOME.*absolute/);
+  });
+  it.each(["C:\\relay", "c:/relay", "\\\\files\\share\\relay", "//files/share/relay"])("%s is accepted", (v) => {
+    expect(relativeSettingFault("RELAY_HOME", v, "win32")).toBeNull();
+  });
+  it("elsewhere /folder is absolute", () => {
+    for (const p of ["linux", "darwin"] as const) expect(relativeSettingFault("RELAY_HOME", "/folder", p)).toBeNull();
+  });
+});
+
 describe("the keyring path must be absolute", () => {
   it("a relative path is refused by name although the file is there; the absolute path to the same file works", () => {
     const key = crypto.randomBytes(32).toString("base64");
@@ -175,5 +231,74 @@ describe("the relay CLI", () => {
     // default DB was made at home instead.
     expect(`${r.out}\n${r.err}`).not.toMatch(/unknown (option|argument|flag)|Usage:/i);
     expect(fs.existsSync(path.join(home, ".bot-relay", "relay.db"))).toBe(false);
+  });
+});
+
+/** A command that cannot load its config goes on with the default relay. A REFUSED setting must stop it before that. */
+describe("a refused setting is never replaced by the default relay", () => {
+  let server: http.Server;
+  let hits = 0;
+  let port = 0;
+  beforeEach(async () => {
+    hits = 0;
+    server = http.createServer((_q, r) => r.end("{}"));
+    server.on("connection", () => hits++);
+    await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+    port = (server.address() as { port: number }).port;
+  });
+  afterEach(async () => {
+    server.closeAllConnections();
+    await new Promise((ok) => server.close(ok));
+  });
+
+  /**
+   * As relay(), but async: the listener lives in THIS process. No row may get as far as opening a page: the suite's
+   * desktop tripwire (tests/_setup/operator-tripwire.ts) refuses the opener and fails the run.
+   */
+  async function relayAsync(args: string[], env: Record<string, string>) {
+    const child = spawn(process.execPath, [RELAY_BIN, ...args], {
+      cwd: work,
+      env: { PATH: process.env.PATH ?? "", HOME: home, USERPROFILE: home, RELAY_HTTP_PORT: String(port), ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let err = "";
+    child.stderr.on("data", (d: Buffer) => (err += d));
+    child.stdout.resume();
+    const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+    const status = await new Promise<number | null>((ok) => child.once("close", ok));
+    clearTimeout(timer);
+    return { status, err };
+  }
+  const token = { RELAY_AGENT_NAME: "someone", RELAY_AGENT_TOKEN: "t".repeat(32) };
+  const VERBS: [string, string[]][] = [
+    ["whoami", []],
+    ["send", ["other", "hello"]],
+    ["resolve", ["some-id"]],
+    ["fleet", ["--connectors"]],
+    ["open", []],
+  ];
+
+  // Not on Windows: its opener is started by absolute path, which no stand-in covers.
+  describe.skipIf(process.platform === "win32")("each verb", () => {
+    it.each(VERBS.flatMap(([v, a]) => ["RELAY_CONFIG_PATH", "RELAY_HOME"].map((k) => [v, k, a] as [string, string, string[]])))(
+      "relay %s with a relative %s: refused by name, nothing is asked",
+      async (verb, key, rest) => {
+        relay(["re-encrypt", "--from", "a", "--to", "b"]); // a real DB at home, so fleet reaches its request
+        const r = await relayAsync([verb, ...rest], { ...token, [key]: "state/x" });
+        expect(r.status, r.err).not.toBe(0);
+        expect(r.err).toMatch(new RegExp(`${key}.*absolute`));
+        expect(hits, "requests to the default relay").toBe(0);
+      },
+      60_000,
+    );
+
+    it("CONTROL: with no refused setting fleet does ask that listener, and another config fault still means the default relay", async () => {
+      relay(["re-encrypt", "--from", "a", "--to", "b"]);
+      await relayAsync(["fleet", "--connectors"], token);
+      expect(hits, "no fault").toBeGreaterThan(0);
+      process.env.RELAY_INSTANCE_ID = "missing"; // fleet itself never gets that far: it refuses to open the DB
+      expect(() => loadConfig(), "precondition: this config is a fault").toThrow();
+      expect(await defaultEndpoint()).toEqual({ host: "127.0.0.1", port: 3777 });
+    }, 60_000);
   });
 });

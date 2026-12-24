@@ -42,7 +42,7 @@ import { checkContainment, type ContainmentModel } from "./approved-roots.js";
  * they run, and a mismatch is VISIBLE instead of a silent divergence. A test
  * recomputes the hash: change either file and it tells you the new value.
  */
-export const RESOLVER_REVISION = "a8bf150994af";
+export const RESOLVER_REVISION = "7cd2ab8596db";
 
 /** The instance layout, written HERE only (a tripwire test holds that). */
 export const ACTIVE_INSTANCE_MARKER = "active-instance";
@@ -82,8 +82,13 @@ export function homeFor(env: ResolverEnv): string {
  * Why a path SETTING's value is refused, or null when it is absolute (an empty one counts as unset). Each process has its
  * own working folder, so a relative value would name a different file in each, chosen by whoever wrote that folder.
  */
-export function relativeSettingFault(name: string, value: string | undefined): string | null {
-  if (!value || path.isAbsolute(value)) return null;
+export function relativeSettingFault(name: string, value: string | undefined, platform: NodeJS.Platform = process.platform): string | null {
+  if (!value) return null;
+  if (platform === "win32") {
+    // "\\folder" is absolute for Node, but it depends on the current drive, so on the process: a drive or a share is needed.
+    const root = path.win32.parse(value).root;
+    if (path.win32.isAbsolute(value) && root !== "\\" && root !== "/") return null;
+  } else if (path.posix.isAbsolute(value)) return null;
   const tilde = value.startsWith("~") ? " (a leading ~ is expanded by a shell, not here)" : "";
   return `${name} ${JSON.stringify(value)} is not an absolute path: write the full path${tilde}, or unset it`;
 }
