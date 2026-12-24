@@ -11,6 +11,9 @@
   was not measured.
 - **Changed:** `RELAY_TERMINAL_APP=powershell` is still accepted. It now uses the `cmd` path, and the relay logs one
   warning per spawn saying so (at the `warn` level, so `RELAY_LOG_LEVEL=error` hides it).
+- **Changed:** a long kickstart now needs Windows Terminal. Without `wt`, a `RELAY_SPAWN_KICKSTART` that would push
+  cmd's command line past its 8191 characters stops the spawn with an error that names Windows Terminal. Before, such
+  a host got the PowerShell path, which cmd's line limit does not bind.
 
 ### Windows: programs are started by absolute path, never from the working folder
 

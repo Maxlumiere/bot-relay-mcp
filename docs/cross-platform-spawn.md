@@ -82,7 +82,7 @@ TypeScript-native driver. Tries two terminal hosts in order: Windows Terminal, t
 
 **Forward-slash CWD normalization:** paths like `C:/work/project` are converted to `C:\work\project` before invocation. The zod-level allowlist still applies.
 
-**Defense-in-depth quote escape (v1.9.1):** the PowerShell driver's `Set-Location -LiteralPath '<cwd>'` embedding doubles any `'` in cwd using PowerShell's own escape rule (`''`). Today zod rejects `'` in cwd outright; this escape is a defense-in-depth measure for any future schema relaxation.
+**Defense-in-depth quote escape (v1.9.1):** the PowerShell script's `Set-Location -LiteralPath '<cwd>'` embedding doubles any `'` in cwd using PowerShell's own escape rule (`''`). Today zod rejects `'` in cwd outright; this escape is a defense-in-depth measure for any future schema relaxation.
 
 **Install check (manual):**
 
