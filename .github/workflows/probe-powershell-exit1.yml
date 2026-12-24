@@ -1,0 +1,24 @@
+# PROBE, never merged: runs only on its own throwaway branch.
+name: Probe (powershell exit 1, no output)
+
+on:
+  push:
+    branches: ['probe/powershell-exit1']
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: powershell exit 1, no output (windows-2022)
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run build
+      - run: node tests/probe/powershell-exit1.mjs
