@@ -1,0 +1,24 @@
+# PROBE, never merged: runs only on its own throwaway branch.
+name: Probe (argv sampler, a kill by a stale pid)
+
+on:
+  push:
+    branches: ['probe/argv-sampler-stale-pid']
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: argv sampler, a kill by a stale pid (windows-2022)
+    runs-on: windows-2022
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run build
+      - run: node --no-warnings tests/probe/argv-sampler-stale-pid.mjs
