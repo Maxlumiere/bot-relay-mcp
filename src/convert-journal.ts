@@ -483,8 +483,8 @@ function recoverHotJournal(p: Pinned): void {
 function loadImage(SQL: any, bytes: Uint8Array): any {
   return new SQL.Database(Uint8Array.from(bytes));
 }
-/** integrity_check and every table's row count, on a loaded image. */
-function inventory(img: any): { integrity: string; counts: Record<string, number> } {
+/** integrity_check and every table's row count, on a loaded image. Exported for its test. */
+export function inventory(img: any): { integrity: string; counts: Record<string, number> } {
   const integrity = String(img.exec("PRAGMA integrity_check")[0]?.values[0]?.[0]);
   const counts: Record<string, number> = {};
   const tables = img.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")[0];

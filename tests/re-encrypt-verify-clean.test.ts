@@ -124,7 +124,7 @@ afterEach(async () => {
 
 describe("re-encrypt --verify-clean: no answer without the keys and the DB", () => {
   it.each<[string, () => Record<string, string>, RegExp]>([
-    ["a key file that is not JSON", () => (fs.writeFileSync(ringPath, "{ not json"), { ...OLD_NAMED, RELAY_ENCRYPTION_KEYRING_PATH: ringPath }), /malformed JSON/],
+    ["a key file that is not JSON", () => (fs.writeFileSync(ringPath, "{ not json"), { ...OLD_NAMED, RELAY_ENCRYPTION_KEYRING_PATH: ringPath }), /not valid JSON/],
     ["a key file that is missing", () => (fs.rmSync(ringPath), { ...OLD_NAMED, RELAY_ENCRYPTION_KEYRING_PATH: ringPath }), /cannot read/],
     ["two key sources at once", () => ({ ...OLD_NAMED, RELAY_ENCRYPTION_KEYRING_PATH: ringPath, RELAY_ENCRYPTION_KEY: OTHER }), /Multiple encryption key sources/],
     ["no key source at all", () => ({ ...OLD_NAMED }), /no encryption key is configured/],
@@ -213,11 +213,218 @@ describe("re-encrypt --verify-clean: every stored value is placed under a key, o
     expect(v.status).toBe(1);
   });
 
+  // What the relay can still read needs its key, whatever the spelling: base64 is read leniently.
+  const urlSafe = (v: string) => v.replace(/\+/g, "-").replace(/\//g, "_");
+  it.each<[string, (prefix: string, iv: string, body: string) => string]>([
+    ["a space before the IV", (x, iv, body) => `${x} ${iv}:${body}`],
+    ["a line break inside the payload", (x, iv, body) => `${x}${iv}:${body.slice(0, 8)}\n${body.slice(8)}`],
+    ["a line break at the end", (x, iv, body) => `${x}${iv}:${body}\n`],
+    ["the URL-safe alphabet", (x, iv, body) => `${x}${urlSafe(iv)}:${urlSafe(body)}`],
+  ])("a value the relay still opens is counted, by a backup too: %s", async (_what, spell) => {
+    await useKeys({ ...OLD_NAMED, RELAY_ENCRYPTION_KEYRING: BOTH });
+    const { decryptContent } = await import("../src/encryption.js");
+    const { scanCiphertextKeyIds } = await import("../src/backup-secrets.js");
+    for (const prefix of ["enc:old1:", "enc1:"]) {
+      let iv = "";
+      let body = "";
+      // Until both of the characters the URL-safe alphabet replaces are there.
+      while (!/\+/.test(iv + body) || !/\//.test(iv + body)) [, iv, body] = unnamed(OLD, "still read, and long enough").split(":");
+      const value = spell(prefix, iv, body);
+      expect(decryptContent(value)).toBe("still read, and long enough");
+      fs.rmSync(path.join(dir, "db"), { recursive: true });
+      fs.mkdirSync(path.join(dir, "db"));
+      await seedMessage(value);
+      await onDb((m) => expect(scanCiphertextKeyIds(m.getDb(), "old1").get("old1")?.rows, prefix).toBe(1));
+      const v = verify("old1", { ...OLD_NAMED, RELAY_ENCRYPTION_KEYRING: BOTH });
+      expect(v.stdout, v.stderr).not.toContain("Retirement SAFE.");
+      expect(v.stdout).toContain("messages.content");
+      expect(v.status).toBe(1);
+    }
+  });
+
+  it("a table whose name only looks like one of SQLite's own is read, by a backup too", async () => {
+    await useKeys({ RELAY_ENCRYPTION_KEYRING: ring("old1", { old1: OLD }) });
+    const { encryptContent } = await import("../src/encryption.js");
+    const { scanCiphertextKeyIds } = await import("../src/backup-secrets.js");
+    await onDb((m) => {
+      m.getDb().exec("CREATE TABLE sqliteXcontent (id TEXT PRIMARY KEY, body TEXT)");
+      m.getDb().prepare("INSERT INTO sqliteXcontent VALUES ('1', ?)").run(encryptContent("beside"));
+      expect(scanCiphertextKeyIds(m.getDb(), "old1").get("old1")?.rows).toBe(1);
+    });
+    const v = verify("old1", { RELAY_ENCRYPTION_KEYRING: BOTH });
+    expect(v.stdout, v.stderr).toMatch(/sqliteXcontent\.body: 1 {2}← blocks retirement[\s\S]*Retirement UNSAFE\./);
+    expect(v.status).toBe(1);
+  });
+
   it("the CURRENT key is never safe to retire, even with no value under it", async () => {
     await onDb(() => undefined);
     const v = verify("new1", { RELAY_ENCRYPTION_KEYRING: BOTH });
     expect(v.stdout, v.stderr).toMatch(/TOTAL: 0\. Retirement UNSAFE\.[^\n]*current key/);
     expect(v.status).toBe(1);
+  });
+});
+
+describe("re-encrypt --verify-clean: each kind of blocker says how to clear it, and only the kinds that are there", () => {
+  const MOVE = /relay re-encrypt --from old1 --to new1/;
+  const CANNOT_MOVE = /cannot move[^\n]*keep the key/i;
+  const LEGACY = /RELAY_ENCRYPTION_LEGACY_KEY_ID/;
+  const DAMAGED = /damaged[^\n]*docs\/key-rotation\.md/;
+  const DIGEST = /relay recover/;
+  const say = (out: string) => [MOVE, CANNOT_MOVE, LEGACY, DAMAGED, DIGEST].map((r) => r.test(out));
+
+  it("a value in a column the command moves", async () => {
+    await seedMessage(unnamed(OLD).replace(/^enc1:/, "enc:old1:"));
+    const v = verify("old1", { RELAY_ENCRYPTION_KEYRING: BOTH });
+    expect(say(v.stdout), v.stdout + v.stderr).toEqual([true, false, false, false, false]);
+  });
+  it("a value in a column it does not move, which is named", async () => {
+    await onDb((m) => {
+      m.getDb().exec("CREATE TABLE later_feature (id TEXT PRIMARY KEY, body TEXT)");
+      m.getDb().prepare("INSERT INTO later_feature VALUES ('1', ?)").run(unnamed(OLD).replace(/^enc1:/, "enc:old1:"));
+    });
+    const v = verify("old1", { RELAY_ENCRYPTION_KEYRING: BOTH });
+    expect(say(v.stdout), v.stdout + v.stderr).toEqual([false, true, false, false, false]);
+    expect(v.stdout).toMatch(/cannot move[^\n]*later_feature\.body/i);
+  });
+  it("a value in the old form whose key is unknown", async () => {
+    await seedMessage(unnamed(OTHER));
+    const v = verify("old1", { ...OLD_NAMED, RELAY_ENCRYPTION_KEYRING: BOTH });
+    expect(say(v.stdout), v.stdout + v.stderr).toEqual([false, false, true, true, false]);
+  });
+  it("a token digest", async () => {
+    await useKeys({ RELAY_ENCRYPTION_KEYRING: ring("old1", { old1: OLD }) });
+    await onDb((m) => void m.registerAgent("a", "r", []));
+    const v = verify("old1", { RELAY_ENCRYPTION_KEYRING: BOTH });
+    expect(say(v.stdout), v.stdout + v.stderr).toEqual([false, false, false, false, true]);
+  });
+  it("nothing blocks: none of them", async () => {
+    await seedMessage("plain text");
+    const v = verify("old1", { RELAY_ENCRYPTION_KEYRING: BOTH });
+    expect(say(v.stdout), v.stdout + v.stderr).toEqual([false, false, false, false, false]);
+    expect(v.status).toBe(0);
+  });
+  it("the remedy for a digest works, for an agent that never comes back: `relay recover`, then SAFE", async () => {
+    await useKeys({ RELAY_ENCRYPTION_KEYRING: ring("old1", { old1: OLD }) });
+    await onDb((m) => void m.registerAgent("gone", "r", []));
+    expect(verify("old1", { RELAY_ENCRYPTION_KEYRING: BOTH }).status).toBe(1);
+    const r = relay(["recover", "gone", "--yes"], { RELAY_ENCRYPTION_KEYRING: BOTH, RELAY_HTTP_PORT: "1" });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    const v = verify("old1", { RELAY_ENCRYPTION_KEYRING: BOTH });
+    expect(v.stdout, v.stderr).toContain("Retirement SAFE.");
+  });
+});
+
+describe("a key id is compared as it is written: `_` is not a wildcard, and case counts", () => {
+  const ID = "old_1";
+  const LOST = "oldX1";
+  const CASED = "OLD_1";
+  const under = (id: string, b64: string) => unnamed(b64, `under ${id}`).replace(/^enc1:/, `enc:${id}:`);
+  const RING = () => ring("new1", { new1: NEW, [ID]: OLD, [CASED]: OTHER });
+  let stored: Record<string, string> = {};
+  beforeEach(async () => {
+    stored = { [ID]: under(ID, OLD), [LOST]: under(LOST, crypto.randomBytes(32).toString("base64")), [CASED]: under(CASED, OTHER) };
+    await onDb((m) => {
+      for (const [id, v] of Object.entries(stored))
+        m.getDb().prepare("INSERT INTO messages (id, from_agent, to_agent, content, priority, status, created_at) VALUES (?, 'a', 'b', ?, 'normal', 'pending', ?)").run(id, v, new Date().toISOString());
+    });
+  });
+  const contents = async (): Promise<Record<string, string>> => {
+    let out: Record<string, string> = {};
+    await onDb((m) => {
+      out = Object.fromEntries((m.getDb().prepare("SELECT id, content FROM messages").all() as Array<{ id: string; content: string }>).map((r) => [r.id, r.content]));
+    });
+    return out;
+  };
+
+  it("the migration moves only the rows under that id; the others stay byte-equal", async () => {
+    const r = relay(["re-encrypt", "--from", ID, "--to", "new1", "--yes"], { RELAY_ENCRYPTION_KEYRING: RING() });
+    const now = await contents();
+    expect(now[LOST]).toBe(stored[LOST]);
+    expect(now[CASED]).toBe(stored[CASED]);
+    expect(now[ID], r.stdout + r.stderr).toMatch(/^enc:new1:/);
+    expect(r.stdout).toMatch(/plan: 1 row/);
+    expect(r.status).toBe(0);
+  });
+
+  it("the guide's SQL for a lost key purges only the rows under that id", async () => {
+    const guide = fs.readFileSync(path.join(REPO_ROOT, "docs", "key-rotation.md"), "utf-8");
+    const sql = [...guide.matchAll(/```sql\n([\s\S]*?)```/g)].map((m) => m[1]).filter((s) => s.includes("<lost_key_id>"));
+    expect(sql).toHaveLength(1);
+    await onDb((m) => m.getDb().exec(sql[0].replaceAll("<lost_key_id>", ID)));
+    const now = await contents();
+    expect(now[ID]).toBe("<purged>");
+    expect(now[LOST]).toBe(stored[LOST]);
+    expect(now[CASED]).toBe(stored[CASED]);
+  });
+});
+
+describe("a dry run says what opening the DB still does", () => {
+  it.each([["the DRY RUN line", ["--from", "old1", "--dry-run"]], ["--help", ["--help"]]])("%s", async (_what, args) => {
+    await seedMessage(unnamed(OLD).replace(/^enc1:/, "enc:old1:"));
+    const r = relay(["re-encrypt", ...args], { RELAY_ENCRYPTION_KEYRING: BOTH });
+    expect(r.stdout.replace(/\s+/g, " "), r.stderr).toMatch(/moves nothing[^.]*schema setup[^.]*purge of expired rows/i);
+    expect(r.stdout).not.toMatch(/no writes/);
+  });
+});
+
+describe("no piece of a key is printed when a keyring cannot be loaded", () => {
+  let KEY = "";
+  beforeEach(() => {
+    do KEY = crypto.randomBytes(32).toString("base64");
+    while (!/^[A-Z]/.test(KEY)); // a digit first would be read as a number, and Node quotes nothing
+  });
+  const cases: Array<[string, () => string, RegExp]> = [
+    ["a bare key in place of the JSON", () => KEY, /not valid JSON/],
+    ["a key without its quotes, inside the JSON", () => `{"current":"k1","keys":{"k1":${KEY}}}`, /not valid JSON/],
+    ["id and key swapped in the keys", () => JSON.stringify({ current: "k1", keys: { k1: NEW, [KEY]: "k2" } }), /entry 2 of "keys"[^\n]*must match/],
+    ["the key as the current id", () => JSON.stringify({ current: KEY, keys: { k1: KEY } }), /"current"[^\n]*must match/],
+  ];
+  it.each(cases.flatMap(([what, make, reason]) => (["inline", "file"] as const).map((how) => [what, how, make, reason] as const)))(
+    "%s (%s)",
+    async (_what, how, make, reason) => {
+      await seedMessage("plain text");
+      fs.writeFileSync(ringPath, make(), { mode: 0o600 });
+      const v = verify("k1", how === "inline" ? { RELAY_ENCRYPTION_KEYRING: make() } : { RELAY_ENCRYPTION_KEYRING_PATH: ringPath });
+      const out = v.stdout + v.stderr;
+      const pieces = Array.from({ length: KEY.length - 5 }, (_, i) => KEY.slice(i, i + 6)).filter((p) => out.includes(p));
+      expect(pieces).toEqual([]);
+      expect(v.stderr).toMatch(reason);
+      expect(v.status).toBe(2);
+    }
+  );
+});
+
+describe("the reader answers as it did: the same text, the same errors", () => {
+  const iv = crypto.randomBytes(12).toString("base64");
+  const body = crypto.randomBytes(32).toString("base64");
+  it.each<[string, () => string, string]>([
+    ["no key id separator", () => "enc:abc", "Malformed v2 ciphertext: missing key_id separator"],
+    ["no IV separator", () => "enc:not-ciphertext:abc", "Malformed v2 ciphertext: missing iv separator"],
+    ["no IV separator, old form", () => "enc1:abc", "Malformed v1 ciphertext: missing iv separator"],
+    ["a short IV", () => `enc:old1:AAAA:${body}`, 'Malformed ciphertext: bad iv or payload length (key_id="old1")'],
+    ["a short payload, old form", () => `enc1:${iv}:AAAA`, 'Malformed ciphertext: bad iv or payload length (key_id="old1")'],
+    ["a key that is not held, before its lengths", () => "enc:gone:AAAA:AAAA", 'Row is encrypted with key_id="gone" but that key is not in the keyring.'],
+    ["an id no keyring can hold", () => `enc:no such id:${iv}:${body}`, 'Row is encrypted with key_id="no such id" but that key is not in the keyring.'],
+  ])("%s", async (_what, value, error) => {
+    await useKeys({ ...OLD_NAMED, RELAY_ENCRYPTION_KEYRING: BOTH });
+    const { decryptContent } = await import("../src/encryption.js");
+    expect(() => decryptContent(value())).toThrow(error);
+  });
+  it("without a keyring, an encrypted value names its id, and plain text passes", async () => {
+    await useKeys({});
+    const { decryptContent } = await import("../src/encryption.js");
+    expect(() => decryptContent(`enc:old1:${iv}:${body}`)).toThrow('Row is encrypted (key_id="old1") but no keyring is configured.');
+    expect(() => decryptContent(`enc1:${iv}:${body}`)).toThrow('Row is encrypted (key_id="k1") but no keyring is configured.');
+    expect(decryptContent("encore: plain")).toBe("encore: plain");
+    expect(decryptContent(null)).toBeNull();
+  });
+  it("what the scan passes over: malformed values, and an id no keyring can hold", async () => {
+    const { scanCiphertextKeyIds } = await import("../src/backup-secrets.js");
+    await onDb((m) => {
+      m.getDb().exec("CREATE TABLE odd (v TEXT)");
+      for (const v of ["enc:abc", "enc:not-ciphertext", "enc1:abc", `enc:old1:AAAA:${body}`, `enc:no such id:${iv}:${body}`]) m.getDb().prepare("INSERT INTO odd VALUES (?)").run(v);
+      expect([...scanCiphertextKeyIds(m.getDb(), "old1").keys()]).toEqual([]);
+    });
   });
 });
 
