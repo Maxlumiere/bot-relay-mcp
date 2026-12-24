@@ -350,7 +350,11 @@ describe.skipIf(WIN_NO_BASH_HOOKS)("hook PR 2: the hooks read a stdio owner's ma
     skipped: /no time budget left for the owner answer summary/,
     unreadable: /the owner door answer could not be read/,
   };
-  describe.each(["stop-check.sh", "post-tool-use-check.sh"])("%s: the owner ANSWERED, but its answer was not read → the verdict names which of the three it was", (hook) => {
+  // The titles say "the Stop hook", not the file: CI's require-rows-passed.mjs needs each file name in exactly ONE title above.
+  describe.each([
+    ["Stop", "stop-check.sh"],
+    ["PostToolUse", "post-tool-use-check.sh"],
+  ])("the %s hook: the owner ANSWERED, but its answer was not read → the verdict names which of the three it was", (_event, hook) => {
     it.each([
       // `act` "" = the reading step must not run at all; "not json" = the hook's own reader gets an answer that does not parse
       ["cut", "sleep 10", {}],
