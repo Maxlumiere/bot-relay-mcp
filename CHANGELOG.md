@@ -25,6 +25,8 @@
   flags the new build takes. A shell or a wrapper is CANNOT-VERIFY, because it can change a setting where the gate cannot
   see it; before, such a job could get PASS. Flags the new build would refuse are a FAIL. A doorbell job is not covered:
   check the path settings in its plist by hand.
+- **On Linux the gate could not read the daemon's open files** and answered FAIL for a daemon on the right DB. It reads
+  them now; a list that cannot be read is CANNOT-VERIFY.
 
 ### Relay mail reaches a session inside a frame, under the relay's notice
 

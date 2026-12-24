@@ -37,7 +37,7 @@
  *      snapshot is bound to that process's START TIME;
  *   5. the new resolver (`bin/relay where --json` under ONLY the resolver keys;
  *      HOME absent ⇒ the directory-service home, labeled) must name a DB whose
- *      (device, inode) is among the files that pid holds open (`lsof -F Din`).
+ *      (device, inode) is among the files that pid holds open (`lsof -F fDin`).
  *      Identity, not names: lsof escapes control characters in names, so a name
  *      match can be ambiguous; no filename heuristic either
  *      (RELAY_DB_PATH=/tmp/team.sqlite is a DB like any other);
@@ -115,7 +115,7 @@ export interface OpenFile {
 }
 
 /**
- * Parse `lsof -F Din` output: one record per `f` (file descriptor) field, with
+ * Parse `lsof -F fDin` output: one record per `f` (file descriptor) field, with
  * `D` (device, hex), `i` (inode, decimal) and `n` (name) fields. Names are for
  * display only: membership uses (dev, ino).
  */
@@ -194,8 +194,12 @@ export function defaultGateDeps(): GateDeps {
       return { ok: true, pids: [...new Set(r.stdout.split("\n").filter((l) => /^\d+$/.test(l)).map(Number))] };
     },
     openFiles: (pid) => {
-      const r = cmd("lsof", ["-nP", "-p", String(pid), "-FDin"]);
-      return r.ok ? { ok: true, files: parseLsofF(r.stdout) } : r;
+      // `f` is asked for by name: it starts each record, and not every lsof prints it unasked.
+      const r = cmd("lsof", ["-nP", "-p", String(pid), "-FfDin"]);
+      if (!r.ok) return r;
+      const files = parseLsofF(r.stdout);
+      // A running process has open files: none means the list was not read, not that the DB is elsewhere.
+      return files.length > 0 ? { ok: true, files } : { ok: false, error: "lsof listed no open file" };
     },
     procEnviron: (pid) => {
       try {
