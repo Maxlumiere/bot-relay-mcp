@@ -20,10 +20,45 @@
 - **Not covered:** the free text inside the verdict line's own reason, the DB path in the WRONG INSTANCE banner, and an
   agent name in the wake-coverage line.
 
+### Windows: programs are started by absolute path, never from the working folder
+
+- **Security (Windows):** Node on Windows looks for a bare program name in the working folder before PATH. The relay
+  started `wt.exe`, `powershell.exe`, `cmd.exe` and `node` by bare name. An MCP client often starts the relay in the
+  folder it was opened in, such as a cloned repository, so a program of the same name planted there would have run as
+  you. The relay now starts each one by an absolute path:
+  - `powershell.exe` and `cmd.exe` from `%SystemRoot%\System32`;
+  - `wt.exe` and the fleet view's `node` from PATH, walking only drive-rooted entries. Relative entries, UNC entries
+    and `\\?\` forms are skipped. So is any entry whose real path is the working folder or inside it (a junction into
+    it included), and any program whose real path sits directly in the working folder (a link to it from elsewhere on
+    PATH included). What is started is the program's real path. If the working folder's real path cannot be read,
+    nothing is found, and the fleet view says the node on PATH cannot be judged. Only the exact `.exe` is taken: a `.cmd` or `.bat`
+    of the same name is never run.
+
+  This covers spawn_agent (each terminal, and the `powershell.exe` it starts inside), the spawn probe (it no longer
+  runs `where` through a shell), the fleet view's node check and the dashboard's "Raise terminal" action.
+- **Security (Windows, `relay open`):** the URL no longer goes through `cmd /c start`, where a `&` in it could start a
+  second command. It is handed to the system `rundll32` (url.dll), which no shell parses. On every OS, `--url` must now
+  be `http` or `https`, and the normalized URL is what is opened: the OS handler can start a program for other
+  schemes.
+  On macOS and Linux a bare name is not looked up in the working folder, and the terminals they start are unchanged.
+  The fleet view's node check walks PATH the same way there too (absolute entries only, the working folder excluded,
+  the real path started).
+- **Fixed (Windows, `RELAY_TERMINAL_APP=cmd`):** the spawned terminal hands PowerShell its script as `-EncodedCommand`
+  and no longer runs `cd /D "<folder>"`, so cmd parses no folder name. The driver enters a folder whose name holds `&`,
+  `%` or `^` literally if it is ever given one; spawn_agent's public `cwd` rule still refuses those characters. A command that would pass cmd's 8191-character line limit is refused, with
+  a pointer to `RELAY_TERMINAL_APP=powershell`.
+
 ### The first `/health` after the listening line is cheap
 
 - **Fixed:** the daemon reads the registration secret's chain once before it logs `HTTP server listening on ...`, so the
   first `/health` no longer pays for it (on Windows, about 460 ms of synchronous ACL reads); the line comes that much later.
+
+### A Windows system tool that dies while loading is run once more
+
+- **Fixed:** on Windows, a privacy check's tool (`whoami`, `icacls`, `powershell`) that died while loading (exit
+  0xC0000142, no output) made the check fail closed, and the current user's SID stayed unreadable until a restart. It is
+  now run once more, at once; a second such death is refused as before but not cached. Every failed run names its exit in
+  decimal and hex, its attempts and its time. Exit 1 and every other failure are not retried.
 
 ### A daemon that says it is listening is ready for the hooks
 

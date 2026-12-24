@@ -587,6 +587,15 @@ jobs:
       - name: "The first /health after the line: the Windows rows PASSED (not skipped, not filtered away)"
         if: ${{ !cancelled() }}
         run: node tools/ci/require-rows-passed.mjs first-health-win.json "a. WINDOWS, by count" "after one file is created in the DB" "c. WINDOWS, KNOWN-BAD" "e. the ms of the first /health after the line" "every tool hangs from the record" "not poisoned" "tools that FAIL at once"
+
+      # A Windows system tool that dies while loading (0xC0000142) gets one retry (src/fs-perms.ts runSystem). Its rows
+      # run HERE, and the next step fails unless they PASSED (row e reads a real secret, so it runs on Windows only).
+      - name: "A system tool that dies while loading (0xC0000142): one retry (Windows)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/fs-perms-dll-init-retry.test.ts --reporter=verbose --reporter=json --outputFile.json=dll-init-win.json
+      - name: "A system tool that dies while loading: the Windows rows PASSED (not skipped, not filtered away)"
+        if: ${{ !cancelled() }}
+        run: node tools/ci/require-rows-passed.mjs dll-init-win.json "a. the code once, then a good read" "b. the code twice" "c. exit 1 with no output" "d. KNOWN-BAD" "e. whoami dies with the code on both attempts" "f. the deadline has passed" "g. the owner-token probe's icacls /remove dies" "h. whoami always dies" "i. PowerShell always exits 1" "j. a read that fails in prepareMintSecret"
       # Argv non-exposure on WINDOWS: the argv sampler's framed observer (a PowerShell loop over Win32_Process
       # CommandLine) and the mint-gate argv rows run HERE, and the next step fails unless the named rows PASSED (a skip,
       # or a NOT_EVALUATED that skips at run time, would otherwise read as green).
@@ -628,6 +637,16 @@ jobs:
       - name: "Hook PR 2: the named rows PASSED on Windows"
         if: ${{ !cancelled() }}
         run: node tools/ci/require-rows-passed.mjs pr2-win.json "lock → DB → listen → record" "the stdio listener serves ONLY the door" "a SECOND stdio process on the same wasm DB is refused by name" "stdin EOF alone (no signal)" "an HTTP-only daemon whose port is already taken" "with its HTTP port taken DEGRADES to stdio" "EOF DRAINS before the process ends" "the REQUESTING agent's stored anchor"
+
+      # #107: Node on Windows looks for a bare program name in the working folder BEFORE PATH. A program planted in the
+      # relay's working folder (or in a spawned agent's folder) must NOT run. The rows are Windows-only, so the next step
+      # fails unless every one of them PASSED here.
+      - name: "#107: a planted exe in the working folder does not run (Windows)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/sec-107-windows-cwd-plant.test.ts --reporter=verbose --reporter=json --outputFile.json=sec107-win.json
+      - name: "#107: the Windows rows PASSED (not skipped, not filtered away)"
+        if: ${{ !cancelled() }}
+        run: node tools/ci/require-rows-passed.mjs sec107-win.json "a bare cmd.exe started from the planted folder runs the PLANT" "auto (no RELAY_TERMINAL_APP), started from the PLANTED folder" "RELAY_TERMINAL_APP=powershell, started from the PLANTED folder" "RELAY_TERMINAL_APP=cmd, started from the PLANTED folder" "RELAY_TERMINAL_APP=cmd, into an agent folder holding plants" "RELAY_TERMINAL_APP=powershell, into an agent folder holding plants" "RELAY_TERMINAL_APP=cmd, into a folder named with" "RELAY_TERMINAL_APP=powershell, into a folder named with" "the spawn probe (is wt.exe installed?)" "the fleet view's node on PATH" "the dashboard focus action" "relay open's program" "a batch wt.cmd FIRST on PATH is never run" "the resolver answers ABSOLUTE system paths" "relay open with a URL holding &whoami" "a PATH entry EQUAL to the working folder" "a PATH entry UNDER the working folder" "a JUNCTION into the working folder" "a normal PATH entry is accepted, and the candidate" "reads the SAME version when PATH reaches this node" "a PATH candidate that is a FILE LINK to a program directly in the working folder"
 
   # REQUIRED CHECK. macOS launchd side-effect guard. The Ubuntu jobs structurally CANNOT catch a test that shells
   # to real `launchctl` — init.ts's daemon bootstrap is darwin-gated, so a `runInit` test that forgets
