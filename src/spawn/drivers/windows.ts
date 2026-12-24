@@ -242,9 +242,10 @@ export const windowsDriver: SpawnDriver = {
     }
 
     const sub = pickSubDriver(ctx);
-    if (ctx.terminalOverride === "powershell" && sub === "cmd") {
+    if (ctx.terminalOverride === "powershell" && sub) {
+      // Names what was PICKED: cmd, or wt when cmd.exe is not there.
       log.warn(
-        "[spawn] RELAY_TERMINAL_APP=powershell: started through cmd, which runs powershell inside it. A powershell window " +
+        `[spawn] RELAY_TERMINAL_APP=powershell: started through ${sub}, which runs powershell inside it. A powershell window ` +
           "started on its own (detached) did not reach the agent CLI on Windows, so it is no longer launched directly."
       );
     }

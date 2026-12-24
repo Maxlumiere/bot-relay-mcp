@@ -21,8 +21,9 @@
   Server 2022 runner, while `cmd` running the same PowerShell did. PowerShell was the automatic pick whenever Windows
   Terminal was absent, so on such a host spawn_agent could start nothing. Whether a desktop session behaves the same
   was not measured.
-- **Changed:** `RELAY_TERMINAL_APP=powershell` is still accepted. It now uses the `cmd` path, and the relay logs one
-  warning per spawn saying so (at the `warn` level, so `RELAY_LOG_LEVEL=error` hides it).
+- **Changed:** `RELAY_TERMINAL_APP=powershell` is still accepted. It now uses the `cmd` path, or
+  `wt` when `cmd.exe` is missing, and the relay logs one warning per spawn naming the program it picked (at the `warn`
+  level, so `RELAY_LOG_LEVEL=error` hides it).
 - **Changed:** a long kickstart now needs Windows Terminal. Without `wt`, a `RELAY_SPAWN_KICKSTART` that would push
   cmd's command line past its 8191 characters stops the spawn with an error that names Windows Terminal. Before, such
   a host got the PowerShell path, which cmd's line limit does not bind.
