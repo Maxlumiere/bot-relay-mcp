@@ -10,16 +10,21 @@
   too: only a shell expands it. So is a Windows path with no drive (`\folder`). **If you set one of these to a relative
   path, write the full path.**
 - **Where:** the server does not start (exit 2), the doorbell job does not start (exit 1), and every `relay` command
-  stops before it reads or changes anything (exit 78, used for nothing else). Each refused setting is named. Three
+  stops before it reads or changes anything (exit 78, used for nothing else). Each refused setting is named. Four
   things still run: a command's help (`relay help`, `relay <command> --help`), `relay where`, which answers with the
-  error, and `relay doctor`, which lists the settings to fix.
+  error, `relay doctor`, which lists the settings to fix, and `relay deploy-gate`, which judges the daemon's job and not
+  your shell.
 - **A typed path does not excuse the environment:** with a relative `RELAY_DB_PATH` set, a command stops even when it is
   given `--db-path`; the same goes for `--config`. With no relative setting in the environment, a relative path typed on
   the command line works as before.
 - **An empty typed `--config` is refused** (`--config=` or `--config ""`; exit 2). It is not taken for a path.
 - **Before you upgrade a daemon:** `relay deploy-gate`, run from the new build, checks `RELAY_CONFIG_PATH` and
-  `RELAY_ENCRYPTION_KEYRING_PATH` in the daemon's job too. It says FAIL when one is not a full path, or differs from the
-  plist. It prints these two by name, never their value.
+  `RELAY_ENCRYPTION_KEYRING_PATH` in the daemon's job too. It says FAIL when one is set to a path that is not full, or
+  differs from the plist. It prints these two by name, never their value.
+- **The gate also checks what the job starts** (macOS): the full path of `node`, then of a build's `dist/index.js`, then
+  flags the new build takes. A shell or a wrapper is CANNOT-VERIFY, because it can change a setting where the gate cannot
+  see it; before, such a job could get PASS. Flags the new build would refuse are a FAIL. A doorbell job is not covered:
+  check the path settings in its plist by hand.
 
 ### Relay mail reaches a session inside a frame, under the relay's notice
 
