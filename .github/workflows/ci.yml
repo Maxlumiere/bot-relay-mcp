@@ -638,6 +638,16 @@ jobs:
         if: ${{ !cancelled() }}
         run: node tools/ci/require-rows-passed.mjs pr2-win.json "lock → DB → listen → record" "the stdio listener serves ONLY the door" "a SECOND stdio process on the same wasm DB is refused by name" "stdin EOF alone (no signal)" "an HTTP-only daemon whose port is already taken" "with its HTTP port taken DEGRADES to stdio" "EOF DRAINS before the process ends" "the REQUESTING agent's stored anchor"
 
+      # #107: Node on Windows looks for a bare program name in the working folder BEFORE PATH. A program planted in the
+      # relay's working folder (or in a spawned agent's folder) must NOT run. The rows are Windows-only, so the next step
+      # fails unless every one of them PASSED here.
+      - name: "#107: a planted exe in the working folder does not run (Windows)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/sec-107-windows-cwd-plant.test.ts --reporter=verbose --reporter=json --outputFile.json=sec107-win.json
+      - name: "#107: the Windows rows PASSED (not skipped, not filtered away)"
+        if: ${{ !cancelled() }}
+        run: node tools/ci/require-rows-passed.mjs sec107-win.json "a bare cmd.exe started from the planted folder runs the PLANT" "auto (no RELAY_TERMINAL_APP), started from the PLANTED folder" "RELAY_TERMINAL_APP=powershell, started from the PLANTED folder" "RELAY_TERMINAL_APP=cmd, started from the PLANTED folder" "RELAY_TERMINAL_APP=cmd, into an agent folder holding plants" "RELAY_TERMINAL_APP=powershell, into an agent folder holding plants" "RELAY_TERMINAL_APP=cmd, into a folder named with" "RELAY_TERMINAL_APP=powershell, into a folder named with" "the spawn probe (is wt.exe installed?)" "the fleet view's node on PATH" "the dashboard focus action" "relay open's program" "a batch wt.cmd FIRST on PATH is never run" "the resolver answers ABSOLUTE system paths" "relay open with a URL holding &whoami" "a PATH entry EQUAL to the working folder" "a PATH entry UNDER the working folder" "a JUNCTION into the working folder" "a normal PATH entry is accepted, and the candidate" "reads the SAME version when PATH reaches this node" "a PATH candidate that is a FILE LINK to a program directly in the working folder"
+
   # REQUIRED CHECK. macOS launchd side-effect guard. The Ubuntu jobs structurally CANNOT catch a test that shells
   # to real `launchctl` — init.ts's daemon bootstrap is darwin-gated, so a `runInit` test that forgets
   # RELAY_SKIP_DAEMON silently installs a real launchd KeepAlive service + a :3777 daemon on a contributor's Mac

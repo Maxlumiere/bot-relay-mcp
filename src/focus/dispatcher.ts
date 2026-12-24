@@ -23,6 +23,7 @@
  * raises a real window unless it deliberately unsets it.
  */
 import { spawn } from "child_process";
+import { windowsProgram } from "../system-binary.js";
 import { existsSync } from "fs";
 import { log } from "../logger.js";
 import type { FocusDriver, FocusDriverContext, FocusPlatform, FocusResult } from "./types.js";
@@ -99,6 +100,7 @@ export function buildContext(
   return {
     platform,
     hasBinary: overrides.hasBinary ?? defaultHasBinary,
+    resolveProgram: overrides.resolveProgram ?? ((b: string) => windowsProgram(b)),
     ...overrides,
   };
 }
@@ -124,7 +126,7 @@ export async function focusTerminal(title: string): Promise<FocusResult> {
         ? "wmctrl not installed — apt install wmctrl (Debian/Ubuntu) or dnf install wmctrl (Fedora)"
         : driver.platform === "darwin"
           ? "osascript not on PATH — unusual for macOS, check install integrity"
-          : "powershell.exe not on PATH";
+          : "powershell.exe not found under %SystemRoot%\\System32";
     return {
       raised: false,
       platform: driver.platform,
