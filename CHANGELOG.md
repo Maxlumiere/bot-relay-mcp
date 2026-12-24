@@ -17,8 +17,16 @@
   can cause, `echo` turned a printable backslash-n in a checked value into a line break.
 - **New lines:** a bind announcement or doorbell line that is too long, or is not one the relay prints, is withheld, and a
   fixed line says so. The team map counts the names it withheld.
-- **Not covered:** the free text inside the verdict line's own reason, the DB path in the WRONG INSTANCE banner, and an
-  agent name in the wake-coverage line.
+
+### A value on the hooks' verdict line cannot end its field or split the line
+
+- **Fixed (security):** a path, a port or another program's text on a `[RELAY] VERDICT=` line could hold a double quote
+  and start a field of its own, or a NEL, U+2028 or U+2029, where some readers split a line. In every hook, each of
+  these characters in such a value now becomes `?`. The wake-coverage line stays on one line the same way.
+- **Changed:** the WRONG INSTANCE banner and the Stop hook's watch re-arm text withhold a DB path that is not one line,
+  and say so.
+- **Fixed:** a doorbell policy line that named very many agents was withheld whole as too long. It names at most five,
+  then "+N more".
 
 ### Windows: programs are started by absolute path, never from the working folder
 

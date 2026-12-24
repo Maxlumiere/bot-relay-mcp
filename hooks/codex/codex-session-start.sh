@@ -93,7 +93,7 @@ relay_emit_verdict() {
   relay_in_main_shell || return 0
   _l="[RELAY] VERDICT=${RELAY_VERDICT} reason=\"${RELAY_VERDICT_REASON}\"${RELAY_VERDICT_DETAIL}"
   _l="${_l//[[:cntrl:]]/?}" # one line, always (a control character can never start a second verdict line)
-  if [ "${RELAY_VERDICT_STREAM:-stdout}" = "stderr" ]; then echo "$_l" >&2; else echo "$_l"; fi
+  if [ "${RELAY_VERDICT_STREAM:-stdout}" = "stderr" ]; then printf '%s\n' "$_l" >&2; else printf '%s\n' "$_l"; fi
 }
 trap relay_emit_verdict EXIT
 RELAY_VERDICT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -161,7 +161,7 @@ fi
 
 build_caps_json() {
   if [ -z "$AGENT_CAPS" ]; then printf '[]'; return; fi
-  echo "$AGENT_CAPS" | awk -F',' '{
+  printf '%s\n' "$AGENT_CAPS" | awk -F',' '{
     printf "[";
     n = 0;
     for (i=1; i<=NF; i++) {
@@ -216,12 +216,12 @@ if command -v relay_owner_tool >/dev/null 2>&1 && command -v relay_where_load >/
     esac
   elif relay_trusted_tunnel; then
     CODEX_ROUTE=curl
-    echo "[RELAY] bearer to a trusted tunnel on 127.0.0.1:${HTTP_PORT}: if the tunnel drops, another local user could take that port." >&2
+    printf '%s\n' "[RELAY] bearer to a trusted tunnel on 127.0.0.1:${HTTP_PORT}: if the tunnel drops, another local user could take that port." >&2
   else
     CODEX_WHY="no local relay DB, and no declared remote RELAY_HTTP_HOST (${RELAY_TUNNEL_HINT})"
   fi
   if [ "$CODEX_ROUTE" = none ]; then
-    echo "[RELAY] no credential is sent this session start: ${CODEX_WHY}." >&2
+    printf '%s\n' "[RELAY] no credential is sent this session start: ${CODEX_WHY}." >&2
     RELAY_CTX_WARNING="NOT REGISTERED by this hook: ${CODEX_WHY}. You can read mail; register through your MCP connection. "
     emit_context_and_exit
   fi
@@ -320,7 +320,7 @@ if [ "$SKIP_REGISTER_HANDOFF" -eq 0 ]; then
     # PR-D: the registration secret, and the token, ride curl's config on STDIN (never argv, never env).
     # #433 R1 P1-2 (as ruled): a remote is presented ITS OWN registration secret only, never the local one.
     if [ -n "${RELAY_VAULT_SCOPE:-}" ] && command -v relay_mint_secret_curl_config >/dev/null 2>&1 && ! relay_mint_secret_curl_config >/dev/null 2>&1; then
-      echo "[RELAY] no registration secret for the remote relay: $(relay_remote_mint_hint)." >&2
+      printf '%s\n' "[RELAY] no registration secret for the remote relay: $(relay_remote_mint_hint)." >&2
     fi
     REG_BODY=$({ command -v relay_mint_secret_curl_config >/dev/null 2>&1 && relay_mint_secret_curl_config || true; relay_token_config || true; } | curl ${RELAY_CURL_REMOTE[@]+"${RELAY_CURL_REMOTE[@]}"} -s -m 4 -K - -X POST "http://${HTTP_HOST}:${HTTP_PORT}/mcp" \
       "${REG_HEADERS[@]}" \
@@ -354,7 +354,7 @@ if [ "$SKIP_REGISTER_HANDOFF" -eq 0 ]; then
     if printf '%s' "$REG_BODY" | grep -qE 'error_code\\?"[[:space:]]*:[[:space:]]*\\?"MINT_SECRET_REQUIRED\\?"'; then
       RELAY_MINT_SECRET_FILE=$(relay_mint_secret_file 2>/dev/null) || RELAY_MINT_SECRET_FILE="<relay instance dir>/secrets/mint.secret"
       command -v relay_verdict_set >/dev/null 2>&1 \
-        && relay_verdict_set "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$RELAY_MINT_SECRET_FILE\""
+        && relay_verdict_set "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$(relay_verdict_value "$RELAY_MINT_SECRET_FILE")\""
       RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. The relay needs its registration secret to register the new name \"${AGENT_NAME}\" (MINT_SECRET_REQUIRED), read from ${RELAY_MINT_SECRET_FILE}: tell the operator that file is missing or unreadable. "
     else
       command -v relay_verdict_set >/dev/null 2>&1 \
@@ -365,7 +365,7 @@ if [ "$SKIP_REGISTER_HANDOFF" -eq 0 ]; then
     relay_verdict_set "HEALTHY" "registered with the relay over HTTP" " agent=\"$AGENT_NAME\""
   fi
   if [ -n "$REG_BODY" ] && command -v write_relay_token_to_vault >/dev/null 2>&1; then
-    REG_TOKEN=$(echo "$REG_BODY" | grep -oE '\\"agent_token\\":[[:space:]]*\\"[A-Za-z0-9_=.-]{8,128}\\"' | head -1 | sed -E 's/.*\\"([A-Za-z0-9_=.-]{8,128})\\"$/\1/')
+    REG_TOKEN=$(printf '%s\n' "$REG_BODY" | grep -oE '\\"agent_token\\":[[:space:]]*\\"[A-Za-z0-9_=.-]{8,128}\\"' | head -1 | sed -E 's/.*\\"([A-Za-z0-9_=.-]{8,128})\\"$/\1/')
     if [ -n "$REG_TOKEN" ]; then
       write_relay_token_to_vault "$AGENT_NAME" "$REG_TOKEN" >/dev/null 2>&1 || true
     fi

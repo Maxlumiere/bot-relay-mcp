@@ -158,7 +158,7 @@ describe.skipIf(WIN)("a PARTIAL load of the shared helper: each hook's fallback 
 
 describe.skipIf(WIN)("MUTANTS (executable): each change to a copy of the hooks turns its row red", () => {
   it("the writer stores raw fields → the stored-fields row sees a control character", () => {
-    const t = hooksTree((d) => replaceOnce(path.join(d, "_verdict.sh"), 'RELAY_VERDICT_REASON="${_r//[[:cntrl:]]/?}"', 'RELAY_VERDICT_REASON="$_r"'));
+    const t = hooksTree((d) => replaceOnce(path.join(d, "_verdict.sh"), '  relay_one_line "$_r"\n', '  RELAY_ONE_LINE="$_r"\n'));
     expect(sourced(path.join(t, "_verdict.sh"), `relay_verdict_set HEALTHY "$R"`, { R: `ok${forge("HEALTHY")}` }).stored).toMatch(CONTROL);
   });
   it("the writer accepts any word → the unknown word is STORED (the emitter still refuses it: defence in depth)", () => {
@@ -172,7 +172,7 @@ describe.skipIf(WIN)("MUTANTS (executable): each change to a copy of the hooks t
     expect(sourced(path.join(t, "_verdict.sh"), `RELAY_VERDICT=BOGUS; RELAY_VERDICT_REASON=r`).lines[0]).toBe('[RELAY] VERDICT=BOGUS reason="r"');
   });
   it("the emitter does not neutralise → a direct assignment forges a second line", () => {
-    const t = hooksTree((d) => replaceOnce(path.join(d, "_verdict.sh"), '  _relay_verdict_line="${_relay_verdict_line//[[:cntrl:]]/?}"\n', ""));
+    const t = hooksTree((d) => replaceOnce(path.join(d, "_verdict.sh"), '  relay_one_line "[RELAY] VERDICT=', '  RELAY_ONE_LINE="[RELAY] VERDICT='));
     expect(sourced(path.join(t, "_verdict.sh"), `RELAY_VERDICT_REASON="$R"`, { R: `a${forge("HEALTHY")}` }).lines.length).toBeGreaterThan(1);
   });
   it("check-relay echoes the rejected name raw → a forged verdict line", () => {

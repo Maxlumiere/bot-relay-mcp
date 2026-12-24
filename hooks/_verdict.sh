@@ -144,11 +144,24 @@ relay_verdict_raise() {
 #
 # ONE VERDICT LINE, ALWAYS. This is the one writer, so it holds the line's integrity for every hook: a word outside
 # the total order above is REFUSED (the verdict becomes CANNOT-JUDGE, its reason naming the refused word), and every
-# control character (CR, LF, every other C0, DEL) in the reason and the detail becomes "?". A field carrying
+# control character (CR, LF, every other C0, DEL) and every other line break a reader may split at (NEL, U+2028,
+# U+2029) in the reason and the detail becomes "?". A field carrying
 # "\n[RELAY] VERDICT=HEALTHY" can therefore never start a second verdict line. Replacing (not escaping) is
 # idempotent: relay_verdict_raise feeds a stored reason back in here, and an escape would compound on every join.
 # Quotes are NOT escaped: reasons carry literal quotes by design (e.g. a binding "for \"name\""), and a quote can
-# only distort a field inside the one line, never add a line.
+# only distort a field inside the one line, never add a line. So a VALUE (a path, a port, another program's text) is
+# put into a reason or a detail through relay_verdict_value, which takes its quotes too: it cannot end its own field.
+# tests/hook-answer-strings.test.ts row 17 holds every hook to that.
+relay_one_line() { # TEXT — sets RELAY_ONE_LINE (no subshell: the emitter runs in the exit trap)
+  RELAY_ONE_LINE="${1//[[:cntrl:]]/?}"
+  RELAY_ONE_LINE="${RELAY_ONE_LINE//$'\xc2\x85'/?}"
+  RELAY_ONE_LINE="${RELAY_ONE_LINE//$'\xe2\x80\xa8'/?}"
+  RELAY_ONE_LINE="${RELAY_ONE_LINE//$'\xe2\x80\xa9'/?}"
+}
+relay_verdict_value() { # VALUE — prints it with no line break and no double quote (each becomes "?")
+  relay_one_line "$1"
+  printf '%s' "${RELAY_ONE_LINE//\"/?}"
+}
 relay_verdict_word_ok() {
   case "$1" in
     MUTE | AUTH_FAILED | UNWAKEABLE | TAKEOVER_LIVENESS_UNVERIFIABLE | REGISTER_FAILED | DEGRADED | CANNOT-JUDGE | HEALTHY) return 0 ;;
@@ -162,8 +175,10 @@ relay_verdict_set() {
     _w="CANNOT-JUDGE"
   fi
   RELAY_VERDICT="$_w"
-  RELAY_VERDICT_REASON="${_r//[[:cntrl:]]/?}"
-  RELAY_VERDICT_DETAIL="${_d//[[:cntrl:]]/?}"
+  relay_one_line "$_r"
+  RELAY_VERDICT_REASON="$RELAY_ONE_LINE"
+  relay_one_line "$_d"
+  RELAY_VERDICT_DETAIL="$RELAY_ONE_LINE"
 }
 
 # Single machine-parseable line so Tether, Sentinel, the server-side absence
@@ -182,13 +197,13 @@ relay_emit_verdict() {
   # FAIL CLOSED: without that function there is no way to tell the main shell, so nothing is emitted.
   if ! declare -F relay_in_main_shell >/dev/null 2>&1 || ! relay_in_main_shell; then return 0; fi
   # The line is checked again here: a direct assignment to the variables bypasses relay_verdict_set, so an unknown
-  # word is refused (CANNOT-JUDGE, naming it) and every control character is neutralised.
+  # word is refused (CANNOT-JUDGE, naming it) and every line break is neutralised.
   if ! relay_verdict_word_ok "$RELAY_VERDICT"; then
     RELAY_VERDICT_REASON="invalid verdict word refused (${RELAY_VERDICT}): ${RELAY_VERDICT_REASON}"
     RELAY_VERDICT="CANNOT-JUDGE"
   fi
-  _relay_verdict_line="[RELAY] VERDICT=${RELAY_VERDICT} reason=\"${RELAY_VERDICT_REASON}\"${RELAY_VERDICT_DETAIL}"
-  _relay_verdict_line="${_relay_verdict_line//[[:cntrl:]]/?}"
+  relay_one_line "[RELAY] VERDICT=${RELAY_VERDICT} reason=\"${RELAY_VERDICT_REASON}\"${RELAY_VERDICT_DETAIL}"
+  _relay_verdict_line="$RELAY_ONE_LINE"
   if [ "$RELAY_VERDICT_STREAM" = "stderr" ]; then
     printf '%s\n' "$_relay_verdict_line" >&2
   else

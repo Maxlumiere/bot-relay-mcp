@@ -161,14 +161,14 @@ RELAY_HOOK_BUDGET_SECS=10
 # left for STEP" (relay_budget_for calls this by name).
 relay_budget_skipped() {
   command -v relay_verdict_raise >/dev/null 2>&1 || return 0
-  relay_verdict_raise "DEGRADED" "no time budget left for $1 (${SECONDS}s spent)" " agent=\"${AGENT_NAME:-}\"" other
+  relay_verdict_raise "DEGRADED" "no time budget left for $(relay_verdict_value "$1") (${SECONDS}s spent)" " agent=\"${AGENT_NAME:-}\"" other
 }
 # relay_read_cut STEP RC [WHY] — a read the watchdog CUT (124) or that FAILED is a concluded fault, exactly like a step
 # skipped for budget: one named stderr line and DEGRADED. Its caller concludes NOTHING from what it printed.
 relay_read_cut() {
   printf '%s\n' "[bot-relay] $1 did not finish (exit $2${3:+: $3}): nothing is concluded from it." >&2
   command -v relay_verdict_raise >/dev/null 2>&1 || return 0
-  relay_verdict_raise "DEGRADED" "$1 did not finish" " agent=\"${AGENT_NAME:-}\"" other
+  relay_verdict_raise "DEGRADED" "$(relay_verdict_value "$1") did not finish" " agent=\"${AGENT_NAME:-}\"" other
 }
 
 RELAY_HOOK_PAYLOAD=""
@@ -397,11 +397,15 @@ fi
 if [ "${RELAY_RES_KIND:-}" = flat ] && [ -n "${RELAY_RES_WARNING:-}" ]; then
   # Set OUTSIDE the `{ ... } | tee` below: a pipeline runs in a SUBSHELL, so an
   # assignment made inside it is discarded when that subshell exits.
-  relay_verdict_set "MUTE" "resolved the legacy DB while instances exist — inbox will read empty" " db=\"$DB_PATH\""
+  relay_verdict_set "MUTE" "resolved the legacy DB while instances exist — inbox will read empty" " db=\"$(relay_verdict_value "$DB_PATH")\""
+  # The banner shows the path only when it is one line of text; a quote is harmless there, a line break is not.
+  relay_one_line "$DB_PATH"
+  RELAY_DB_SHOWN="$DB_PATH"
+  [ "$RELAY_ONE_LINE" = "$DB_PATH" ] || RELAY_DB_SHOWN="(the path is withheld: it holds a line break; \`relay where\` shows the resolution)"
   {
     echo "[RELAY] *** WRONG INSTANCE — DO NOT PROCEED AS CONNECTED ***"
     echo "[RELAY] Relay tools may work, but this session resolved the LEGACY database:"
-    printf '%s\n' "[RELAY]     using     : $DB_PATH"
+    printf '%s\n' "[RELAY]     using     : $RELAY_DB_SHOWN"
     echo "[RELAY]     resolver  : the flat DB is in use although instances exist (\`relay where\` prints the resolver's own warning)"
     echo "[RELAY] Your real mailbox lives under an instance directory, so your inbox will"
     echo "[RELAY] read EMPTY no matter how much mail is sent to you. This is silent message"
@@ -542,7 +546,7 @@ if command -v node >/dev/null 2>&1 && [ -r "${HOME}/.claude.json" ]; then
       RELAY_MUTE_SHOWN="(the path is withheld: it is not one line of printable text; read the relay entry in ~/.claude.json)"
       relay_verdict_set "MUTE" "configured relay path does not exist" " path=\"withheld\""
     else
-      relay_verdict_set "MUTE" "configured relay path does not exist" " path=\"$RELAY_MUTE_PATH\""
+      relay_verdict_set "MUTE" "configured relay path does not exist" " path=\"$(relay_verdict_value "$RELAY_MUTE_PATH")\""
     fi
     {
       echo "[RELAY] *** RELAY MUTE — NO RELAY TOOLS THIS SESSION ***"
@@ -564,7 +568,7 @@ if command -v node >/dev/null 2>&1 && [ -r "${HOME}/.claude.json" ]; then
   # Written as an upgrade-only step so no path can reach HEALTHY by default.
   if [ "${RELAY_DIAG_RC:-1}" -eq 0 ] && [ -z "${RELAY_MUTE_PATH:-}" ] \
      && [ -z "${RELAY_PARSE_FAILED:-}" ] && [ "$RELAY_VERDICT" = "CANNOT-JUDGE" ]; then
-    relay_verdict_set "HEALTHY" "relay config resolves and instance is consistent" " db=\"$DB_PATH\""
+    relay_verdict_set "HEALTHY" "relay config resolves and instance is consistent" " db=\"$(relay_verdict_value "$DB_PATH")\""
   fi
 fi
 
@@ -662,7 +666,7 @@ RELAY_PENDING_SHOW=10
 # is changed: the fallback verdict stands.
 relay_mail_verdict() { # WORD REASON [mail|other]
   command -v relay_verdict_raise >/dev/null 2>&1 || return 0
-  relay_verdict_raise "$1" "$2" " agent=\"$AGENT_NAME\"" "${3:-mail}"
+  relay_verdict_raise "$1" "$(relay_verdict_value "$2")" " agent=\"$AGENT_NAME\"" "${3:-mail}"
 }
 # A concluded fault on the mail path: DEGRADED, "<reason>".
 relay_degrade() {
@@ -1406,7 +1410,7 @@ if [ "${RELAY_LIVENESS_CUT:-0}" = 1 ] && command -v relay_verdict_raise >/dev/nu
   if [ "$RELAY_CRED_ROUTE" != door ] && ! command -v curl >/dev/null 2>&1; then
     relay_verdict_raise "DEGRADED" "curl unavailable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\"" other
   elif [ "$DAEMON_REACHABLE" = "0" ]; then
-    relay_verdict_raise "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$HTTP_PORT\"" other
+    relay_verdict_raise "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$(relay_verdict_value "$HTTP_PORT")\"" other
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ]; then
     RELAY_REG_DECODED="undecodable"
     if relay_budget_for "the register reply decode" 2; then
@@ -1420,7 +1424,7 @@ if [ "${RELAY_LIVENESS_CUT:-0}" = 1 ] && command -v relay_verdict_raise >/dev/nu
     case "$RELAY_REG_DECODED" in
       ok | CODE:NAME_COLLISION_ACTIVE) : ;;
       CODE:MINT_SECRET_REQUIRED)
-        relay_verdict_raise "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$RELAY_MINT_SECRET_FILE\"" ;;
+        relay_verdict_raise "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$(relay_verdict_value "$RELAY_MINT_SECRET_FILE")\"" ;;
       CODE:*)
         relay_verdict_raise "REGISTER_FAILED" "register_agent returned an error (error_code $(relay_known_error_code "${RELAY_REG_DECODED#CODE:}"))" " agent=\"$AGENT_NAME\"" ;;
       none)
@@ -1433,9 +1437,9 @@ elif [ "$RELAY_VERDICT" = "HEALTHY" ] && command -v relay_verdict_set >/dev/null
   if [ "$RELAY_CRED_ROUTE" != door ] && ! command -v curl >/dev/null 2>&1; then
     relay_verdict_set "DEGRADED" "curl unavailable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\""
   elif [ "$DAEMON_REACHABLE" = "0" ]; then
-    relay_verdict_set "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$HTTP_PORT\""
+    relay_verdict_set "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$(relay_verdict_value "$HTTP_PORT")\""
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_MINT_REFUSED:-0}" -eq 1 ]; then
-    relay_verdict_set "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$RELAY_MINT_SECRET_FILE\""
+    relay_verdict_set "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$(relay_verdict_value "$RELAY_MINT_SECRET_FILE")\""
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && printf '%s' "${REG_BODY:-}" | grep -qE '"isError":[[:space:]]*true'; then
     relay_verdict_set "REGISTER_FAILED" "register_agent returned an error (for example the name is held by another live agent)" " agent=\"$AGENT_NAME\""
   fi
@@ -1450,7 +1454,7 @@ if [ "$_no_owner_record" = 1 ] && [ "$SKIP_REGISTER" -eq 0 ]; then
     RELAY_REGISTER_SKIPPED="daemon unreachable: register skipped, wake may be unavailable"
   else
     RELAY_REGISTER_SKIPPED="registration skipped: no owner record (the relay daemon has just started, or is too old to write one)"
-    command -v relay_verdict_raise >/dev/null 2>&1 && relay_verdict_raise "DEGRADED" "$RELAY_REGISTER_SKIPPED" " agent=\"$AGENT_NAME\"" other
+    command -v relay_verdict_raise >/dev/null 2>&1 && relay_verdict_raise "DEGRADED" "$(relay_verdict_value "$RELAY_REGISTER_SKIPPED")" " agent=\"$AGENT_NAME\"" other
   fi
 fi
 
@@ -1632,9 +1636,9 @@ if command -v node >/dev/null 2>&1; then
         const STALE_AFTER_MS = 3 * 60 * 60 * 1000;        // hourly sweep => older than 3h reads UNKNOWN
         const line = mod.formatWakeCoverageStatusLine(status, Date.now(), STALE_AFTER_MS);
         // Single-line guarantee at the hook boundary (codex P2): the formatter already sanitizes
-        // finding data; collapse any residual CR/LF here so a crafted/corrupt record can never
-        // inject an extra stdout line into the verdict-only contract.
-        const oneLine = String(line == null ? "" : line).replace(/[\r\n]+/g, " ").trim();
+        // finding data; collapse every control or format character and line or paragraph separator here, so a
+        // crafted/corrupt record can never inject an extra stdout line into the verdict-only contract.
+        const oneLine = String(line == null ? "" : line).replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, " ").trim();
         if (oneLine) process.stdout.write(oneLine + "\n");
       }).catch(() => {});
     ' 2>/dev/null); then
@@ -1664,7 +1668,7 @@ RELAY_DOORBELL_MAX_LINES=64
 if ! command -v node >/dev/null 2>&1; then
   relay_verdict_raise "DEGRADED" "doorbell status: node not found" " agent=\"${AGENT_NAME:-}\"" other
 elif [ ! -f "$RELAY_DOORBELL_BIN" ]; then
-  relay_verdict_raise "DEGRADED" "doorbell status: no relay CLI at $RELAY_DOORBELL_BIN" " agent=\"${AGENT_NAME:-}\"" other
+  relay_verdict_raise "DEGRADED" "doorbell status: no relay CLI at $(relay_verdict_value "$RELAY_DOORBELL_BIN")" " agent=\"${AGENT_NAME:-}\"" other
 else
   if relay_budget_for "the doorbell status" 3 margin; then
     # Each temp file is registered for the exit cleanup THE MOMENT it exists, so a second
@@ -1689,7 +1693,7 @@ else
         124) relay_verdict_raise "DEGRADED" "doorbell status timed out after ${RELAY_STEP_SECS}s" " agent=\"${AGENT_NAME:-}\"" other ;;
         *)
           RELAY_DOORBELL_WHY=$(head -c "$RELAY_DOORBELL_MAX_BYTES" "$RELAY_DOORBELL_ERR" 2>/dev/null | grep -m 1 'DOORBELL_STATUS_FAILED' | tr -d '"' | cut -c1-200)
-          relay_verdict_raise "DEGRADED" "doorbell status unreadable: ${RELAY_DOORBELL_WHY:-exit $RELAY_DOORBELL_RC}" " agent=\"${AGENT_NAME:-}\"" other
+          relay_verdict_raise "DEGRADED" "doorbell status unreadable: $(relay_verdict_value "${RELAY_DOORBELL_WHY:-exit $RELAY_DOORBELL_RC}")" " agent=\"${AGENT_NAME:-}\"" other
           ;;
       esac
     else
