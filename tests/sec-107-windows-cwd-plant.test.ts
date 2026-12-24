@@ -30,6 +30,7 @@ import path from "path";
 import { spawn, spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import { windowsProgram } from "../src/system-binary.js";
+import { windowsEndTree } from "./_helpers/argv-sampler.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."); // never URL.pathname: it keeps %20
 const WIN = process.platform === "win32";
@@ -157,8 +158,12 @@ let d: Dirs;
 interface Started { pid: number; parent: number; from: number; to: number }
 const started: Started[] = [];
 
-async function killTree({ pid }: Started): Promise<void> {
-  spawnSync(path.win32.join(process.env.SystemRoot!, "System32", "taskkill.exe"), ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", timeout: 15_000 });
+/**
+ * Ends a recorded process and what it started, only while the number is still that process's: a child of the recorded
+ * parent, created during the recorded run. NAMED LIMIT: one that has already exited hides its own children.
+ */
+async function killTree(s: Started): Promise<void> {
+  if (!(await windowsEndTree(s.pid, s.parent, s))) process.stderr.write(`[sec107] cleanup: process ${s.pid} could not be ended\n`);
 }
 
 /** Every ".ran" marker under the test's folders, as "<folder>\<plant>" → its content. */

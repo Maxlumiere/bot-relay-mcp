@@ -202,8 +202,7 @@ export async function windowsKillTree(p: ChildProcess, run: RunHelper, budget: (
   const life = lifeOf(p);
   for (const child of (await windowsChildren(p.pid, life, run, budget)) ?? []) {
     if (capped(10_000, budget) <= 0) return false;
-    const k = await run("powershell.exe", psArgs(`${END_TREE}\nEnd-Tree ${child} ${p.pid} ${life.from} ${life.to}`), { timeoutMs: capped(10_000, budget) });
-    ok = ok && !k.error && !k.timedOut && k.status === 0;
+    ok = (await windowsEndTree(child, p.pid, life, run, capped(10_000, budget))) && ok;
   }
   return ok;
 }
@@ -231,6 +230,15 @@ const END_TREE = [
   "  } finally { $h.Dispose() }",
   "}",
 ].join("\n");
+
+/**
+ * Windows: ends process `pid` and its descendants, only if it is a child of `parent` created during `life` (END_TREE).
+ * Resolves false when a process that is ours could not be ended; a stranger left alone is true.
+ */
+export async function windowsEndTree(pid: number, parent: number, life: { from: number; to: number }, run: RunHelper = untrackedRun, timeoutMs = 15_000): Promise<boolean> {
+  const k = await run("powershell.exe", psArgs(`${END_TREE}\nEnd-Tree ${pid} ${parent} ${life.from} ${life.to}`), { timeoutMs });
+  return !k.error && !k.timedOut && k.status === 0;
+}
 
 /** The Windows half of treeGone: "gone" is the observer's own HANDLE having exited, never its number. Exported for the sampler's own tests. */
 export async function windowsTreeGone(p: ChildProcess, run: RunHelper, budget: () => number = () => Infinity): Promise<boolean> {
