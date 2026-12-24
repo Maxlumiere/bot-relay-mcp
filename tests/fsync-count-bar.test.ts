@@ -33,9 +33,11 @@ import {
   mainThreadVerdict,
   workerEmptiedFromLog,
   cadenceReasons,
+  checkpointOwed,
   liveRun,
   parseStraceLine,
   straceUnavailable,
+  waitWhileOwed,
   walPaths,
   WORKLOADS,
   analyzeTrace,
@@ -266,6 +268,60 @@ describe("THE PARTIAL CHECKPOINT (ruling b23e8ac3; pure; always runs)", () => {
   });
 });
 
+describe("a checkpoint still OWED at a window's end (ruling 60f7cb65; pure; always runs)", () => {
+  const PAGE = 4096;
+  /** A wal-index as SQLite lays it out: two 48-byte headers (page size at 14, mxFrame at 16), then nBackfill at 96. */
+  const shm = (mxFrame: number, nBackfill: number, pageSize = PAGE): Buffer => {
+    const b = Buffer.alloc(32_768);
+    const le = os.endianness() === "LE";
+    for (const at of [0, 48]) {
+      b.writeUInt8(1, at + 12);
+      const sz = pageSize === 65_536 ? 1 : pageSize;
+      if (le) b.writeUInt16LE(sz, at + 14), b.writeUInt32LE(mxFrame, at + 16);
+      else b.writeUInt16BE(sz, at + 14), b.writeUInt32BE(mxFrame, at + 16);
+    }
+    if (le) b.writeUInt32LE(nBackfill, 96);
+    else b.writeUInt32BE(nBackfill, 96);
+    return b;
+  };
+  const wal = (frames: number, page = PAGE) => 32 + frames * (24 + page);
+  const at = (mx: number, done: number, frames = mx) => ({ walBytes: wal(frames), shm: shm(mx, done) });
+
+  it("below the worker's threshold: nothing is owed, however little is written back", () => {
+    expect(checkpointOwed(at(400, 0), 1000)).toBe(false);
+  });
+  it("past the threshold and nothing written back: owed", () => {
+    expect(checkpointOwed(at(1052, 0), 1000)).toBe(true);
+  });
+  it("past the threshold and HALF written back: owed", () => {
+    expect(checkpointOwed(at(1052, 500), 1000)).toBe(true);
+  });
+  it("past the threshold and all written back: not owed", () => {
+    expect(checkpointOwed(at(1052, 1052), 1000)).toBe(false);
+  });
+  it("the threshold is the worker's own: the FILE's size (a restarted WAL keeps it), in the database's pages", () => {
+    expect(checkpointOwed(at(7, 0, 1052), 1000), "a restarted WAL, its file still long").toBe(true);
+    expect(checkpointOwed({ walBytes: 1000 * PAGE - 1, shm: shm(999, 0) }, 1000), "one byte short").toBe(false);
+    expect(checkpointOwed({ walBytes: 1000 * PAGE, shm: shm(999, 0) }, 1000), "exactly there").toBe(true);
+    expect(checkpointOwed({ walBytes: 1000 * PAGE, shm: shm(60, 0, 65_536) }, 1000), "64 KiB pages: not there yet").toBe(false);
+  });
+  it("a -shm too short to read while the WAL is there is an INSTRUMENT FAULT, never \"nothing owed\"; no WAL owes nothing", () => {
+    expect(() => checkpointOwed({ walBytes: wal(1052), shm: Buffer.alloc(0) }, 1000)).toThrow(/INSTRUMENT FAULT/);
+    expect(checkpointOwed({ walBytes: 0, shm: Buffer.alloc(0) }, 1000)).toBe(false);
+  });
+  it("the wait ends when the checkpoint is written back, not before", async () => {
+    let n = 0;
+    const r = await waitWhileOwed(() => at(1052, ++n < 4 ? 0 : 1052), 5_000, 10);
+    expect({ reads: n, owed: r.owed }).toEqual({ reads: 4, owed: false });
+  });
+  it("one that never clears: the wait ends at its bound and says it is still owed", async () => {
+    const r = await waitWhileOwed(() => at(1052, 0), 200, 10);
+    expect(r.owed).toBe(true);
+    expect(r.ms).toBeGreaterThanOrEqual(200);
+    expect(r.ms).toBeLessThan(5_000);
+  });
+});
+
 describe("review R1 (#546) A1/A2: the trace analysis fails CLOSED (pure; always runs)", () => {
   const R = "/tmp/fc-root";
   const DBF = `${R}/relay.db`;
@@ -366,6 +422,8 @@ const report = (counts: Record<string, Counts>) => {
   for (const [name, c] of Object.entries(counts)) console.log(countLine(name, c));
 };
 const LIVE_TIMEOUT = 180_000;
+/** The hold on each fsync: a checkpoint does two, and must end well inside the worker's 10 s hang limit. */
+const FSYNC_DELAY_MS = 1_500;
 
 describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)", () => {
   it.runIf(MEASURE)("COUNT BAR MEASURE: one FSYNC-COUNT line per workload (baseline runs; judges nothing)", async () => {
@@ -436,6 +494,16 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     console.log(`FSYNC-COUNT period-50 caught by:\n${all.join("\n") || "(nothing)"}\nFSYNC-COUNT period-50 cadence rule(s): ${cadence.map((c) => c.rule).join(", ") || "(none)"}`);
     // Ruling 11e9fcb4 (amended d54b3dad): at least ONE of the two cadence rules, never only a commits/frames reason.
     expect(cadence, `a period trigger must be caught by a CADENCE rule; the verdict was:\n${all.join("\n")}`).not.toEqual([]);
+  }, LIVE_TIMEOUT);
+
+  // The disk is slow by injection, not by luck: strace holds every fsync, so the checkpoint the last calls trigger is
+  // still running when the fixed settle ends. Ordinary commits do no fsync, so only checkpoints slow down.
+  it.runIf(LIVE)("COUNT BAR KNOWN-GOOD: every fsync held back gives the baseline's counts (a window waits for a checkpoint it is still owed)", async () => {
+    needInstrument();
+    const r = await liveRun({ fsyncDelayMs: FSYNC_DELAY_MS });
+    report(r.counts);
+    const reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid)];
+    expect(reasons, reasons.join("\n")).toEqual([]);
   }, LIVE_TIMEOUT);
 
   it.runIf(LIVE)("COUNT BAR KNOWN-GOOD: the same workloads under injected io pressure give the baseline's counts", async () => {

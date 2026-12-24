@@ -32,6 +32,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { CHECKPOINT_WORKER_DEFAULTS } from "../../src/checkpoint-worker.js";
 import { spawnDaemonReady } from "./spawn-daemon-ready.js";
 
 /** One syscall strace saw, on one of the relay database's files. */
@@ -373,6 +374,28 @@ export interface Workload {
 /** The write-behind audit flushes AUTH_REJECTION_FLUSH_MS (1 s) after a refusal: the settle covers it with a margin. */
 export const SETTLE_MS = 2_000;
 
+/** How long a window may wait for a checkpoint still owed at its end. */
+export const OWED_BOUND_MS = 30_000;
+/** The -wal file's size and the wal-index (-shm) bytes of a database, read by the test process. */
+export interface WalReading {
+  walBytes: number;
+  shm: Buffer;
+}
+/** Is a checkpoint still owed? (Not judged yet: always "no".) */
+export function checkpointOwed(_r: WalReading, _thresholdPages: number = CHECKPOINT_WORKER_DEFAULTS.thresholdPages): boolean {
+  return false;
+}
+/** Waits while a checkpoint is owed, at most `boundMs`. */
+export async function waitWhileOwed(read: () => WalReading, boundMs: number = OWED_BOUND_MS, pollMs = 50): Promise<{ ms: number; owed: boolean }> {
+  const t0 = Date.now();
+  let owed = checkpointOwed(read());
+  while (owed && Date.now() - t0 < boundMs) {
+    await sleep(pollMs);
+    owed = checkpointOwed(read());
+  }
+  return { ms: Date.now() - t0, owed };
+}
+
 /** The latency bars' own loads (tests/pr-b-failed-auth.test.ts), at their N = 20, plus a long control window. */
 export const WORKLOADS: readonly Workload[] = [
   { name: "control x20 serial", n: 20, tool: "register_agent", args: {} },
@@ -437,8 +460,10 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /**
  * Runs the workloads against a fresh daemon under strace, one window each, and counts each window. The daemon is
  * stopped with SIGTERM (its own graceful stop), and strace's --kill-on-exit ends it if strace itself must be killed.
+ * `fsyncDelayMs`: strace holds every fsync of the daemon that long before it runs (a slow disk, without luck); the
+ * daemon is then given longer to start.
  */
-export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly Workload[]; onWindow?: (name: string) => void } = {}): Promise<LiveRun> {
+export async function liveRun(opts: { knownBad?: KnownBad; fsyncDelayMs?: number; workloads?: readonly Workload[]; onWindow?: (name: string) => void } = {}): Promise<LiveRun> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "fsync-count-"));
   const dbPath = path.join(root, "relay.db");
   const trace = path.join(root, "strace.out");
@@ -455,10 +480,12 @@ export async function liveRun(opts: { knownBad?: KnownBad; workloads?: readonly 
     ...(opts.knownBad ? { FSYNC_COUNT_KNOWN_BAD: opts.knownBad } : {}),
   };
   const nodeArgs = opts.knownBad ? ["--import", PRELOAD] : [];
+  const inject = opts.fsyncDelayMs ? ["-e", `inject=fsync,fdatasync:delay_enter=${opts.fsyncDelayMs * 1000}`] : [];
   const d = await spawnDaemonReady({
+    ...(opts.fsyncDelayMs ? { timeoutMs: 90_000 } : {}),
     args: [...nodeArgs, path.join(REPO, "dist", "index.js")],
     env,
-    wrapper: { program: "strace", args: ["-f", "-q", "-ttt", "-y", "-xx", "-s", "32", "--kill-on-exit", "-e", `trace=${TRACED_CALLS.join(",")}`, "-o", trace] },
+    wrapper: { program: "strace", args: ["-f", "-q", "-ttt", "-y", "-xx", "-s", "32", "--kill-on-exit", "-e", `trace=${TRACED_CALLS.join(",")}`, ...inject, "-o", trace] },
   });
   const rpc = (tool: string, args: Record<string, unknown>, token?: string) =>
     fetch(`${d.baseUrl}/mcp`, {
