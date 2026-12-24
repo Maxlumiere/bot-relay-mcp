@@ -487,7 +487,7 @@ function loadImage(SQL: any, bytes: Uint8Array): any {
 export function inventory(img: any): { integrity: string; counts: Record<string, number> } {
   const integrity = String(img.exec("PRAGMA integrity_check")[0]?.values[0]?.[0]);
   const counts: Record<string, number> = {};
-  const tables = img.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")[0];
+  const tables = img.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_' ORDER BY name")[0];
   for (const [name] of (tables?.values ?? []) as [string][]) {
     counts[name] = Number(img.exec(`SELECT count(*) FROM "${name.replace(/"/g, '""')}"`)[0].values[0][0]);
   }

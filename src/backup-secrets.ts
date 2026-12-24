@@ -96,12 +96,13 @@ export interface StoredCiphertext {
 /**
  * Every ciphertext `db` holds, streamed. EVERY column of every table, generated and hidden ones included
  * (table_xinfo), not a list of the encrypted ones, so a column encrypted later is not missed. SQL only narrows to
- * values starting with a ciphertext prefix; each one is then judged by the classifier's parseEnvelope (a value without
- * an envelope's shape is not yielded). The ONE scan: a backup's needed keys and `relay re-encrypt --verify-clean` both
+ * values starting with a ciphertext prefix; each one is then judged by the classifier's parseEnvelope, which takes it
+ * apart as the reader does (a value without an envelope's shape is not yielded). SQLite's own tables are left out by a
+ * plain comparison: in LIKE, `_` matches any character. The ONE scan: a backup's needed keys and `relay re-encrypt --verify-clean` both
  * count from it.
  */
 export function* storedCiphertexts(db: CompatDatabase): Generator<StoredCiphertext> {
-  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as Array<{ name: string }>;
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_'").all() as Array<{ name: string }>;
   for (const { name: t } of tables) {
     const cols = db.prepare(`PRAGMA table_xinfo(${quoteIdent(t)})`).all() as Array<{ name: string }>;
     for (const { name: c } of cols) {

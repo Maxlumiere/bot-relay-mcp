@@ -108,14 +108,17 @@ function printUsage(): void {
       "                        --verify-clean is given.\n" +
       "  --to KEY_ID           Target key (defaults to keyring.current).\n" +
       "  --yes                 Skip the interactive confirmation prompt.\n" +
-      "  --dry-run             Count rows per table/key_id, print plan, no writes.\n" +
+      "  --dry-run             Print the plan (rows per column); it moves nothing, but\n" +
+      "                        opening the DB still runs the schema setup and the\n" +
+      "                        purge of expired rows.\n" +
       "  --batch-size N        Rows per txn (default 100, max 10000).\n" +
       "  --verify-clean KEY_ID Count the stored values that still need KEY_ID, in\n" +
       "                        every column. Exit 0: none, safe to retire. Exit\n" +
       "                        1: not safe (breakdown on stdout). Exit 2: no\n" +
       "                        answer (keys not loaded, KEY_ID not in the\n" +
       "                        keyring, or no DB). Ask BEFORE removing the key,\n" +
-      "                        with the daemon's own key settings.\n" +
+      "                        with the daemon's own key settings. It opens the DB\n" +
+      "                        for writing, so a read-only DB cannot be checked.\n" +
       "  --db-path PATH        Operate on the DB at PATH (default RELAY_DB_PATH\n" +
       "                        or ~/.bot-relay/relay.db).\n" +
       "  --help                Show this message.\n\n" +
@@ -245,7 +248,7 @@ export async function run(argv: string[]): Promise<number> {
     }
 
     if (args.dryRun) {
-      process.stdout.write("DRY RUN — no writes.\n");
+      process.stdout.write("DRY RUN: it moves nothing, but opening the DB still ran the schema setup and the purge of expired rows.\n");
       return 0;
     }
 
@@ -275,22 +278,18 @@ export async function run(argv: string[]): Promise<number> {
   }
 }
 
-/** Build the SELECT predicate that matches rows carrying `fromKeyId`. */
+/**
+ * Build the SELECT predicate that matches rows carrying `fromKeyId`: a plain comparison of the prefix, never LIKE, where
+ * `_` (legal in a key id) matches any character and case does not count.
+ */
 function fromPredicate(fromKeyId: string, legacyKeyId: string): {
   clause: string;
   params: string[];
 } {
-  if (fromKeyId === legacyKeyId) {
-    // Match BOTH enc:<legacy_id>:% (explicit) AND enc1:% (legacy prefix).
-    return {
-      clause: `{col} LIKE ? OR {col} LIKE 'enc1:%'`,
-      params: [`enc:${fromKeyId}:%`],
-    };
-  }
-  return {
-    clause: `{col} LIKE ?`,
-    params: [`enc:${fromKeyId}:%`],
-  };
+  const prefix = `enc:${fromKeyId}:`;
+  const named = `substr({col}, 1, ${prefix.length}) = ?`;
+  // The legacy id also owns the old form, which names no key.
+  return { clause: fromKeyId === legacyKeyId ? `(${named} OR substr({col}, 1, 5) = 'enc1:')` : named, params: [prefix] };
 }
 
 function countRows(
@@ -361,25 +360,44 @@ function runVerifyClean(
   keyringInfo: { current: string | null; known_key_ids: string[]; legacy_key_id: string }
 ): number {
   const { under, unknown } = valueBlockers(db, keyId);
-  const plan = [...under, ...unknown];
+  const digests = digestBlockers(db, keyId);
   // PR-B (architect e26359ac): a key is also retained while any token LOOKUP DIGEST was written under it
   // (retiring it would turn those digests into provenance-unknown rows that only bcrypt can decide). A
   // digest written before PR-B carries no key id, so its key is unknown: it blocks EVERY retirement
   // until a successful auth rewrites it.
-  plan.push(...digestBlockers(db, keyId));
+  const plan = [...under, ...unknown, ...digests];
   const total = plan.reduce((a, b) => a + b.count, 0);
   process.stdout.write(`Database: ${dbPath}\nPending rows for key_id "${keyId}":\n`);
   for (const p of plan) {
     const marker = p.count > 0 ? "  ← blocks retirement" : "";
     process.stdout.write(`  ${p.table}.${p.col}: ${p.count}${marker}\n`);
   }
+  const isCurrent = keyId === keyringInfo.current;
+  // One line per kind of blocker that is there: how it is cleared.
+  const moves = new Set(TARGETS.map((t) => `${t.table}.${t.col}`));
+  const present = under.filter((p) => p.count > 0).map((p) => `${p.table}.${p.col}`);
+  const stuck = present.filter((at) => !moves.has(at));
+  if (present.length > stuck.length) {
+    process.stdout.write(
+      `  Values under "${keyId}": \`relay re-encrypt --from ${keyId} --to ${isCurrent ? "<another key>" : keyringInfo.current}\` moves them, and names any row it cannot move.\n`
+    );
+  }
+  if (stuck.length > 0) {
+    process.stdout.write(`  This version cannot move the values in ${stuck.join(", ")}: keep the key.\n`);
+  }
   if (unknown.length > 0) {
     process.stdout.write(
       `  The old form (enc1:) names no key. The legacy id in this shell is "${keyringInfo.legacy_key_id}". Set RELAY_ENCRYPTION_LEGACY_KEY_ID ` +
-        "to the id those rows were written under, as the daemon has it, and ask again.\n"
+        "to the id those rows were written under, as the daemon has it, and ask again. If that id is right, the row is damaged or only " +
+        'looks encrypted: see "A row that cannot be moved" in docs/key-rotation.md.\n'
     );
   }
-  const isCurrent = keyId === keyringInfo.current;
+  if (digests.some((p) => p.count > 0)) {
+    process.stdout.write(
+      "  Token digests: one is rewritten under the current key when its agent next authenticates with that token, or gets a new one. " +
+        "An agent that will not come back, or is revoked: `relay recover NAME` removes its registration and keeps its messages and tasks.\n"
+    );
+  }
   const safe = total === 0 && !isCurrent;
   process.stdout.write(
     `TOTAL: ${total}. Retirement ${safe ? "SAFE." : "UNSAFE."}${isCurrent ? ` "${keyId}" is the keyring's current key: new rows are written under it.` : ""}\n`
