@@ -170,8 +170,9 @@ async function holderHolding(file: string, waitMs: string): Promise<ReturnType<t
   return holder;
 }
 /** A child process; killed and AWAITED after the row (never an rm under a running process). */
-function child(args: string[]): { proc: ChildProcess; waitFor: (s: string, ms?: number) => Promise<void>; output: () => string } {
-  const proc = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "inherit"] });
+function child(args: string[], env?: Record<string, string>): { proc: ChildProcess; waitFor: (s: string, ms?: number) => Promise<void>; output: () => string } {
+  // The BUSY holder's tests-only switches reach it ONLY when a row passes them: an ambient one is dropped.
+  const proc = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, HOLDER_CLASH_MS: undefined, HOLDER_RESTART_FILE: undefined, ...env } });
   let out = "";
   proc.stdout!.on("data", (d) => (out += d));
   cleanups.push(async () => {
@@ -351,6 +352,74 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     db.prepare("INSERT INTO big VALUES (?)").run(Buffer.alloc(128 * 1024, 7)); // > 16 pages of WAL
     await until(async () => ((await w.stats())?.checkpoints ?? 0) >= 1, 5_000, "a checkpoint once past T");
     expect(Date.now() - t0, "within a few ticks").toBeLessThan(5_000);
+  });
+
+  /**
+   * The BUSY holder's own RESTART can be REFUSED AT ONCE (ruling 96ef90a2): SQLite takes the checkpointer lock with no
+   * busy handler (sqlite3WalCheckpoint: "Even if there is a busy-handler configured, it will not be invoked in this
+   * case"), so a RESTART that begins while another connection holds that lock (the holder's own PASSIVE probe, a moment
+   * at a time) returns {busy 1, log -1} in 0 ms, and the lock is never held: NEVER-HELD (CI, 23 Dec). FORCED here: the
+   * fixture's HOLDER_CLASH_MS makes another connection hold the lock as its RESTART begins, with no start-up race (the
+   * thread parks, its connection open, until the blocker's hold is SEEN). Its FIRST try must be refused (else the clash
+   * was missed, and the row says so by name), the RESTART retried (at least 2 tries), the one that returned really run
+   * (log is not -1), and the holder must reach HOLDING.
+   */
+  /** The holder's "STEP thread-returned" line: its row, ms, tries and first outcome; a FIXTURE_FAULT naming its markers if absent. */
+  async function threadReturned(holder: ReturnType<typeof child>, ms: number): Promise<{ row: { busy: number; log: number }; tries: number; first: string; out: string }> {
+    try {
+      await holder.waitFor("STEP thread-returned", ms);
+    } catch {
+      const out = holder.output();
+      const steps = out.split("\n").filter((l) => /^(STARTED|STEP |FAULT |NEVER-HELD|HOLDING)/.test(l));
+      throw new Error(`FIXTURE_FAULT (the BUSY holder): no "STEP thread-returned" within ${ms} ms; its markers: ${steps.join(" | ") || "(none)"}`);
+    }
+    const out = holder.output();
+    const m = /STEP thread-returned (\{[^\n]*\}) after ([\d.]+) ms, (\d+) tries, first (\w+)/.exec(out);
+    expect(m, `the holder names how its RESTART returned\n${out}`).not.toBeNull();
+    return { row: JSON.parse(m![1]) as { busy: number; log: number }, tries: Number(m![3]), first: m![4]!, out };
+  }
+
+  /** Review R2 (#578): a MISSED clash (a stall of over 1.5 s between the hold SEEN and the thread's first try) is the
+   * only outcome run again, with a fresh DB and holder, up to this many attempts; every other failure fails at once. */
+  const CLASH_ATTEMPTS = 3;
+  it("the BUSY holder, its RESTART refused at once: another connection holds the checkpointer lock as it begins; it retries and still reaches HOLDING, in at least 2 tries", { timeout: CLASH_ATTEMPTS * 20_000 }, async () => {
+    const missed: string[] = [];
+    for (let attempt = 1; attempt <= CLASH_ATTEMPTS; attempt++) {
+      const { file } = daemonDb();
+      const holder = child([path.join(FIX, "hold-checkpoint-lock.mjs"), file, "1500"], { HOLDER_CLASH_MS: "1500" });
+      const r = await threadReturned(holder, 15_000);
+      if (r.first !== "refused") {
+        // the clash itself was missed: this attempt proves nothing about the retry, so the scenario runs again
+        const line = /STEP thread-returned [^\n]*/.exec(r.out)?.[0] ?? "(no line)";
+        missed.push(`attempt ${attempt}: ${line}`);
+        console.log(`CLASH MISSED, attempt ${attempt} of ${CLASH_ATTEMPTS}: ${line}`);
+        continue;
+      }
+      // a clash met: every check below fails AT ONCE (never retried)
+      expect(r.tries, `the refused RESTART was retried (attempt ${attempt})\n${r.out}`).toBeGreaterThanOrEqual(2);
+      expect(r.row.log, `the RESTART that returned really ran (log -1 is the refusal)\n${r.out}`).not.toBe(-1);
+      expect(r.out, "the holder reached HOLDING").toContain("HOLDING");
+      return;
+    }
+    throw new Error(`CLASH MISSED in all ${CLASH_ATTEMPTS} attempts: the thread's first RESTART was never refused (the blocker's hold had ended when the gate opened); these runs prove nothing about the retry\n${missed.join("\n")}`);
+  });
+
+  it("the BUSY holder's FAILURE path names the thread's result: every try refused (a database not in WAL mode: log -1), the lock never held: its row, ms and tries are printed BEFORE NEVER-HELD", async () => {
+    const { file } = daemonDb();
+    const plainFile = path.join(tempDir("ckpt-worker-plain-"), "plain.db");
+    const plain = openNativeDb(plainFile, {}, readDriverHeader(plainFile)) as unknown as CompatDatabase;
+    plain.exec("CREATE TABLE x (y)"); // never set to WAL
+    plain.close();
+    const holder = child([path.join(FIX, "hold-checkpoint-lock.mjs"), file, "300"], { HOLDER_RESTART_FILE: plainFile });
+    await holder.waitFor("NEVER-HELD", 20_000);
+    const out = holder.output();
+    const line = out.indexOf("STEP thread-returned");
+    expect(line, `the thread's result is printed\n${out}`).toBeGreaterThanOrEqual(0);
+    expect(line, `... BEFORE NEVER-HELD\n${out}`).toBeLessThan(out.indexOf("NEVER-HELD"));
+    const m = /STEP thread-returned (\{[^\n]*\}) after ([\d.]+) ms, (\d+) tries, first (\w+)/.exec(out)!;
+    expect((JSON.parse(m[1]!) as { log: number }).log, "every try read log -1").toBe(-1);
+    expect(Number(m[3]), "it was retried").toBeGreaterThanOrEqual(2);
+    expect(Number(m[2]), "... until its bound (RESTART_TRIES_MS, 5000 ms)").toBeGreaterThanOrEqual(5_000);
   });
 
   /**
