@@ -316,7 +316,7 @@ describe("boot A: a dashboard secret set, default limits", () => {
   row("tools/call health_check, no token", () => raw(port(), "POST", "/mcp", MCP, JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "health_check", arguments: {} } })), 200, (s) => {
     const t = toolText(s);
     expect(Object.keys(t).sort()).toEqual(
-      ["auth_required", "build", "filesystem_markers", "mint", "protocol_version", "resolver_revision", "status", "transport", "uptime_seconds", "version"].sort(),
+      ["auth_required", "build", "checkpoints", "filesystem_markers", "mint", "protocol_version", "resolver_revision", "status", "transport", "uptime_seconds", "version"].sort(),
     );
   });
 

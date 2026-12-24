@@ -31,7 +31,7 @@ import { sameFileIdentity } from "./file-identity.js";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
-import { restrictToOwnerWindows, windowsForeignAllowSids, windowsOwnerFault, windowsOwnerInfo, windowsOwnerProbeNote } from "./fs-perms.js";
+import { currentSystemSpawnDeadline, restrictToOwnerWindows, windowsForeignAllowSids, windowsOwnerFault, windowsOwnerInfo, windowsOwnerProbeNote } from "./fs-perms.js";
 
 export const MINT_SECRET_DIR = "secrets";
 export const MINT_SECRET_FILE = "mint.secret";
@@ -81,6 +81,15 @@ const windowsChainCache = new Map<string, string[]>();
  * integer milliseconds, so a change inside one millisecond would keep the key (and a stale verdict).
  */
 export const chainCacheKey = (p: string, st: { ino: bigint; ctimeNs: bigint; mtimeNs: bigint }): string => `${p}\0${st.ino}\0${st.ctimeNs}\0${st.mtimeNs}`;
+/**
+ * TESTS ONLY: how many chain elements were read UNCACHED (each one a synchronous ACL read). Nothing in src reads it;
+ * the rows count the reads a /health pays (tests/first-health-warm.test.ts).
+ */
+export const windowsChainReadsForTests = { uncached: 0 };
+/** TESTS ONLY: forget every cached chain verdict, as a fresh process has. */
+export function _clearWindowsChainCacheForTests(): void {
+  windowsChainCache.clear();
+}
 function windowsFaults(p: string): string[] {
   let st: fs.BigIntStats;
   try {
@@ -91,6 +100,7 @@ function windowsFaults(p: string): string[] {
   const key = chainCacheKey(p, st);
   const hit = windowsChainCache.get(key);
   if (hit) return hit;
+  windowsChainReadsForTests.uncached++;
   let faults: string[];
   try {
     faults = windowsForeignAllowSids(p).map((sid) => `${p}: an allow ACE for ${sid} (only this user, and SYSTEM, may hold one; owner probe: ${windowsOwnerProbeNote})`);
@@ -101,6 +111,9 @@ function windowsFaults(p: string): string[] {
   const ownerFault = windowsOwnerFault(p);
   if (ownerFault && /could not be read|could not be$/.test(ownerFault)) return [...faults, ownerFault]; // never cached
   if (ownerFault) faults.push(ownerFault);
+  // Under a system-tool deadline, only a clean verdict is cached: a fault may only be the deadline, or a verdict
+  // computed without this user's SDDL spelling (ruling 11eac91d).
+  if (faults.length > 0 && currentSystemSpawnDeadline() !== null) return faults;
   if (windowsChainCache.size > 64) windowsChainCache.clear();
   windowsChainCache.set(key, faults);
   return faults;
