@@ -16,6 +16,7 @@
  *
  * NAMED LIMITS: state, wchan and syscall are the MAIN thread's, CPU time is the whole process's. The samples are taken
  * on the test's own event loop: a test process that is itself starved takes them late (each carries its own offset).
+ * A read of /proc/<pid>/syscall can wait a moment while the child is inside execve.
  */
 import fs from "node:fs";
 import path from "node:path";

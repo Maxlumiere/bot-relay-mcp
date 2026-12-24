@@ -60,6 +60,11 @@ async function timeoutMessage(opts: Partial<Parameters<typeof SDR.spawnDaemonRea
   }
   throw new Error("the stuck child was reported ready");
 }
+/**
+ * For a row that needs its child already in its state at the FIRST reading: half of this is 4 s after the spawn. At half
+ * of 2 s a loaded runner may not have got node that far, and the row would fail on correct code.
+ */
+const SETTLED_MS = 8_000;
 /** The two readings' own lines, by which reading they belong to. */
 function readings(msg: string): { half: string[]; deadline: string[] } {
   const part = (label: string): string[] => {
@@ -78,7 +83,7 @@ const cpuOf = (line: string): number => Number(/ cpu (\d+) ms/.exec(line)?.[1] ?
 describe("a start timeout says where the child was", () => {
   it.runIf(LINUX)("a child blocked READING A FIFO: both readings hold 5 samples, each naming read and the pipe", async () => {
     const fifo = heldFifo(tmp());
-    const r = readings(await timeoutMessage({ env: env("fifo", { STUCK_FIFO: fifo }) }));
+    const r = readings(await timeoutMessage({ env: env("fifo", { STUCK_FIFO: fifo }), timeoutMs: SETTLED_MS }));
     for (const [which, lines] of Object.entries(r)) {
       const s = samples(lines);
       expect(s, `${which}: ${lines.join("\n")}`).toHaveLength(5);
@@ -88,18 +93,18 @@ describe("a start timeout says where the child was", () => {
         expect(l, which).toMatch(/ wchan \S+ /);
       }
     }
-  }, 20_000);
+  }, 30_000);
 
-  it.runIf(LINUX)("a SPINNING child: state R, and its CPU time grows inside a reading and from one to the next", async () => {
-    const r = readings(await timeoutMessage({ env: env("spin") }));
+  it.runIf(LINUX)("a SPINNING child: state R, and its CPU time grows from one reading to the next", async () => {
+    const r = readings(await timeoutMessage({ env: env("spin"), timeoutMs: SETTLED_MS }));
     const [half, deadline] = [samples(r.half), samples(r.deadline)];
     expect(half).toHaveLength(5);
     expect(deadline).toHaveLength(5);
     // A runnable process on a busy host is still R (running OR waiting for a CPU).
     for (const l of [...half, ...deadline]) expect(l).toMatch(/ state R /);
-    expect(cpuOf(deadline[4]!)).toBeGreaterThan(cpuOf(deadline[0]!));
+    // Across the readings only: inside one, a starved spinner may not gain a 10 ms tick in 200 ms.
     expect(cpuOf(deadline[0]!)).toBeGreaterThan(cpuOf(half[4]!));
-  }, 20_000);
+  }, 30_000);
 
   it.runIf(LINUX)("each reading carries the host's pressure: io, cpu and memory, some avg10 (or why not)", async () => {
     const r = readings(await timeoutMessage({ env: env("idle") }));
@@ -139,12 +144,12 @@ describe("a start timeout says where the child was", () => {
   }, 20_000);
 
   it.runIf(LINUX)("with a WRAPPER that stays above the daemon: the daemon under it is read, and named", async () => {
-    const msg = await timeoutMessage({ env: env("idle"), wrapper: { program: "/bin/sh", args: ["-c", '"$@"; exit $?', "sh"] } });
+    const msg = await timeoutMessage({ env: env("idle"), wrapper: { program: "/bin/sh", args: ["-c", '"$@"; exit $?', "sh"] }, timeoutMs: SETTLED_MS });
     const daemon = /STUCK idle pid=(\d+)/.exec(msg)?.[1];
     expect(daemon, msg).toBeDefined();
     const r = readings(msg);
     for (const lines of [r.half, r.deadline]) expect(lines.join("\n")).toMatch(new RegExp(`^ {2}process: the daemon, pid ${daemon}, under its wrapper, pid \\d+$`, "m"));
-  }, 20_000);
+  }, 30_000);
 
   it.runIf(LINUX)("with a WRAPPER that runs no node: it says the reading is the wrapper's", async () => {
     const r = readings(await timeoutMessage({ env: env("idle"), wrapper: { program: "/bin/sh", args: ["-c", "exec sleep 30", "sh"] } }));
