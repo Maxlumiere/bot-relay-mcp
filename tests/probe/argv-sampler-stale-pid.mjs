@@ -98,12 +98,14 @@ function load(arm) {
   process.on("disconnect", () => process.exit(0));
 }
 
-/** The pids a kill reports as ended: taskkill's "PID n (child process of PID m)" lines, or End-Tree's own target. */
+/**
+ * The pids a kill reports as ended: taskkill's "SUCCESS: The process with PID n (child process of PID m) has been
+ * terminated." lines, or End-Tree's own target. NEVER taskkill's exit code: MEASURED here (run 51530265005), it ended
+ * the process it was given, said so, and exited 128 because another process of that tree was already gone.
+ */
 function endedBy(k) {
-  if (k.status !== 0) return [];
-  if (k.cmd !== "taskkill") return [{ pid: k.target, parent: null }];
-  const seen = [...k.stdout.matchAll(/PID (\d+)(?: \(?child process of PID (\d+))?/g)].map((x) => ({ pid: Number(x[1]), parent: x[2] ? Number(x[2]) : null }));
-  return seen.length ? seen : [{ pid: k.target, parent: null }];
+  if (k.cmd !== "taskkill") return k.status === 0 ? [{ pid: k.target, parent: null }] : [];
+  return [...k.stdout.matchAll(/^SUCCESS: .*?PID (\d+)(?: \(child process of PID (\d+)\))?/gm)].map((x) => ({ pid: Number(x[1]), parent: x[2] ? Number(x[2]) : null }));
 }
 
 /** Which racer a kill hit: itself, one of its tools, or a process whose parent is one of those; null for none. */
@@ -166,7 +168,7 @@ async function main() {
       if (n !== 3) return;
       setTimeout(() => {
         const t0 = Date.now();
-        const r = WIN ? spawnSync("taskkill", ["/T", "/F", "/PID", String(p.pid)], { encoding: "utf-8" }) : { status: process.kill(p.pid, "SIGKILL") ? 0 : 1, stdout: "" };
+        const r = WIN ? spawnSync("taskkill", ["/T", "/F", "/PID", String(p.pid)], { encoding: "utf-8" }) : { status: process.kill(p.pid, "SIGKILL") ? 0 : 1, stdout: `SUCCESS: The process with PID ${p.pid} (child process of PID ${process.pid}) has been terminated.` };
         planted = { cmd: "taskkill", target: p.pid, t0, t1: Date.now(), status: r.status, stdout: (r.stdout ?? "").trim() };
       }, Math.max(0, go - Date.now() - 200));
     });
@@ -203,7 +205,7 @@ async function main() {
       a.ms += Date.now() - t0;
       const culprits = new Set();
       for (const k of a.kills.slice(firstKill)) {
-        if (!k.exited || k.status !== 0) continue;
+        if (!k.exited || endedBy(k).length === 0) continue;
         const hitR = victimOf(k, racers);
         if (hitR && failed(hitR.r)) { a.proven++; culprits.add(hitR.r); console.log(`PROVEN (${arm}): ${hitR.what} | ${JSON.stringify(k)}`); }
         else if (hitR) { a.hitButOk++; console.log(`HIT, BUT THE RACER WAS OK (${arm}): ${hitR.what} | ${JSON.stringify(k)}`); }
@@ -215,8 +217,8 @@ async function main() {
 
     for (const [arm, a] of Object.entries(arms)) {
       const stale = a.kills.filter((k) => k.exited);
-      const ok = stale.filter((k) => k.status === 0);
-      lines.push(`arm ${arm}: ${a.rounds} rounds, ${Math.round(a.ms / 1000)} s, ${a.rows} sampler rows | ${a.kills.length} kills asked, ${stale.length} for an EXITED observer, ${ok.length} of those reported success (${a.proven} on a racer that failed, ${a.hitButOk} on one that was OK, ${a.unmatched} unmatched) | ${a.failures.length} racers failed in ${new Set(a.failures.map((f) => f.round)).size} rounds`);
+      const ok = stale.filter((k) => endedBy(k).length > 0);
+      lines.push(`arm ${arm}: ${a.rounds} rounds, ${Math.round(a.ms / 1000)} s, ${a.rows} sampler rows | ${a.kills.length} kills asked, ${stale.length} for an EXITED observer, ${ok.length} of those ended a process (${a.proven} on a racer that failed, ${a.hitButOk} on one that was OK, ${a.unmatched} unmatched) | ${a.failures.length} racers failed in ${new Set(a.failures.map((f) => f.round)).size} rounds`);
     }
     if (WIN) must(arms.today.kills.some((k) => k.exited), "today's arm DID ask for kills of exited observers (else it tested nothing)", arms.today.kills.length);
     lines.push(arms.today.proven ? "RESULT: PROVEN" : "RESULT: NOT SHOWN (the cause stays open)");
