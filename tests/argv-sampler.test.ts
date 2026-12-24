@@ -1021,24 +1021,66 @@ describe("the Windows tree kill never reaches a process it does not own (scripte
     const { p, before } = node("setTimeout(() => {}, 300)");
     await exitOf(p);
     const after = Date.now();
-    const h = scripted(p.pid!, [line(1111, before + 100), line(2222, after + 500), line(3333, before - 500)]);
+    await new Promise((r) => setTimeout(r, 300)); // 4444 is then in the PAST: the bound is the exit, not the time of the query
+    const h = scripted(p.pid!, [line(1111, before + 100), line(2222, after + 5_000), line(3333, before - 500), line(4444, after + 100)]);
     await windowsKillTree(p, h.run);
-    expect(killed(h.calls), "1111 is its child; 2222 came after its exit; 3333 before its spawn").toEqual([1111]);
+    expect(killed(h.calls), "1111 is its child; 2222 and 4444 came after its exit; 3333 before its spawn").toEqual([1111]);
   });
 
-  it.runIf(WIN)("Windows, the REAL kill: a listed pid that is really another parent's process is left ALIVE", async () => {
-    const bystander = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  /**
+   * The REAL kill on Windows. The child LIST is scripted: it names `target` with a creation time inside the observer's
+   * life, as if its number had been reused between the list and the kill. Each row leaves ONE of the kill's own checks
+   * between the target and its death. `asParent`: the observer's pid reads as this test process's, the target's real parent.
+   */
+  const realKill = async (o: { targetBorn: "during" | "after"; asParent: boolean; code?: string }) => {
+    const { p, before } = node("setTimeout(() => {}, 2000)");
+    if (o.targetBorn === "after") await exitOf(p);
+    else await new Promise((r) => setTimeout(r, 200));
+    const target = spawn(process.execPath, ["-e", o.code ?? "setTimeout(() => {}, 60000)"], { stdio: ["ignore", "pipe", "ignore"] });
+    let out = "";
+    target.stdout!.on("data", (d: Buffer) => (out += d));
+    await exitOf(p);
+    if (o.asParent) Object.defineProperty(p, "pid", { value: process.pid });
+    const real = helperRunner(new Map());
+    const kills: { status: number | null }[] = [];
+    const run: RunHelper = async (cmd, args, opts) => {
+      if (isList({ cmd, args, script: scriptOf(args) }, p.pid!)) return { status: 0, stdout: line(target.pid!, before + 100), timedOut: false, survived: false };
+      const r = await real(cmd, args, opts);
+      kills.push(r);
+      return r;
+    };
+    const ok = await windowsKillTree(p, run);
+    await new Promise((r) => setTimeout(r, 500));
+    return { ok, kills, target, out, ended: target.exitCode !== null || target.signalCode !== null };
+  };
+  const LEAVES_A_CHILD = "const c = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', detached: true }); console.log(c.pid); setTimeout(() => {}, 60000)";
+
+  it.runIf(WIN)("Windows, the REAL kill, KNOWN-GOOD: a true child born during the observer's life is ended, and its own child too", async () => {
+    const r = await realKill({ targetBorn: "during", asParent: true, code: LEAVES_A_CHILD });
     try {
-      const { p, before } = node("setTimeout(() => {}, 300)");
-      await exitOf(p);
-      const real = helperRunner(new Map());
-      // The list names the bystander (as if its number had just been reused); the kill itself is the real one.
-      const run: RunHelper = async (cmd, args, o) => (isList({ cmd, args, script: scriptOf(args) }, p.pid!) ? { status: 0, stdout: line(bystander.pid!, before + 100), timedOut: false, survived: false } : real(cmd, args, o));
-      await windowsKillTree(p, run);
-      await new Promise((r) => setTimeout(r, 500));
-      expect(bystander.exitCode === null && bystander.signalCode === null, "the bystander still runs").toBe(true);
+      expect({ ok: r.ok, kills: r.kills.length, ended: r.ended }).toEqual({ ok: true, kills: 1, ended: true });
+      expect(r.out.trim(), "the child said its own child's pid").toMatch(/^\d+$/);
+      await expectGoneWithin(Number(r.out), 5_000, "the child's own child");
     } finally {
-      bystander.kill("SIGKILL");
+      r.target.kill("SIGKILL");
+    }
+  }, 60_000);
+
+  it.runIf(WIN)("Windows, the REAL kill: a listed pid born in the window but of ANOTHER PARENT is left alive", async () => {
+    const r = await realKill({ targetBorn: "during", asParent: false });
+    try {
+      expect({ ok: r.ok, kills: r.kills.length, ended: r.ended }).toEqual({ ok: true, kills: 1, ended: false });
+    } finally {
+      r.target.kill("SIGKILL");
+    }
+  }, 60_000);
+
+  it.runIf(WIN)("Windows, the REAL kill: a listed pid of the same parent number but born AFTER the observer's exit is left alive", async () => {
+    const r = await realKill({ targetBorn: "after", asParent: true });
+    try {
+      expect({ ok: r.ok, kills: r.kills.length, ended: r.ended }).toEqual({ ok: true, kills: 1, ended: false });
+    } finally {
+      r.target.kill("SIGKILL");
     }
   }, 60_000);
 });

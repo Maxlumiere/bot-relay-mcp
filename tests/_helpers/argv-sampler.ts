@@ -14,7 +14,7 @@
  * target's non-secret argv marker (an exit-0 empty or restricted table is a BLIND sample, never a sample). A FAILED
  * observation (spawn error, non-zero exit, timeout) is recorded in `failures`. `argvVerdict` turns a run into PASS,
  * FAIL or NOT_EVALUATED; every wait is bounded, and each observer runs in its own process group, killed and reaped as a
- * GROUP on timeout. A FRAMED observer's tree is killed and its death CONFIRMED BY PID before it is replaced (PowerShell
+ * GROUP on timeout. A FRAMED observer's tree is killed and its death CONFIRMED (treeGone) before it is replaced (PowerShell
  * itself spawns no children: that is context, not the guarantee).
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -262,7 +262,7 @@ async function windowsChildren(pid: number, life: { from: number; to: number }, 
 }
 
 /**
- * Is an observer's whole TREE gone, confirmed BY PID (a `close` event confirms only the parent)? POSIX: its process
+ * Is an observer's whole TREE gone (a `close` event confirms only the parent)? POSIX: its process
  * group has no member (kill(-pgid, 0) → ESRCH). Windows: the observer's own handle has exited AND no process created
  * during its life names it as parent (a failed or budget-cut query is NOT a confirmation).
  */
@@ -554,7 +554,7 @@ export function startArgvSampler(
     );
     return v !== "late" && v !== false;
   };
-  /** Polls the tree's death by pid until `ms` passes or the deadline does (each wait settles: no timer outlives this). */
+  /** Polls the tree's death (treeGone) until `ms` passes or the deadline does (each wait settles: no timer outlives this). */
   const treeGoneWithin = async (p: ChildProcess, ms: number): Promise<boolean> => {
     const until = Math.min(Date.now() + ms, deadlineAt);
     for (;;) {
@@ -565,8 +565,8 @@ export function startArgvSampler(
   };
   /**
    * RETIRING an observer: the killer is ALWAYS called, even when its parent already closed (a grandchild may live on);
-   * on Windows it then only looks for children the observer left, and never signals its pid; the killer's result is CHECKED (a failed kill is an unconfirmed attempt), and the tree's death is CONFIRMED BY
-   * PID within a bound; up to 3 attempts, none started once stop()'s deadline is spent. An observer never confirmed gone
+   * on Windows it then only looks for children the observer left, and never signals its pid; the killer's result is CHECKED (a failed kill is an unconfirmed attempt), and the tree's death is CONFIRMED by
+   * treeGone within a bound; up to 3 attempts, none started once stop()'s deadline is spent. An observer never confirmed gone
    * is RETAINED: stop() tries once more if time is left, and NAMES every observer not confirmed gone.
    */
   const retire = (o: Observer): void => {
