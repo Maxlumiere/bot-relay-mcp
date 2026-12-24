@@ -54,11 +54,14 @@ console.log(`variables only the full env has: ${Object.keys(process.env).filter(
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const at = (f) => (fs.existsSync(f) ? fs.statSync(f).mtimeMs : null);
 
-async function run(arm, n) {
-  const base = path.join(ROOT, `${arm}${n}`);
+let seq = 0;
+async function run(arm, n, envFor = null) {
+  const base = path.join(ROOT, `r${++seq}`);
   const mark = { cmd: `${base}.cmd`, ps: `${base}.ps`, cli: `${base}.cli`, start: `${base}.start` };
-  const env = { ...(arm === "E" ? process.env : {}), ...cmd.env, RELAY_PROBE_CLI_MARK: mark.cli };
-  if (arm === "E") for (const k of Object.keys(env)) if (k !== "PATH" && k.toUpperCase() === "PATH") delete env[k];
+  const full = arm === "E" || arm.startsWith("full");
+  const env = { ...(full ? process.env : {}), ...cmd.env, ...(envFor ? envFor.add : {}), RELAY_PROBE_CLI_MARK: mark.cli };
+  for (const k of Object.keys(env)) if (envFor && envFor.drop.includes(k.toUpperCase())) delete env[k];
+  if (full) for (const k of Object.keys(env)) if (k !== "PATH" && k.toUpperCase() === "PATH") delete env[k];
   const ps =
     `[IO.File]::WriteAllText('${mark.ps}','x'); ${script}; ` +
     // After the CLI, so it delays nothing measured: when Windows created this PowerShell process.
@@ -91,15 +94,21 @@ async function run(arm, n) {
   return row;
 }
 
-const rows = [];
-const ARMS = ["A", "B", "C", "D", "E"];
-// Interleaved, and each round starts with another arm, so no arm is always the one after a pause.
-for (let n = 1; n <= RUNS; n++) for (let i = 0; i < ARMS.length; i++) rows.push(await run(ARMS[(i + n - 1) % ARMS.length], n));
-
-console.log("\nms from the spawn's return; null = never seen. The first run of each arm apart.");
-for (const arm of ARMS) {
-  const mine = rows.filter((r) => r.arm === arm);
-  for (const k of ["cmdRuns", "psCreated", "psFirstLine", "cli"]) {
-    console.log(`${arm} ${k.padEnd(12)} first ${mine[0][k]} | then ${mine.slice(1).map((r) => r[k]).join(", ")}`);
-  }
-}
+// ROUND 2 (round 1, run 51576683679: A 18.9 s, C 18.9 s, D 18.8 s, E 0.28 s: the env, not "detached").
+// Which variable? Each Windows variable the relay does not pass, ADDED ALONE to the relay's list, and TAKEN ALONE from
+// the full env. The runner's own variables (CI, tools) are left out: no user has them.
+const passed = new Set(Object.keys(cmd.env).map((k) => k.toUpperCase()));
+const WINDOWS = ["ALLUSERSPROFILE", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432", "COMPUTERNAME", "COMSPEC", "DRIVERDATA", "LOGONSERVER", "NUMBER_OF_PROCESSORS", "OS", "PATHEXT", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "PSMODULEPATH", "PUBLIC", "SYSTEMDRIVE", "USERDOMAIN", "USERNAME", "WINDIR"];
+const have = Object.keys(process.env).filter((k) => WINDOWS.includes(k.toUpperCase()) && !passed.has(k.toUpperCase()));
+console.log(`tried: ${have.join(" ")}`);
+console.log(`PSModulePath: ${process.env.PSModulePath}`);
+const all = Object.fromEntries(have.map((k) => [k, process.env[k]]));
+const say = (what, r) => console.log(`RESULT ${what.padEnd(44)} first line ${r.psFirstLine} | agent CLI ${r.cli}`);
+say("the relay's list (warm-up, first run)", await run("A", 0));
+say("the relay's list", await run("A", 1));
+say("the full env", await run("E", 1));
+say("the relay's list + all of these", await run("A", 1, { add: all, drop: [] }));
+say("the full env - all of these", await run("full", 1, { add: {}, drop: have.map((k) => k.toUpperCase()) }));
+for (const k of have) say(`the relay's list + ${k}`, await run("A", 1, { add: { [k]: process.env[k] }, drop: [] }));
+for (const k of have) say(`the full env - ${k}`, await run("full", 1, { add: {}, drop: [k.toUpperCase()] }));
+say("the relay's list (again, last)", await run("A", 2));
