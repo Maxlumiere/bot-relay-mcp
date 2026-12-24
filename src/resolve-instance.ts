@@ -42,7 +42,7 @@ import { checkContainment, type ContainmentModel } from "./approved-roots.js";
  * they run, and a mismatch is VISIBLE instead of a silent divergence. A test
  * recomputes the hash: change either file and it tells you the new value.
  */
-export const RESOLVER_REVISION = "7cd2ab8596db";
+export const RESOLVER_REVISION = "b0b6565e1475";
 
 /** The instance layout, written HERE only (a tripwire test holds that). */
 export const ACTIVE_INSTANCE_MARKER = "active-instance";
@@ -90,7 +90,9 @@ export function relativeSettingFault(name: string, value: string | undefined, pl
     if (path.win32.isAbsolute(value) && root !== "\\" && root !== "/") return null;
   } else if (path.posix.isAbsolute(value)) return null;
   const tilde = value.startsWith("~") ? " (a leading ~ is expanded by a shell, not here)" : "";
-  return `${name} ${JSON.stringify(value)} is not an absolute path: write the full path${tilde}, or unset it`;
+  // JSON.stringify leaves DEL, the C1 controls and U+2028/U+2029 as they are; a terminal can act on them.
+  const shown = JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  return `${name} ${shown} is not an absolute path: write the full path${tilde}, or unset it`;
 }
 
 /** The relay home for `env`: RELAY_HOME, else <home>/.bot-relay. A relative RELAY_HOME throws: no reader gets a path from it. */

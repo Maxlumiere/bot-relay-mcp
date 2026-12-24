@@ -15,6 +15,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import Database from "better-sqlite3";
 import crypto from "crypto";
 import http from "http";
 import { spawn, spawnSync } from "child_process";
@@ -26,9 +27,12 @@ import { configPathOverride, getConfigPath, loadConfig } from "../src/config.js"
 import { configPathFor, resolveInstanceConfigPath } from "../src/instance.js";
 import { nativeOpenVerdict } from "../src/sqlite-compat.js";
 import { defaultEndpoint } from "../src/cli/relay-client.js";
+import { detectAgentProcess } from "../src/liveness.js";
 import { applyCliToEnv, parseCliFlags } from "../src/cli.js";
 
 const RELAY_BIN = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), "bin", "relay");
+/** `relay bind` refuses a CLAUDE_PID that differs from an agent found above it: that one when there is one, else this process. */
+const ANCHOR_PID = String(detectAgentProcess()?.pid ?? process.pid);
 const RELATIVE = ["state", "./state", "../state", "~/.bot-relay", "."];
 const KEYS = [
   "HOME", "USERPROFILE", "RELAY_HOME", "RELAY_DB_PATH", "RELAY_INSTANCE_ID", "RELAY_CONFIG_PATH", "RELAY_ALLOW_LEGACY_FALLBACK",
@@ -100,6 +104,12 @@ describe("the resolver refuses a relative relay home or DB path", () => {
     ]) {
       expect(r).toMatchObject({ kind: "error", reason: expect.stringMatching(/RELAY_HOME.*absolute/) });
     }
+  });
+
+  it("a control character in the value is shown escaped, the C1 ones too: a terminal acts on them", () => {
+    const shown = relativeSettingFault("RELAY_HOME", "a\u001b[2J\u009b2J\u007f\u2028b") as string;
+    expect(shown).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/);
+    expect(shown).toContain("\\u009b2J\\u007f\\u2028b");
   });
 
   it("nothing else gets a path from a relative RELAY_HOME: the root and the flat config path throw", () => {
@@ -201,7 +211,7 @@ describe("the relay CLI", () => {
     expect(fs.readdirSync(home)).toEqual([]);
   });
 
-  // These two name their own config path, so nothing but init's first check can refuse before the instance is made.
+  // These two name their own config path, so no reader refuses before the instance is made: only the check at the entry.
   it.each([
     ["--instance-id", ["--instance-id", "fresh"]],
     ["--multi-instance", ["--multi-instance"]],
@@ -221,31 +231,67 @@ describe("the relay CLI", () => {
     expect(JSON.parse(r.out).resolution).toMatchObject({ kind: "error", reason: expect.stringMatching(/RELAY_DB_PATH.*absolute/) });
   });
 
-  // Every verb that takes --db-path hands it on through RELAY_DB_PATH, so each must hand on the full path. On a REAL relay
-  // DB: on an unknown one several verbs stop before they resolve anything.
-  it.each([
-    ["where", []],
-    ["pending", ["someone"]],
-    ["fleet", []],
-    ["purge-history", ["someone"]],
-    ["purge-agents", []],
-    ["recover", ["someone"]],
-    ["re-encrypt", ["--from", "a", "--to", "b"]],
-    ["mint-token", ["someone"]],
-    ["bind", []],
-    ["release-binding", ["someone"]],
-    ["convert-journal", ["--to", "wasm", "--config", "state/config.json"]],
-  ] as [string, string[]][])("KNOWN-GOOD: relay %s --db-path takes a typed relative path", (verb, rest) => {
-    fs.rmSync(path.join(work, "state", "relay.db"));
-    relay(["re-encrypt", "--from", "a", "--to", "b"], { RELAY_DB_PATH: path.join(work, "state", "relay.db") }); // opens, so creates, it
-    expect(fs.statSync(path.join(work, "state", "relay.db")).size, "precondition: a relay DB").toBeGreaterThan(0);
-    const r = relay([verb, ...rest, "--db-path", "./state/relay.db"]);
-    expect(`${r.out}\n${r.err}`).not.toMatch(/absolute/);
-    // Not vacuous: the verb took the flag (an unknown option or a usage error would never reach the path), and no
-    // default DB was made at home instead.
-    expect(`${r.out}\n${r.err}`).not.toMatch(/unknown (option|argument|flag)|Usage:/i);
-    expect(fs.existsSync(path.join(home, ".bot-relay", "relay.db"))).toBe(false);
+  /**
+   * Every verb that takes --db-path hands it on through RELAY_DB_PATH, so each must hand on the full path. Each row asserts
+   * its OWN exit code and something only THIS database can show: the agent "someone", unseen since 2020, is in it and
+   * nowhere else.
+   */
+  const typed = () => path.join(work, "state", "relay.db");
+  type Ran = ReturnType<typeof relay>;
+  const has = (re: RegExp) => (r: Ran) => expect(r.out + r.err).toMatch(re);
+  const row = (sql: string) => {
+    const db = new Database(typed(), { readonly: true });
+    try {
+      return db.prepare(sql).get();
+    } finally {
+      db.close();
+    }
+  };
+  const VERBS: [string, string[], number, (r: Ran) => void][] = [
+    ["where", ["--json"], 0, (r) => expect(JSON.parse(r.out).resolution).toMatchObject({ db_path: typed(), basis: "--db-path" })],
+    ["pending", ["someone", "--json"], 0, (r) => expect(JSON.parse(r.out)).toMatchObject({ ok: true, db_path: typed() })],
+    ["doorbell", ["status", "--json"], 0, (r) => expect(JSON.parse(r.out)).toMatchObject({ ok: true, db_path: typed() })],
+    ["fleet", ["--json"], 0, has(/"in-the-typed-db"/)],
+    ["purge-history", ["someone"], 0, has(/agent row: +exists/)],
+    ["purge-agents", [], 0, has(/someone/)],
+    ["recover", ["someone", "--dry-run"], 0, has(/Found registration for "someone"/)],
+    ["re-encrypt", ["--from", "a", "--to", "b"], 0, () => expect(row("SELECT count(*) AS n FROM agents"), "made there").toEqual({ n: 0 })],
+    ["mint-token", ["another"], 0, () => expect(row("SELECT name FROM agents WHERE name = 'another'")).toEqual({ name: "another" })],
+    ["bind", [], 0, () => expect(row("SELECT agent_name FROM agent_bindings WHERE conversation_id = 's1'")).toEqual({ agent_name: "someone" })],
+    ["release-binding", ["someone"], 3, has(/cannot verify "someone" is dead/)], // it found the row; a 2020 row has no live anchor to judge
+    ["convert-journal", ["--to", "wasm", "--config", "state/config.json"], 0, () => {
+      expect(JSON.parse(fs.readFileSync(path.join(work, "state", "config.json"), "utf-8"))).toMatchObject({ sqlite_driver: "wasm" });
+      expect([...fs.readFileSync(typed()).subarray(18, 20)], "its header: a rollback journal").toEqual([1, 1]);
+    }],
+  ];
+
+  it("the rows below are every command that takes --db-path", () => {
+    const src = path.join(path.dirname(RELAY_BIN), "..", "src", "cli");
+    const takes = fs.readdirSync(src).filter((f) => !f.startsWith("_") && fs.readFileSync(path.join(src, f), "utf-8").includes('"--db-path"'));
+    expect(takes.map((f) => f.replace(/\.ts$/, "")).sort()).toEqual(VERBS.map(([v]) => v).sort());
   });
+
+  it.each(VERBS)("KNOWN-GOOD: relay %s --db-path ./state/relay.db reaches that database", (verb, rest, exit, reached) => {
+    fs.rmSync(typed());
+    if (verb !== "re-encrypt") { // it makes the DB itself; the others read what is seeded here
+      expect(relay(["mint-token", "someone"], { RELAY_DB_PATH: typed() }).status, "precondition: the DB and its agent").toBe(0);
+      const db = new Database(typed());
+      db.prepare("UPDATE agents SET last_seen = '2020-01-01T00:00:00.000Z' WHERE name = 'someone'").run();
+      db.close();
+    }
+    if (verb === "fleet") {
+      const b = relay(["bind"], { RELAY_DB_PATH: typed(), CLAUDE_PID: ANCHOR_PID, RELAY_AGENT_NAME: "in-the-typed-db" });
+      expect(b.status, `precondition: a binding to list: ${b.err}`).toBe(0);
+    }
+    const r = relay([verb, ...rest, "--db-path", "./state/relay.db"], {
+      CLAUDE_PID: ANCHOR_PID,
+      RELAY_AGENT_NAME: "someone",
+      RELAY_ENCRYPTION_KEYRING: JSON.stringify({ current: "b", keys: { a: Buffer.alloc(32, 1).toString("base64"), b: Buffer.alloc(32, 2).toString("base64") } }),
+    });
+    expect(r.status, r.out + r.err).toBe(exit);
+    reached(r);
+    expect(fs.existsSync(path.join(home, ".bot-relay", "relay.db")), "no default DB was made instead").toBe(false);
+  }, 60_000);
 });
 
 /** A command that cannot load its config goes on with the default relay. A REFUSED setting must stop it before that. */

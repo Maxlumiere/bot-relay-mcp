@@ -6,12 +6,16 @@
 
 - **Security (BREAKING):** `RELAY_HOME`, `RELAY_DB_PATH`, `RELAY_CONFIG_PATH` and `RELAY_ENCRYPTION_KEYRING_PATH` are
   refused when they are relative. Each process has its own working folder, so a relative value named a different
-  mailbox, config or key file in each one, and whoever wrote that folder chose it. The relay does not start, and the
-  message names the setting. A `~` in a config file is relative too: only a shell expands it. So is a Windows path with
-  no drive (`\folder`). **If you set one of these to a relative path, write the full path.**
-- **Changed:** `relay whoami`, `send`, `resolve` and `open` stop on such a setting. They used to go on with the default
-  relay when the config could not be loaded, and still do for other config faults.
-- **Unchanged:** a relative `--db-path` or `--config` typed on the command line works as before.
+  mailbox, config or key file in each one, and whoever wrote that folder chose it. A `~` in a config file is relative
+  too: only a shell expands it. So is a Windows path with no drive (`\folder`). **If you set one of these to a relative
+  path, write the full path.**
+- **Where:** the server does not start (exit 2), and every `relay` command stops before it reads or changes anything
+  (exit 78, used for nothing else). Each refused setting is named. Three things still run: a command's help
+  (`relay help`, `relay <command> --help`), `relay where`, which answers with the error, and `relay doctor`, which lists
+  the settings to fix.
+- **A typed path does not excuse the environment:** with a relative `RELAY_DB_PATH` set, a command stops even when it is
+  given `--db-path`; the same goes for `--config`. With no relative setting in the environment, a relative path typed on
+  the command line works as before.
 
 ### Relay mail reaches a session inside a frame, under the relay's notice
 

@@ -137,13 +137,6 @@ export async function run(argv: string[]): Promise<number> {
     host = u.hostname || "127.0.0.1";
     port = u.port ? parseInt(u.port, 10) : (u.protocol === "https:" ? 443 : 80);
   } else {
-    const { pathSettingFault } = await import("../instance.js");
-    const fault = pathSettingFault();
-    if (fault) {
-      // Which relay is meant is unknown: nothing is asked and no page is opened.
-      process.stderr.write(`relay open: ${fault}. Not opened. A relay with the default settings is at http://127.0.0.1:3777/\n`);
-      return 1;
-    }
     try {
       const { loadConfig } = await import("../config.js");
       const cfg = loadConfig();

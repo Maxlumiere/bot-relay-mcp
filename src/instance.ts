@@ -633,19 +633,6 @@ export function configPathSetting(): string | undefined {
 }
 
 /**
- * The first refused path setting that decides WHICH relay this process means, or null. For a caller that goes on with a
- * default when the config cannot be loaded: a refused setting must stop it, or it would talk to another relay.
- */
-export function pathSettingFault(): string | null {
-  // Each by its literal name: the audit of the resolver's env reads (tests/adr-0048-deploy-gate.test.ts) reads no other form.
-  return (
-    relativeSettingFault("RELAY_HOME", process.env.RELAY_HOME) ??
-    relativeSettingFault("RELAY_DB_PATH", process.env.RELAY_DB_PATH) ??
-    relativeSettingFault("RELAY_CONFIG_PATH", process.env.RELAY_CONFIG_PATH)
-  );
-}
-
-/**
  * v2.4.0 Codex HIGH #2 patch — resolve the effective config path for
  * the active instance. Mirrors `resolveInstanceDbPath` exactly so DB
  * + config always live together (no split-brain where DB nests but

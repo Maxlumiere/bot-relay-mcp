@@ -119,13 +119,7 @@ export async function run(argv: string[]): Promise<number> {
 
   // The ONE derivation of the default endpoint (relay-client.ts defaultEndpoint): the env token is bound to it.
   const { defaultEndpoint } = await import("./relay-client.js");
-  let host: string, port: number;
-  try {
-    ({ host, port } = await defaultEndpoint());
-  } catch (err) {
-    process.stderr.write(`relay whoami: ${err instanceof Error ? err.message : String(err)}; nothing is sent.\n`);
-    return 2;
-  }
+  const { host, port } = await defaultEndpoint();
   const { routeFor, unresolvedMessage, localTool, toolJson, remotePost, remoteSecret, mcpResultOf } = await import("./relay-client.js");
   const route = await routeFor(host, port);
   if (route.kind === "unresolved") {

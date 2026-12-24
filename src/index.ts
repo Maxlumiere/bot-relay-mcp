@@ -9,6 +9,7 @@
 // It imports only node: builtins; a test fails if any import precedes it.
 import "./deps-snapshot.js";
 import { loadConfig, validateConfigAndEnv, InvalidConfigError, readConfigFileKeys, getConfigPath } from "./config.js";
+import { pathSettingFaults } from "./path-settings.js";
 import { startStdioServer } from "./transport/stdio.js";
 import { drainHttpServer, startHttpServer } from "./transport/http.js";
 import { installDeadHandleExit } from "./dead-handle.js";
@@ -58,6 +59,13 @@ async function main(): Promise<void> {
   if (parsed.version) {
     process.stdout.write(`bot-relay-mcp ${VERSION}\n`);
     process.exit(0);
+  }
+  // The entry check (path-settings.ts), BEFORE the environment or a config file is read. Exit 2, as for a bad config.
+  const settingFaults = pathSettingFaults(process.env);
+  if (settingFaults.length > 0) {
+    for (const f of settingFaults) process.stderr.write(`[bot-relay] ${f}\n`);
+    process.stderr.write("[bot-relay] not started; nothing was read or changed.\n");
+    process.exit(2);
   }
   // v2.2.1 L2 (Codex audit): pass file-keys set so CLI/env/config/default
   // source tracking labels config-file-won values correctly in the
