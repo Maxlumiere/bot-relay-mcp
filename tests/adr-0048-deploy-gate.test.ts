@@ -15,7 +15,10 @@
  * that pid holds open (real paths, no filename heuristic).
  * Three outcomes: 0 PASS · 1 FAIL · 3 CANNOT-VERIFY.
  *
- * Every system call is an injected dep: these rows never touch the real launchd.
+ * The job's START COMMAND is checked too (loaded and plist): node, a build's dist/index.js, and flags the new build
+ * takes. What a shell or a wrapper would start cannot be seen: CANNOT-VERIFY.
+ * Every system call is an injected dep: these rows never touch the real launchd, but for the one that runs the real
+ * `relay deploy-gate` (on macOS for a label that does not exist).
  * The new resolver itself runs for real (`bin/relay where --json`, needs dist).
  * Secrets: only RESOLVER_ENV_KEYS values may ever be printed.
  */
@@ -37,10 +40,19 @@ const PID = 4242;
 const PLIST = "/Users/example/Library/LaunchAgents/com.example.relay.plist";
 const SECRET = "synthetic-secret-value";
 afterAll(() => fs.rmSync(ROOT, { recursive: true, force: true }));
+/** What the job starts: real files, because the gate reads their real paths. */
+const NODE = path.join(ROOT, "bin", "node");
+const ENTRY = path.join(ROOT, "build", "dist", "index.js");
+for (const f of [NODE, ENTRY]) {
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, "");
+}
 
 type Env = Record<string, string>;
 /** A `launchctl print` rendering: values are written RAW, exactly as launchctl does. */
-function lcText(o: { env: Env; inherited?: Env; dflt?: Env; pid?: number | null; state?: string; extra?: string }): string {
+function lcText(o: { env: Env; inherited?: Env; dflt?: Env; pid?: number | null; state?: string; extra?: string; args?: string[] | null; program?: string | null }): string {
+  const args = o.args === undefined ? [NODE, ENTRY] : o.args;
+  const program = o.program === undefined ? (args?.[0] ?? NODE) : o.program;
   const sec = (name: string, e: Env) => [`\t${name} = {`, ...Object.entries(e).map(([k, v]) => `\t\t${k} => ${v}`), "\t}", ""];
   return [
     "gui/501/com.example.relay = {",
@@ -49,11 +61,8 @@ function lcText(o: { env: Env; inherited?: Env; dflt?: Env; pid?: number | null;
     "\ttype = LaunchAgent",
     `\tstate = ${o.state ?? "running"}`,
     "",
-    "\tprogram = /usr/local/bin/node",
-    "\targuments = {",
-    "\t\t/usr/local/bin/node",
-    "\t\t/opt/relay/dist/index.js",
-    "\t}",
+    ...(program === null ? [] : [`\tprogram = ${program}`]),
+    ...(args === null ? [] : ["\targuments = {", ...args.map((a) => `\t\t${a}`), "\t}"]),
     "",
     ...sec("inherited environment", o.inherited ?? { SSH_AUTH_SOCK: "/private/tmp/launch-x/Listeners" }),
     ...sec("default environment", o.dflt ?? { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" }),
@@ -86,6 +95,12 @@ const nth = <T,>(seq: T[]) => {
 function deps(o: {
   env: Env;
   plistEnv?: Env | string;
+  /** The job's ProgramArguments, loaded and in the plist alike. */
+  args?: string[];
+  /** The plist's ProgramArguments when they differ from the loaded ones; a string is its raw JSON. */
+  plistArgs?: unknown;
+  /** The plist's own Program key. */
+  plistProgram?: string;
   inherited?: Env;
   lcRaw?: string;
   lcSeq?: string[];
@@ -103,7 +118,7 @@ function deps(o: {
 }): GateDeps & { passedEnv: Env[] } {
   const real = defaultGateDeps();
   const passedEnv: Env[] = [];
-  const lc = nth(o.lcSeq ?? [o.lcRaw ?? lcText({ env: o.env, inherited: o.inherited })]);
+  const lc = nth(o.lcSeq ?? [o.lcRaw ?? lcText({ env: o.env, inherited: o.inherited, args: o.args })]);
   const listeners = nth(o.listenerSeq ?? [o.listeners ?? [PID]]);
   const open = nth(o.openSeq ?? [o.open ?? []]);
   const start = nth(o.startSeq ?? ["Mon Sep 28 10:00:00 2026"]);
@@ -114,6 +129,8 @@ function deps(o: {
     uid: 501,
     launchctlPrint: () => (o.lcFail ? { ok: false, error: "Could not find service" } : { ok: true, text: lc() }),
     plutilEnv: () => ({ ok: true, json: typeof o.plistEnv === "string" ? o.plistEnv : JSON.stringify(o.plistEnv ?? o.env) }),
+    plutilArgs: () => ({ ok: true, json: typeof o.plistArgs === "string" ? o.plistArgs : JSON.stringify(o.plistArgs ?? o.args ?? [NODE, ENTRY]) }),
+    plutilProgram: () => ({ ok: true, program: o.plistProgram ?? null }),
     listenerPids: () => ({ ok: true, pids: listeners() }),
     openFiles: () => ({ ok: true, files: o.openRaw ?? open().map(openFile) }),
     processStart: () => {
@@ -278,6 +295,180 @@ describe("deploy gate — the config file and the key file of the daemon's job, 
     expect(d.passedEnv[0]).toEqual({ ...JOB, RELAY_CONFIG_PATH: ABS, RELAY_ENCRYPTION_KEYRING_PATH: ABS });
     expect(g.all).not.toContain("synthetic-folder");
   });
+});
+
+describe("deploy gate — what the job starts", () => {
+  const env = { HOME: H, RELAY_INSTANCE_ID: "a" };
+  const HIDDEN = "synthetic-folder/file.json";
+  const on = (o: Omit<Parameters<typeof deps>[0], "env">) => gate(deps({ env, open: [dbA()], ...o }));
+  const link = (name: string, to: string) => {
+    const p = path.join(H, name);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.symlinkSync(to, p);
+    return p;
+  };
+
+  const UNSEEN: Array<[string, () => string[]]> = [
+    ["a shell that sets a variable first", () => ["/bin/sh", "-c", `export RELAY_CONFIG_PATH=${HIDDEN}; exec ${NODE} ${ENTRY}`]],
+    ["a wrapper script", () => [link("wrapper", ENTRY), NODE, ENTRY]],
+    ["env in front of node", () => ["/usr/bin/env", `RELAY_CONFIG_PATH=${HIDDEN}`, NODE, ENTRY]],
+    ["a flag of node's own", () => [NODE, `--require=${HIDDEN}`, ENTRY]],
+    ["a relative node", () => ["node", ENTRY]],
+    ["a relative entry", () => [NODE, "build/dist/index.js"]],
+    ["another script", () => [NODE, path.join(REPO_ROOT, "bin", "relay")]],
+    ["an entry that does not exist", () => [NODE, path.join(ROOT, "gone", "dist", "index.js")]],
+    ["a link called node to another program", () => [link("fake/node", ENTRY), ENTRY]],
+    ["a folder called node", () => [path.join(H, "folder", "node"), ENTRY]],
+    ["node alone", () => [NODE]],
+  ];
+  it.each(UNSEEN)("%s: CANNOT-VERIFY, what is expected is said, no argument printed", (_name, args) => {
+    fs.mkdirSync(path.join(H, "folder", "node"), { recursive: true });
+    const g = on({ args: args() });
+    expect(g.outcome, g.all).toBe("CANNOT-VERIFY");
+    expect(g.reason).toMatch(/the gate cannot see what this job starts/);
+    expect(g.reason).toMatch(/node.*dist\/index\.js/);
+    expect(g.all).not.toContain("synthetic-folder");
+  });
+
+  it("the loaded program is not the first argument (a plist with its own Program): CANNOT-VERIFY", () => {
+    const g = on({ lcRaw: lcText({ env, program: "/bin/sh" }), plistProgram: "/bin/sh" });
+    expect(g.outcome, g.all).toBe("CANNOT-VERIFY");
+    expect(g.reason).toMatch(/program/);
+  });
+  it("launchctl names no program: CANNOT-VERIFY", () => {
+    const g = on({ lcRaw: lcText({ env, program: null }) });
+    expect(g.outcome, g.all).toBe("CANNOT-VERIFY");
+    expect(g.reason).toMatch(/program/);
+  });
+  it("no arguments block: CANNOT-VERIFY", () => {
+    const g = on({ lcRaw: lcText({ env, args: null }) });
+    expect(g.outcome, g.all).toBe("CANNOT-VERIFY");
+    expect(g.reason).toMatch(/arguments/);
+  });
+  it("two arguments blocks: CANNOT-VERIFY", () => {
+    const g = on({ lcRaw: lcText({ env, extra: `\targuments = {\n\t\t${NODE}\n\t}` }) });
+    expect(g.outcome, g.all).toBe("CANNOT-VERIFY");
+    expect(g.reason).toMatch(/arguments.*twice/);
+  });
+  it("a variable the gate reads, hidden in a forged arguments block: CANNOT-VERIFY, still found", () => {
+    const forged = lcText({ env, args: null, inherited: { A_FORGE: `x\n\t}\n\targuments = {\n\t\t${NODE}\n\t\t${ENTRY}`, RELAY_DB_PATH: "/tmp/b.db" } });
+    const g = on({ lcRaw: forged });
+    expect(g.outcome, g.all).toBe("CANNOT-VERIFY");
+    expect(g.reason).toMatch(/outside the environment sections/);
+  });
+  it("an argument that holds a newline: CANNOT-VERIFY, not printed", () => {
+    const g = on({ args: [NODE, ENTRY, `--host=127.0.0.1\n\t\t--config=${HIDDEN}`] });
+    expect(g.outcome, g.all).toBe("CANNOT-VERIFY");
+    expect(g.reason).toMatch(/newline/);
+    expect(g.all).not.toContain("synthetic-folder");
+  });
+  it("an argument that is not a string: CANNOT-VERIFY", () => {
+    const g = on({ args: [NODE, ENTRY, "5"], plistArgs: [NODE, ENTRY, 5] });
+    expect(g.outcome, g.all).toBe("CANNOT-VERIFY");
+    expect(g.reason).toMatch(/not a string/);
+  });
+  it.each([["not json"], ["{}"]])("the plist's ProgramArguments read as %s: CANNOT-VERIFY", (raw) => {
+    const g = on({ plistArgs: raw });
+    expect(g.outcome, g.all).toBe("CANNOT-VERIFY");
+    expect(g.reason).toMatch(/ProgramArguments/);
+  });
+
+  it("the plist starts something else than the loaded job: FAIL, bootout/bootstrap first, no argument printed", () => {
+    const g = on({ plistArgs: [NODE, ENTRY, `--config=${HIDDEN}`] });
+    expect(g.outcome, g.all).toBe("FAIL");
+    expect(g.reason).toMatch(/plist changed since load: bootout\/bootstrap first/);
+    expect(g.all).not.toContain("synthetic-folder");
+  });
+  it("a Program key added to the plist since the load: FAIL, bootout/bootstrap first", () => {
+    const g = on({ plistProgram: "/bin/sh" });
+    expect(g.outcome, g.all).toBe("FAIL");
+    expect(g.reason).toMatch(/plist changed since load: bootout\/bootstrap first/);
+  });
+
+  it.each([
+    ["an empty --config", ["--config="]],
+    ["an unknown flag", [`--api-key=${SECRET}`]],
+    ["a value the flag does not take", [`--transport=${SECRET}`]],
+    ["a word that is no flag", [SECRET]],
+  ])("%s: FAIL, the new build would refuse it, the argument not printed", (_name, rest) => {
+    const g = on({ args: [NODE, ENTRY, ...rest] });
+    expect(g.outcome, g.all).toBe("FAIL");
+    expect(g.reason).toMatch(/the new build would refuse the job's arguments/);
+    expect(g.all).not.toContain(SECRET);
+    expect(g.all).not.toContain("api-key");
+  });
+  it.each([["--help"], ["-h"], ["--version"], ["-v"]])("%s: FAIL, it would print and exit", (flag) => {
+    const g = on({ args: [NODE, ENTRY, flag] });
+    expect(g.outcome, g.all).toBe("FAIL");
+    expect(g.reason).toMatch(/print.*exit/);
+  });
+
+  it("the arguments change while the gate runs: CANNOT-VERIFY", () => {
+    const g = on({ lcSeq: [lcText({ env }), lcText({ env, args: [NODE, ENTRY, "--port=3777"] })] });
+    expect(g.outcome, g.all).toBe("CANNOT-VERIFY");
+    expect(g.reason).toMatch(/changed during the gate/);
+  });
+  it("the program changes while the gate runs: CANNOT-VERIFY", () => {
+    const g = on({ lcSeq: [lcText({ env }), lcText({ env, program: "/bin/sh" })] });
+    expect(g.outcome, g.all).toBe("CANNOT-VERIFY");
+    expect(g.reason).toMatch(/changed during the gate/);
+  });
+
+  it("KNOWN-GOOD: node and dist/index.js alone: PASS, the build it starts is named", () => {
+    const g = on({});
+    expect(g.outcome, g.all).toBe("PASS");
+    expect(g.stdout).toContain(ENTRY);
+  });
+  it("KNOWN-GOOD: with flags the new build takes: PASS, the flags by name, no value of theirs", () => {
+    const g = on({ args: [NODE, ENTRY, "--transport=http", "--port", "3777", "--config", "/synthetic-folder/file.json"] });
+    expect(g.outcome, g.all).toBe("PASS");
+    for (const f of ["--transport", "--port", "--config"]) expect(g.stdout).toContain(f);
+    expect(g.all).not.toContain("synthetic-folder");
+  });
+  it("KNOWN-GOOD: links to node and to dist/index.js: PASS", () => {
+    const g = on({ args: [link("links/node20", NODE), link("links/server.js", ENTRY)] });
+    expect(g.outcome, g.all).toBe("PASS");
+  });
+});
+
+describe("relay deploy-gate — the shell it is run from has no part in the answer", () => {
+  it("the same verdict and the same output, byte for byte, with all four path settings relative in the shell", async () => {
+    const REL = "synthetic-shell/value";
+    const four = Object.fromEntries(["RELAY_HOME", "RELAY_DB_PATH", "RELAY_CONFIG_PATH", "RELAY_ENCRYPTION_KEYRING_PATH"].map((k) => [k, REL]));
+    const shell: Env = { PATH: process.env.PATH ?? "", HOME: H, USERPROFILE: H, ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}) };
+    const run = (args: string[], more: Env) => {
+      const r = spawnSync(process.execPath, [path.join(REPO_ROOT, "bin", "relay"), "deploy-gate", ...args], { encoding: "utf-8", env: { ...shell, ...more }, timeout: 60_000 });
+      return { status: r.status, out: r.stdout, err: r.stderr };
+    };
+    const compare = (args: string[]) => {
+      const clean = run(args, {});
+      const set = run(args, four);
+      expect(set).toEqual(clean);
+      expect(set.out + set.err).not.toContain("synthetic-shell");
+      return clean;
+    };
+    if (process.platform !== "linux") {
+      // macOS: a label that does not exist. Elsewhere: no gate is modelled. Both are the gate's own answer.
+      const r = compare(["--label", "com.example.relay-gate-no-such-label"]);
+      expect(r.err).toMatch(/DEPLOY GATE: CANNOT-VERIFY/);
+      expect(r.status).toBe(3);
+      return;
+    }
+    // Linux: a real daemon, so the gate goes all the way to the DB it holds open.
+    fs.rmSync(dbA());
+    fs.writeFileSync(path.join(path.dirname(dbA()), "instance.json"), "{}");
+    const d = await spawnDaemonReady({
+      args: [path.join(REPO_ROOT, "dist", "index.js")],
+      env: { ...shell, RELAY_INSTANCE_ID: "a", RELAY_TRANSPORT: "http", RELAY_CONFIG_PATH: path.join(ROOT, "gate-shell.json"), RELAY_WAKE_COVERAGE_STATUS_PATH: path.join(ROOT, "wc2.json") },
+    });
+    try {
+      const r = compare(["--port", String(d.port)]);
+      expect(r.err).toMatch(/the RUNNING environment resolves to the held DB/);
+      expect(r.status).toBe(3);
+    } finally {
+      d.child.kill("SIGKILL");
+    }
+  }, 240_000 + SPAWN_READY_WORST_MS);
 });
 
 describe("deploy gate — CANNOT-VERIFY (exit 3): fail-closed parsing, never a guess", () => {
@@ -636,6 +827,8 @@ describe("deploy gate — a REAL daemon: real listener pid, real open files, rea
         platform: "darwin",
         launchctlPrint: () => ({ ok: true, text: lcText({ env: daemonEnv, pid: daemon.pid }) }),
         plutilEnv: () => ({ ok: true, json: JSON.stringify(daemonEnv) }),
+        plutilArgs: () => ({ ok: true, json: JSON.stringify([NODE, ENTRY]) }),
+        plutilProgram: () => ({ ok: true, program: null }),
       };
       const pass = runGate({ label: "com.example.relay", port }, d);
       expect(pass.outcome, formatGate(pass).stdout + formatGate(pass).stderr).toBe("PASS");
