@@ -22,11 +22,10 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import http from "http";
 import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import Database from "better-sqlite3";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
@@ -48,25 +47,6 @@ async function rpc(port: number, name: string, args: Record<string, unknown>, he
   return inner ? JSON.parse(inner) : outer;
 }
 
-function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  return new Promise((resolve, reject) => {
-    const tick = (): void => {
-      const req = http.get({ host: "127.0.0.1", port, path: "/health" }, (r) => {
-        r.resume();
-        if (r.statusCode === 200) return resolve();
-        retry();
-      });
-      req.on("error", retry);
-      req.setTimeout(400, () => req.destroy());
-    };
-    const retry = (): void => {
-      if (Date.now() - start > timeoutMs) return reject(new Error("daemon not healthy in time"));
-      setTimeout(tick, 100);
-    };
-    tick();
-  });
-}
 
 describe("SEC-20 through the REAL daemon and the REAL `relay send`", () => {
   let port: number;
@@ -97,16 +77,21 @@ describe("SEC-20 through the REAL daemon and the REAL `relay send`", () => {
 
   beforeAll(async () => {
     expect(fs.existsSync(DIST_INDEX), "run `npm run build` first").toBe(true);
-    port = await getFreePort();
     root = fs.mkdtempSync(path.join(os.tmpdir(), "sec-20-"));
     configPath = path.join(root, "config.json");
     dbPath = path.join(root, "relay.db");
-    fs.writeFileSync(configPath, JSON.stringify({ transport: "http", http_port: port, http_host: "127.0.0.1", dashboard_secret: DASHBOARD_SECRET }), { mode: 0o600 });
-    daemon = spawn("node", [DIST_INDEX], {
-      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HTTP_PORT: String(port), RELAY_HTTP_HOST: "127.0.0.1", RELAY_HOME: root, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: configPath, RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "", RELAY_DASHBOARD_SECRET: "" },
-      stdio: ["ignore", "pipe", "pipe"],
+    // The config carries no port yet: the port is the one the daemon is ready on, written in below.
+    const cfg = { transport: "http", http_host: "127.0.0.1", dashboard_secret: DASHBOARD_SECRET };
+    fs.writeFileSync(configPath, JSON.stringify(cfg), { mode: 0o600 });
+    // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+    // a daemon that never comes up fails here with its stderr (afterAll removes the root).
+    const started = await spawnDaemonReady({
+      args: [DIST_INDEX],
+      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HOME: root, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: configPath, RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "", RELAY_DASHBOARD_SECRET: "" },
     });
-    await waitForHealth(port, 10_000);
+    daemon = started.child;
+    port = started.port;
+    fs.writeFileSync(configPath, JSON.stringify({ ...cfg, http_port: port }), { mode: 0o600 });
     for (const [name, caps] of [["admin", ["admin"]], ["receiver", []], ["revoked-with-recovery", []], ["revoked-terminal", []], ["active-twin", []]] as const) {
       const r = await rpc(port, "register_agent", { name, role: "worker", capabilities: caps }, mintHeaders(dbPath));
       expect(typeof r.agent_token, JSON.stringify(r)).toBe("string");
@@ -116,7 +101,7 @@ describe("SEC-20 through the REAL daemon and the REAL `relay send`", () => {
       const r = await rpc(port, "revoke_token", { target_agent_name: target, revoker_name: "admin", agent_token: tokens.admin, issue_recovery });
       expect(r.success, JSON.stringify(r)).toBe(true);
     }
-  }, 60_000);
+  }, 60_000 + SPAWN_READY_WORST_MS);
 
   afterAll(async () => {
     await stopAndRemove([daemon], root);

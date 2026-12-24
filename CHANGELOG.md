@@ -40,6 +40,36 @@
   `%` or `^` literally if it is ever given one; spawn_agent's public `cwd` rule still refuses those characters. A command that would pass cmd's 8191-character line limit is refused, with
   a pointer to `RELAY_TERMINAL_APP=powershell`.
 
+### The first `/health` after the listening line is cheap
+
+- **Fixed:** the daemon reads the registration secret's chain once before it logs `HTTP server listening on ...`, so the
+  first `/health` no longer pays for it (on Windows, about 460 ms of synchronous ACL reads); the line comes that much later.
+
+### A Windows system tool that dies while loading is run once more
+
+- **Fixed:** on Windows, a privacy check's tool (`whoami`, `icacls`, `powershell`) that died while loading (exit
+  0xC0000142, no output) made the check fail closed, and the current user's SID stayed unreadable until a restart. It is
+  now run once more, at once; a second such death is refused as before but not cached. Every failed run names its exit in
+  decimal and hex, its attempts and its time. Exit 1 and every other failure are not retried.
+
+### A daemon that says it is listening is ready for the hooks
+
+- **Fixed:** the daemon logged `HTTP server listening on ...` before it wrote its owner record, which the hooks need to
+  register an agent. A session that started in between was not registered. It now binds, writes the record, then logs the
+  line. When 127.0.0.1 cannot reach the listener, the line waits for the record of the local listener opened for the hooks.
+- **Changed:** if the record cannot be written, the relay still serves, and the line ends with
+  `; owner record NOT written: <reason>`.
+- **Fixed:** when the session-start hook skips a registration because there is no owner record, its verdict says so
+  (`registration skipped: no owner record`, or that the daemon is unreachable). For a new agent it used to blame a wrong
+  instance's database; for an agent already registered it gave no reason for the skip.
+
+### The extension's packaging tool resolves `parse5` 8.1.1
+
+- **Security:** the VS Code extension's lockfile moves `parse5` from 8.0.1 to 8.1.1 (HIGH GHSA-wp8c-jm64-5g84, a denial
+  of service through incorrect low-surrogate pairing, `>=7.0.0 <8.1.1`), with `entities` 9.0.0, which 8.1.1 requires.
+  `parse5` comes in through `@vscode/vsce`, the packaging tool, whose own range (`^8.0.1`) admits the fix: no override.
+  Development only: neither package is in the extension's bundle or in the npm package.
+
 ### `@hono/node-server` 1.19.20
 
 - **Security:** the `@hono/node-server` override floor rises to `^1.19.20` in both manifests. 1.19.20 fixes six advisories.

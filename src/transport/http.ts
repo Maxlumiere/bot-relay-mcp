@@ -69,7 +69,11 @@ import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { loadConfig, resolveDashboardSecret, getConfigPath } from "../config.js";
 import { log } from "../logger.js";
 import { errorMessageOf, internalErrorMessage, publicError } from "../public-error.js";
-import { prepareMintSecret } from "../mint-gate.js";
+import { mintMode, prepareMintSecret } from "../mint-gate.js";
+import { withSystemSpawnDeadline } from "../fs-perms.js";
+
+/** The bound on the registration secret's chain read before the listening line (ruling 11eac91d). */
+const WARM_UP_BOUND_MS = 2_000;
 import { publicHealthFields } from "../public-health.js";
 import { PROTOCOL_VERSION } from "../protocol.js";
 import { pushKanbanSnapshotOnce } from "../dashboard-push.js";
@@ -516,6 +520,11 @@ export interface StartHttpOptions {
   ownerTransport?: "http" | "stdio";
   /** #423 R2 P2-4: the caller decides what a failed bind means (HTTP-only: exit; `both`: degrade to stdio). */
   onListenError?: (err: Error) => void;
+  /**
+   * Called once, when this listener's owner record is settled: null = written (or none is due), else why it was not.
+   * The main listener passes it to the owner-peek listener it opens, whose record is then the one the hooks read.
+   */
+  onOwnerRecord?: (failure: string | null) => void;
 }
 
 /**
@@ -2589,6 +2598,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       // 1 through the one shutdown, `both` degrades to stdio); with no decider, the MAIN listener's failure ends the
       // process through the one shutdown (a daemon left with no listener would keep its DB, a wasm owner's lock, from
       // every successor). The owner-peek listener's failure is logged and its process keeps serving.
+      opts.onOwnerRecord?.(`its listener did not start (${(listenErr as NodeJS.ErrnoException).code ?? listenErr.message})`);
       if (opts.onListenError) opts.onListenError(listenErr);
       else if (!ownerPeek) void shutdown(1, "listen-failure");
       return;
@@ -2596,16 +2606,48 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     const addr = server.address();
     if (addr === null || typeof addr !== "object") {
       log.error(`[http] the listener on ${host}:${port} reports no bound address: no owner record is written.`);
+      opts.onOwnerRecord?.("its listener reports no bound address");
       return;
     }
     boundPort = addr.port;
-    log.info(`HTTP server listening on http://${host}:${boundPort}${ownerPeek ? " (the owner-peek listener: the hooks' mail only)" : ""}`);
+    // The line means READY, for the hooks too (they need the owner record to register and to read mail): bind, then the
+    // record, then the line. A record that could not be written is not fatal, but the line says so.
+    const ready = (recordFailure: string | null): void => {
+      // Read the registration secret's chain ONCE before the line, so the line also means "/health is cheap": on Windows
+      // each chain element read uncached is a synchronous ACL read (MEASURED: the first /health after the line cost about
+      // 460 ms on windows-2022). After the record write, which changes the directory the chain's cache key holds.
+      // BOUNDED (ruling 11eac91d): every tool it spawns is killed at WARM_UP_BOUND_MS, and under that bound only
+      // successes are cached, so an expired warm-up poisons nothing: /health reads the chain again. LIMIT: the bound
+      // kills the child; a process Windows cannot kill is not covered.
+      if (!ownerPeek) {
+        const until = Date.now() + WARM_UP_BOUND_MS;
+        withSystemSpawnDeadline(WARM_UP_BOUND_MS, () => mintMode());
+        if (Date.now() >= until) {
+          log.warn(`[http] the registration secret's chain read did not finish within ${WARM_UP_BOUND_MS} ms before the listening line (a system tool was stopped at the bound): /health reads it again`);
+        }
+      }
+      const note = recordFailure === null ? "" : `; owner record NOT written: ${recordFailure.replace(/\s+/g, " ")}`;
+      log.info(`HTTP server listening on http://${host}:${boundPort}${ownerPeek ? " (the owner-peek listener: the hooks' mail only)" : ""}${note}`);
+      log.info(`  MCP endpoint: POST http://${host}:${port}/mcp`);
+      log.info(`  Health check: GET http://${host}:${port}/health`);
+      log.info(`  Dashboard:    GET http://${host}:${port}/`);
+      if (config.http_secret) log.info(`  Auth: required (Bearer token or X-Relay-Secret header)`);
+      // v2.1.3 (I16): clarify the stdio/http process boundary so operators
+      // don't misattribute post-restart symptoms. Restarting THIS daemon
+      // never affects Claude Code stdio MCP clients — they each run their
+      // own `node dist/index.js` process. Only `"type":"http"` MCP clients
+      // pointed at this URL lose their connection across a restart.
+      log.info(
+        `  NOTE: stdio MCP clients (each Claude Code terminal with "type":"stdio" in ~/.claude.json spawns its own server process) are process-independent from this daemon. Restarting this daemon does NOT affect them; operator /mcp reconnect is only needed for "type":"http" MCP clients pointed at ${host}:${port}. See docs/transport-architecture.md.`
+      );
+    };
     // Hook PR 1 (as ruled, Q9): once listening, a wasm OWNER writes its endpoint record, which ALWAYS names a listener
     // the hooks reach as 127.0.0.1. Judged on the address actually BOUND and on this listener's own Host check: when
     // 127.0.0.1 cannot reach it (::1, a LAN address, "::", a "localhost" that resolved to ::1, a Host allowlist without
     // 127.0.0.1), the owner opens the loopback owner-peek listener and the record names THAT. A record failure is
     // logged, never fatal (the hooks then skip, by name).
     const owned = doorDbPath();
+    let recordFailure: string | null = null;
     if (owned !== null) {
       const reachable =
         addr !== null && typeof addr === "object" && addressReachesLoopback(addr.address) && checkHostHeader(`127.0.0.1:${boundPort}`, hostAllowlistOverride).ok;
@@ -2615,30 +2657,25 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
           const f = writeOwnerEndpoint(owned, boundPort, opts.ownerTransport ?? "http", inst.kind === "instance" ? inst.id : "");
           log.info(`[owner-endpoint] the owner endpoint record is ${f}`);
         } catch (err) {
-          log.warn(`[owner-endpoint] could not write the owner endpoint record (${(err as Error).message}): the hooks read no mail from this owner.`);
+          recordFailure = (err as Error).message;
+          log.warn(`[owner-endpoint] could not write the owner endpoint record (${recordFailure}): the hooks read no mail from this owner.`);
         }
       } else {
         log.info(`[owner-endpoint] 127.0.0.1 does not reach this listener (${host}): opening the loopback owner-peek listener for the hooks' mail.`);
         try {
-          const peek = startHttpServer(0, OWNER_PEEK_HOST, { ownerPeek: true, ownerTransport: "http" });
+          // Its bind is asynchronous: this listener's line waits for the record that one writes. Closed in the meantime,
+          // this listener is not ready and never says so (its close ends the other's bind, whose callback may never run).
+          const peek = startHttpServer(0, OWNER_PEEK_HOST, { ownerPeek: true, ownerTransport: "http", onOwnerRecord: (failure) => { if (server.listening) ready(failure); } });
           server.once("close", () => peek.close());
+          return;
         } catch (err) {
-          log.warn(`[owner-endpoint] could not open the owner-peek listener (${(err as Error).message}): the hooks read no mail from this owner.`);
+          recordFailure = (err as Error).message;
+          log.warn(`[owner-endpoint] could not open the owner-peek listener (${recordFailure}): the hooks read no mail from this owner.`);
         }
       }
     }
-    log.info(`  MCP endpoint: POST http://${host}:${port}/mcp`);
-    log.info(`  Health check: GET http://${host}:${port}/health`);
-    log.info(`  Dashboard:    GET http://${host}:${port}/`);
-    if (config.http_secret) log.info(`  Auth: required (Bearer token or X-Relay-Secret header)`);
-    // v2.1.3 (I16): clarify the stdio/http process boundary so operators
-    // don't misattribute post-restart symptoms. Restarting THIS daemon
-    // never affects Claude Code stdio MCP clients — they each run their
-    // own `node dist/index.js` process. Only `"type":"http"` MCP clients
-    // pointed at this URL lose their connection across a restart.
-    log.info(
-      `  NOTE: stdio MCP clients (each Claude Code terminal with "type":"stdio" in ~/.claude.json spawns its own server process) are process-independent from this daemon. Restarting this daemon does NOT affect them; operator /mcp reconnect is only needed for "type":"http" MCP clients pointed at ${host}:${port}. See docs/transport-architecture.md.`
-    );
+    ready(recordFailure);
+    opts.onOwnerRecord?.(recordFailure);
   });
 
   // v2.24 keepAliveTimeout — the server must never close an idle keep-alive

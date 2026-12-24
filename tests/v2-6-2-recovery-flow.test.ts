@@ -21,7 +21,7 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import { fileURLToPath } from "url";
-import { getFreePort } from "./_helpers/port.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
@@ -60,49 +60,37 @@ async function rpc(o: RpcOpts): Promise<any> {
   return inner ? JSON.parse(inner) : rpcResp;
 }
 
-async function waitForHealth(port: number, timeoutMs: number): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/health`);
-      if (r.ok) return;
-    } catch {
-      /* not up yet */
-    }
-    await new Promise((res) => setTimeout(res, 100));
-  }
-  throw new Error(`HTTP daemon at :${port} did not become healthy within ${timeoutMs}ms`);
-}
 
 describe("v2.6.2 — recovery flow integration (register → revoke → recover → re-auth)", () => {
   it("full recovery cycle works end-to-end against a real HTTP daemon", async () => {
-    const PORT = await getFreePort();
     const ROOT = path.join(os.tmpdir(), "v2-6-2-recovery-" + process.pid);
     if (fs.existsSync(ROOT)) fs.rmSync(ROOT, { recursive: true, force: true });
     fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
     const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
     expect(fs.existsSync(DIST_INDEX)).toBe(true);
 
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { spawn } = require("child_process") as typeof import("child_process");
 
-    const child = spawn("node", [DIST_INDEX], {
+    // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+    // a daemon that never comes up fails here with its stderr (the helper already killed it).
+    const started = await spawnDaemonReady({
+      args: [DIST_INDEX],
       env: {
         ...process.env,
         RELAY_TRANSPORT: "http",
-        RELAY_HTTP_PORT: String(PORT),
-        RELAY_HTTP_HOST: "127.0.0.1",
         RELAY_HOME: ROOT,
         RELAY_DB_PATH: path.join(ROOT, "relay.db"),
         RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
         RELAY_AGENT_TOKEN: "",
         RELAY_AGENT_NAME: "",
       },
-      stdio: ["ignore", "pipe", "pipe"],
+    }).catch((err: unknown) => {
+      fs.rmSync(ROOT, { recursive: true, force: true });
+      throw err;
     });
+    const child = started.child;
+    const PORT = started.port;
 
     try {
-      await waitForHealth(PORT, 5000);
 
       // Step 1 — register the admin who will perform the revoke. Needs the
       // "admin" capability per src/auth.ts:TOOL_CAPABILITY.
@@ -265,7 +253,7 @@ describe("v2.6.2 — recovery flow integration (register → revoke → recover 
     } finally {
       await stopAndRemove(child, ROOT);
     }
-  }, 20_000);
+  }, 20_000 + SPAWN_READY_WORST_MS);
 
   it("v2.6.2 R1 — revoke_token WITHOUT recovery (terminal revocation) also scrubs vault", async () => {
     // Per a design decision recorded 2026-05-05, v2.6.2 R1 added a vault scrub to
@@ -273,33 +261,34 @@ describe("v2.6.2 — recovery flow integration (register → revoke → recover 
     // path (terminal revoke, agent should re-bootstrap from scratch) leaves
     // no credential on disk. This complements the recovery-flow test above
     // (which exercises issue_recovery=true) — both branches must scrub.
-    const PORT = await getFreePort();
     const ROOT = path.join(os.tmpdir(), "v2-6-2-r1-revoke-scrub-" + process.pid);
     if (fs.existsSync(ROOT)) fs.rmSync(ROOT, { recursive: true, force: true });
     fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
     const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
     expect(fs.existsSync(DIST_INDEX)).toBe(true);
 
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { spawn } = require("child_process") as typeof import("child_process");
 
-    const child = spawn("node", [DIST_INDEX], {
+    // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+    // a daemon that never comes up fails here with its stderr (the helper already killed it).
+    const started = await spawnDaemonReady({
+      args: [DIST_INDEX],
       env: {
         ...process.env,
         RELAY_TRANSPORT: "http",
-        RELAY_HTTP_PORT: String(PORT),
-        RELAY_HTTP_HOST: "127.0.0.1",
         RELAY_HOME: ROOT,
         RELAY_DB_PATH: path.join(ROOT, "relay.db"),
         RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
         RELAY_AGENT_TOKEN: "",
         RELAY_AGENT_NAME: "",
       },
-      stdio: ["ignore", "pipe", "pipe"],
+    }).catch((err: unknown) => {
+      fs.rmSync(ROOT, { recursive: true, force: true });
+      throw err;
     });
+    const child = started.child;
+    const PORT = started.port;
 
     try {
-      await waitForHealth(PORT, 5000);
 
       // Register admin + target.
       const adminReg = await rpc({
@@ -360,7 +349,7 @@ describe("v2.6.2 — recovery flow integration (register → revoke → recover 
     } finally {
       await stopAndRemove(child, ROOT);
     }
-  }, 15_000);
+  }, 15_000 + SPAWN_READY_WORST_MS);
 
   it("v2.6.2 R1 — revoke_token vault scrub is best-effort (missing vault is a no-op, not a failure)", async () => {
     // Idempotency: revoke_token must not fail when there's no vault file
@@ -368,32 +357,33 @@ describe("v2.6.2 — recovery flow integration (register → revoke → recover 
     // the vault was already deleted out-of-band by the operator). The
     // delete is wrapped in try/catch in src/tools/identity.ts, and the
     // underlying FileTokenStore.deleteSync swallows ENOENT.
-    const PORT = await getFreePort();
     const ROOT = path.join(os.tmpdir(), "v2-6-2-r1-revoke-noop-" + process.pid);
     if (fs.existsSync(ROOT)) fs.rmSync(ROOT, { recursive: true, force: true });
     fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 });
     const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
 
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { spawn } = require("child_process") as typeof import("child_process");
 
-    const child = spawn("node", [DIST_INDEX], {
+    // Ready on its OWN listening line for its own host and port; retried on a fresh port after its own EADDRINUSE;
+    // a daemon that never comes up fails here with its stderr (the helper already killed it).
+    const started = await spawnDaemonReady({
+      args: [DIST_INDEX],
       env: {
         ...process.env,
         RELAY_TRANSPORT: "http",
-        RELAY_HTTP_PORT: String(PORT),
-        RELAY_HTTP_HOST: "127.0.0.1",
         RELAY_HOME: ROOT,
         RELAY_DB_PATH: path.join(ROOT, "relay.db"),
         RELAY_CONFIG_PATH: path.join(ROOT, "config.json"),
         RELAY_AGENT_TOKEN: "",
         RELAY_AGENT_NAME: "",
       },
-      stdio: ["ignore", "pipe", "pipe"],
+    }).catch((err: unknown) => {
+      fs.rmSync(ROOT, { recursive: true, force: true });
+      throw err;
     });
+    const child = started.child;
+    const PORT = started.port;
 
     try {
-      await waitForHealth(PORT, 5000);
       const adminReg = await rpc({
         port: PORT,
         args: { name: "register_agent", arguments: { name: "admin-rev3", role: "admin", capabilities: ["admin"] } },
@@ -430,5 +420,5 @@ describe("v2.6.2 — recovery flow integration (register → revoke → recover 
     } finally {
       await stopAndRemove(child, ROOT);
     }
-  }, 15_000);
+  }, 15_000 + SPAWN_READY_WORST_MS);
 });
