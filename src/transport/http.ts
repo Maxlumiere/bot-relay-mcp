@@ -69,7 +69,11 @@ import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { loadConfig, resolveDashboardSecret, getConfigPath } from "../config.js";
 import { log } from "../logger.js";
 import { errorMessageOf, internalErrorMessage, publicError } from "../public-error.js";
-import { prepareMintSecret } from "../mint-gate.js";
+import { mintMode, prepareMintSecret } from "../mint-gate.js";
+import { withSystemSpawnDeadline } from "../fs-perms.js";
+
+/** The bound on the registration secret's chain read before the listening line (ruling 11eac91d). */
+const WARM_UP_BOUND_MS = 2_000;
 import { publicHealthFields } from "../public-health.js";
 import { PROTOCOL_VERSION } from "../protocol.js";
 import { pushKanbanSnapshotOnce } from "../dashboard-push.js";
@@ -2609,6 +2613,19 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     // The line means READY, for the hooks too (they need the owner record to register and to read mail): bind, then the
     // record, then the line. A record that could not be written is not fatal, but the line says so.
     const ready = (recordFailure: string | null): void => {
+      // Read the registration secret's chain ONCE before the line, so the line also means "/health is cheap": on Windows
+      // each chain element read uncached is a synchronous ACL read (MEASURED: the first /health after the line cost about
+      // 460 ms on windows-2022). After the record write, which changes the directory the chain's cache key holds.
+      // BOUNDED (ruling 11eac91d): every tool it spawns is killed at WARM_UP_BOUND_MS, and under that bound only
+      // successes are cached, so an expired warm-up poisons nothing: /health reads the chain again. LIMIT: the bound
+      // kills the child; a process Windows cannot kill is not covered.
+      if (!ownerPeek) {
+        const until = Date.now() + WARM_UP_BOUND_MS;
+        withSystemSpawnDeadline(WARM_UP_BOUND_MS, () => mintMode());
+        if (Date.now() >= until) {
+          log.warn(`[http] the registration secret's chain read did not finish within ${WARM_UP_BOUND_MS} ms before the listening line (a system tool was stopped at the bound): /health reads it again`);
+        }
+      }
       const note = recordFailure === null ? "" : `; owner record NOT written: ${recordFailure.replace(/\s+/g, " ")}`;
       log.info(`HTTP server listening on http://${host}:${boundPort}${ownerPeek ? " (the owner-peek listener: the hooks' mail only)" : ""}${note}`);
       log.info(`  MCP endpoint: POST http://${host}:${port}/mcp`);
