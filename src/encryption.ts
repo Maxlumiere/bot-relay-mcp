@@ -36,6 +36,7 @@
 
 import crypto from "crypto";
 import fs from "fs";
+import { relativeSettingFault } from "./resolve-instance.js";
 
 const ALGO = "aes-256-gcm";
 const IV_LEN = 12;            // 96 bits, GCM recommended
@@ -187,6 +188,8 @@ function loadKeyring(): Keyring | null {
   }
 
   if (envPath) {
+    const fault = relativeSettingFault("RELAY_ENCRYPTION_KEYRING_PATH", envPath);
+    if (fault) throw new Error(fault);
     let raw: string;
     try {
       raw = fs.readFileSync(envPath, "utf-8");

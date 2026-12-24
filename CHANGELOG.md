@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### The relay's path settings must be full paths
+
+- **Security:** `RELAY_HOME`, `RELAY_DB_PATH` and `RELAY_ENCRYPTION_KEYRING_PATH` are refused when they are relative.
+  Each process has its own working folder, so a relative value named a different mailbox or key file in each one, and
+  whoever wrote that folder chose it. The relay does not start, and the message names the setting. A `~` in a config
+  file is relative too: only a shell expands it. **If you set one of these to a relative path, write the full path.**
+- **Unchanged:** a relative `--db-path` typed on the command line works as before.
+
 ### Relay mail reaches a session inside a frame, under the relay's notice
 
 - **Security:** the SessionStart hook prints pending mail inside a frame another agent cannot forge. The block opens

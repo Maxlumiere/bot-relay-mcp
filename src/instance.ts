@@ -40,6 +40,7 @@ import { randomUUID } from "crypto";
 import { log } from "./logger.js";
 import {
   resolveInstance,
+  relativeSettingFault,
   relayRootFor,
   instancesRootFor,
   instanceIdFault as idFaultUnder,
@@ -59,6 +60,7 @@ import {
 // Tether bundles). Re-exported here so every existing caller is unchanged.
 export {
   resolveInstance,
+  relativeSettingFault,
   serializeResolution,
   RESOLVER_ENV_KEYS,
   RESOLVER_REVISION,
@@ -528,8 +530,8 @@ export function describeInstanceResolution(): InstanceResolution {
   const ambiguous = resolution.kind === "error" && resolution.ambiguous === true;
   return {
     instanceId: resolution.kind === "instance" ? resolution.id : null,
-    // On an error, the path the flat layout WOULD use (for the refusal message).
-    dbPath: resolution.kind === "error" ? path.join(botRelayRoot(), "relay.db") : resolution.dbPath,
+    // On an error, the path the flat layout WOULD use (for the refusal message); none under a refused RELAY_HOME.
+    dbPath: resolution.kind !== "error" ? resolution.dbPath : relativeSettingFault("RELAY_HOME", process.env.RELAY_HOME) ? "" : path.join(botRelayRoot(), "relay.db"),
     multiInstance: isMultiInstanceMode(),
     legacyFallback: ambiguous || (resolution.kind === "flat" && resolution.warning !== undefined),
     explicitDbPathOverride: Boolean(process.env.RELAY_DB_PATH),
