@@ -9,13 +9,14 @@
   mailbox, config or key file in each one, and whoever wrote that folder chose it. A `~` in a config file is relative
   too: only a shell expands it. So is a Windows path with no drive (`\folder`). **If you set one of these to a relative
   path, write the full path.**
-- **Where:** the server does not start (exit 2), and every `relay` command stops before it reads or changes anything
-  (exit 78, used for nothing else). Each refused setting is named. Three things still run: a command's help
-  (`relay help`, `relay <command> --help`), `relay where`, which answers with the error, and `relay doctor`, which lists
-  the settings to fix.
+- **Where:** the server does not start (exit 2), the doorbell job does not start (exit 1), and every `relay` command
+  stops before it reads or changes anything (exit 78, used for nothing else). Each refused setting is named. Three
+  things still run: a command's help (`relay help`, `relay <command> --help`), `relay where`, which answers with the
+  error, and `relay doctor`, which lists the settings to fix.
 - **A typed path does not excuse the environment:** with a relative `RELAY_DB_PATH` set, a command stops even when it is
   given `--db-path`; the same goes for `--config`. With no relative setting in the environment, a relative path typed on
   the command line works as before.
+- **An empty typed `--config` is refused** (`--config=` or `--config ""`; exit 2). It is not taken for a path.
 
 ### Relay mail reaches a session inside a frame, under the relay's notice
 

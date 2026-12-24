@@ -140,6 +140,8 @@ export function parseCliFlags(argv: readonly string[]): CliParseResult {
       case "--config": {
         const r = take(argv, i);
         if (!r) return errorResult("Missing value for --config. Expected a file path.");
+        // Resolved, "" is the working folder: the server would pass over its config file and start on defaults.
+        if (r.value.length === 0) return errorResult("Invalid value for --config: empty string.");
         flags.config = r.value;
         i += r.skip;
         break;

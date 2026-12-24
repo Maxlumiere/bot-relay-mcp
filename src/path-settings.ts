@@ -4,10 +4,12 @@
 // See LICENSE for full terms.
 
 /**
- * The ONE check of the relay's path settings at a process's entry: bin/relay (before a command's module is loaded) and
- * src/index.ts (before the environment or a config is read). STRICT: a typed --config or --db-path chooses a value, it
- * does not excuse a broken environment. The readers refuse too (resolve-instance.ts, instance.ts configPathSetting,
- * encryption.ts): the second line, for a process that has no such entry.
+ * The ONE check of the relay's path settings at a process's entry: bin/relay (before a command's module is loaded),
+ * src/index.ts (before the environment or a config is read) and src/doorbell-run.ts (before its lock and its log).
+ * `relay where` is exempt from bin/relay's check and calls this itself, to answer with the faults. STRICT: a typed
+ * --config or --db-path chooses a value, it does not excuse a broken environment. The readers refuse too
+ * (resolve-instance.ts, instance.ts configPathSetting, encryption.ts): the second line, for a process that has no such
+ * entry. A script that imports a command's module itself is not checked.
  */
 import { relativeSettingFault, type ResolverEnv } from "./resolve-instance.js";
 
@@ -23,8 +25,8 @@ export function pathSettingFaults(env: ResolverEnv): string[] {
 export const PATH_SETTINGS_EXIT = 78;
 
 /**
- * The commands that run all the same. `where` is read-only, and its error answer is what the hooks parse; `doctor`
- * reports the faults. A new command is checked unless it is added here.
+ * The commands that run all the same. `where` is read-only and answers with the faults as its own error, which the
+ * hooks parse; `doctor` reports them. A new command is checked unless it is added here.
  */
 const EXEMPT_COMMANDS: readonly string[] = ["where", "doctor"];
 
