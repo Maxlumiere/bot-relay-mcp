@@ -281,12 +281,7 @@ export class AgentManager {
     if (this.terminal) {
       return this.snapshot();
     }
-    // Validate via buildSpawnEnv before any side effect so a bad
-    // spec never half-spawns a terminal.
-    const env = buildSpawnEnv(spec, this.inheritedEnv);
-    const stop = pathSettingsStop(env);
-    if (stop !== null) throw new Error(stop);
-    const cmd = buildShellCommand(spec);
+    const { env, cmd } = this.prepare(spec);
 
     this.spec = spec;
     this.errorReason = null;
@@ -312,6 +307,17 @@ export class AgentManager {
   }
 
   /**
+   * Everything that can refuse a start, before any side effect: a bad spec never
+   * half-spawns a terminal, and a restart never ends an agent it cannot start again.
+   */
+  private prepare(spec: AgentSpec): { env: Record<string, string>; cmd: string } {
+    const env = buildSpawnEnv(spec, this.inheritedEnv);
+    const stop = pathSettingsStop(env);
+    if (stop !== null) throw new Error(stop);
+    return { env, cmd: buildShellCommand(spec) };
+  }
+
+  /**
    * Kill the agent. Cancels any pending restart, marks the close
    * as intentional, and disposes the terminal. Status goes to
    * "idle"; spec is preserved so `restart()` knows what to
@@ -334,7 +340,8 @@ export class AgentManager {
   /**
    * Operator-initiated restart. Kills + spawns with the previously
    * recorded spec. No-op (with a warning toast) when no spec has
-   * been recorded yet — caller should `spawn()` first.
+   * been recorded yet — caller should `spawn()` first. Throws, with
+   * the agent still running, when it could not be started again.
    */
   restart(): AgentSnapshot {
     if (!this.spec) {
@@ -344,6 +351,7 @@ export class AgentManager {
       return this.snapshot();
     }
     const spec = this.spec;
+    this.prepare(spec);
     this.kill();
     // Operator-initiated restart resets the backoff curve but the
     // hour-window crash history stays (so a flapping agent the
@@ -430,7 +438,16 @@ export class AgentManager {
       this.pendingRestart = null;
       // Guard against kill() interleaving with the scheduled fire.
       if (this.spec !== specAtCrash) return;
-      this.spawn(specAtCrash);
+      try {
+        this.spawn(specAtCrash);
+      } catch (err) {
+        // Nobody above a timer can show it. No new timer: the same start would fail the same way.
+        const reason = err instanceof Error ? err.message : String(err);
+        this.setStatus("error", reason);
+        void this.terminalApi.showErrorMessage(
+          `Tether: agent "${specAtCrash.name}" could not be restarted — ${reason}. Correct it, then run Tether: Restart Agent.`,
+        );
+      }
     }, decision.delayMs);
   }
 }

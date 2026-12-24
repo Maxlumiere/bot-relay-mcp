@@ -917,20 +917,6 @@ export async function connect(config: TetherConfig): Promise<void> {
     }
     return;
   }
-  const stop = pathSettingsStop(process.env as Record<string, string | undefined>);
-  if (stop !== null) {
-    // NOT the error state: the environment stays as it is until VS Code restarts, so the supervisor must not retry,
-    // and "run Reconnect" is not the remedy.
-    resetErrorState();
-    stopHealthPoll(); // there is no connection to watch
-    showPathSettingsStop("connection", stop);
-    if (statusBarItem) {
-      statusBarItem.text = "Tether: stopped (path setting)";
-      statusBarItem.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
-      statusBarItem.show();
-    }
-    return;
-  }
   // v0.4.1 — a fresh connect intentionally tears down the OLD transport. Raise
   // the intentional-disconnect window (so the old transport's onclose is
   // swallowed, not treated as a drop) and stop the health-poll before the
@@ -943,6 +929,19 @@ export async function connect(config: TetherConfig): Promise<void> {
   // previously-flipped error from a prior session is cleared so a manual
   // reconnect (or a config-change-driven reconnect) can recover.
   resetErrorState();
+  const stop = pathSettingsStop(process.env as Record<string, string | undefined>);
+  if (stop !== null) {
+    // After the teardown, so no older connection goes on. NOT the error state: "run Reconnect" is not the remedy.
+    // cancel(): no retry stays scheduled, and a retry that is running this very call does not report "healthy".
+    reconnectSupervisor?.cancel();
+    showPathSettingsStop("connection", stop);
+    if (statusBarItem) {
+      statusBarItem.text = "Tether: stopped (path setting)";
+      statusBarItem.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
+      statusBarItem.show();
+    }
+    return;
+  }
 
   log(`connecting to ${config.endpoint}/mcp; watching ${agentList.length} agent(s): ${agentList.map((a) => `${a.name}(${a.llm})`).join(", ")}`);
   relayEndpoint = config.endpoint; // for the /api/snapshot PID-binding fallback
@@ -1024,7 +1023,11 @@ export async function connect(config: TetherConfig): Promise<void> {
         // indefinite backoff (closes RC-2). Unrecoverable (bad token) → the
         // v0.1.x manual-Reconnect dead-end. Falls back to setErrorState if the
         // supervisor isn't wired yet (shouldn't happen post-activate).
+        // Our own teardown aborts the event stream, and the SDK reports that a
+        // moment later as an error: so the guard of onClose below holds here
+        // too. Only the live transport, or the one being set up, asks for a retry.
         setError: (msg: string) => {
+          if (!connectionLifecycle.shouldReconnectOnClose(t)) return log(`ignored, old connection: ${msg}`);
           if (reconnectSupervisor) {
             reconnectSupervisor.handleError(msg);
           } else {
@@ -1641,7 +1644,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
     vscode.commands.registerCommand(RESTART_AGENT_COMMAND, () => {
       if (!agentManager) return;
-      agentManager.restart();
+      try {
+        agentManager.restart();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log(`restart failed: ${msg}`);
+        void vscode.window.showErrorMessage(`Tether: restart failed — ${msg}`);
+      }
     }),
     // v0.1.3 [HIGH F10] — palette command to set / clear the agent
     // token via SecretStorage. `password: true` masks the input;
