@@ -201,6 +201,20 @@ describe("the relay CLI", () => {
     expect(fs.readdirSync(home)).toEqual([]);
   });
 
+  // These two name their own config path, so nothing but init's first check can refuse before the instance is made.
+  it.each([
+    ["--instance-id", ["--instance-id", "fresh"]],
+    ["--multi-instance", ["--multi-instance"]],
+  ])("relay init %s with a relative RELAY_CONFIG_PATH is refused before anything is created", (_flag, flags) => {
+    const tree = () => [work, home].map((d) => fs.readdirSync(d, { recursive: true }).map(String).sort());
+    const before = tree();
+    const r = relay(["init", "--yes", "--config-only", ...flags], { RELAY_CONFIG_PATH: "state/config.json" });
+    expect(tree(), "home and the working folder").toEqual(before);
+    expect(r.status, r.err).not.toBe(0);
+    expect(r.err).toMatch(/RELAY_CONFIG_PATH.*absolute/);
+    expect(r.out, "no secret is printed for an instance that was not made").toBe("");
+  });
+
   it("relay where names the setting, and exits non-zero", () => {
     const r = relay(["where", "--json"], { RELAY_DB_PATH: "state/relay.db" });
     expect(r.status).not.toBe(0);
