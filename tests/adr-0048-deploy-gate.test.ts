@@ -211,6 +211,75 @@ describe("deploy gate — FAIL (exit 1): the restart would land on a different D
   });
 });
 
+describe("deploy gate — the config file and the key file of the daemon's job, named and never valued", () => {
+  const REL = "synthetic-folder/file.json";
+  const ABS = "/synthetic-folder/file.json";
+  const TWO = ["RELAY_CONFIG_PATH", "RELAY_ENCRYPTION_KEYRING_PATH"] as const;
+  const JOB = { HOME: H, RELAY_INSTANCE_ID: "a" };
+  const environ = (e: Env) => Object.entries(e).map(([k, v]) => `${k}=${v}`).join("\0") + "\0";
+
+  for (const key of TWO) {
+    it(`${key} is relative in the job: FAIL, the setting named`, () => {
+      const g = gate(deps({ env: { ...JOB, [key]: REL }, open: [dbA()] }));
+      expect(g.outcome, g.all).toBe("FAIL");
+      expect(g.exit).toBe(1);
+      expect(g.reason).toContain(key);
+      expect(g.all).not.toContain("synthetic-folder");
+    });
+    it(`${key} is relative in the listener's environment (Linux): FAIL, the setting named`, () => {
+      const g = gate(deps({ env: {}, platform: "linux", procEnviron: environ({ ...JOB, [key]: REL }), open: [dbA()] }));
+      expect(g.outcome, g.all).toBe("FAIL");
+      expect(g.reason).toContain(key);
+      expect(g.all).not.toContain("synthetic-folder");
+    });
+    it(`${key} differs between the loaded job and the plist: FAIL, bootout/bootstrap first`, () => {
+      const g = gate(deps({ env: { ...JOB, [key]: ABS }, plistEnv: { ...JOB, [key]: "/synthetic-folder/other.json" }, open: [dbA()] }));
+      expect(g.outcome, g.all).toBe("FAIL");
+      expect(g.reason).toMatch(/plist changed since load/);
+      expect(g.reason).toContain(key);
+      expect(g.all).not.toContain("synthetic-folder");
+    });
+    it(`${key} is set outside the plist: CANNOT-VERIFY, the setting named`, () => {
+      const g = gate(deps({ env: JOB, inherited: { [key]: ABS }, open: [dbA()] }));
+      expect(g.outcome, g.all).toBe("CANNOT-VERIFY");
+      expect(g.reason).toContain(key);
+      expect(g.all).not.toContain("synthetic-folder");
+    });
+    it(`${key} appears outside the plist while the gate runs: CANNOT-VERIFY`, () => {
+      const g = gate(deps({ env: JOB, lcSeq: [lcText({ env: JOB }), lcText({ env: JOB, inherited: { [key]: ABS } })], open: [dbA()] }));
+      expect(g.outcome, g.all).toBe("CANNOT-VERIFY");
+      expect(g.reason).toMatch(/changed during the gate/);
+      expect(g.all).not.toContain("synthetic-folder");
+    });
+    it(`${key} changes while the gate runs: CANNOT-VERIFY`, () => {
+      const env = { ...JOB, [key]: ABS };
+      const g = gate(deps({ env, lcSeq: [lcText({ env }), lcText({ env: { ...env, [key]: "/synthetic-folder/other.json" } })], open: [dbA()] }));
+      expect(g.outcome, g.all).toBe("CANNOT-VERIFY");
+      expect(g.reason).toMatch(/changed during the gate/);
+      expect(g.all).not.toContain("synthetic-folder");
+    });
+  }
+  it("both relative: both named", () => {
+    const g = gate(deps({ env: { ...JOB, RELAY_CONFIG_PATH: REL, RELAY_ENCRYPTION_KEYRING_PATH: REL }, open: [dbA()] }));
+    expect(g.outcome, g.all).toBe("FAIL");
+    for (const key of TWO) expect(g.reason).toContain(key);
+    expect(g.all).not.toContain("synthetic-folder");
+  });
+  it("one of them and RELAY_DB_PATH relative: both named, no value", () => {
+    const g = gate(deps({ env: { ...JOB, RELAY_DB_PATH: REL, RELAY_CONFIG_PATH: REL }, open: [dbA()] }));
+    expect(g.outcome, g.all).toBe("FAIL");
+    expect(g.reason).toContain("RELAY_DB_PATH and RELAY_CONFIG_PATH");
+    expect(g.reason).not.toContain("synthetic-folder");
+  });
+  it("KNOWN-GOOD: both absolute: PASS, both handed to the new build, no value printed", () => {
+    const d = deps({ env: { ...JOB, RELAY_CONFIG_PATH: ABS, RELAY_ENCRYPTION_KEYRING_PATH: ABS }, open: [dbA()] });
+    const g = gate(d);
+    expect(g.outcome, g.all).toBe("PASS");
+    expect(d.passedEnv[0]).toEqual({ ...JOB, RELAY_CONFIG_PATH: ABS, RELAY_ENCRYPTION_KEYRING_PATH: ABS });
+    expect(g.all).not.toContain("synthetic-folder");
+  });
+});
+
 describe("deploy gate — CANNOT-VERIFY (exit 3): fail-closed parsing, never a guess", () => {
   it("not a loaded launchd job", () => {
     const g = gate(deps({ env: {}, lcFail: true }));
