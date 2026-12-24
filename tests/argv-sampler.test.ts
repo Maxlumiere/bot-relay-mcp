@@ -1032,11 +1032,14 @@ describe("the Windows tree kill never reaches a process it does not own (scripte
    * life, as if its number had been reused between the list and the kill. Each row leaves ONE of the kill's own checks
    * between the target and its death. `asParent`: the observer's pid reads as this test process's, the target's real parent.
    */
-  const realKill = async (o: { targetBorn: "during" | "after"; asParent: boolean; code?: string }) => {
+  const realKill = async (o: { targetBorn: "before" | "during" | "after"; asParent: boolean; code?: string }) => {
+    const bear = () => spawn(process.execPath, ["-e", o.code ?? "setTimeout(() => {}, 60000)"], { stdio: ["ignore", "pipe", "ignore"] });
+    const early = o.targetBorn === "before" ? bear() : null;
+    if (early) await new Promise((r) => setTimeout(r, 200));
     const { p, before } = node("setTimeout(() => {}, 2000)");
     if (o.targetBorn === "after") await exitOf(p);
     else await new Promise((r) => setTimeout(r, 200));
-    const target = spawn(process.execPath, ["-e", o.code ?? "setTimeout(() => {}, 60000)"], { stdio: ["ignore", "pipe", "ignore"] });
+    const target = early ?? bear();
     let out = "";
     target.stdout!.on("data", (d: Buffer) => (out += d));
     await exitOf(p);
@@ -1075,8 +1078,8 @@ describe("the Windows tree kill never reaches a process it does not own (scripte
     }
   }, 60_000);
 
-  it.runIf(WIN)("Windows, the REAL kill: a listed pid of the same parent number but born AFTER the observer's exit is left alive", async () => {
-    const r = await realKill({ targetBorn: "after", asParent: true });
+  it.runIf(WIN).each<["before" | "after", string]>([["before", "the observer's spawn"], ["after", "the observer's exit"]])("Windows, the REAL kill: a listed pid of the same parent number but born %s %s is left alive", async (targetBorn, _what) => {
+    const r = await realKill({ targetBorn, asParent: true });
     try {
       expect({ ok: r.ok, kills: r.kills.length, ended: r.ended }).toEqual({ ok: true, kills: 1, ended: false });
     } finally {
