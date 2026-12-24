@@ -86,37 +86,78 @@ export const chainCacheKey = (p: string, st: { ino: bigint; ctimeNs: bigint; mti
  * the rows count the reads a /health pays (tests/first-health-warm.test.ts).
  */
 export const windowsChainReadsForTests = { uncached: 0 };
-/** TESTS ONLY: forget every cached chain verdict, as a fresh process has. */
+/**
+ * Ruling 1dcf0bac, THE HOLD. A chain element that could not be READ (its tools failed: the two "never cached" returns
+ * below, each after a tool run) ends the chain read there: the answer is already no. For CHAIN_READ_HOLD_MS after that
+ * read ENDED (a monotonic clock), the same instance directory gets that same fault with no spawn. So a machine whose
+ * whoami or PowerShell always fails spawns them once per second, not on every /health (6 whoami runs per read when
+ * whoami always dies). A real verdict (a foreign ACE, a foreign owner) and a clean chain behave as before: the hold can
+ * only refuse. Under a system-tool deadline the hold is neither set nor used (a failed read at start must not block the
+ * warm-up, nor an expired warm-up the first /health). A failed lstat sets none: it spawns nothing. A chain read that
+ * COMPLETED (no element unread), under a deadline or not, ends the instance's hold: the tools worked. The cost: after a
+ * passing fault, recovery can take up to 1 s longer.
+ */
+export const CHAIN_READ_HOLD_MS = 1_000;
+const chainReadHold = new Map<string, { until: number; faults: string[] }>();
+/** TESTS ONLY: added to the hold's clock, so a row can move past the hold without clearing it. */
+export const mintChainHoldForTests = { skewMs: 0 };
+const holdNow = (): number => performance.now() + mintChainHoldForTests.skewMs;
+/** TESTS ONLY: forget every cached chain verdict, and every hold, as a fresh process has. */
 export function _clearWindowsChainCacheForTests(): void {
   windowsChainCache.clear();
+  chainReadHold.clear();
 }
-function windowsFaults(p: string): string[] {
+/** One element's faults; `unread`: its tools failed, so it could not be read (never cached; the hold's trigger). */
+function windowsFaults(p: string): { faults: string[]; unread: boolean } {
   let st: fs.BigIntStats;
   try {
     st = fs.lstatSync(p, { bigint: true });
   } catch (err) {
-    return [`${p}: ${(err as Error).message}`];
+    return { faults: [`${p}: ${(err as Error).message}`], unread: false }; // spawned nothing: no hold
   }
   const key = chainCacheKey(p, st);
   const hit = windowsChainCache.get(key);
-  if (hit) return hit;
+  if (hit) return { faults: hit, unread: false };
   windowsChainReadsForTests.uncached++;
   let faults: string[];
   try {
     faults = windowsForeignAllowSids(p).map((sid) => `${p}: an allow ACE for ${sid} (only this user, and SYSTEM, may hold one; owner probe: ${windowsOwnerProbeNote})`);
   } catch (err) {
-    return [`${p}: ${(err as Error).message}`]; // a read failure is never cached
+    return { faults: [`${p}: ${(err as Error).message}`], unread: true }; // a read failure is never cached
   }
   // Codex R2 #1: the security-descriptor OWNER can rewrite the DACL at will, so it must be this user or SYSTEM.
   const ownerFault = windowsOwnerFault(p);
-  if (ownerFault && /could not be read|could not be$/.test(ownerFault)) return [...faults, ownerFault]; // never cached
+  if (ownerFault && /could not be read|could not be$/.test(ownerFault)) return { faults: [...faults, ownerFault], unread: true }; // never cached
   if (ownerFault) faults.push(ownerFault);
   // Under a system-tool deadline, only a clean verdict is cached: a fault may only be the deadline, or a verdict
   // computed without this user's SDDL spelling (ruling 11eac91d).
-  if (faults.length > 0 && currentSystemSpawnDeadline() !== null) return faults;
+  if (faults.length > 0 && currentSystemSpawnDeadline() !== null) return { faults, unread: false };
   if (windowsChainCache.size > 64) windowsChainCache.clear();
   windowsChainCache.set(key, faults);
-  return faults;
+  return { faults, unread: false };
+}
+/** The Windows chain read, with the hold (above). */
+function windowsChainFaults(instanceDir: string, elements: string[]): string[] {
+  const bounded = currentSystemSpawnDeadline() !== null;
+  const held = chainReadHold.get(instanceDir);
+  if (!bounded && held) {
+    if (holdNow() < held.until) return [...held.faults];
+    chainReadHold.delete(instanceDir);
+  }
+  const out: string[] = [];
+  for (const p of elements) {
+    const r = windowsFaults(p);
+    out.push(...r.faults);
+    if (r.unread) {
+      if (!bounded) {
+        if (chainReadHold.size > 64) chainReadHold.clear();
+        chainReadHold.set(instanceDir, { until: holdNow() + CHAIN_READ_HOLD_MS, faults: [...out] });
+      }
+      return out; // the rest is not read: the answer is already no
+    }
+  }
+  chainReadHold.delete(instanceDir); // a read that completed: the tools worked
+  return out;
 }
 
 /**
@@ -126,7 +167,7 @@ function windowsFaults(p: string): string[] {
 export function mintSecretChainFaults(instanceDir: string, fileFd?: number): string[] {
   const dirs = [instanceDir, mintSecretDir(instanceDir)];
   const file = mintSecretPath(instanceDir);
-  if (process.platform === "win32") return [...dirs, file].flatMap(windowsFaults);
+  if (process.platform === "win32") return windowsChainFaults(instanceDir, [...dirs, file]);
   const faults: string[] = [];
   for (const d of dirs) {
     const st = lstatOrNull(d);
