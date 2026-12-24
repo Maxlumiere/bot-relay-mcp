@@ -502,6 +502,7 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     needInstrument();
     const r = await liveRun({ fsyncDelayMs: FSYNC_DELAY_MS });
     report(r.counts);
+    expect(r.idleCounts, "the start-up's own writes are over before the first window").toEqual(emptyCounts());
     const reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid)];
     expect(reasons, reasons.join("\n")).toEqual([]);
   }, LIVE_TIMEOUT);

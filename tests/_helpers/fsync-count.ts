@@ -533,7 +533,9 @@ export async function liveRun(opts: { knownBad?: KnownBad; fsyncDelayMs?: number
       console.log(`FSYNC-COUNT window ${name}: waited ${w.ms} ms after the settle for an owed checkpoint${w.owed ? " (STILL OWED at the bound)" : ""}`);
       return Date.now() / 1000;
     };
-    await sleep(500);
+    // MEASURED (run 51543129093): right after it reports ready, the daemon fsyncs the WAL header once and then commits once.
+    // With each fsync held back, that commit lands `fsyncDelayMs` later: it must be over before the first window.
+    await sleep(500 + 2 * (opts.fsyncDelayMs ?? 0));
     const idleFrom = Date.now() / 1000;
     windows.push({ name: "(idle)", from: idleFrom, to: await endWindow("(idle)") });
     for (const w of opts.workloads ?? WORKLOADS) {
