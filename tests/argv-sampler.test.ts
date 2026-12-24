@@ -14,7 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { startArgvSampler, argvVerdict, sanitizeDiagnostic, witnesses, argvSamplerProbe, killObserverTree, drainSamplers, helperRunner, STOP_BUDGET_MS, STOP_GRACE_MS, type RunHelper, type LiveHelpers } from "./_helpers/argv-sampler.js";
+import { startArgvSampler, argvVerdict, sanitizeDiagnostic, witnesses, argvSamplerProbe, killObserverTree, drainSamplers, helperRunner, recordLife, windowsKillTree, windowsTreeGone, STOP_BUDGET_MS, STOP_GRACE_MS, type RunHelper, type LiveHelpers } from "./_helpers/argv-sampler.js";
 
 const WIN = process.platform === "win32";
 const W = "the-witness-marker"; // the target's non-secret argv marker
@@ -945,6 +945,102 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       expect(r.error, "the error is reported").toContain("simulated EPERM");
     }, 20_000);
   });
+});
+
+/**
+ * Windows gives an exited process's number to a new one. A kill aimed at an observer that has already exited can then
+ * end a process this file never started, in another test file or its tools (ruling 8e6b5f72).
+ */
+describe("the Windows tree kill never reaches a process it does not own (scripted helpers, every OS)", () => {
+  type Call = { cmd: string; script: string; args: string[] };
+  const scriptOf = (args: string[]) => (args.includes("-EncodedCommand") ? Buffer.from(args[args.indexOf("-EncodedCommand") + 1]!, "base64").toString("utf16le") : "");
+  /** The child LIST query of `pid`, as opposed to a kill. */
+  const isList = (c: Call, pid: number) => c.script.includes(`ParentProcessId=${pid}'`) && !/\.Kill\(\)/.test(c.script);
+  /** Every pid a call asks to have killed. */
+  const killed = (calls: Call[]): number[] => calls.flatMap((c) => (c.cmd === "taskkill" ? [Number(c.args[c.args.indexOf("/PID") + 1])] : /\.Kill\(\)/.test(c.script) ? [Number(/^End-Tree (\d+) /m.exec(c.script)?.[1])] : []));
+  const scripted = (pid: number, children: string[] = []) => {
+    const calls: Call[] = [];
+    const run: RunHelper = async (cmd, args) => {
+      const c = { cmd, args, script: scriptOf(args) };
+      calls.push(c);
+      return { status: cmd === "taskkill" ? 128 : 0, stdout: isList(c, pid) ? children.join("\r\n") : "", timedOut: false, survived: false };
+    };
+    return { calls, run };
+  };
+  const node = (code: string) => {
+    const before = Date.now();
+    const p = spawn(process.execPath, ["-e", code], { stdio: "ignore" });
+    recordLife(p, before);
+    return { p, before };
+  };
+  const exitOf = (p: ChildProcess) => (p.exitCode !== null || p.signalCode !== null ? Promise.resolve() : new Promise<void>((r) => p.once("exit", () => r())));
+  const line = (pid: number, at: number) => `${pid} ${new Date(at).toISOString()}`;
+
+  it("an observer that has EXITED: no kill names its pid", async () => {
+    const { p } = node("");
+    await exitOf(p);
+    const h = scripted(p.pid!);
+    await windowsKillTree(p, h.run);
+    expect(h.calls.length, "the children it may have left are still looked for").toBeGreaterThan(0);
+    expect(killed(h.calls)).toEqual([]);
+  });
+
+  it("an observer that is ALIVE is ended through its own handle, and no kill names its pid", async () => {
+    const { p } = node("setTimeout(() => {}, 60000)");
+    try {
+      const h = scripted(p.pid!);
+      expect(await windowsKillTree(p, h.run)).toBe(true);
+      expect(p.exitCode !== null || p.signalCode !== null, "it has exited").toBe(true);
+      expect(killed(h.calls)).toEqual([]);
+    } finally {
+      p.kill("SIGKILL");
+    }
+  });
+
+  it("an observer that has exited and whose pid reads ALIVE as someone else's: reported gone", async () => {
+    const { p } = node("");
+    await exitOf(p);
+    Object.defineProperty(p, "pid", { value: process.pid }); // the number now names this very test process
+    expect(await windowsTreeGone(p, scripted(process.pid).run)).toBe(true);
+  });
+
+  it("CONTROL: an observer that has not exited is never reported gone; nor one with a child left, nor one whose child list failed", async () => {
+    const live = node("setTimeout(() => {}, 60000)");
+    try {
+      expect(await windowsTreeGone(live.p, scripted(live.p.pid!).run)).toBe(false);
+    } finally {
+      live.p.kill("SIGKILL");
+    }
+    const { p, before } = node("");
+    await exitOf(p);
+    expect(await windowsTreeGone(p, scripted(p.pid!, [line(4242, before)]).run)).toBe(false);
+    expect(await windowsTreeGone(p, async () => ({ status: 1, stdout: "", timedOut: false, survived: false }))).toBe(false);
+  });
+
+  it("a process that names the pid as its parent is a child only if it was created during the observer's life", async () => {
+    const { p, before } = node("setTimeout(() => {}, 300)");
+    await exitOf(p);
+    const after = Date.now();
+    const h = scripted(p.pid!, [line(1111, before + 100), line(2222, after + 500), line(3333, before - 500)]);
+    await windowsKillTree(p, h.run);
+    expect(killed(h.calls), "1111 is its child; 2222 came after its exit; 3333 before its spawn").toEqual([1111]);
+  });
+
+  it.runIf(WIN)("Windows, the REAL kill: a listed pid that is really another parent's process is left ALIVE", async () => {
+    const bystander = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+    try {
+      const { p, before } = node("setTimeout(() => {}, 300)");
+      await exitOf(p);
+      const real = helperRunner(new Map());
+      // The list names the bystander (as if its number had just been reused); the kill itself is the real one.
+      const run: RunHelper = async (cmd, args, o) => (isList({ cmd, args, script: scriptOf(args) }, p.pid!) ? { status: 0, stdout: line(bystander.pid!, before + 100), timedOut: false, survived: false } : real(cmd, args, o));
+      await windowsKillTree(p, run);
+      await new Promise((r) => setTimeout(r, 500));
+      expect(bystander.exitCode === null && bystander.signalCode === null, "the bystander still runs").toBe(true);
+    } finally {
+      bystander.kill("SIGKILL");
+    }
+  }, 60_000);
 });
 
 describe.skipIf(!WIN)("the WINDOWS observer (PowerShell, Win32_Process CommandLine), measured on the runner", () => {

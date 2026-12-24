@@ -158,19 +158,7 @@ export function windowsObserver(powershell = "powershell.exe"): [string, string[
  */
 export async function killObserverTree(p: ChildProcess, run: RunHelper = untrackedRun, budget: () => number = () => Infinity): Promise<boolean> {
   if (!p.pid) return false;
-  if (process.platform === "win32") {
-    // The observer (if alive) and its tree; then any child it left that names it as parent (Windows does not reparent
-    // orphans, and `taskkill /T` cannot walk the tree of a parent that is already gone).
-    if (capped(10_000, budget) <= 0) return false;
-    const r = await run("taskkill", ["/T", "/F", "/PID", String(p.pid)], { timeoutMs: capped(10_000, budget) });
-    let ok = !r.error && !r.timedOut && (r.status === 0 || r.status === 128); // 128: no such process (the parent had already exited)
-    for (const child of (await windowsChildren(p.pid, STARTED.get(p) ?? 0, run, budget)) ?? []) {
-      if (capped(10_000, budget) <= 0) return false;
-      const k = await run("taskkill", ["/T", "/F", "/PID", String(child)], { timeoutMs: capped(10_000, budget) });
-      ok = ok && !k.error && !k.timedOut && k.status === 0;
-    }
-    return ok;
-  }
+  if (process.platform === "win32") return windowsKillTree(p, run, budget);
   try {
     process.kill(-p.pid, "SIGKILL"); // the whole process group (the observer was spawned detached: its pgid is its pid)
     return true;
@@ -179,8 +167,41 @@ export async function killObserverTree(p: ChildProcess, run: RunHelper = untrack
   }
 }
 
+/** The Windows half of killObserverTree. Exported for the sampler's own tests, which drive it with a scripted `run` on every OS. */
+export async function windowsKillTree(p: ChildProcess, run: RunHelper, budget: () => number = () => Infinity): Promise<boolean> {
+  if (!p.pid) return false;
+  // The observer (if alive) and its tree; then any child it left that names it as parent (Windows does not reparent
+  // orphans, and `taskkill /T` cannot walk the tree of a parent that is already gone).
+  if (capped(10_000, budget) <= 0) return false;
+  const r = await run("taskkill", ["/T", "/F", "/PID", String(p.pid)], { timeoutMs: capped(10_000, budget) });
+  let ok = !r.error && !r.timedOut && (r.status === 0 || r.status === 128); // 128: no such process (the parent had already exited)
+  for (const child of (await windowsChildren(p.pid, STARTED.get(p) ?? 0, run, budget)) ?? []) {
+    if (capped(10_000, budget) <= 0) return false;
+    const k = await run("taskkill", ["/T", "/F", "/PID", String(child)], { timeoutMs: capped(10_000, budget) });
+    ok = ok && !k.error && !k.timedOut && k.status === 0;
+  }
+  return ok;
+}
+
+/** The Windows half of treeGone. Exported for the sampler's own tests. */
+export async function windowsTreeGone(p: ChildProcess, run: RunHelper, budget: () => number = () => Infinity): Promise<boolean> {
+  if (!p.pid) return true;
+  try {
+    process.kill(p.pid, 0);
+    return false;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ESRCH") return false;
+  }
+  const kids = await windowsChildren(p.pid, STARTED.get(p) ?? 0, run, budget);
+  return kids !== null && kids.length === 0;
+}
+
 /** When each framed observer started (the Windows pid-reuse check: a child created before it is not its child). */
 const STARTED = new WeakMap<ChildProcess, number>();
+/** Records an observer's start. `_before`: the time just before its spawn (not used yet). */
+export function recordLife(p: ChildProcess, _before: number): void {
+  STARTED.set(p, Date.now());
+}
 
 /** Windows: the pids naming `pid` as their parent and created since `since` (ms epoch); null when the query fails,
  * times out, or the budget is spent (never a confirmation). */
@@ -211,14 +232,7 @@ async function treeGone(p: ChildProcess, run: RunHelper, budget: () => number): 
       return (e as NodeJS.ErrnoException).code === "ESRCH";
     }
   }
-  try {
-    process.kill(p.pid, 0);
-    return false;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ESRCH") return false;
-  }
-  const kids = await windowsChildren(p.pid, STARTED.get(p) ?? 0, run, budget);
-  return kids !== null && kids.length === 0;
+  return windowsTreeGone(p, run, budget);
 }
 
 /**
@@ -526,9 +540,10 @@ export function startArgvSampler(
     );
   };
   const startObserver = (cmd: string, args: string[]): Observer => {
+    const before = Date.now();
     const p = spawn(cmd, args, { stdio: ["pipe", "pipe", "ignore"], detached: process.platform !== "win32", windowsHide: true });
     track(p);
-    STARTED.set(p, Date.now());
+    recordLife(p, before);
     if (p.pid) observerPids.push(p.pid); // AT SPAWN: before the observer can publish anything
     let markClosed!: () => void;
     const o: Observer = { p, buf: "", dead: null, closed: false, closedP: new Promise<void>((r) => (markClosed = r)), onLine: null, onExit: null };
