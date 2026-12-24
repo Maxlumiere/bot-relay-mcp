@@ -121,7 +121,9 @@ describe("v2.2.0 Phase 1 — schema + register_agent surface", () => {
 // ============================================================================
 
 describe("v2.2.0 Phase 1 — focus drivers (command construction)", () => {
-  const ctxWithBins = { platform: "darwin" as const, hasBinary: () => true };
+  // #107: the Windows driver starts resolveProgram's absolute path; a mock System32 path here.
+  const MOCK_PS = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+  const ctxWithBins = { platform: "darwin" as const, hasBinary: () => true, resolveProgram: (b: string) => (b === "powershell.exe" ? MOCK_PS : null) };
 
   it("(2a) macOS driver: osascript invocation with escaped title", () => {
     const cmd = macosDriver.buildCommand("build-agent", { ...ctxWithBins, platform: "darwin" });
@@ -144,13 +146,13 @@ describe("v2.2.0 Phase 1 — focus drivers (command construction)", () => {
   });
 
   it("(2d) Linux driver: canHandle false when wmctrl missing → dispatcher graceful degrades", () => {
-    const noWmctrl = { platform: "linux" as const, hasBinary: (b: string) => b !== "wmctrl" };
+    const noWmctrl = { platform: "linux" as const, hasBinary: (b: string) => b !== "wmctrl", resolveProgram: () => null };
     expect(linuxDriver.canHandle(noWmctrl)).toBe(false);
   });
 
   it("(2e) Windows driver: powershell AppActivate with PS-escaped title", () => {
     const cmd = windowsDriver.buildCommand("my-agent", { ...ctxWithBins, platform: "win32" });
-    expect(cmd.exec).toBe("powershell.exe");
+    expect(cmd.exec).toBe(MOCK_PS);
     expect(cmd.args[0]).toBe("-NoProfile");
     expect(cmd.args[1]).toBe("-NonInteractive");
     expect(cmd.args[2]).toBe("-Command");

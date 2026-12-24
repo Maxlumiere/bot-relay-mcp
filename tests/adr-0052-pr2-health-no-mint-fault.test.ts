@@ -42,6 +42,7 @@ beforeEach(() => {
 const HEALTH_KEYS = [
   "auth_required",
   "build",
+  "checkpoints",
   "filesystem_markers",
   "mint",
   "protocol_version",

@@ -69,8 +69,23 @@ function sessionStart(env: Record<string, string> = {}): { status: number; stdou
   });
   return { status: r.status ?? -1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 }
+/**
+ * The delivered messages, in order, each folded to "  From: NAME | <body>". Since borrow #2 each message is a nonce
+ * frame (`<<relay-msg n=… from=… at=…>>`, the body behind the continuation prefix, `<<end-relay-msg n=…>>`;
+ * tests/relay-mail-frame-hook.test.ts owns the frame's own rows). These rows read only the order, count and body.
+ */
 function fromLines(stdout: string): string[] {
-  return stdout.split("\n").filter((l) => l.startsWith("  From: "));
+  const lines = stdout.split("\n");
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^ {2}<<relay-msg n=([0-9a-f]+) from=(\S+) at=[^>]*>>$/.exec(lines[i]);
+    if (!m) continue;
+    const end = lines.indexOf(`  <<end-relay-msg n=${m[1]}>>`, i + 1);
+    expect(end, `the frame of nonce ${m[1]} is closed`).toBeGreaterThan(i);
+    out.push(`  From: ${m[2]} | ${lines.slice(i + 1, end).map((l) => l.replace(/^ {4}\| /, "")).join("\n")}`);
+    i = end;
+  }
+  return out;
 }
 function send(content: string, priority = "normal", ageSec = 0, to = R): string {
   const id = db.sendMessage("ss-sender", to, content, priority).id;

@@ -13,7 +13,8 @@ import { startStdioServer } from "./transport/stdio.js";
 import { drainHttpServer, startHttpServer } from "./transport/http.js";
 import { installDeadHandleExit } from "./dead-handle.js";
 import { registerConfigSecret } from "./secret-registry.js";
-import { closeDb, initializeDb } from "./db.js";
+import { closeDb, getDb, initializeDb, registerBeforeCloseDb } from "./db.js";
+import { setProcessCheckpointWorker, startCheckpointWorker } from "./checkpoint-worker.js";
 import { markInstanceServer, markStdioServer, ownedDbPath } from "./sqlite-compat.js";
 import { OWNER_PEEK_HOST } from "./owner-endpoint.js";
 import { onShutdown, shutdown, SHUTDOWN_PHASE, waitBudgetMs } from "./shutdown.js";
@@ -269,6 +270,16 @@ async function main(): Promise<void> {
   // Review R8 (ruling 84addac6): every server process records refusals: prove its DB dir can take a marker (a loud warn
   // if not; it never refuses to start).
   probeMarkerDir();
+  // ADR-0056 §2.4 (rulings afb2520b): every native server process runs its WAL checkpoints on a worker thread, so a
+  // checkpoint's fsyncs never stall this loop. Refused (SQLite's own autocheckpoint stays) on wasm. It stops BEFORE the
+  // database closes, so the daemon's close stays the last connection's close (the WAL's final checkpoint and removal).
+  const checkpointWorker = startCheckpointWorker(getDb());
+  setProcessCheckpointWorker(checkpointWorker);
+  // Ruling d3c4beb2 (b): EVERY path that closes the daemon connection (closeDb) stops the worker first, synchronously.
+  // Ruling 11e9fcb4 (1b): its answer is whether the worker's connection is CONFIRMED closed; when not, closeDb refuses
+  // (a restore, say), except the shutdown's own close for exit below.
+  registerBeforeCloseDb(() => checkpointWorker.stopSync());
+  onShutdown(SHUTDOWN_PHASE.LISTENERS, "checkpoint worker stopped", () => checkpointWorker.stop());
 
   let httpServer: HttpServer | null = null;
 
@@ -356,7 +367,7 @@ async function main(): Promise<void> {
   // arrive after it, and before the DB closes.
   // Review R2 P2-d: its synchronous SQLite wait is capped (AFTER_FLUSH_RESERVE_MS above).
   onShutdown(SHUTDOWN_PHASE.LISTENERS, "auth-rejection audit flushed", (ctx) => flushAuthRejectionAudit({ final: true, budgetMs: ctx.deadlineAt - Date.now() - AFTER_FLUSH_RESERVE_MS }));
-  onShutdown(SHUTDOWN_PHASE.DB, "database closed", () => closeDb());
+  onShutdown(SHUTDOWN_PHASE.DB, "database closed", () => closeDb({ forExit: true }));
   // The exit codes are each transport's, unchanged: a process with a stdio session (stdio, both) exits 130 / 143 / 129
   // (its auto-unregister's POSIX convention, v2.8); an HTTP-only daemon exits 0 on SIGINT / SIGTERM (a graceful stop)
   // and keeps the default action for SIGHUP (it installs no handler for it).
@@ -385,6 +396,6 @@ process.on("uncaughtException", (err) => {
 main().catch((err) => {
   log.error("Fatal error:", err);
   // the one shutdown: its DB step closes the DB if it was opened (and a no-op otherwise)
-  onShutdown(SHUTDOWN_PHASE.DB, "database closed", () => closeDb());
+  onShutdown(SHUTDOWN_PHASE.DB, "database closed", () => closeDb({ forExit: true }));
   void shutdown(1, "startup-failure");
 });
