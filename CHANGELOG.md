@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### BREAKING: the webhook tools name a webhook by its host
+
+- **Changed (BREAKING):** `register_webhook` (when it succeeds and when it refuses) and `list_webhooks` return `url_host`,
+  the host of the address, in place of `url`. It is null when the address does not parse. Nothing else in the answers
+  changes. For many services the full address is itself the credential, so no tool returns it: keep it yourself, or read
+  it in the dashboard, signed in. To tell apart two webhooks on one host, use their ids. Registering, delivering and
+  deleting work as before.
+- **Changed:** the relay's log lines about a webhook name it by its id and host, and the errors of a redirect name the
+  hop and the host.
+- **Fixed (docs):** the descriptions of `list_webhooks` and `delete_webhook` now say who may call them: an agent with the
+  `webhooks` capability, for any webhook. The rule itself is unchanged.
+- **Security:** the audit log's plaintext column (`audit_log.params_summary`) no longer takes the first 40 characters of a
+  message's text, only its length, and it names a webhook by its host. Rows already written are not changed: they, and the
+  backups that hold them, keep the start of a message's text and up to 80 characters of a webhook's address. The audit
+  retention removes the rows (90 days by default; with `RELAY_AUDIT_LOG_RETENTION_DAYS=0`, never). SECURITY.md said that
+  `params_json` holds the full text; it does not, and the section is corrected.
+
 ### Relay mail reaches a session inside a frame, under the relay's notice
 
 - **Security:** the SessionStart hook prints pending mail inside a frame another agent cannot forge. The block opens

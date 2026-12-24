@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE for full terms.
 
+import { hostOnly } from "./url-host.js";
 import type { Request, Response } from "express";
 import { createHash } from "node:crypto";
 import { getAgents, listWebhooks, getDb, getDashboardPrefs, getInboxSummary } from "./db.js";
@@ -92,23 +93,6 @@ function pickPublic(obj: Record<string, unknown>, fields: readonly string[]): Re
   const out: Record<string, unknown> = {};
   for (const f of fields) if (f in obj) out[f] = obj[f];
   return out;
-}
-
-/**
- * The HOST of a webhook URL for the unauthenticated view — never the path,
- * query, or userinfo. A webhook URL like `https://user:pass@host/services/TOKEN`
- * carries the credential in exactly those parts; `URL.hostname` yields ONLY the
- * host (no userinfo, no port, no path), so a parser — never a regex that grabs
- * "everything after :// up to /" — is the safe extractor. A malformed URL → null
- * (never throw, never fall back to the raw string, which would leak it).
- */
-function hostOnly(rawUrl: string | null | undefined): string | null {
-  if (!rawUrl) return null;
-  try {
-    return new URL(rawUrl).hostname || null;
-  } catch {
-    return null;
-  }
 }
 
 /**

@@ -186,12 +186,12 @@ describe("relay_mail_notice: every MCP response that returns another agent's tex
     expect(JSON.stringify(r)).toContain("a role frank wrote");
     expect(notice(r)).toBe(NOTICE);
   });
-  it("list_webhooks (other agents' registered url and filter)", async () => {
+  it("list_webhooks (other agents' registered host and filter)", async () => {
     await register("hook-writer", ["webhooks"]);
     await register("hook-reader", ["webhooks"]);
-    await call("hook-writer", "register_webhook", { url: "https://1.1.1.1/a-hook-path-hook-writer-chose", event: "message.sent" });
+    await call("hook-writer", "register_webhook", { url: "https://1.1.1.1/hook", event: "message.sent", filter: "a-filter-hook-writer-chose" });
     const r = await call("hook-reader", "list_webhooks", {});
-    expect(JSON.stringify(r)).toContain("a-hook-path-hook-writer-chose");
+    expect(JSON.stringify(r)).toContain("a-filter-hook-writer-chose");
     expect(notice(r)).toBe(NOTICE);
   });
   it("the MCP resource relay://inbox/<agent> (its last_message_preview)", async () => {
