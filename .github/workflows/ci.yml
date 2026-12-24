@@ -587,6 +587,15 @@ jobs:
       - name: "The first /health after the line: the Windows rows PASSED (not skipped, not filtered away)"
         if: ${{ !cancelled() }}
         run: node tools/ci/require-rows-passed.mjs first-health-win.json "a. WINDOWS, by count" "after one file is created in the DB" "c. WINDOWS, KNOWN-BAD" "e. the ms of the first /health after the line" "every tool hangs from the record" "not poisoned" "tools that FAIL at once"
+
+      # A Windows system tool that dies while loading (0xC0000142) gets one retry (src/fs-perms.ts runSystem). Its rows
+      # run HERE, and the next step fails unless they PASSED (row e reads a real secret, so it runs on Windows only).
+      - name: "A system tool that dies while loading (0xC0000142): one retry (Windows)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/fs-perms-dll-init-retry.test.ts --reporter=verbose --reporter=json --outputFile.json=dll-init-win.json
+      - name: "A system tool that dies while loading: the Windows rows PASSED (not skipped, not filtered away)"
+        if: ${{ !cancelled() }}
+        run: node tools/ci/require-rows-passed.mjs dll-init-win.json "a. the code once, then a good read" "b. the code twice" "c. exit 1 with no output" "d. KNOWN-BAD" "e. whoami dies with the code on both attempts" "f. the deadline has passed" "g. the owner-token probe's icacls /remove dies" "h. whoami always dies" "i. PowerShell always exits 1" "j. a read that fails in prepareMintSecret"
       # Argv non-exposure on WINDOWS: the argv sampler's framed observer (a PowerShell loop over Win32_Process
       # CommandLine) and the mint-gate argv rows run HERE, and the next step fails unless the named rows PASSED (a skip,
       # or a NOT_EVALUATED that skips at run time, would otherwise read as green).

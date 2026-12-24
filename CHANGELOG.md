@@ -35,6 +35,13 @@
 - **Fixed:** the daemon reads the registration secret's chain once before it logs `HTTP server listening on ...`, so the
   first `/health` no longer pays for it (on Windows, about 460 ms of synchronous ACL reads); the line comes that much later.
 
+### A Windows system tool that dies while loading is run once more
+
+- **Fixed:** on Windows, a privacy check's tool (`whoami`, `icacls`, `powershell`) that died while loading (exit
+  0xC0000142, no output) made the check fail closed, and the current user's SID stayed unreadable until a restart. It is
+  now run once more, at once; a second such death is refused as before but not cached. Every failed run names its exit in
+  decimal and hex, its attempts and its time. Exit 1 and every other failure are not retried.
+
 ### A daemon that says it is listening is ready for the hooks
 
 - **Fixed:** the daemon logged `HTTP server listening on ...` before it wrote its owner record, which the hooks need to
