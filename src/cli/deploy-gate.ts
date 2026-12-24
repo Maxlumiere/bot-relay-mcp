@@ -20,8 +20,10 @@ function usage(requested = false): void {
     `the DB the running daemon holds open. macOS: the loaded launchd job (default\n` +
     `label ${DEFAULT_LABEL}) and its :PORT listener (default ${DEFAULT_PORT}).\n` +
     "Linux: the listener's /proc/PID/environ (a match is CANNOT-VERIFY: no service\n" +
-    "manager is modelled). Only the resolver's own variables are printed\n" +
-    "(`relay where --env-keys`).\n\n" +
+    "manager is modelled). FAIL too when the job's RELAY_CONFIG_PATH or\n" +
+    "RELAY_ENCRYPTION_KEYRING_PATH is not an absolute path: the new build would\n" +
+    "refuse to start. Those two are printed by name only; of the rest, only the\n" +
+    "resolver's own variables are printed (`relay where --env-keys`).\n\n" +
     "Exit: 0 = PASS · 1 = FAIL · 3 = CANNOT-VERIFY · 2 = usage.\n";
   if (requested) process.stdout.write(text);
   else process.stderr.write(text);

@@ -43,8 +43,13 @@
  * mismatch is FAIL. Any other platform: CANNOT-VERIFY.
  *
  * Outcomes: PASS (exit 0) · FAIL (1) · CANNOT-VERIFY (3).
- * Secrets: the printed output carries ONLY RESOLVER_ENV_KEYS values; a parse
- * failure names a line NUMBER, never its text.
+ * The config file and the key file (NAMED_ONLY) are held to the same rules as the
+ * resolver keys: read from the job only, equal to the plist's, unchanged at the
+ * second observation, and handed to the new build, whose `relay where` refuses a
+ * relative one. So a job the new build would refuse to start with is a FAIL.
+ * Secrets: the printed output carries ONLY RESOLVER_ENV_KEYS values; a NAMED_ONLY
+ * setting is printed by name, never its value; a parse failure names a line
+ * NUMBER, never its text.
  */
 import fs from "fs";
 import os from "os";
@@ -53,6 +58,8 @@ import { spawnSync } from "child_process";
 import { spawnSystem, type SystemBinaryName } from "./system-binary.js";
 import { fileURLToPath } from "url";
 import { RESOLVER_ENV_KEYS } from "./instance.js";
+import { PATH_SETTINGS } from "./path-settings.js";
+import { relativeSettingFault } from "./resolve-instance.js";
 import { processStartedAt } from "./liveness.js";
 
 export type GateOutcome = "PASS" | "FAIL" | "CANNOT-VERIFY";
@@ -128,7 +135,11 @@ export const DEFAULT_PORT = 3777;
 /** Every external command gets this bound (one wait each, all bounded). */
 const CMD_TIMEOUT_MS = 10_000;
 const RELAY_BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "relay");
-const KEYS: ReadonlySet<string> = new Set(RESOLVER_ENV_KEYS);
+/** The path settings the resolver does not read (the config file, the key file): checked, and printed by name only. */
+const NAMED_ONLY: readonly string[] = PATH_SETTINGS.filter((k) => !(RESOLVER_ENV_KEYS as readonly string[]).includes(k));
+/** Every variable the gate takes from the daemon's job, compares, and hands to the new build. */
+const GATE_KEYS: readonly string[] = [...RESOLVER_ENV_KEYS, ...NAMED_ONLY];
+const KEYS: ReadonlySet<string> = new Set(GATE_KEYS);
 
 /** A system tool by its trusted absolute path (SEC-22: spawnSystem), never by name; one that cannot be located fails here. */
 function cmd(bin: SystemBinaryName, args: string[]): Ok<{ stdout: string }> {
@@ -309,6 +320,11 @@ function resolveAndMatch(env: Record<string, string>, pid: number, deps: GateDep
     return { outcome: result("CANNOT-VERIFY", `the new resolver (relay where --json) gave no parseable result (exit ${w.status})`, details) };
   }
   if (res.kind === "error") {
+    // The new build's own words quote every value it refuses: with a NAMED_ONLY one among them, only names are passed on.
+    const refused = PATH_SETTINGS.filter((k) => relativeSettingFault(k, env[k]) !== null);
+    if (refused.some((k) => NAMED_ONLY.includes(k))) {
+      return { outcome: result("FAIL", `the new build would refuse to start: ${refused.join(" and ")} in the daemon's environment must be an absolute path`, details) };
+    }
     return { outcome: result("FAIL", `the NEW resolver fails under the daemon's environment (the new build would refuse to start): ${res.reason}`, details) };
   }
   const dbPath = String(res.db_path);
@@ -326,8 +342,8 @@ function resolveAndMatch(env: Record<string, string>, pid: number, deps: GateDep
   return { match: { dbPath, id } };
 }
 
-/** The resolver keys of one env map, duplicates refused. */
-function pickResolverKeys(entries: Map<string, string[]>, where: string): Ok<{ env: Record<string, string> }> {
+/** The GATE_KEYS of one env map, duplicates refused. */
+function pickGateKeys(entries: Map<string, string[]>, where: string): Ok<{ env: Record<string, string> }> {
   const env: Record<string, string> = {};
   for (const [k, vals] of entries) {
     if (!KEYS.has(k)) continue;
@@ -339,7 +355,8 @@ function pickResolverKeys(entries: Map<string, string[]>, where: string): Ok<{ e
 
 function printable(env: Record<string, string>, homeFromDs: boolean): string[] {
   const out = RESOLVER_ENV_KEYS.filter((k) => k in env).map((k) => `resolver env: ${k}=${env[k]}${k === "HOME" && homeFromDs ? " (directory-service home: HOME is not in the job environment)" : ""}`);
-  return out.length ? out : ["resolver env: (none of the resolver keys is set)"];
+  if (!out.length) out.push("resolver env: (none of the resolver keys is set)");
+  return [...out, ...NAMED_ONLY.filter((k) => k in env).map((k) => `path setting: ${k} is set (value not printed)`)];
 }
 
 function sameKeys(a: Record<string, string>, b: Record<string, string>): string[] {
@@ -357,13 +374,13 @@ function gateLaunchd(opts: { label: string; port: number }, deps: GateDeps): Gat
   // A resolver key outside the plist's own section (launchctl setenv, the default
   // environment) comes from a channel this gate does not model: never guessed.
   for (const s of ["inherited environment", "default environment"] as const) {
-    const stray = RESOLVER_ENV_KEYS.filter((k) => parsed.sections[s].has(k));
+    const stray = GATE_KEYS.filter((k) => parsed.sections[s].has(k));
     if (stray.length) return result("CANNOT-VERIFY", `${stray.join(", ")} set in the "${s}" (outside the plist; launchctl setenv?): unset it, then bootout/bootstrap`, details);
   }
   if (parsed.strayResolverKeyLines.length) {
     return result("CANNOT-VERIFY", `a resolver variable appears outside the environment sections (line ${parsed.strayResolverKeyLines.join(", ")}): the output cannot be trusted`, details);
   }
-  const loaded = pickResolverKeys(parsed.sections.environment, "the job environment");
+  const loaded = pickGateKeys(parsed.sections.environment, "the job environment");
   if (!loaded.ok) return result("CANNOT-VERIFY", loaded.error, details);
 
   if (parsed.state !== "running" || parsed.pid === null) {
@@ -396,7 +413,7 @@ function gateLaunchd(opts: { label: string; port: number }, deps: GateDeps): Gat
   for (const [k, v] of plistEntries) if (KEYS.has(k)) fromPlist[k] = v as string;
   const changed = sameKeys(loaded.env, fromPlist);
   if (changed.length) {
-    return result("FAIL", `plist changed since load: bootout/bootstrap first (resolver keys differ: ${changed.join(", ")})`, details);
+    return result("FAIL", `plist changed since load: bootout/bootstrap first (these settings differ: ${changed.join(", ")})`, details);
   }
 
   const listeners = deps.listenerPids(opts.port);
@@ -439,10 +456,10 @@ function revalidateLaunchd(
   const p = parseLaunchctlPrint(lc.text);
   if (!p.ok) return "launchctl print is no longer parseable";
   if (p.state !== "running" || p.pid !== was.pid) return `the job's pid is now ${p.pid ?? "none"}, not ${was.pid}`;
-  if (p.strayResolverKeyLines.length || ["inherited environment", "default environment"].some((s) => RESOLVER_ENV_KEYS.some((k) => p.sections[s as SectionName].has(k)))) {
+  if (p.strayResolverKeyLines.length || ["inherited environment", "default environment"].some((s) => GATE_KEYS.some((k) => p.sections[s as SectionName].has(k)))) {
     return "a resolver variable appeared outside the environment section";
   }
-  const env = pickResolverKeys(p.sections.environment, "the job environment");
+  const env = pickGateKeys(p.sections.environment, "the job environment");
   if (!env.ok || sameKeys(env.env, was.env).length) return "the job's resolver environment changed";
   const now = deps.processStart(was.pid);
   if (now.kind === "gone") return `pid ${was.pid} is gone`;
@@ -472,7 +489,7 @@ function gateLinux(opts: { label: string; port: number }, deps: GateDeps): GateR
     const k = e.slice(0, eq);
     entries.set(k, [...(entries.get(k) ?? []), e.slice(eq + 1)]);
   }
-  const running = pickResolverKeys(entries, `/proc/${pid}/environ`);
+  const running = pickGateKeys(entries, `/proc/${pid}/environ`);
   if (!running.ok) return result("CANNOT-VERIFY", running.error, details);
   const env = { ...running.env };
   const homeFromDs = !("HOME" in env);

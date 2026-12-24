@@ -17,6 +17,9 @@
   given `--db-path`; the same goes for `--config`. With no relative setting in the environment, a relative path typed on
   the command line works as before.
 - **An empty typed `--config` is refused** (`--config=` or `--config ""`; exit 2). It is not taken for a path.
+- **Before you upgrade a daemon:** `relay deploy-gate`, run from the new build, checks `RELAY_CONFIG_PATH` and
+  `RELAY_ENCRYPTION_KEYRING_PATH` in the daemon's job too. It says FAIL when one is not a full path, or differs from the
+  plist. It prints these two by name, never their value.
 
 ### Relay mail reaches a session inside a frame, under the relay's notice
 
