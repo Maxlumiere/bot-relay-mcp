@@ -54,16 +54,20 @@ console.log(`variables only the full env has: ${Object.keys(process.env).filter(
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const at = (f) => (fs.existsSync(f) ? fs.statSync(f).mtimeMs : null);
 
+// The script with one more mark, right after its first Set-Location statement.
+const SET = /Set-Location -LiteralPath '(?:[^']|'')*';/g;
+if ((script.match(SET) ?? []).length !== 1) throw new Error(`expected one Set-Location statement: ${script}`);
+const marked = (file) => script.replace(SET, (m) => `${m} [IO.File]::WriteAllText('${file}','x');`);
 let seq = 0;
-async function run(arm, n, envFor = null) {
+async function run(arm, n, envFor = null, { before = "", alive = 0 } = {}) {
   const base = path.join(ROOT, `r${++seq}`);
-  const mark = { cmd: `${base}.cmd`, ps: `${base}.ps`, cli: `${base}.cli`, start: `${base}.start` };
+  const mark = { cmd: `${base}.cmd`, ps: `${base}.ps`, cli: `${base}.cli`, start: `${base}.start`, loc: `${base}.loc` };
   const full = arm === "E" || arm.startsWith("full");
   const env = { ...(full ? process.env : {}), ...cmd.env, ...(envFor ? envFor.add : {}), RELAY_PROBE_CLI_MARK: mark.cli };
   for (const k of Object.keys(env)) if (envFor && envFor.drop.includes(k.toUpperCase())) delete env[k];
   if (full) for (const k of Object.keys(env)) if (k !== "PATH" && k.toUpperCase() === "PATH") delete env[k];
   const ps =
-    `[IO.File]::WriteAllText('${mark.ps}','x'); ${script}; ` +
+    `[IO.File]::WriteAllText('${mark.ps}','x'); ${before}${marked(mark.loc)}; ` +
     // After the CLI, so it delays nothing measured: when Windows created this PowerShell process.
     `[IO.File]::WriteAllText('${mark.start}', [string]([DateTimeOffset][Diagnostics.Process]::GetCurrentProcess().StartTime).ToUnixTimeMilliseconds())`;
   const first = ["/K", "type", `nul>${mark.cmd}`];
@@ -74,13 +78,14 @@ async function run(arm, n, envFor = null) {
   while (Date.now() - returned < REACH_MS && !fs.existsSync(last)) await sleep(50);
   const until = Date.now() + 10_000;
   while (arm !== "B" && fs.existsSync(last) && !at(mark.start) && Date.now() < until) await sleep(50);
-  await sleep(300);
+  await sleep(300 + alive);
   const rel = (t) => (t === null ? null : Math.round(t - returned));
   const row = {
     arm, n,
     cmdRuns: rel(at(mark.cmd)),
     psCreated: at(mark.start) ? rel(Number(fs.readFileSync(mark.start, "utf-8"))) : null,
     psFirstLine: rel(at(mark.ps)),
+    afterSetLocation: rel(at(mark.loc)),
     cli: rel(at(mark.cli)),
     waited: Date.now() - returned,
   };
@@ -94,21 +99,35 @@ async function run(arm, n, envFor = null) {
   return row;
 }
 
-// ROUND 2 (round 1, run 51576683679: A 18.9 s, C 18.9 s, D 18.8 s, E 0.28 s: the env, not "detached").
-// Which variable? Each Windows variable the relay does not pass, ADDED ALONE to the relay's list, and TAKEN ALONE from
-// the full env. The runner's own variables (CI, tools) are left out: no user has them.
-const passed = new Set(Object.keys(cmd.env).map((k) => k.toUpperCase()));
-const WINDOWS = ["ALLUSERSPROFILE", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432", "COMPUTERNAME", "COMSPEC", "DRIVERDATA", "LOGONSERVER", "NUMBER_OF_PROCESSORS", "OS", "PATHEXT", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "PSMODULEPATH", "PUBLIC", "SYSTEMDRIVE", "USERDOMAIN", "USERNAME", "WINDIR"];
-const have = Object.keys(process.env).filter((k) => WINDOWS.includes(k.toUpperCase()) && !passed.has(k.toUpperCase()));
-console.log(`tried: ${have.join(" ")}`);
-console.log(`PSModulePath: ${process.env.PSModulePath}`);
-const all = Object.fromEntries(have.map((k) => [k, process.env[k]]));
-const say = (what, r) => console.log(`RESULT ${what.padEnd(44)} first line ${r.psFirstLine} | agent CLI ${r.cli}`);
-say("the relay's list (warm-up, first run)", await run("A", 0));
-say("the relay's list", await run("A", 1));
-say("the full env", await run("E", 1));
-say("the relay's list + all of these", await run("A", 1, { add: all, drop: [] }));
-say("the full env - all of these", await run("full", 1, { add: {}, drop: have.map((k) => k.toUpperCase()) }));
-for (const k of have) say(`the relay's list + ${k}`, await run("A", 1, { add: { [k]: process.env[k] }, drop: [] }));
-for (const k of have) say(`the full env - ${k}`, await run("full", 1, { add: {}, drop: [k.toUpperCase()] }));
-say("the relay's list (again, last)", await run("A", 2));
+// ROUND 3, the last (round 2, run 51579208067: the list + PSModulePath 0.21 s; the full env without it 0.24 s, so another
+// variable is enough too). Tested here: the time goes into finding the module that holds Set-Location.
+const RUNNER_CACHE = process.env.PSModuleAnalysisCachePath;
+const size = (f) => (f && fs.existsSync(f) ? `${fs.statSync(f).size} bytes, written ${fs.statSync(f).mtime.toISOString()}` : "absent");
+const cacheDir = path.join(process.env.LOCALAPPDATA, "Microsoft", "Windows", "PowerShell");
+const caches = () => {
+  const def = fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir).map((f) => `${f}: ${size(path.join(cacheDir, f))}`).join("; ") || "empty folder" : "no folder";
+  console.log(`CACHE default folder [${def}] | the runner's PSModuleAnalysisCachePath [${size(RUNNER_CACHE)}]`);
+};
+const say = (what, r) => console.log(`RESULT ${what.padEnd(52)} first line ${r.psFirstLine} | after Set-Location ${r.afterSetLocation} | agent CLI ${r.cli}`);
+const BASE = "1 our list";
+const arm = async (what, kind, envFor, opts) => {
+  for (let n = 1; n <= 3; n++) say(`${what} #${n}`, await run(kind, n, envFor, opts));
+  caches();
+};
+const between = async () => { say(`${BASE} (between)`, await run("A", 0)); caches(); };
+console.log(`PSModuleAnalysisCachePath: ${RUNNER_CACHE}`);
+caches();
+await arm(BASE, "A");
+await arm("2 our list, the module loaded by its path first", "A", null, { before: "Microsoft.PowerShell.Core\\Import-Module -Name ($PSHOME + '\\Modules\\Microsoft.PowerShell.Management'); " });
+await between();
+await arm("3 our list + PSModulePath = the system's folder", "A", { add: { PSModulePath: path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "Modules") }, drop: [] });
+await between();
+if (RUNNER_CACHE) await arm("4 our list + PSModuleAnalysisCachePath", "A", { add: { PSModuleAnalysisCachePath: RUNNER_CACHE }, drop: [] });
+else console.log("RESULT 4 not run: the runner sets no PSModuleAnalysisCachePath");
+await between();
+await arm("5 the full env without both", "full", { add: {}, drop: ["PSMODULEPATH", "PSMODULEANALYSISCACHEPATH"] });
+await between();
+// Last, because it changes the machine: PowerShell stays alive, so it can save its cache.
+say("6 our list, left alive 120 s after the CLI", await run("A", 0, null, { alive: 120_000 }));
+caches();
+await arm("6 our list, after that", "A");
