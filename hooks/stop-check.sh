@@ -544,10 +544,21 @@ case "$F1_RC" in
       if relay_budget_for "the owner door read" 3 margin; then
         relay_owner_read "$RELAY_CLI" "$AGENT_NAME" "$RELAY_STEP_SECS"
         _owner_rc=$?
-        if [ "$_owner_rc" -eq 0 ] && relay_budget_for "the owner answer summary" 1 margin \
-          && SUMMARY=$(printf '%s' "$RELAY_OWNER_OUT" | relay_run_streamed "$RELAY_STEP_SECS" python3 -c "$F1_SUMMARY_PY" 2>/dev/null); then
-          READ_OK=1
-        else
+        if [ "$_owner_rc" -eq 0 ]; then
+          # The owner ANSWERED: from here a failure is this hook's own reading step, and the verdict says which kind.
+          if relay_budget_for "the owner answer summary" 2 margin; then
+            SUMMARY=$(printf '%s' "$RELAY_OWNER_OUT" | relay_run_streamed "$RELAY_STEP_SECS" python3 -c "$F1_SUMMARY_PY" 2>/dev/null)
+            case $? in
+              0) READ_OK=1 ;;
+              124) RELAY_OWNER_WHY="the owner answer summary timed out after ${RELAY_STEP_SECS}s" ;;
+              *) RELAY_OWNER_WHY="the owner door answer could not be read" ;;
+            esac
+          else
+            RELAY_OWNER_WHY="no time budget left for the owner answer summary"
+          fi
+        fi
+        if [ "$READ_OK" -ne 1 ]; then
+          SUMMARY=""
           MODE=owner-unproved
           F1_ERR="${RELAY_OWNER_WHY:-the owner door answer could not be read}"
           printf '%s\n' "[RELAY] mail not read: ${F1_ERR}. Mail may be waiting: call get_messages." >&2

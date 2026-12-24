@@ -27,6 +27,9 @@
   and say so.
 - **Fixed:** a doorbell policy line that named very many agents was withheld whole as too long. It names at most five,
   then "+N more".
+- **Fixed:** when the relay process that owns a wasm database had answered, but the Stop or PostToolUse hook's own step
+  that reads the answer was cut or skipped for want of time, the verdict blamed the answer. It now names the step. That
+  step may take 2 s, not 1 s, where the hook's time budget has them left.
 
 ### Windows: programs are started by absolute path, never from the working folder
 
