@@ -381,11 +381,39 @@ export interface WalReading {
   walBytes: number;
   shm: Buffer;
 }
-/** Is a checkpoint still owed? (Not judged yet: always "no".) */
-export function checkpointOwed(_r: WalReading, _thresholdPages: number = CHECKPOINT_WORKER_DEFAULTS.thresholdPages): boolean {
-  return false;
+/**
+ * Is a checkpoint still OWED (ruling 60f7cb65)? The WAL holds at least the worker's threshold, by the worker's own
+ * measure (the FILE's size, in pages), and not every frame is written back. SQLite moves nBackfill only AFTER the
+ * database's fsync returned (walCheckpoint), so "not owed" means that fsync, the event a window counts, has happened.
+ * READ in the bundled SQLite's wal.c: the wal-index opens with two 48-byte headers (the page size, u16, at 14, where 1
+ * means 65536; mxFrame, u32, at 16), then nBackfill (u32, at 96), all in the machine's own byte order.
+ */
+export function checkpointOwed(r: WalReading, thresholdPages: number = CHECKPOINT_WORKER_DEFAULTS.thresholdPages): boolean {
+  if (r.walBytes === 0) return false;
+  if (r.shm.length < 100) throw new Error(`INSTRUMENT FAULT (fsync-count): the -wal holds ${r.walBytes} bytes but the -shm only ${r.shm.length}: whether a checkpoint is owed cannot be read`);
+  const le = os.endianness() === "LE";
+  const u32 = (at: number) => (le ? r.shm.readUInt32LE(at) : r.shm.readUInt32BE(at));
+  const sz = le ? r.shm.readUInt16LE(14) : r.shm.readUInt16BE(14);
+  const pageSize = sz === 1 ? 65_536 : sz;
+  return r.walBytes >= thresholdPages * pageSize && u32(96) < u32(16);
 }
-/** Waits while a checkpoint is owed, at most `boundMs`. */
+/** Plain reads of the two files; an absent one reads as empty. */
+export function readWal(dbPath: string): WalReading {
+  const orEmpty = <T>(f: () => T, empty: T): T => {
+    try {
+      return f();
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return empty;
+      throw e;
+    }
+  };
+  return { walBytes: orEmpty(() => fs.statSync(`${dbPath}-wal`).size, 0), shm: orEmpty(() => fs.readFileSync(`${dbPath}-shm`), Buffer.alloc(0)) };
+}
+/**
+ * Waits while a checkpoint is owed, at most `boundMs`: a window that ended before the checkpoint's database fsync would
+ * count 0 checkpoints for its frames (SEEN, job 159269072837). Still owed at the bound: the window ends and is judged as
+ * it stands, so a worker that never checkpoints stays red.
+ */
 export async function waitWhileOwed(read: () => WalReading, boundMs: number = OWED_BOUND_MS, pollMs = 50): Promise<{ ms: number; owed: boolean }> {
   const t0 = Date.now();
   let owed = checkpointOwed(read());
@@ -498,18 +526,23 @@ export async function liveRun(opts: { knownBad?: KnownBad; fsyncDelayMs?: number
   let stop = "";
   const mainTid = tracedPid(d.child);
   try {
+    /** The settle, then the wait for a checkpoint still owed; the window's end, in seconds. */
+    const endWindow = async (name: string): Promise<number> => {
+      await sleep(SETTLE_MS);
+      const w = await waitWhileOwed(() => readWal(dbPath));
+      console.log(`FSYNC-COUNT window ${name}: waited ${w.ms} ms after the settle for an owed checkpoint${w.owed ? " (STILL OWED at the bound)" : ""}`);
+      return Date.now() / 1000;
+    };
     await sleep(500);
     const idleFrom = Date.now() / 1000;
-    await sleep(SETTLE_MS);
-    windows.push({ name: "(idle)", from: idleFrom, to: Date.now() / 1000 });
+    windows.push({ name: "(idle)", from: idleFrom, to: await endWindow("(idle)") });
     for (const w of opts.workloads ?? WORKLOADS) {
       opts.onWindow?.(w.name);
       const from = Date.now() / 1000;
       const tok = (i: number) => (w.wrongToken ? `wrong-${i}-${Math.random().toString(36).slice(2)}` : undefined);
       if (w.burst) await Promise.all(Array.from({ length: w.n }, (_, i) => rpc(w.tool, w.args, tok(i))));
       else for (let i = 0; i < w.n; i++) await rpc(w.tool, w.args, tok(i));
-      await sleep(SETTLE_MS);
-      windows.push({ name: w.name, from, to: Date.now() / 1000 });
+      windows.push({ name: w.name, from, to: await endWindow(w.name) });
     }
   } finally {
     const exited = new Promise<string>((r) => d.child.once("close", (code, sig) => r(`exit ${code}${sig ? ` ${sig}` : ""}`)));
