@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### The first `/health` after the listening line is cheap
+
+- **Fixed:** the daemon reads the registration secret's chain once before it logs `HTTP server listening on ...`, so the
+  first `/health` no longer pays for it (on Windows, about 460 ms of synchronous ACL reads); the line comes that much later.
+
 ### A daemon that says it is listening is ready for the hooks
 
 - **Fixed:** the daemon logged `HTTP server listening on ...` before it wrote its owner record, which the hooks need to
