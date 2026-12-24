@@ -27,7 +27,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { spawnSync } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import { windowsProgram } from "../src/system-binary.js";
 
@@ -153,9 +153,11 @@ interface Dirs {
 }
 
 let d: Dirs;
-const started: number[] = [];
+/** A process a child started: its pid, the child that started it, and the time (ms epoch) around that child's run. */
+interface Started { pid: number; parent: number; from: number; to: number }
+const started: Started[] = [];
 
-function killTree(pid: number): void {
+async function killTree({ pid }: Started): Promise<void> {
   spawnSync(path.win32.join(process.env.SystemRoot!, "System32", "taskkill.exe"), ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", timeout: 15_000 });
 }
 
@@ -185,7 +187,9 @@ function childEnv(extra: Record<string, string>): Record<string, string> {
 }
 
 function runChild(mode: string, cwd: string, extra: Record<string, string> = {}): Record<string, unknown> {
+  const from = Date.now();
   const r = spawnSync(process.execPath, [d.child, mode, path.join(REPO, "dist")], { cwd, env: childEnv(extra), encoding: "utf-8", timeout: 60_000 });
+  const to = Date.now();
   let out: Record<string, unknown>;
   try {
     const line = (r.stdout ?? "").split("\n").filter((l) => l.startsWith(JSON_MARK)).pop();
@@ -194,7 +198,7 @@ function runChild(mode: string, cwd: string, extra: Record<string, string> = {})
     throw new Error(`the child printed no JSON (status ${r.status}, error ${r.error?.message ?? "none"}): stdout ${JSON.stringify(r.stdout)} stderr ${JSON.stringify(r.stderr)}`);
   }
   out.stderr = r.stderr ?? "";
-  for (const pid of (out.pids as number[]) ?? []) started.push(pid);
+  for (const pid of (out.pids as number[]) ?? []) started.push({ pid, parent: r.pid, from, to });
   if (out.threw) throw new Error(`the child threw: ${out.threw}`);
   return out;
 }
@@ -205,7 +209,7 @@ async function settle(budgetMs = 30_000): Promise<void> {
   while (Date.now() < until && !fs.existsSync(sentinelMarker()) && plantsThatRan().length === 0) await new Promise((r) => setTimeout(r, 200));
   // A plant may run a moment after the sentinel (a later step in the same chain): one more short look.
   await new Promise((r) => setTimeout(r, 1_500));
-  while (started.length) killTree(started.pop()!);
+  while (started.length) await killTree(started.pop()!);
 }
 
 describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the working folder", () => {
@@ -248,9 +252,49 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
     for (const k of Object.keys(markers())) fs.rmSync(k, { force: true });
   });
 
-  afterAll(() => {
-    while (started.length) killTree(started.pop()!);
+  afterAll(async () => {
+    while (started.length) await killTree(started.pop()!);
   });
+
+  // Windows gives an exited process's number to a new one: a recorded pid may name a stranger by the time of the cleanup.
+  const LONG = "setTimeout(() => {}, 60000)";
+  const runs = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  /** A process started by a child of this test that has since exited, recorded as runChild records it. */
+  const orphan = (): Started => {
+    const from = Date.now();
+    const r = spawnSync(process.execPath, ["-e", `const c = require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(LONG)}], { stdio: "ignore", detached: true }); c.unref(); console.log(c.pid);`], { encoding: "utf-8", timeout: 30_000 });
+    const pid = Number(r.stdout);
+    if (!Number.isInteger(pid) || pid <= 1) throw new Error(`HARNESS: no pid from the starter: ${JSON.stringify([r.status, r.stdout, r.stderr])}`);
+    return { pid, parent: r.pid, from, to: Date.now() };
+  };
+
+  it("the cleanup, KNOWN-GOOD: a process a child started is ended after that child has exited", async () => {
+    const s = orphan();
+    expect(runs(s.pid), "it runs before the cleanup").toBe(true);
+    await killTree(s);
+    for (let i = 0; i < 100 && runs(s.pid); i++) await new Promise((r) => setTimeout(r, 50));
+    expect(runs(s.pid)).toBe(false);
+  }, 60_000);
+
+  it("the cleanup: a recorded pid that is now ANOTHER process's is left alive", async () => {
+    const s = orphan();
+    const bystander = spawn(process.execPath, ["-e", LONG], { stdio: "ignore" });
+    try {
+      await killTree({ ...s, pid: bystander.pid! });
+      await new Promise((r) => setTimeout(r, 500));
+      expect(bystander.exitCode === null && bystander.signalCode === null, "the bystander still runs").toBe(true);
+    } finally {
+      bystander.kill("SIGKILL");
+      await killTree(s);
+    }
+  }, 60_000);
 
   it("CONTROL: a bare cmd.exe started from the planted folder runs the PLANT (the premise, on this runner)", () => {
     const out = runChild("control-bare-cmd", d.plantedCwd);
