@@ -13,6 +13,8 @@
   words go to stderr. An `error_code` the relay does not have reads `unknown-error`.
 - **Fixed:** the hook showed at most 7 doorbell lines and dropped the rest in silence, but the relay can print 9. It shows
   9, and says so when it drops any.
+- **Fixed (security):** the hook prints a value with `printf`, never `echo`. With bash's `xpg_echo` on, which the environment
+  can cause, `echo` turned a printable backslash-n in a checked value into a line break.
 - **New lines:** a bind announcement or doorbell line that is too long, or is not one the relay prints, is withheld, and a
   fixed line says so. The team map counts the names it withheld.
 - **Not covered:** the free text inside the verdict line's own reason, the DB path in the WRONG INSTANCE banner, and an
