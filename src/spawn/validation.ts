@@ -16,6 +16,7 @@
  */
 import { randomBytes } from "crypto";
 import fs from "fs";
+import { isSpawnPath } from "../types.js";
 import type { SupportedPlatform } from "./types.js";
 
 /**
@@ -107,7 +108,8 @@ export function resolveTerminalOverride(
 /**
  * Normalize a CWD path for the target platform.
  *
- * The zod schema validates a POSIX-style path. On Windows, we normalize
+ * The zod schema validates a POSIX-style path, or on Windows also a
+ * drive-letter one. On Windows, we normalize
  * forward slashes to backslashes (lexical only — does not relax the
  * allowlist; forbidden characters remain forbidden).
  *
@@ -187,11 +189,11 @@ export function validateBriefPath(raw: string): { path: string } {
   if (typeof raw !== "string" || raw.length === 0) {
     throw new Error("brief_file_path must be a non-empty string");
   }
-  if (!raw.startsWith("/")) {
-    throw new Error(`brief_file_path must be an absolute path (starts with /); got "${raw}"`);
+  if (!raw.startsWith("/") && !(process.platform === "win32" && /^[A-Za-z]:\\/.test(raw))) {
+    throw new Error(`brief_file_path must be an absolute path (starts with /, or on Windows with a drive letter and a backslash); got "${raw}"`);
   }
-  // Allowlist — defense-in-depth even though Zod already checked.
-  if (!/^\/[A-Za-z0-9_./ -]+$/.test(raw)) {
+  // Allowlist — defense-in-depth even though Zod already checked (the same rule: src/types.ts).
+  if (!isSpawnPath(raw)) {
     throw new Error(
       `brief_file_path contains characters outside the allowlist [A-Za-z0-9_./ -]: "${raw}"`
     );

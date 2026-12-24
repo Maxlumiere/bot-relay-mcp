@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### On Windows, spawn_agent accepts a drive-letter folder
+
+- **Fixed (Windows):** spawn_agent refused every `cwd` and `brief_file_path` that named a drive, because its input rule
+  took only paths that start with `/`. On Windows it now also takes `C:\folder\sub`, with backslashes and the same
+  allowed characters as before. `C:/folder`, `C:folder`, a network path (`\\host\share`) and a drive alone are refused.
+  On macOS and Linux a drive-letter path is refused as before, before anything is registered.
+
 ### Relay mail reaches a session inside a frame, under the relay's notice
 
 - **Security:** the SessionStart hook prints pending mail inside a frame another agent cannot forge. The block opens
