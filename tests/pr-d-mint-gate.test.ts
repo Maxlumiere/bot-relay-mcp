@@ -22,7 +22,7 @@ import type { Server as HttpServer } from "http";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { startArgvSampler, argvSamplerProbe, argvVerdict } from "./_helpers/argv-sampler.js";
 import { reportCoverageGap } from "./_helpers/coverage-gap.js";
-import { describeRacer, raceNoteSpawn, raceNotesIn, raceReport } from "./_helpers/race-note.mjs";
+import { STAGE_TAG, describeRacer, raceNoteSpawn, raceNotesIn, raceReport } from "./_helpers/race-note.mjs";
 
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pr-d-")));
 process.env.RELAY_DB_PATH = path.join(ROOT, "relay.db");
@@ -295,19 +295,23 @@ describe("the daemon's start (Q4, Q5, Q8)", () => {
 function raceChild(dir: string, plant: { first?: string; tools?: string; afterGo?: string } = {}): string {
   const dist = (f: string) => JSON.stringify(pathToFileURL(path.resolve("dist", f)).href);
   const helper = JSON.stringify(new URL("./_helpers/race-note.mjs", import.meta.url).href);
+  // Written with writeSync: a process that dies right after must not lose the line.
+  const stage = (s: string) => `writeSync(2, ${JSON.stringify(`${STAGE_TAG}${s}\n`)});`;
   // Windows: a system tool that fails says so on stderr, and whether PowerShell had reached our script (it changes no result).
-  const notes = `if (process.platform === "win32") { const seams = (await import(${dist("fs-perms.js")})).fsPermsSeamsForTests; let inner = (await import(${dist("system-binary.js")})).spawnSystem; ${plant.tools ?? ""} seams.spawn = (await import(${helper})).raceNoteSpawn(inner, (l) => process.stderr.write(l)); }`;
-  return `${plant.first ?? ""} const { ensureMintSecret, readMintSecret } = await import(${dist("mint-secret.js")}); ${notes} const go = Number(process.argv[1]); while (Date.now() < go) {} ${plant.afterGo ?? ""} try { ensureMintSecret(${JSON.stringify(dir)}); console.log("OK " + readMintSecret(${JSON.stringify(dir)})); } catch (e) { console.log("ERR " + e.message); }`;
+  const notes = `if (process.platform === "win32") { const seams = (await import(${dist("fs-perms.js")})).fsPermsSeamsForTests; let inner = (await import(${dist("system-binary.js")})).spawnSystem; ${plant.tools ?? ""} seams.spawn = (await import(${helper})).raceNoteSpawn(inner, (l) => writeSync(2, l)); }`;
+  return `import { writeSync } from "node:fs"; ${plant.first ?? ""} const { ensureMintSecret, readMintSecret } = await import(${dist("mint-secret.js")}); ${notes} ${stage("loaded")} const go = Number(process.argv[1]); while (Date.now() < go) {} ${stage("go")} ${plant.afterGo ?? ""} try { ensureMintSecret(${JSON.stringify(dir)}); ${stage("made")} const secret = readMintSecret(${JSON.stringify(dir)}); ${stage("read")} console.log("OK " + secret); } catch (e) { console.log("ERR " + e.message); }`;
 }
 const runRaceChild = (code: string, go: string, program = process.execPath) =>
-  new Promise<{ out: string; err: string }>((resolve) => {
+  new Promise<{ out: string; err: string; code: number | null; signal: NodeJS.Signals | null; spawnError: string | null; ms: number }>((resolve) => {
+    const t0 = Date.now();
     const p = spawn(program, ["--no-warnings", "--input-type=module", "-e", code, go], { stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     let err = "";
     p.stdout.on("data", (d: Buffer) => (out += d));
     p.stderr.on("data", (d: Buffer) => (err += d));
-    p.on("error", () => {});
-    p.on("close", () => resolve({ out: out.trim(), err }));
+    // A program that cannot be started may emit no "close": the first of the two settles it.
+    p.on("error", (e) => resolve({ out: out.trim(), err, code: null, signal: null, spawnError: e.message, ms: Date.now() - t0 }));
+    p.on("close", (code, signal) => resolve({ out: out.trim(), err, code, signal, spawnError: null, ms: Date.now() - t0 }));
   });
 
 describe("the secret file under concurrency", () => {
@@ -320,13 +324,15 @@ describe("the secret file under concurrency", () => {
     const child = raceChild(dir);
     for (let round = 0; round < 5; round++) {
       fs.rmSync(path.join(dir, "secrets"), { recursive: true, force: true });
-      const go = String(Date.now() + 600);
+      // From BEFORE the spawns: a process that dies while loading dies before the common start.
+      const from = Date.now();
+      const go = String(from + 600);
       const ran = await Promise.all(Array.from({ length: 8 }, () => runRaceChild(child, go)));
       const to = Date.now();
       const outs = ran.map((x) => x.out);
       const files = fs.existsSync(path.join(dir, "secrets")) ? fs.readdirSync(path.join(dir, "secrets")) : [];
       const good = outs.every((o) => o.startsWith("OK ")) && new Set(outs).size === 1 && files.join() === "mint.secret";
-      const why = `round ${round}:\n${ran.map((x, i) => describeRacer(i + 1, x)).join("\n")}${good ? "" : `\n${await raceReport({ from: Number(go), to, stderrs: ran.map((x) => x.err) })}`}`;
+      const why = `round ${round}:\n${ran.map((x, i) => describeRacer(i + 1, x)).join("\n")}${good ? "" : `\n${await raceReport({ from, go: Number(go), to, stderrs: ran.map((x) => x.err) })}`}`;
       expect(outs.filter((o) => !o.startsWith("OK ")), why).toEqual([]);
       expect(new Set(outs).size, why).toBe(1);
       expect(files, why).toEqual(["mint.secret"]);
@@ -419,6 +425,9 @@ describe("the race row's note: had our script started when PowerShell failed?", 
   it("a racer that exits by itself with a code and no output is reported with that code and the LAST stage it reached", async () => {
     expect(await raced({ first: "process.exit(7);" })).toMatch(/^racer 8: no output, exit 7 \(0x7\), \d+ ms, last stage none, stderr empty$/);
     expect(await raced({ afterGo: "process.exit(7);" })).toMatch(/^racer 8: no output, exit 7 \(0x7\), \d+ ms, last stage go, stderr empty$/);
+    // Dead DURING the wait: a clock that stands still, and an exit after 5,000 looks at it.
+    const waiting = raceChild(fs.mkdtempSync(path.join(ROOT, "racer-")), { first: "let looks = 0; Date.now = () => { if (++looks > 5000) process.exit(7); return 0; };" });
+    expect(describeRacer(8, await runRaceChild(waiting, "1"))).toMatch(/exit 7 \(0x7\), \d+ ms, last stage loaded, /);
     const died = { out: "", err: "", code: 3221225794, signal: null, spawnError: null, ms: 12 };
     expect(describeRacer(8, died)).toBe("racer 8: no output, exit 3221225794 (0xC0000142), 12 ms, last stage none, stderr empty");
   }, 60_000);

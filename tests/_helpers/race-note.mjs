@@ -17,6 +17,11 @@ import path from "node:path";
 const PREFIX = "[Console]::Out.WriteLine('STARTED');";
 const STARTED_LINE = /^STARTED\r?\n/;
 const TAG = "RACE-NOTE ";
+/**
+ * A racer writes this and a word at each step: loaded (its imports are done), go (its wait is over), made
+ * (ensureMintSecret returned), read (readMintSecret returned). Never the secret.
+ */
+export const STAGE_TAG = "RACE-STAGE ";
 
 /**
  * `inner` (spawnSystem) wrapped. For any tool that ends with a non-zero or null status, `write` gets ONE line: the tag
@@ -47,10 +52,10 @@ export const raceNotesIn = (stderr) => stderr.split(/\r?\n/).filter((l) => l.sta
  * The text a FAILED round adds to its assertion message: the round's start and end, every note, and (Windows) the event
  * log of that window. Read only after a failure: it waits 1.5 s first, for the log to be written.
  */
-export async function raceReport({ from, to, stderrs }) {
+export async function raceReport({ from, go, to, stderrs }) {
   const iso = (t) => new Date(t).toISOString();
   const notes = stderrs.flatMap(raceNotesIn);
-  const lines = [`the round ran ${iso(from)} to ${iso(to)}`, `notes (${notes.length}):`, ...notes.map((n) => `${TAG}${JSON.stringify(n)}`)];
+  const lines = [`the round ran ${iso(from)} to ${iso(to)}${go ? `, its common start at ${iso(go)}` : ""}`, `notes (${notes.length}):`, ...notes.map((n) => `${TAG}${JSON.stringify(n)}`)];
   if (process.platform === "win32") {
     await new Promise((r) => setTimeout(r, 1_500));
     for (const log of ["Application", "Windows PowerShell"]) lines.push(`event log, ${log}:`, events(log, from - 200, to + 1_000));
@@ -67,5 +72,19 @@ function events(log, from, to) {
   return r.stdout.trim().slice(0, 40_000) || "  (none)";
 }
 
-/** One racer of a failed round, for the assertion message. Today: its stdout, and nothing else. */
-export const describeRacer = (_n, r) => r.out;
+/**
+ * One racer of a round, in plain words: "racer 8: no output, exit 3221225794 (0xC0000142), 812 ms, last stage none,
+ * stderr empty". SEEN on windows-2022: a racer that printed neither OK nor ERR, with nothing in the log to say why.
+ * `last stage` is the last step the racer wrote (STAGES): "none" is a node that never reached our code. The stderr is its
+ * first 2,000 characters and, when longer, its end; note and stage lines are left out (raceReport prints the notes).
+ *
+ * LIMIT: if the racer was fine and only its output was lost, this shows exit 0 and stage read.
+ */
+export function describeRacer(n, r) {
+  const how = r.spawnError ? `not started (${r.spawnError})` : r.signal ? `signal ${r.signal}` : `exit ${r.code} (0x${(r.code >>> 0).toString(16).toUpperCase()})`;
+  const lines = r.err.split(/\r?\n/);
+  const stage = lines.filter((l) => l.startsWith(STAGE_TAG)).at(-1)?.slice(STAGE_TAG.length) ?? "none";
+  const err = lines.filter((l) => !l.startsWith(TAG) && !l.startsWith(STAGE_TAG)).join("\n").trim();
+  const shown = err.length > 2_500 ? `${err.slice(0, 2_000)} [...] ${err.slice(-500)}` : err;
+  return `racer ${n}: ${r.out || "no output"}, ${how}, ${r.ms} ms, last stage ${stage}, ${shown ? `stderr: ${shown}` : "stderr empty"}`;
+}
