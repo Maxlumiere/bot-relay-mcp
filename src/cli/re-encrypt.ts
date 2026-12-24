@@ -6,7 +6,7 @@
 /**
  * v2.1 Phase 4b.3 — `relay re-encrypt` subcommand.
  *
- * Scans all encrypted-column rows across 5 tables, decrypts rows tagged
+ * Scans the encrypted columns (TARGETS), decrypts rows tagged
  * with --from, re-encrypts with --to, writes back under a CAS guard so
  * concurrent daemon writes don't collide. Resumable via the
  * reencryption_progress table.
@@ -19,16 +19,22 @@
  *
  * Exit codes:
  *   0 — complete (all rows migrated, or verify-clean returned 0)
- *   1 — argv error, user aborted
- *   2 — environmental error (DB, keyring, I/O)
+ *   1 — argv error, user aborted, or verify-clean says UNSAFE
+ *   2 — environmental error (DB, keyring, I/O): verify-clean gives no answer
  *   3 — partial (resumable — re-run to continue)
  */
+import fs from "fs";
 import os from "os";
 import * as readline from "readline/promises";
 import { randomUUID } from "crypto";
 import { KEY_ID_SEPARATOR } from "../token-lookup.js";
+import { storedCiphertexts } from "../backup-secrets.js";
+import { classifyStored } from "../encryption.js";
 
-/** Five encrypted-column targets. table_name values map to this list. */
+/**
+ * The encrypted columns the migration MOVES; table_name values map to this list. --verify-clean does not count from
+ * it: it scans every column (storedCiphertexts), so a column missing here blocks a retirement instead of hiding.
+ */
 interface ColumnTarget {
   table: string;
   col: string;
@@ -42,6 +48,7 @@ const TARGETS: ColumnTarget[] = [
   { table: "tasks", col: "result", pkCol: "id", progressTableName: "tasks_result" },
   { table: "audit_log", col: "params_json", pkCol: "id", progressTableName: "audit_log" },
   { table: "webhook_subscriptions", col: "secret", pkCol: "id", progressTableName: "webhook_subscriptions" },
+  { table: "channel_messages", col: "content", pkCol: "id", progressTableName: "channel_messages" },
 ];
 
 interface Args {
@@ -103,9 +110,12 @@ function printUsage(): void {
       "  --yes                 Skip the interactive confirmation prompt.\n" +
       "  --dry-run             Count rows per table/key_id, print plan, no writes.\n" +
       "  --batch-size N        Rows per txn (default 100, max 10000).\n" +
-      "  --verify-clean KEY_ID Count rows still carrying KEY_ID across all 5\n" +
-      "                        encrypted columns. Exit 0 if all zero (safe to\n" +
-      "                        retire); exit 1 otherwise (breakdown on stderr).\n" +
+      "  --verify-clean KEY_ID Count the stored values that still need KEY_ID, in\n" +
+      "                        every column. Exit 0: none, safe to retire. Exit\n" +
+      "                        1: not safe (breakdown on stdout). Exit 2: no\n" +
+      "                        answer (keys not loaded, KEY_ID not in the\n" +
+      "                        keyring, or no DB). Ask BEFORE removing the key,\n" +
+      "                        with the daemon's own key settings.\n" +
       "  --db-path PATH        Operate on the DB at PATH (default RELAY_DB_PATH\n" +
       "                        or ~/.bot-relay/relay.db).\n" +
       "  --help                Show this message.\n\n" +
@@ -134,13 +144,48 @@ export async function run(argv: string[]): Promise<number> {
   if (args.dbPath) process.env.RELAY_DB_PATH = args.dbPath;
 
   let db: any;
+  let dbPath: string;
   let keyringInfo: { current: string | null; known_key_ids: string[]; legacy_key_id: string };
   try {
-    const { initializeDb, getDb } = await import("../db.js");
+    // Resolving the path opens nothing; an instance that cannot be resolved is named whatever the keys are.
+    const { getDbPath, initializeDb, getDb } = await import("../db.js");
+    dbPath = getDbPath();
+    if (!args.verifyClean && !args.from) {
+      process.stderr.write("relay re-encrypt: --from KEY_ID is required.\n\n");
+      printUsage();
+      return 1;
+    }
+    if (!args.verifyClean && args.from === args.to) {
+      process.stderr.write(`relay re-encrypt: --from "${args.from}" equals --to "${args.to}"; nothing to do.\n`);
+      return 1;
+    }
+    // Then the keys, strictly, before the DB is opened: getKeyringInfo answers a load error with an empty keyring and
+    // the default legacy id, and that would count the rows of the wrong key.
+    const { getKeyringInfo, validateKeyringStrict } = await import("../encryption.js");
+    validateKeyringStrict();
+    keyringInfo = getKeyringInfo();
+    if (keyringInfo.current === null) {
+      process.stderr.write(
+        "relay re-encrypt: no encryption key is configured in this shell. Run it with the daemon's own key settings " +
+          "(RELAY_ENCRYPTION_KEYRING or RELAY_ENCRYPTION_KEYRING_PATH, and RELAY_ENCRYPTION_LEGACY_KEY_ID if it sets one).\n"
+      );
+      return 2;
+    }
+    if (args.verifyClean && !keyringInfo.known_key_ids.includes(args.verifyClean)) {
+      process.stderr.write(
+        `relay re-encrypt: "${args.verifyClean}" is not in the keyring, so there is nothing to retire. Known: ${keyringInfo.known_key_ids.join(", ")}. ` +
+          "If you already removed it, put it back and ask again.\n"
+      );
+      return 2;
+    }
+    // initializeDb creates a DB that is not there, and a new, empty one holds nothing to count.
+    const st = fs.statSync(dbPath, { throwIfNoEntry: false });
+    if (!st?.isFile() || st.size === 0) {
+      process.stderr.write(`relay re-encrypt: no relay DB at ${dbPath}. Nothing was created. Name the daemon's DB with --db-path.\n`);
+      return 2;
+    }
     await initializeDb();
     db = getDb();
-    const { getKeyringInfo } = await import("../encryption.js");
-    keyringInfo = getKeyringInfo();
   } catch (err) {
     process.stderr.write(
       `relay re-encrypt: could not open DB / load keyring: ${err instanceof Error ? err.message : String(err)}\n`
@@ -150,14 +195,10 @@ export async function run(argv: string[]): Promise<number> {
 
   try {
     if (args.verifyClean) {
-      return runVerifyClean(db, args.verifyClean, keyringInfo);
+      return runVerifyClean(db, dbPath, args.verifyClean, keyringInfo);
     }
 
-    if (!args.from) {
-      process.stderr.write("relay re-encrypt: --from KEY_ID is required.\n\n");
-      printUsage();
-      return 1;
-    }
+    const from = args.from!; // checked above
     const toKey = args.to || keyringInfo.current;
     if (!toKey) {
       process.stderr.write(
@@ -165,9 +206,9 @@ export async function run(argv: string[]): Promise<number> {
       );
       return 2;
     }
-    if (args.from === toKey) {
+    if (from === toKey) {
       process.stderr.write(
-        `relay re-encrypt: --from "${args.from}" equals --to "${toKey}"; nothing to do.\n`
+        `relay re-encrypt: --from "${from}" equals --to "${toKey}"; nothing to do.\n`
       );
       return 1;
     }
@@ -181,19 +222,19 @@ export async function run(argv: string[]): Promise<number> {
     // legacy_key_id (which maps enc1: rows). Otherwise decryption will fail
     // mid-run.
     const fromResolvable =
-      keyringInfo.known_key_ids.includes(args.from) || args.from === keyringInfo.legacy_key_id;
+      keyringInfo.known_key_ids.includes(from) || from === keyringInfo.legacy_key_id;
     if (!fromResolvable) {
       process.stderr.write(
-        `relay re-encrypt: --from "${args.from}" is not in the keyring and is not the configured legacy_key_id ("${keyringInfo.legacy_key_id}"). Add it to the keyring first.\n`
+        `relay re-encrypt: --from "${from}" is not in the keyring and is not the configured legacy_key_id ("${keyringInfo.legacy_key_id}"). Add it to the keyring first.\n`
       );
       return 2;
     }
 
     // Print plan.
-    const plan = countRows(db, args.from, keyringInfo.legacy_key_id);
+    const plan = countRows(db, from, keyringInfo.legacy_key_id);
     const totalPlan = plan.reduce((a, b) => a + b.count, 0);
     process.stdout.write(
-      `Re-encrypt plan: ${totalPlan} row(s) from key_id="${args.from}" to key_id="${toKey}"\n`
+      `Re-encrypt plan: ${totalPlan} row(s) from key_id="${from}" to key_id="${toKey}"\n`
     );
     for (const p of plan) {
       process.stdout.write(`  ${p.table}.${p.col}: ${p.count}\n`);
@@ -222,7 +263,7 @@ export async function run(argv: string[]): Promise<number> {
     }
 
     // Run the migration.
-    const partial = await runMigration(db, args.from, toKey, keyringInfo.legacy_key_id, args.batchSize);
+    const partial = await runMigration(db, from, toKey, keyringInfo.legacy_key_id, args.batchSize);
     return partial ? 3 : 0;
   } finally {
     try {
@@ -287,25 +328,63 @@ export function digestBlockers(db: any, keyId: string): Array<{ table: string; c
   ];
 }
 
+/**
+ * The stored values that block retiring `keyId`, per column: each TARGETS column, also at 0, then any other column that
+ * holds one. A value that names its key counts for that key. One in the old form names none, so it counts for the
+ * legacy id only when it AUTHENTICATES under it; otherwise its key is unknown, and it blocks EVERY retirement.
+ */
+function valueBlockers(db: any, keyId: string): Record<"under" | "unknown", Array<{ table: string; col: string; count: number }>> {
+  const under = new Map(TARGETS.map((t) => [`${t.table}.${t.col}`, { table: t.table, col: t.col, count: 0 }]));
+  const unknown = new Map<string, { table: string; col: string; count: number }>();
+  const add = (to: typeof under, table: string, column: string, col: string): void => {
+    const at = `${table}.${column}`;
+    const cur = to.get(at) ?? { table, col, count: 0 };
+    cur.count++;
+    to.set(at, cur);
+  };
+  for (const { table, column, value, keyId: named } of storedCiphertexts(db)) {
+    if (named !== null) {
+      if (named === keyId) add(under, table, column, column);
+      continue;
+    }
+    const c = classifyStored(value);
+    if (c.kind !== "encrypted") add(unknown, table, column, `${column} (old form, key unknown: it does not decrypt under the legacy id)`);
+    else if (c.keyId === keyId) add(under, table, column, column);
+  }
+  return { under: [...under.values()], unknown: [...unknown.values()] };
+}
+
 function runVerifyClean(
   db: any,
+  dbPath: string,
   keyId: string,
   keyringInfo: { current: string | null; known_key_ids: string[]; legacy_key_id: string }
 ): number {
-  const plan = countRows(db, keyId, keyringInfo.legacy_key_id);
+  const { under, unknown } = valueBlockers(db, keyId);
+  const plan = [...under, ...unknown];
   // PR-B (architect e26359ac): a key is also retained while any token LOOKUP DIGEST was written under it
   // (retiring it would turn those digests into provenance-unknown rows that only bcrypt can decide). A
   // digest written before PR-B carries no key id, so its key is unknown: it blocks EVERY retirement
   // until a successful auth rewrites it.
   plan.push(...digestBlockers(db, keyId));
   const total = plan.reduce((a, b) => a + b.count, 0);
-  process.stdout.write(`Pending rows for key_id "${keyId}":\n`);
+  process.stdout.write(`Database: ${dbPath}\nPending rows for key_id "${keyId}":\n`);
   for (const p of plan) {
     const marker = p.count > 0 ? "  ← blocks retirement" : "";
     process.stdout.write(`  ${p.table}.${p.col}: ${p.count}${marker}\n`);
   }
-  process.stdout.write(`TOTAL: ${total}. Retirement ${total === 0 ? "SAFE." : "UNSAFE."}\n`);
-  return total === 0 ? 0 : 1;
+  if (unknown.length > 0) {
+    process.stdout.write(
+      `  The old form (enc1:) names no key. The legacy id in this shell is "${keyringInfo.legacy_key_id}". Set RELAY_ENCRYPTION_LEGACY_KEY_ID ` +
+        "to the id those rows were written under, as the daemon has it, and ask again.\n"
+    );
+  }
+  const isCurrent = keyId === keyringInfo.current;
+  const safe = total === 0 && !isCurrent;
+  process.stdout.write(
+    `TOTAL: ${total}. Retirement ${safe ? "SAFE." : "UNSAFE."}${isCurrent ? ` "${keyId}" is the keyring's current key: new rows are written under it.` : ""}\n`
+  );
+  return safe ? 0 : 1;
 }
 
 async function runMigration(

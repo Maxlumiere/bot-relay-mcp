@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Key rotation covers channel messages, and `--verify-clean` answers only what it has checked
+
+- **Fixed:** `relay re-encrypt` missed channel messages. They are encrypted like the other content, but the command
+  neither moved them to the new key nor counted them, so `--verify-clean` could call a key safe while channel messages
+  still needed it, and removing that key made them unreadable. It now moves and counts them. If you removed a key and
+  reading a channel now fails, put the key back, run `relay re-encrypt --from <old> --to <new>`, and ask again. The
+  relay keeps channel messages for 7 days.
+- **Changed:** `relay re-encrypt --verify-clean KEY_ID` scans every column of every table instead of a fixed list, and
+  names the DB it read. It says SAFE only when the keys loaded, the DB already existed, the keyring holds KEY_ID, KEY_ID
+  is not the current key, and no stored value needs it. A value in the old `enc1:` form that does not decrypt under the
+  legacy id blocks every retirement, because its key is unknown.
+- **Changed:** `relay re-encrypt` exits 2, before it opens the DB, when the keys cannot be loaded or none is configured,
+  and when there is no DB at the path (it used to create one). `--verify-clean` also exits 2 for a KEY_ID that is not in
+  the keyring, so ask before you remove the key.
+
 ### Relay mail reaches a session inside a frame, under the relay's notice
 
 - **Security:** the SessionStart hook prints pending mail inside a frame another agent cannot forge. The block opens

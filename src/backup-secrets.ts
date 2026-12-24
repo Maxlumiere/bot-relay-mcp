@@ -85,16 +85,22 @@ function rowsOf<T>(db: CompatDatabase, sql: string): Iterable<T> {
 
 export type NeededKeys = Map<string, { rows: number; sample: string }>;
 
+/** One stored ciphertext: where it is, its text, and the key id its envelope names (null: the old `enc1:` form). */
+export interface StoredCiphertext {
+  table: string;
+  column: string;
+  value: string;
+  keyId: string | null;
+}
+
 /**
- * Per key id, the rows of `db` encrypted under it and one sample ciphertext. EVERY column of every table, generated
- * and hidden ones included (table_xinfo), not a list of the encrypted ones, so a column encrypted later is not
- * missed. SQL only narrows to values starting with a ciphertext prefix; each one is then judged by the classifier's
- * parseEnvelope (a value without an envelope's shape is not counted), and a legacy `enc1:` value's id is
- * `legacyKeyId`. A Map, so a key id that is an Object.prototype name (`constructor`, `__proto__`) is a key like any
- * other.
+ * Every ciphertext `db` holds, streamed. EVERY column of every table, generated and hidden ones included
+ * (table_xinfo), not a list of the encrypted ones, so a column encrypted later is not missed. SQL only narrows to
+ * values starting with a ciphertext prefix; each one is then judged by the classifier's parseEnvelope (a value without
+ * an envelope's shape is not yielded). The ONE scan: a backup's needed keys and `relay re-encrypt --verify-clean` both
+ * count from it.
  */
-export function scanCiphertextKeyIds(db: CompatDatabase, legacyKeyId: string): NeededKeys {
-  const out: NeededKeys = new Map();
+export function* storedCiphertexts(db: CompatDatabase): Generator<StoredCiphertext> {
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as Array<{ name: string }>;
   for (const { name: t } of tables) {
     const cols = db.prepare(`PRAGMA table_xinfo(${quoteIdent(t)})`).all() as Array<{ name: string }>;
@@ -105,13 +111,24 @@ export function scanCiphertextKeyIds(db: CompatDatabase, legacyKeyId: string): N
         `AND (substr(${col}, 1, 4) = 'enc:' OR substr(${col}, 1, 5) = 'enc1:')`;
       for (const { v } of rowsOf<{ v: string }>(db, sql)) {
         const env = parseEnvelope(v);
-        if (!env) continue;
-        const id = env.keyId ?? legacyKeyId;
-        const cur = out.get(id);
-        if (cur) cur.rows += 1;
-        else out.set(id, { rows: 1, sample: v });
+        if (env) yield { table: t, column: c, value: v, keyId: env.keyId };
       }
     }
+  }
+}
+
+/**
+ * Per key id, the rows of `db` encrypted under it and one sample ciphertext; a legacy `enc1:` value's id is
+ * `legacyKeyId`. A Map, so a key id that is an Object.prototype name (`constructor`, `__proto__`) is a key like any
+ * other.
+ */
+export function scanCiphertextKeyIds(db: CompatDatabase, legacyKeyId: string): NeededKeys {
+  const out: NeededKeys = new Map();
+  for (const { value, keyId } of storedCiphertexts(db)) {
+    const id = keyId ?? legacyKeyId;
+    const cur = out.get(id);
+    if (cur) cur.rows += 1;
+    else out.set(id, { rows: 1, sample: value });
   }
   return out;
 }
