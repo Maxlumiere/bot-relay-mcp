@@ -69,7 +69,7 @@ fs.writeFileSync(
   `const fs = require("fs");
 const a = process.argv.slice(2);
 const f = process.env["FAKE_" + String(a[0]).toUpperCase()];
-if (f) { fs.appendFileSync(f + ".hits", "hit\\n"); if (a[0] === "doorbell" && process.env.FAKE_DOORBELL_ERR) { fs.writeSync(2, process.env.FAKE_DOORBELL_ERR); process.exit(1); } process.stdout.write(fs.readFileSync(f)); process.exit(a[0] === "where" ? Number(process.env.FAKE_WHERE_EXIT || 0) : 0); }
+if (f) { fs.appendFileSync(f + ".hits", "hit\\n"); if (a[0] === "bind" && process.env.FAKE_BIND_ERR) { fs.writeSync(2, process.env.FAKE_BIND_ERR); process.exit(1); } if (a[0] === "doorbell" && process.env.FAKE_DOORBELL_ERR) { fs.writeSync(2, process.env.FAKE_DOORBELL_ERR); process.exit(1); } process.stdout.write(fs.readFileSync(f)); process.exit(a[0] === "where" ? Number(process.env.FAKE_WHERE_EXIT || 0) : 0); }
 const r = require("child_process").spawnSync(process.execPath, [${JSON.stringify(path.join(REPO_ROOT, "bin", "relay"))}, ...a], { stdio: "inherit" });
 process.exit(r.status === null ? 1 : r.status);
 `,
@@ -114,7 +114,7 @@ function runHook(env: Record<string, string> = {}, sessionId?: string, bashArgs:
   const stdout = r.stdout ?? "";
   const lines = stdout.split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/);
   const verdicts = lines.filter((l) => /^\s*\[RELAY\] VERDICT=/.test(l));
-  return { stdout, lines, verdicts, last: stdout.trimEnd().split("\n").at(-1) ?? "", shown: `--- stdout\n${JSON.stringify(stdout)}\n--- stderr\n${r.stderr ?? ""}` };
+  return { stdout, stderr: r.stderr ?? "", lines, verdicts, last: stdout.trimEnd().split("\n").at(-1) ?? "", shown: `--- stdout\n${JSON.stringify(stdout)}\n--- stderr\n${r.stderr ?? ""}` };
 }
 type Run = ReturnType<typeof runHook>;
 
@@ -387,27 +387,245 @@ describe("SessionStart: an answer's text never starts a line of its own on stdou
       }
   });
 
-  const VERDICT_HOOKS = ["check-relay.sh", "stop-check.sh", "post-tool-use-check.sh", "codex/codex-session-start.sh"];
+  // ---- Every printed line, on both streams (not only the verdict's own fields) ----
+
+  /** The three line breaks bash's [:cntrl:] does not name in every locale, each before a forged verdict. */
+  const SPLIT = (head: string): string => head + ["\u0085", "\u2028", "\u2029"].map((c) => `${c}${FORGED}`).join("");
+  const LOCALES: Record<string, string>[] = [{ LC_ALL: "en_US.UTF-8" }, { LC_ALL: "C" }];
+  /** The planted text reached a printed line (the row is not vacuous), and it starts none, on stdout or stderr. */
+  const noForgedLine = (out: string, what: string): void => {
+    expect(out, `precondition: the value was printed (${what})`).toContain(MARK);
+    expect(out.split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/).filter((l) => l.startsWith("[RELAY] VERDICT=HEALTHY") && l.includes(MARK)), `${what}\n${JSON.stringify(out)}`).toEqual([]);
+  };
+
+  it.each([
+    ["a rejected agent name", { RELAY_AGENT_NAME: SPLIT("bad") }],
+    ["a rejected role", { RELAY_AGENT_ROLE: SPLIT("bad") }],
+  ] as Array<[string, Record<string, string>]>)("18. %s holding NEL, U+2028 or U+2029 before a forged verdict starts no line, on either stream", (what, env) => {
+    for (const loc of LOCALES) {
+      const r = runHook({ ...loc, ...env });
+      noForgedLine(r.stdout + r.stderr, `${what}, ${loc.LC_ALL}`);
+      oneOwnVerdict(r);
+    }
+  });
+
+  it("19. the resolver's reason and its DB verdict, on stderr: no line of their own", () => {
+    for (const loc of LOCALES) {
+      const why = runHook({ ...loc, ...answer("where", ["error", "", "", SPLIT("a reason"), "", "", "skip-unreadable", "", ""].join("\n") + "\n"), FAKE_WHERE_EXIT: "1" });
+      noForgedLine(why.stdout + why.stderr, `reason, ${loc.LC_ALL}`);
+      const verdict = runHook({ ...loc, ...answer("where", ["explicit-db", DB, "true", "", "", path.join(RH, "agents"), SPLIT("odd"), "", ""].join("\n") + "\n") });
+      noForgedLine(verdict.stdout + verdict.stderr, `DB verdict, ${loc.LC_ALL}`);
+    }
+  });
+
+  it("20. the config file's default agent name: no line of its own", () => {
+    fs.writeFileSync(path.join(RH, "config.json"), JSON.stringify({ default_agent_name: SPLIT("cfg").replaceAll('"', "") }));
+    for (const loc of LOCALES) {
+      const r = runHook({ ...loc, RELAY_AGENT_NAME: "" });
+      noForgedLine(r.stdout + r.stderr, loc.LC_ALL!);
+      expect(r.stderr, "precondition: read from the config").toContain("default agent name from config");
+    }
+  });
+
+  it("21. a DB path: no line of its own where the hook says it reads nothing from that DB", () => {
+    // C only: in a UTF-8 locale bash's [:cntrl:] can hold these, and the resolver's answer is refused before any print.
+    const db = `${RH}/${SPLIT("x")}/relay.db`;
+    fs.mkdirSync(path.dirname(db));
+    fs.copyFileSync(DB, db);
+    for (const loc of [{ LC_ALL: "C" }] as Record<string, string>[]) {
+      const r = runHook({ ...loc, ...answer("where", ["explicit-db", db, "true", "", "", path.join(RH, "agents"), "skip-owner-locked", "", ""].join("\n") + "\n") });
+      expect(r.stdout + r.stderr, "precondition: the skip was said").toContain("hook DB read skipped");
+      noForgedLine(r.stdout + r.stderr, loc.LC_ALL!);
+    }
+  });
+
+  it("22. the bind's own error text: ONE line, whatever breaks it holds", () => {
+    for (const loc of LOCALES) {
+      const r = runHook({ ...loc, ...answer("bind", ""), FAKE_BIND_ERR: `${SPLIT("BIND_FAILED: x")}\n${FORGED}\r${FORGED}\n` }, "conv-1");
+      noForgedLine(r.stdout + r.stderr, loc.LC_ALL!);
+      expect(r.stderr.split(/[\n\r\v\f\u0085\u2028\u2029]/).filter((l) => l.includes("BIND_FAILED: x")), r.shown).toHaveLength(1);
+    }
+  });
+
+  it.each([["SessionStart", "check-relay.sh"], ["Stop", "stop-check.sh"], ["PostToolUse", "post-tool-use-check.sh"]])("23. the %s hook started from a folder whose NAME holds forged verdict lines: the install warning is one line", (_name, hook) => {
+    const odd = path.join(ROOT, SPLIT("odd"));
+    fs.rmSync(odd, { force: true });
+    fs.symlinkSync(HOOKS, odd);
+    try {
+      for (const loc of LOCALES) {
+        const r = spawnSync("bash", [path.join(odd, hook)], { encoding: "utf-8", timeout: 30_000, input: "{}", env: { PATH: process.env.PATH ?? "", HOME, RELAY_AGENT_NAME: AGENT, RELAY_HTTP_PORT: "1", RELAY_WAKE_COVERAGE_STATUS_PATH: path.join(ROOT, "wc.json"), RELAY_TEST_CLOCK: "0", ...loc } });
+        expect(r.stderr, "precondition: the install warning").toContain("the install path may be truncated");
+        noForgedLine(r.stdout + r.stderr, `${hook}, ${loc.LC_ALL}`);
+      }
+    } finally {
+      fs.unlinkSync(odd);
+    }
+  });
+
+  const VERDICT_SH = path.join(REPO_ROOT, "hooks", "_verdict.sh");
+  const VAULT_SH = path.join(REPO_ROOT, "hooks", "_vault-helpers.sh");
+  /** Runs `script` with _verdict.sh loaded; $V is the value (through a file: 100,000 characters do not fit one argument everywhere). */
+  const writer = (script: string, value: string, LC_ALL: string, file = VERDICT_SH) => {
+    const f = path.join(HOME, "value");
+    fs.writeFileSync(f, value);
+    const t0 = Date.now();
+    const r = spawnSync("bash", ["-c", `relay_in_main_shell() { return 0; }; . "$1"; trap - EXIT; V=$(cat "$2"); ${script}`, "bash", file, f], { timeout: 10_000, killSignal: "SIGKILL", env: { PATH: process.env.PATH ?? "", HOME, LC_ALL } }); // KILL: bash defers a TERM while it substitutes
+    return { ...r, ms: Date.now() - t0, out: (r.stdout ?? Buffer.alloc(0)).toString("utf-8"), err: (r.stderr ?? Buffer.alloc(0)).toString("utf-8") };
+  };
+
+  it("24. a value of 100,000 quotes: under 2 s through each function a hook prints with, in UTF-8 and in C", () => {
+    for (const { LC_ALL } of LOCALES) for (const how of ['relay_one_line "$V"', 'relay_verdict_value "$V"', 'relay_verdict_set DEGRADED "$V" " k=\\"$V\\""; relay_emit_verdict', 'relay_say "$V"']) {
+      const r = writer(how, '"'.repeat(100_000), LC_ALL!);
+      expect(r.status, `${LC_ALL}: ${how}: ${r.err.slice(0, 200)}`).toBe(0);
+      expect(r.ms, `${LC_ALL}: ${how}`).toBeLessThan(2_000);
+    }
+  });
+
+  it("25. the caps: a cut is said, no character is halved, and the verdict line keeps its shape", () => {
+    for (const { LC_ALL } of LOCALES) {
+      const v = writer('relay_verdict_value "$V"', `a${"\u00e9".repeat(2_000)}`, LC_ALL!);
+      expect(v.out, LC_ALL).toMatch(/^a\u00e9+\.\.\.\(cut\)$/);
+      expect(Buffer.byteLength(v.out), "a value: 1024 bytes and the mark").toBeLessThanOrEqual(1024 + "...(cut)".length);
+      const line = writer('relay_say "$V"', "x".repeat(5_000), LC_ALL!);
+      expect(line.out, "a line: 2048 bytes and the mark").toBe(`${"x".repeat(2_048)}...(cut)\n`);
+      // Stored through the setter, and by a direct assignment: the emitter holds both to the same caps.
+      for (const how of ['relay_verdict_set DEGRADED "$V" " k=\\"$V\\""', 'RELAY_VERDICT=DEGRADED; RELAY_VERDICT_REASON="$V"; RELAY_VERDICT_DETAIL=" k=\\"$V\\""'])
+        expect(writer(`${how}; relay_emit_verdict`, "r".repeat(5_000), LC_ALL!).out, how).toBe(`[RELAY] VERDICT=DEGRADED reason="${"r".repeat(2_048)}...(cut)" detail="withheld: too long"\n`);
+      expect(writer('relay_verdict_set DEGRADED "$V"; relay_verdict_raise DEGRADED "$V"; relay_emit_verdict', "r".repeat(2_048), LC_ALL!).out, "exactly at the cap: not cut").toBe(`[RELAY] VERDICT=DEGRADED reason="${"r".repeat(2_048)}"\n`);
+    }
+  });
+
+  it("26. relay_say: one line on the stream asked for; C0, DEL, every C1, U+2028 and U+2029 replaced in both locales; a no-break space and an accent kept", () => {
+    const c1 = Array.from({ length: 32 }, (_, i) => String.fromCodePoint(0x80 + i)).join("");
+    for (const file of [VERDICT_SH, VAULT_SH]) for (const { LC_ALL } of LOCALES) {
+      const r = writer('relay_say "$V"; relay_say "$V" stderr', `a\tb\u007f${c1}\u2028\u2029\u00a0\u2007\u00e9 "q" \\n %s`, LC_ALL!, file);
+      const want = `a?b?${"?".repeat(32)}??\u00a0\u2007\u00e9 "q" \\n %s\n`;
+      expect(r.out, `${path.basename(file)} ${LC_ALL}`).toBe(want);
+      expect(r.err, `${path.basename(file)} ${LC_ALL}`).toBe(want);
+    }
+    // The function reads bytes; the caller's own locale is back afterwards.
+    expect(writer('relay_say "$V" >/dev/null; printf %s "${#V}"', "\u00e9", "en_US.UTF-8").out).toBe("1");
+  });
+
+  it("27. the two printing functions are the same, byte for byte, in both files that carry them", () => {
+    const body = (f: string, fn: string): string => fs.readFileSync(f, "utf-8").match(new RegExp(`^${fn}\\(\\) \\{[^]*?^\\}`, "m"))?.[0] ?? `no ${fn} in ${path.basename(f)}`;
+    for (const fn of ["relay_one_line", "relay_say"]) expect(body(VAULT_SH, fn), fn).toBe(body(VERDICT_SH, fn));
+  });
+
+  it("28. a configured path of 10,000 quotes: the hook still delivers its mail, inside its own 10 s, with one verdict", () => {
+    withDb(`db.registerAgent("sender", "r", []); db.sendMessage("sender", ${JSON.stringify(AGENT)}, "the mail of row 28", "normal");`);
+    configPath(`/missing/${'"'.repeat(10_000)}/index.js`);
+    for (const loc of LOCALES) {
+      const t0 = Date.now();
+      const r = runHook(loc);
+      expect(Date.now() - t0, `${loc.LC_ALL}: the hook's declared timeout`).toBeLessThan(10_000);
+      expect(r.stdout, r.shown.slice(0, 3_000)).toContain("the mail of row 28");
+      expect(r.verdicts).toHaveLength(1);
+      expect(r.last).toMatch(/^\[RELAY\] VERDICT=MUTE/);
+    }
+  });
+
+  it("29. DATA is never sanitised: a DB path holding a no-break space, a quote and a line separator comes back byte for byte", () => {
+    const db = `${RH}/a\u00a0b"c\u2028d/relay.db`;
+    for (const { LC_ALL } of LOCALES) {
+      const r = spawnSync("bash", ["-c", '. "$1"; relay_res_set_db "$2"; resolve_relay_db_path; resolve_relay_token_path ann', "bash", VAULT_SH, db], { encoding: "utf-8", env: { PATH: process.env.PATH ?? "", HOME, LC_ALL } });
+      expect(r.stdout, LC_ALL).toBe(`${db}\n${path.dirname(db)}/agents/ann.token\n`);
+    }
+  });
+
+  /**
+   * THE TWO SCANS read every *.sh under hooks/, found from the directory (a new hook is scanned the day it is added),
+   * with continuation lines joined. They find what someone writes by habit. A form nobody writes by accident (a command
+   * name built from a variable, eval) is out of their scope.
+   */
+  const HOOK_FILES = (fs.readdirSync(path.join(REPO_ROOT, "hooks"), { recursive: true }) as string[]).map((f) => f.split(path.sep).join("/")).filter((f) => f.endsWith(".sh")).sort();
+  const hookSource = (f: string): string => fs.readFileSync(path.join(REPO_ROOT, "hooks", f), "utf-8");
+  /** Each call of a command matching `name`: its text up to the end of that command, quotes and $( ) followed. */
+  const calls = (raw: string, name: RegExp): string[] => {
+    const src = raw.replace(/\\\r?\n[ \t]*/g, " ");
+    const out: string[] = [];
+    for (const m of src.matchAll(new RegExp(`(?<![\\w-])(?:${name.source})(?![\\w(-])`, "g"))) {
+      if (/^\s*#/.test(src.slice(src.lastIndexOf("\n", m.index) + 1, m.index + 1))) continue;
+      let i = m.index;
+      let dq = false;
+      let depth = 0; // $( ) inside the arguments
+      for (; i < src.length; i++) {
+        const c = src[i];
+        if (c === "\\") i++;
+        else if (c === "'" && !dq) i = Math.max(i, src.indexOf("'", i + 1));
+        else if (c === '"' && depth === 0) dq = !dq;
+        else if (c === "$" && src[i + 1] === "(") (depth++, i++);
+        else if (c === ")" && depth > 0) depth--;
+        else if (!dq && depth === 0 && (/[;|)\n]/.test(c!) || (c === "&" && src[i - 1] !== ">"))) break;
+      }
+      out.push(src.slice(m.index, i).replace(/\s+/g, " ").trim());
+    }
+    return out;
+  };
+  /** The text holds a value: a $ that is not escaped, before a name, a digit, a brace, a parenthesis or a quote-less special. */
+  const holdsValue = (t: string): boolean => /(?<!\\)(?:\\\\)*\$[\w{(@*#?$!-]/.test(t);
 
   it("17. every value on a verdict line is a checked agent name or a number of the hook's own, or goes through relay_verdict_value; the scan sees each form", () => {
     // The agent name is held to AGENT_NAME_PATTERN before any verdict carries it (_cut_agent is built from a checked one).
     // relay_known_error_code answers from a closed list. A wrapper's own word ("$1", first) and scope ("${3:-mail}", last)
     // are not text: relay_verdict_set refuses a word off its list.
     const SAFE = /(?<=relay_verdict_raise )"\$1"|"\$\{3:-mail\}"$|\$\{?(?:AGENT_NAME|_cut_agent|RELAY_STEP_SECS|RELAY_A_PID|SECONDS)\b[^}"]*\}?|\$\(relay_(?:verdict_value|known_error_code) "[^"]*"\)/g;
-    const raw = (src: string): string[] =>
-      src.split("\n").map((l, i) => `${i + 1}: ${l.trim()}`).filter((l) => !/^\d+: #/.test(l) && /relay_verdict_(?:set|raise) "/.test(l))
-        .filter((l) => /\$/.test(l.slice(l.search(/relay_verdict_(?:set|raise) "/)).replace(SAFE, "")));
-    for (const bad of ['relay_verdict_set "MUTE" "x" " db=\\"$DB_PATH\\""', 'relay_verdict_raise "DEGRADED" "why: ${WHY:-none}"', 'x && relay_verdict_set "A" "b" " p=\\"$HTTP_PORT\\""']) expect(raw(bad), bad).toHaveLength(1);
-    for (const ok of ['relay_verdict_set "A" "b" " agent=\\"${AGENT_NAME:-?}\\""', 'relay_verdict_set "A" "b" " db=\\"$(relay_verdict_value "$DB_PATH")\\""']) expect(raw(ok), ok).toEqual([]);
-    for (const f of VERDICT_HOOKS) expect(raw(fs.readFileSync(path.join(REPO_ROOT, "hooks", f), "utf-8")), f).toEqual([]);
+    const raw = (src: string): string[] => calls(src, /relay_verdict_(?:set|raise)/).filter((c) => holdsValue(c.replace(SAFE, "")));
+    for (const bad of ['relay_verdict_set "MUTE" "x" " db=\\"$DB_PATH\\""', 'relay_verdict_raise "DEGRADED" "why: ${WHY:-none}"', 'x && relay_verdict_set "A" "b" " p=\\"$HTTP_PORT\\""',
+      'relay_verdict_set DEGRADED "$UNTRUSTED"', 'relay_verdict_set "DEGRADED" \\\n  "$UNTRUSTED"', "relay_verdict_set DEGRADED $UNTRUSTED"]) expect(raw(bad), bad).toHaveLength(1);
+    for (const ok of ['relay_verdict_set "A" "b" " agent=\\"${AGENT_NAME:-?}\\""', 'relay_verdict_set "A" "b" " db=\\"$(relay_verdict_value "$DB_PATH")\\""', "# relay_verdict_set A $X", 'relay_verdict_set A "b"; x=$Y']) expect(raw(ok), ok).toEqual([]);
+    // relay_verdict_raise hands its own arguments to the setter, which holds them to one line.
+    const FORWARDS = ['relay_verdict_set "$1" "$2" "${3:-}"', 'relay_verdict_set "$1" "$2" "${3:-}"', 'relay_verdict_set "$1" "$2; $RELAY_VERDICT_REASON" "$RELAY_VERDICT_DETAIL"', 'relay_verdict_set "$1" "$RELAY_VERDICT_REASON; $2" "$RELAY_VERDICT_DETAIL"'];
+    for (const f of HOOK_FILES) expect(raw(hookSource(f)), f).toEqual(f === "_verdict.sh" ? FORWARDS : []);
   });
 
-  it("11. no `echo` prints a value in any hook or the files they source (fixed text only); the scan sees each form", () => {
-    const withValue = (src: string): string[] =>
-      src.split("\n").map((l, i) => `${i + 1}: ${l.trim()}`).filter((l) => !/^\d+: #/.test(l) && /(?<![\w-])echo\s+(?:-\w+\s+)*(?:"(?:[^"\\$]|\\.)*\$|[^"|;]*\$)/.test(l));
-    for (const bad of ['echo "a $X"', 'echo "$X" >&2', "x=$(echo $X | tr a b)", '[ -n "$X" ] && echo "${X}"', 'if y; then echo "$l"; fi', 'echo "a; b | c $X"', 'echo -n "$X"', 'echo "\\$0=$0"']) expect(withValue(bad), bad).toHaveLength(1);
-    for (const ok of ['echo "fixed text"', "# echo $X", `printf '%s\\n' "$X"`, 'echo "fixed"; x=$Y', 'echo "costs \\$5"']) expect(withValue(ok), ok).toEqual([]);
-    for (const f of [...VERDICT_HOOKS, "_vault-helpers.sh", "_verdict.sh"]) expect(withValue(fs.readFileSync(path.join(REPO_ROOT, "hooks", f), "utf-8")), f).toEqual([]);
+  it("11. a line that holds a value is printed by relay_say; every other echo or printf of a value is listed here, with its reason", () => {
+    // Every call, as often as it stands in the file: a new print of a value is red until someone puts it here, and an entry
+    // that no longer stands is red too.
+    const LISTED: Array<[string, Record<string, string[]>]> = [
+      ["the printer and the verdict emitters: the text is already one line", {
+        "_vault-helpers.sh": [`printf '%s\\n' "$RELAY_ONE_LINE"`, `printf '%s\\n' "$RELAY_ONE_LINE" >&2`],
+        "_verdict.sh": ["printf '%s' \"${RELAY_ONE_LINE//\\\"/?}\"", `printf '%s\\n' "$RELAY_ONE_LINE"`, `printf '%s\\n' "$RELAY_ONE_LINE" >&2`, `printf '%s\\n' "$_relay_verdict_line"`, `printf '%s\\n' "$_relay_verdict_line" >&2`],
+        "check-relay.sh": [`printf '%s\\n' "$_l"`, `printf '%s\\n' "$_l" >&2`],
+        "codex/codex-session-start.sh": [`printf '%s\\n' "$_l"`, `printf '%s\\n' "$_l" >&2`],
+        "post-tool-use-check.sh": [`printf '%s\\n' "$_l"`, `printf '%s\\n' "$_l" >&2`],
+        "stop-check.sh": [`printf '%s\\n' "$_l"`, `printf '%s\\n' "$_l" >&2`],
+      }],
+      ["blocks with their own renderer: mail and task frames, the checked team map, the doorbell's closed shapes", {
+        "_vault-helpers.sh": [`printf '%s\\n' "$line"`],
+        "check-relay.sh": [`printf '%s\\n' "$TASKS"`, `printf '%s\\n' "$TOPOLOGY"`, `printf '%s\\n\\n' "$block"`, `printf '%s\\n\\n' "$block"`],
+      }],
+      ["a fixed text, or a word from a closed list, that the caller captures and prints itself", {
+        "_vault-helpers.sh": ["printf \"provision the remote's mint secret: relay remote set-mint-secret %s:%s, reading STDIN\" \"${RELAY_HTTP_HOST:-127.0.0.1}\" \"${RELAY_HTTP_PORT:-3777}\"", `printf '%s' "$1"`, `printf '%s' "$1"`, "printf '%s. Run `relay where` for the details.' \"$t\"", "printf 'HTTP unknown, reply not parsed (%s bytes)\\n' \"${n:-0}\"", "printf 'no token is sent to the loopback port %s (%s)' \"${RELAY_HTTP_PORT:-3777}\" \"$RELAY_TUNNEL_HINT\"", "printf 'the remote host %s did not resolve within %ss (%s); nothing is sent' \"${RELAY_HTTP_HOST:-127.0.0.1}\" \"${RELAY_HOST_SECS:-0}\" \"${RELAY_HOST_WHY:-unknown}\""],
+      }],
+      ["piped to a program that reads it, or written to a private file: nobody reads it as a line", {
+        "_vault-helpers.sh": [`printf '%s' "$candidates"`, `printf '%s' "$comm"`, `printf '%s' "$content" > "$tmp"`, `printf '%s' "$out"`, "printf '%s' \"${RELAY_RES_HOOK_DB:-none}\"", "printf '%s' \"${out#unresolved }\"", `printf '%s\\n' "$RELAY_RUN_GROUP_DECISION" > "$RELAY_RUN_GROUP_CACHE.$$"`, `printf '%s\\n' "$candidates"`, `printf '%s\\n' "$rel"`, `printf '%s\\n' "$wtable"`],
+        "check-relay.sh": [`printf '%s' "$1"`, `printf '%s' "$MANIFEST_KV"`, `printf '%s' "$MANIFEST_KV"`, `printf '%s' "$RECOVERY_BODY"`, `printf '%s' "$REG_BODY"`, `printf '%s' "$REG_BODY"`, `printf '%s' "$REG_BODY"`, `printf '%s' "$RELAY_BIN_ABS"`, `printf '%s' "$RELAY_HOOK_PAYLOAD" > "$RELAY_BIND_INFILE"`, `printf '%s' "$TASKS_HEX"`, `printf '%s' "$out"`, `printf '%s' "$resp"`, "printf '%s' \"${REG_BODY:-}\"", "printf '%s' \"${RELAY_RES_REASON:-unknown}\"", `printf '%s\\n' "$AGENT_CAPS"`, `printf '%s\\n' "$AGENT_CAPS"`, `printf '%s\\n' "$HEALTH_BODY"`, `printf '%s\\n' "$HEALTH_BODY"`, `printf '%s\\n' "$RECOVERY_BODY"`, `printf '%s\\n' "$RECOVERY_BODY"`, `printf '%s\\n' "$REG_BODY"`, "printf '%s\\n' \"${REG_BODY:-}\"", "printf '%s\\n' \"${REG_BODY:-}\""],
+        "codex/codex-session-start.sh": [`printf '%s' "$REG_BODY"`, `printf '%s' "$REG_BODY"`, `printf '%s\\n' "$AGENT_CAPS"`, `printf '%s\\n' "$REG_BODY"`],
+        "post-tool-use-check.sh": [`printf '%s' "$F1_ERR"`, `printf '%s' "$F1_OUT"`, `printf '%s' "$FPR" > "$tmp" 2>/dev/null`, `printf '%s' "$RELAY_OWNER_OUT"`, `printf '%s' "$response"`, `printf '%s' "$response"`, "printf '%s' \"${RELAY_OWNER_OUT:-}\""],
+        "stop-check.sh": [`printf '%s' "$F1_ERR"`, `printf '%s' "$F1_OUT"`, `printf '%s' "$RELAY_OWNER_OUT"`],
+      }],
+      ["DATA a function returns to its caller: byte for byte, never sanitised", {
+        "_vault-helpers.sh": [`printf '%s = "%s"\\n' "$1" "$v"`, `printf '%s%s' "$t" "$RELAY_START_TOKEN_UTC_SUFFIX"`, `printf '%s' "$left"`, `printf '%s' "$left"`, `printf '%s' "$left"`, `printf '%s' "$p"`, `printf '%s' "$pid"`, "printf '%s/bin/relay' \"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")/..\" 2>/dev/null && pwd)\"", "printf '%s\\n' \"$(dirname \"$db_path\")/agents/${RELAY_VAULT_SCOPE}/${name}.token\"", "printf '%s\\n' \"$(dirname \"$db_path\")/agents/${RELAY_VAULT_SCOPE}/mint.secret\"", "printf '%s\\n' \"$(dirname \"$db_path\")/agents/${name}.spawn-manifest\"", "printf '%s\\n' \"$(dirname \"$db_path\")/agents/${name}.token\"", `printf '%s\\n' "$(dirname "$db_path")/secrets/mint.secret"`, `printf '%s\\n' "$RELAY_RES_DB_PATH"`, `printf '%s\\n' "$count"`, `printf '%s\\n' "$cur"`, `printf '%s\\n' "$token"`, `printf '[%s]' "$chain"`, `printf 'header = "X-Relay-Secret: %s"\\n' "$secret"`, `printf 'name=%s;role=%s\\n' "$mname" "$mrole"`, `printf 'name=%s\\nrole=%s\\nspawn_pid=%s\\nspawned_at=%s\\n_' "$name" "$role" "$$" "$now"`],
+        "check-relay.sh": [`printf '%s\\n' "/tmp/relay-diag.$$"`, `printf '%s\\n' "hook-$$-$(date +%s)"`],
+        "post-tool-use-check.sh": [`printf '%s' "$out"`],
+      }],
+    ];
+    const withValue = (src: string): string[] => calls(src, /echo|printf/).filter(holdsValue);
+    for (const bad of ['echo "a $X"', 'echo "$X" >&2', "x=$(echo $X | tr a b)", '[ -n "$X" ] && echo "${X}"', 'if y; then echo "$l"; fi', 'echo "a; b | c $X"', 'echo -n "$X"', 'echo "\\$0=$0"',
+      'echo "prefix" "$UNTRUSTED"', "echo 'prefix' \"$UNTRUSTED\"", `printf '%s\\n' "$X"`, 'printf \\\n  "%s" "$X"', 'echo "a" >&2 "$X"']) expect(withValue(bad), bad).toHaveLength(1);
+    for (const ok of ['echo "fixed text"', "# echo $X", 'echo "fixed"; x=$Y', 'echo "costs \\$5"', 'relay_say "a $X" stderr']) expect(withValue(ok), ok).toEqual([]);
+    for (const f of HOOK_FILES) {
+      expect(withValue(hookSource(f)).sort(), `${f}: the prints of a value that are not relay_say`).toEqual(LISTED.flatMap(([, files]) => files[f] ?? []).sort());
+    }
+    for (const [why, files] of LISTED) for (const f of Object.keys(files)) expect(HOOK_FILES, `${why}: ${f}`).toContain(f);
+  });
+
+  it("30. no line the hooks print is cut when its values are of an ordinary length", () => {
+    const says = HOOK_FILES.flatMap((f) => calls(hookSource(f), /relay_say/));
+    expect(says.length, "precondition: the calls were found").toBeGreaterThan(60);
+    const longest = says.sort((x, y) => y.length - x.length)[0]!;
+    expect(longest.length + 600, `room for a path or two: ${longest.slice(0, 120)}`).toBeLessThan(2_048);
   });
 });
 
