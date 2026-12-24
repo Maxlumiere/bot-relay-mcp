@@ -8,8 +8,9 @@
  *
  * Fallback chain:
  *   1. wt.exe          — Windows Terminal (modern default on Win10 21H2+/Win11)
- *   2. powershell.exe  — PowerShell window (universal, every Windows install)
- *   3. cmd.exe         — Legacy fallback
+ *   2. cmd.exe         — runs powershell.exe inside it (every Windows install)
+ * powershell.exe is no longer LAUNCHED directly: started detached it never reached the agent CLI on windows-2022
+ * (see WINDOWS_SUB_DRIVERS). RELAY_TERMINAL_APP=powershell maps to cmd, with a WARN.
  *
  * Command construction avoids cmd.exe quoting landmines by NOT using a
  * monolithic command string. Node's child_process.spawn on Windows with
@@ -32,15 +33,22 @@ import type { SpawnCommand, SpawnDriver, DriverContext } from "../types.js";
 import { buildChildEnv, normalizeCwd, escapeSingleQuotesPowershell } from "../validation.js";
 import { resolveInstanceDbPath } from "../../instance.js";
 import { getAgentCliProfile } from "../../agent-cli-profiles.js";
+import { log } from "../../logger.js";
 
-const WINDOWS_SUB_DRIVERS = ["wt", "powershell", "cmd"] as const;
+/**
+ * The sub-drivers the picker may LAUNCH, in order. powershell is retired as a direct launch: started DETACHED (as the
+ * dispatcher starts every terminal), powershell.exe never reached the agent CLI on windows-2022, while the same command
+ * attached did, and so did detached cmd (MEASURED; probably a detached child has no console; not measured on a
+ * desktop). cmd starts powershell INSIDE it (absolute path, encoded script), so the vault prelude still runs there.
+ * RELAY_TERMINAL_APP=powershell is still accepted, and maps to cmd with a WARN.
+ */
+const WINDOWS_SUB_DRIVERS = ["wt", "cmd"] as const;
 type WindowsSubDriver = (typeof WINDOWS_SUB_DRIVERS)[number];
 
 // The programs each sub-driver starts. #107: never started or probed by these bare names (Windows looks for a bare
 // name in the working folder first): ctx.resolveProgram turns each into an ABSOLUTE path, or null when not installed.
 const BINARY_FOR: Record<WindowsSubDriver, string> = {
   wt: "wt.exe",
-  powershell: "powershell.exe",
   cmd: "cmd.exe",
 };
 
@@ -183,11 +191,15 @@ function isAvailable(ctx: DriverContext, sub: WindowsSubDriver): boolean {
   return ctx.resolveProgram(BINARY_FOR[sub]) !== null;
 }
 
+/** The override as a launchable sub-driver: "powershell" (retired as a direct launch) maps to "cmd". */
+function overrideSub(ctx: DriverContext): WindowsSubDriver | null {
+  if (ctx.terminalOverride === "powershell") return "cmd";
+  return ctx.terminalOverride && (WINDOWS_SUB_DRIVERS as readonly string[]).includes(ctx.terminalOverride) ? (ctx.terminalOverride as WindowsSubDriver) : null;
+}
+
 function pickSubDriver(ctx: DriverContext): WindowsSubDriver | null {
-  if (ctx.terminalOverride && (WINDOWS_SUB_DRIVERS as readonly string[]).includes(ctx.terminalOverride)) {
-    const sub = ctx.terminalOverride as WindowsSubDriver;
-    if (isAvailable(ctx, sub)) return sub;
-  }
+  const wanted = overrideSub(ctx);
+  if (wanted && isAvailable(ctx, wanted)) return wanted;
   for (const sub of WINDOWS_SUB_DRIVERS) {
     if (isAvailable(ctx, sub)) return sub;
   }
@@ -230,6 +242,12 @@ export const windowsDriver: SpawnDriver = {
     }
 
     const sub = pickSubDriver(ctx);
+    if (ctx.terminalOverride === "powershell" && sub === "cmd") {
+      log.warn(
+        "[spawn] RELAY_TERMINAL_APP=powershell: started through cmd, which runs powershell inside it. A powershell window " +
+          "started on its own (detached) did not reach the agent CLI on Windows, so it is no longer launched directly."
+      );
+    }
     if (!sub) {
       throw new Error(
         "Windows spawn: no terminal available. Every sub-driver needs powershell.exe (under %SystemRoot%\\System32), and wt.exe (on PATH) or cmd.exe (under %SystemRoot%\\System32); one of them is missing. Install Windows Terminal (winget install Microsoft.WindowsTerminal) or set RELAY_TERMINAL_APP."
@@ -286,27 +304,6 @@ export const windowsDriver: SpawnDriver = {
         args = ["-d", cwd, powershell, "-NoExit", "-Command", inner];
         break;
       }
-      case "powershell": {
-        // powershell -NoExit -Command "[<prelude>] Set-Location -LiteralPath '<cwd>'; claude [kickstart]"
-        // -NoExit keeps the window open after claude exits (matches terminal-
-        // emulator convention on other platforms).
-        // v1.9.1 defense-in-depth: cwd quote-escape uses the central helper
-        // (PowerShell's `''` doubling rule) so a future zod relaxation does
-        // not silently create injection surface.
-        // v2.1.5: kickstart is embedded inside the same -Command string as a
-        // PowerShell single-quoted positional arg to claude. PS single-quotes
-        // are literal except for the `''` escape, so this is the safest form.
-        // v2.6.2: prelude prepended; runs in the same PowerShell process so
-        // $env:RELAY_AGENT_TOKEN is set before `claude` is invoked.
-        let inner = `Set-Location -LiteralPath '${escapeSingleQuotesPowershell(cwd)}'; claude`;
-        if (kickstart) {
-          inner += ` '${escapeSingleQuotesPowershell(kickstart)}'`;
-        }
-        if (prelude) inner = `${prelude} ${inner}`;
-        exec = powershell;
-        args = ["-NoExit", "-Command", inner];
-        break;
-      }
       case "cmd": {
         // v2.6.2: cmd delegates the inner shell to powershell so the vault prelude runs before claude (cmd has no
         // native Get-Content / regex match): one PowerShell source of truth across the 3 sub-drivers. /K keeps the
@@ -321,11 +318,11 @@ export const windowsDriver: SpawnDriver = {
         }
         if (prelude) psInner = `${prelude} ${psInner}`;
         if (CMD_META.test(powershell)) {
-          throw new Error(`Windows spawn (cmd): the powershell path ${JSON.stringify(powershell)} holds a character cmd.exe would act on; use RELAY_TERMINAL_APP=powershell.`);
+          throw new Error(`Windows spawn (cmd): the powershell path ${JSON.stringify(powershell)} holds a character cmd.exe would act on; check SystemRoot, or use Windows Terminal (wt).`);
         }
         const encoded = encodePowerShell(psInner);
         if (program.length + powershell.length + encoded.length > CMD_LINE_BUDGET) {
-          throw new Error(`Windows spawn (cmd): the command would exceed cmd.exe's 8191-character line (a long RELAY_SPAWN_KICKSTART?); use RELAY_TERMINAL_APP=powershell.`);
+          throw new Error(`Windows spawn (cmd): the command would exceed cmd.exe's 8191-character line (a long RELAY_SPAWN_KICKSTART?); shorten it, or use Windows Terminal (wt).`);
         }
         exec = program;
         args = ["/K", powershell, "-NoExit", "-EncodedCommand", encoded];
