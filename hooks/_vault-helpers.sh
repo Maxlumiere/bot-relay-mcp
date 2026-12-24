@@ -82,8 +82,12 @@ relay_bind_line_ok() (
   relay_whole_match "$1" "^\[RELAY\] bound ($name|an unnamed window) to conversation [A-Za-z0-9_.:-]{1,128} \((created|refreshed|superseded-and-created), via (clear-carry|fork|launch-intent|transient), window pid [0-9]{1,10} on this host\)\$"
 )
 
-# relay_doorbell_filter — stdin: what `relay doorbell status --hook` printed. Prints its lines (at most 7) that are
-# exactly one of the shapes src/cli/doorbell.ts hookLines builds; anything else is withheld, and said ONCE.
+# The most lines src/cli/doorbell.ts hookLines ever builds: two policy lines, the summary, five escalations, "+N more".
+RELAY_DOORBELL_LINES_MAX=9
+
+# relay_doorbell_filter — stdin: what `relay doorbell status --hook` printed. Prints its lines (at most
+# RELAY_DOORBELL_LINES_MAX) that are exactly one of the shapes hookLines builds. Anything else is withheld, and anything
+# past that many is dropped; each is said ONCE.
 relay_doorbell_filter() (
   LC_ALL=C
   name="[$RELAY_AGENT_NAME_CHARS]{1,64}"
@@ -101,9 +105,12 @@ relay_doorbell_filter() (
   re="$re|  \+$int more)\$"
   n=0
   withheld=0
+  dropped=0
   line=""
-  while [ "$n" -lt 7 ] && { IFS= read -r line || [ -n "$line" ]; }; do
-    if relay_whole_match "$line" "$re"; then
+  while [ "$dropped" -eq 0 ] && { IFS= read -r line || [ -n "$line" ]; }; do
+    if [ "$n" -ge "$RELAY_DOORBELL_LINES_MAX" ]; then
+      [ -z "$line" ] || dropped=1
+    elif relay_whole_match "$line" "$re"; then
       printf '%s\n' "$line"
       n=$((n + 1))
     elif [ -n "$line" ]; then
@@ -112,7 +119,10 @@ relay_doorbell_filter() (
     line=""
   done
   if [ "$withheld" -eq 1 ]; then
-    printf '%s\n' "[RELAY] doorbell: a status line was withheld (it is not one the relay prints). Run \`relay doorbell status\`."
+    printf '%s\n' "[RELAY] doorbell: a status line was withheld (too long, or not one the relay prints). Run \`relay doorbell status\`."
+  fi
+  if [ "$dropped" -eq 1 ]; then
+    printf '%s\n' "[RELAY] doorbell: status lines past the first $RELAY_DOORBELL_LINES_MAX were dropped. Run \`relay doorbell status\`."
   fi
 )
 

@@ -502,7 +502,9 @@ if command -v node >/dev/null 2>&1 && [ -r "${HOME}/.claude.json" ]; then
         (candidates.length === 0 || candidates.some(isHealthy))
           ? ""
           : (candidates.map(pathOf).filter(Boolean)[0] || "");
-      process.stdout.write(broken);
+      // The path is free text from a config file, and it is printed into the session: only one line of printable text
+      // is (no control or format character, no line or paragraph separator). Anything else is named, never shown.
+      process.stdout.write(/[\p{C}\p{Zl}\p{Zp}]/u.test(broken) ? "PATH-WITHHELD" : broken);
     }
   ' 2>"$RELAY_DIAG_ERR")
   RELAY_DIAG_RC=$?
@@ -514,7 +516,8 @@ if command -v node >/dev/null 2>&1 && [ -r "${HOME}/.claude.json" ]; then
       echo "[RELAY] *** MUTE SELF-CHECK FAILED TO RUN (exit $RELAY_DIAG_RC) ***"
       echo "[RELAY] The relay-config diagnostic could not execute, so this session's"
       echo "[RELAY] connectivity is UNVERIFIED — treat its silence as unknown, not as healthy."
-      RELAY_DIAG_MSG=$(head -c 400 "$RELAY_DIAG_ERR" 2>/dev/null | tr '\n' ' ')
+      # Every byte that is not printable ASCII becomes a space: no control character, and no line break of any kind.
+      RELAY_DIAG_MSG=$(head -c 400 "$RELAY_DIAG_ERR" 2>/dev/null | LC_ALL=C tr -c '\040-\176' ' ')
       [ -n "${RELAY_DIAG_MSG:-}" ] && echo "[RELAY]   $RELAY_DIAG_MSG"
     } | tee /dev/stderr
     # DISCARD the partial stdout of a detector that failed. A process can write
@@ -534,11 +537,17 @@ if command -v node >/dev/null 2>&1 && [ -r "${HOME}/.claude.json" ]; then
     RELAY_PARSE_FAILED=1
   elif [ -n "${RELAY_MUTE_PATH:-}" ]; then
     # Hoisted out of the piped brace-group below — see subshell note above.
-    relay_verdict_set "MUTE" "configured relay path does not exist" " path=\"$RELAY_MUTE_PATH\""
+    RELAY_MUTE_SHOWN="$RELAY_MUTE_PATH"
+    if [ "$RELAY_MUTE_PATH" = "PATH-WITHHELD" ]; then
+      RELAY_MUTE_SHOWN="(the path is withheld: it is not one line of printable text; read the relay entry in ~/.claude.json)"
+      relay_verdict_set "MUTE" "configured relay path does not exist" " path=\"withheld\""
+    else
+      relay_verdict_set "MUTE" "configured relay path does not exist" " path=\"$RELAY_MUTE_PATH\""
+    fi
     {
       echo "[RELAY] *** RELAY MUTE — NO RELAY TOOLS THIS SESSION ***"
       echo "[RELAY] The bot-relay MCP entry in ~/.claude.json points at a path that does not exist:"
-      echo "[RELAY]     $RELAY_MUTE_PATH"
+      echo "[RELAY]     $RELAY_MUTE_SHOWN"
       echo "[RELAY] The MCP server cannot start, so you have NO relay tools — you are unable to"
       echo "[RELAY] send or receive. Silence from you will look identical to having nothing to say."
       echo "[RELAY] FIX: re-add the server (\`claude mcp add\`) with a path that exists, then RESTART."
@@ -1641,10 +1650,10 @@ fi
 # --- Doorbell (ADR-0038 Q3/V2; ruling 9987c113 Q6): the doorbell job's status ---
 # `relay doorbell status --hook` DECIDES what to show (one tested TS renderer, hookLines): NOTHING
 # when the doorbell is not installed, or healthy on the CURRENT build with no warning condition and
-# no open escalation; otherwise one [RELAY] line plus at most 5 escalation lines (agent, reason,
-# age: METADATA ONLY, never message ids or content) and "+K more". This hook only relays
-# [RELAY]-shaped lines (at most 7). It draws from this hook's ONE deadline (#286): no time left is a
-# LOUD skip (DEGRADED via relay_budget_skipped); a status call that fails or times out is DEGRADED
+# no open escalation; otherwise up to two policy lines, one summary line, at most 5 escalation lines
+# (agent, reason, age: METADATA ONLY, never message ids or content) and "+K more". This hook only
+# relays lines of those shapes (at most RELAY_DOORBELL_LINES_MAX). It draws from this hook's ONE
+# deadline (#286): no time left is a LOUD skip (DEGRADED via relay_budget_skipped); a status call that fails or times out is DEGRADED
 # with its reason; exit 3 (no local relay instance) shows nothing. Never a silent skip.
 # Reached only on the hook's SUCCESS path, where a missing node or relay CLI has normally already
 # failed this hook's instance resolution, loudly. Still never silent here (review c927c81c D1):
@@ -1672,7 +1681,8 @@ else
           # The watchdog bounds the CLI, not what it left behind: the filter reads at most
           # RELAY_DOORBELL_MAX_BYTES and RELAY_DOORBELL_MAX_LINES of it, so a CLI that floods its
           # output inside its budget cannot stall this hook afterwards (#304 R2 #1). Real output
-          # is at most 7 short lines.
+          # is at most RELAY_DOORBELL_LINES_MAX lines; a policy line grows with the agents it names, and one past
+          # the bound is withheld, and said.
           head -c "$RELAY_DOORBELL_MAX_BYTES" "$RELAY_DOORBELL_OUT" 2>/dev/null | head -n "$RELAY_DOORBELL_MAX_LINES" | relay_doorbell_filter
           ;;
         3) : ;;

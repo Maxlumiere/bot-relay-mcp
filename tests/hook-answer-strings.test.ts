@@ -248,6 +248,14 @@ describe("SessionStart: an answer's text never starts a line of its own on stdou
     expect(r.stdout, r.shown).toMatch(/^\[RELAY\] {5}\(the path is withheld: /m);
   });
 
+  it.each([["U+2028", "\u2028"], ["U+2029", "\u2029"], ["NEL", "\u0085"], ["U+202E (it reorders what follows)", "\u202e"]])("7b. the MUTE banner: %s ALONE in the configured path is enough to withhold it", (_name, c) => {
+    configPath(`/missing${c}${FORGED}/index.js`);
+    const r = runHook();
+    expect(r.stdout, `precondition: the banner printed\n${r.shown}`).toContain("*** RELAY MUTE");
+    oneOwnVerdict(r);
+    expect(r.stdout, r.shown).not.toContain(MARK);
+  });
+
   it("8. the self-check's own stderr holding forged verdict lines → folded into its one line; one verdict", () => {
     // A node that fails the self-check (the script that reads mcpServers), and runs everything else for real.
     const shim = path.join(HOME, "shim");
