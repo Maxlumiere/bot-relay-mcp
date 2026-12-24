@@ -16,6 +16,7 @@ import http from "http";
 import os from "os";
 import path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
+import { ENTRYPOINTS } from "../src/entrypoints.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const RELAY_BIN = path.join(REPO, "bin", "relay");
@@ -186,6 +187,63 @@ describe("relay: what is exempt", () => {
     expect(JSON.parse(r.out).resolution).toMatchObject({ kind: "error", reason: expect.stringMatching(/RELAY_HOME.*not an absolute path/) });
   }, 60_000);
 
+  it.each(NAMES)("where, %s alone: an error that names it, exit 1, as JSON, as fields and as text", async (name) => {
+    const env = { [name]: ALL[name] };
+    const json = await run(RELAY_BIN, ["where", "--json"], env);
+    const answer = JSON.parse(json.out).resolution as { kind: string; reason: string };
+    expect(answer.kind, json.out).toBe("error");
+    expect(named(answer.reason)).toEqual([name]);
+    const fields = await run(RELAY_BIN, ["where", "--fields"], env);
+    const lines = fields.out.split("\n");
+    expect(lines).toHaveLength(10); // nine, and the end of the last one
+    expect([lines[0], lines[6], lines[9]]).toEqual(["error", "skip-unreadable", ""]);
+    expect(named(lines[3]!)).toEqual([name]);
+    const text = await run(RELAY_BIN, ["where"], env);
+    expect(named(text.out)).toEqual([name]);
+    expect([json.status, fields.status, text.status]).toEqual([1, 1, 1]);
+  }, 60_000);
+
+  it("where names all four on one line, and a typed --db-path does not excuse them", async () => {
+    for (const typed of [[], ["--db-path", path.join(home, "x.db")]]) {
+      const r = await run(RELAY_BIN, ["where", "--json", ...typed], ALL);
+      const { kind, reason } = JSON.parse(r.out).resolution as { kind: string; reason: string };
+      expect(kind).toBe("error");
+      expect(NAMES.filter((n) => reason.includes(`${n} "`))).toEqual(NAMES);
+      expect(reason).not.toMatch(/[\r\n]/);
+      expect(r.status).toBe(1);
+    }
+  }, 60_000);
+
+  it("KNOWN-GOOD: where with four absolute settings answers, exit 0; --env-keys answers whatever they say", async () => {
+    // Only RELAY_DB_PATH or RELAY_HOME may choose the DB; both name the same one here.
+    const abs = { RELAY_HOME: path.join(home, ".bot-relay"), RELAY_DB_PATH: path.join(home, ".bot-relay", "relay.db"), RELAY_CONFIG_PATH: path.join(home, ".bot-relay", "config.json"), RELAY_ENCRYPTION_KEYRING_PATH: path.join(home, ".bot-relay", "keyring.json") };
+    const r = await run(RELAY_BIN, ["where", "--json"], abs);
+    expect(r.status, r.err).toBe(0);
+    expect(JSON.parse(r.out).resolution.kind).not.toBe("error");
+    const keys = await run(RELAY_BIN, ["where", "--env-keys"], ALL);
+    expect(keys.status).toBe(0);
+    expect(keys.out.split("\n")).toContain("RELAY_HOME");
+  }, 60_000);
+
+  it("host-class --help prints its usage and looks nothing up", async () => {
+    const log = path.join(dir, "lookups.txt");
+    const spy = path.join(dir, "spy.cjs");
+    fs.writeFileSync(spy, `const fs = require("fs"), dns = require("dns");
+for (const o of [dns, dns.promises]) { const real = o.lookup; o.lookup = function (...a) { fs.appendFileSync(${JSON.stringify(log)}, a[0] + "\\n"); return real.apply(this, a); }; }
+require("module").syncBuiltinESMExports();
+`);
+    const env = { NODE_OPTIONS: `--require "${spy.replace(/\\/g, "/")}"` };
+    await run(RELAY_BIN, ["host-class", "spy.invalid"], env);
+    expect(fs.readFileSync(log, "utf-8"), "precondition: the spy sees a lookup").toContain("spy.invalid");
+    fs.writeFileSync(log, "");
+    for (const flag of ["--help", "-h"]) {
+      const r = await run(RELAY_BIN, ["host-class", flag], env);
+      expect(r.out).toMatch(/^Usage: relay host-class/);
+      expect(r.status).toBe(0);
+    }
+    expect(fs.readFileSync(log, "utf-8")).toBe("");
+  }, 60_000);
+
   it("doctor reports each fault as a FAIL, runs only the checks that touch no relay path, and exits 1", async () => {
     const before = tree();
     const r = await run(RELAY_BIN, ["doctor"], ALL);
@@ -205,7 +263,44 @@ describe("relay: what is exempt", () => {
   }, 60_000);
 });
 
+describe("every registered entry point (src/entrypoints.ts: a new one joins by itself)", () => {
+  /** What makes an entry start its work; none for the rest. */
+  const START: Record<string, string[]> = { "bin/relay": ["pending", "someone"], "dist/doorbell.js": ["--once"] };
+  /** The refusal's exit code, where the entry has one of its own. */
+  const EXIT: Record<string, number> = { "bin/relay": 78, "dist/index.js": 2, "dist/doorbell.js": 1 };
+
+  it.each(ENTRYPOINTS.flatMap((e) => NAMES.map((n) => [e.path, n] as const)))("%s, %s alone: refused, named, nothing written", async (entry, name) => {
+    // A DB that exists, so an entry with no check goes on past "no relay DB".
+    fs.mkdirSync(path.join(home, ".bot-relay"), { mode: 0o700 });
+    fs.writeFileSync(path.join(home, ".bot-relay", "relay.db"), "", { mode: 0o600 });
+    const before = tree();
+    const r = await run(path.join(REPO, entry), START[entry] ?? [], { [name]: ALL[name] });
+    expect(tree(), r.err).toEqual(before);
+    expect(named(r.err), r.err).toEqual([name]);
+    expect(r.status, r.err).toBe(EXIT[entry] ?? r.status);
+    expect(r.status, "never a success, never a run that had to be killed").toBeGreaterThan(0);
+  }, 60_000);
+
+  it("the doorbell names all four at once, and its --help still answers", async () => {
+    const doorbell = path.join(REPO, "dist", "doorbell.js");
+    const r = await run(doorbell, ["--once"], ALL);
+    expect(named(r.err), r.err).toEqual(NAMES);
+    expect(r.status).toBe(1);
+    expect((await run(doorbell, ["--help"], ALL)).status).toBe(0);
+  }, 60_000);
+});
+
 describe("the server", () => {
+  it.each([[["--config="]], [["--config", ""]]])("an empty typed %j is refused: exit 2, named, and the config with its HTTP secret is never passed over", async (args) => {
+    fs.mkdirSync(path.join(home, ".bot-relay"), { mode: 0o700 });
+    fs.writeFileSync(path.join(home, ".bot-relay", "config.json"), JSON.stringify({ http_secret: "s".repeat(40) }), { mode: 0o600 });
+    const before = tree();
+    const r = await run(SERVER, ["--transport=stdio", ...args], {});
+    expect(r.status, r.err).toBe(2);
+    expect(r.err).toMatch(/--config: empty/);
+    expect(tree(), "nothing was started").toEqual(before);
+  }, 60_000);
+
   it.each(NAMES)("%s alone stops the start: exit 2, named, nothing written", async (name) => {
     const before = tree();
     const r = await run(SERVER, ["--transport=stdio"], { [name]: ALL[name] });
