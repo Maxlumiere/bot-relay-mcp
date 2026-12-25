@@ -1072,6 +1072,7 @@ describe("the Windows tree kill never reaches a process it does not own (scripte
     ["KNOWN-GOOD: a stray line of PowerShell's beside it", `WARNING: something else\r\n${said(71, "ended")}\r\n`, true],
     ["its line is CUT after the word", "END-TREE 71 ended p\r\n", false],
     ["its line is CUT before the last number", said(71, "ended").replace("now=9", "now="), false],
+    ["its line is CUT inside what comes after the last number", said(71, "ended", " lag="), false],
     ["the output is CUT inside the last number (no newline at its end)", said(71, "ended").trimEnd(), false],
     ["a line about its child is CUT", `${said(71, "ended")}END-TREE 72 en\r\n`, false],
     ["a line has no process number", `${said(71, "ended")}END-TREE\r\n`, false],
