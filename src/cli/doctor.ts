@@ -380,6 +380,20 @@ async function checkDiskSpace(p: string): Promise<CheckResult> {
   }
 }
 
+/**
+ * ADR-0056 §2.4 (ruling 11e9fcb4 (3)): the daemon's /health `checkpoints` field, judged. Only "worker", or no field (an
+ * older daemon), PASSes. "starved" (a reader pins the WAL) and "main-thread" (the worker is not running: each
+ * checkpoint's fsync stalls the daemon's loop again) WARN. "none" FAILs: nothing checkpoints, so the WAL grows without
+ * bound. Any other value WARNs (a field this doctor does not know).
+ */
+export function checkpointsVerdict(cp: unknown): { status: Status; note: string } {
+  if (cp === undefined || cp === "worker") return { status: "PASS", note: "" };
+  if (cp === "starved") return { status: "WARN", note: ": its checkpoint worker is STARVED (a reader keeps the WAL from being backfilled; see the daemon's log)" };
+  if (cp === "main-thread") return { status: "WARN", note: ": checkpoints run on the daemon's main thread (its checkpoint worker is not running; see the daemon's log)" };
+  if (cp === "none") return { status: "FAIL", note: ": NOTHING checkpoints the daemon's database (its checkpoint worker is not running and its own autocheckpoint could not be restored), so the WAL grows without bound; see the daemon's log, then restart the daemon" };
+  return { status: "WARN", note: `: an unknown checkpoints value (${JSON.stringify(cp)}); this doctor may be older than the daemon` };
+}
+
 async function checkDaemon(): Promise<CheckResult> {
   const port = parseInt(process.env.RELAY_HTTP_PORT || "3777", 10);
   const host = process.env.RELAY_HTTP_HOST || "127.0.0.1";
@@ -390,13 +404,18 @@ async function checkDaemon(): Promise<CheckResult> {
       const res = await healthGetHost(host, port, 1000, signal);
       if (res.status < 200 || res.status >= 300) return { ok: false as const, status: res.status };
       // Body read inside the bound.
-      return { ok: true as const, data: JSON.parse(res.text) as { version?: string; protocol_version?: string } };
+      return { ok: true as const, data: JSON.parse(res.text) as { version?: string; protocol_version?: string; checkpoints?: string } };
     });
     if (probe.ok) {
+      const cp = probe.data.checkpoints;
+      const verdict = checkpointsVerdict(cp);
       return {
         name: "daemon /health",
-        status: "PASS",
-        detail: `responding on http://${host}:${port} (version=${probe.data.version ?? "?"}, protocol_version=${probe.data.protocol_version ?? "?"})`,
+        status: verdict.status,
+        detail:
+          `responding on http://${host}:${port} (version=${probe.data.version ?? "?"}, protocol_version=${probe.data.protocol_version ?? "?"}` +
+          `${cp === undefined ? "" : `, checkpoints=${cp}`})` +
+          verdict.note,
       };
     }
     return { name: "daemon /health", status: "WARN", detail: `http://${host}:${port}/health returned ${probe.status}` };

@@ -190,9 +190,9 @@ relay_emit_verdict() {
   _relay_verdict_line="[RELAY] VERDICT=${RELAY_VERDICT} reason=\"${RELAY_VERDICT_REASON}\"${RELAY_VERDICT_DETAIL}"
   _relay_verdict_line="${_relay_verdict_line//[[:cntrl:]]/?}"
   if [ "$RELAY_VERDICT_STREAM" = "stderr" ]; then
-    echo "$_relay_verdict_line" >&2
+    printf '%s\n' "$_relay_verdict_line" >&2
   else
-    echo "$_relay_verdict_line"
+    printf '%s\n' "$_relay_verdict_line"
   fi
 }
 

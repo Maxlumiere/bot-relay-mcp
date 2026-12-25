@@ -19,6 +19,7 @@ import fs from "fs";
 import os from "os";
 import net from "net";
 import path from "path";
+import { fileURLToPath } from "url";
 import type { Server as HttpServer } from "http";
 import { monitorEventLoopDelay, PerformanceObserver } from "perf_hooks";
 import { Worker } from "worker_threads";
@@ -224,16 +225,61 @@ function closeServerBounded(server: HttpServer): Promise<void> {
     });
   });
 }
+/** The compiled thread body: the worker runs dist's, as the shipped daemon does (vitest runs src/*.ts, which has no .js). */
+const DIST_CHECKPOINT_WORKER = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "dist", "checkpoint-worker-thread.js");
+const CHECKPOINT_WORKER_START_MS = 5_000;
+/**
+ * ADR-0056 §2.4: the shipped daemon (src/index.ts) runs its WAL checkpoints on the checkpoint worker's thread. This
+ * daemon is in-process (startHttpServer, not src/index.ts), so it starts the worker the same way: on the daemon
+ * connection, published for /health, stopped before that connection closes (db.ts's before-close hook, as src/index.ts
+ * registers it). The bars then time the shape that ships. A worker that is not RUNNING before the load is a FIXTURE
+ * FAULT, never a bar run on the old shape.
+ */
+async function startBarCheckpointWorker(): Promise<{ stop: () => Promise<void>; check: () => void }> {
+  const { startCheckpointWorker, setProcessCheckpointWorker } = await import("../src/checkpoint-worker.js");
+  const w = startCheckpointWorker(db.getDb(), { workerUrl: DIST_CHECKPOINT_WORKER });
+  setProcessCheckpointWorker(w);
+  const unhook = db.registerBeforeCloseDb(() => w.stopSync());
+  const done = async (): Promise<void> => {
+    unhook();
+    setProcessCheckpointWorker(null);
+    await w.stop();
+  };
+  const until = Date.now() + CHECKPOINT_WORKER_START_MS;
+  while (w.state() === "starting" && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+  if (w.state() !== "running" || w.mainThreadCheckpoints()) {
+    const why = `${w.state()}${w.why() ? `: ${w.why()}` : ""}${w.mainThreadCheckpoints() ? " (the daemon connection still checkpoints on the main thread)" : ""}`;
+    await done();
+    throw new Error(`FIXTURE_FAULT (withDaemon): the checkpoint worker is not running (${why}): the bars would time a daemon that is not the shipped one`);
+  }
+  // Review R2: AFTER the measured load, the same worker still runs, was never restarted, and the
+  // daemon connection still checkpoints nothing itself: the load ran on the shipped shape throughout.
+  const check = (): void => {
+    if (w.state() !== "running" || w.launches().length !== 1 || w.mainThreadCheckpoints()) {
+      throw new Error(`FIXTURE_FAULT (withDaemon): after the load the checkpoint worker is ${w.state()}${w.why() ? ` (${w.why()})` : ""}, launched ${w.launches().length} time(s)${w.mainThreadCheckpoints() ? ", the daemon connection checkpointing on the main thread" : ""}: the bars did not time the shipped shape throughout`);
+    }
+  };
+  return { stop: done, check };
+}
 async function withDaemon(fn: (port: number) => Promise<void>): Promise<void> {
   const { startHttpServer } = await import("../src/transport/http.js");
-  const server: HttpServer = startHttpServer(0, "127.0.0.1");
+  const worker = await startBarCheckpointWorker();
+  let server: HttpServer;
+  try {
+    server = startHttpServer(0, "127.0.0.1");
+  } catch (err) {
+    await worker.stop();
+    throw err;
+  }
   liveServers.add(server);
   await new Promise((r) => setTimeout(r, 80));
   const port = (server.address() as { port: number }).port;
   try {
     await fn(port);
+    worker.check();
   } finally {
     if (liveServers.delete(server)) await closeServerBounded(server);
+    await worker.stop();
   }
 }
 const rpc = (port: number, tool: string, args: Record<string, unknown>, token?: string) =>

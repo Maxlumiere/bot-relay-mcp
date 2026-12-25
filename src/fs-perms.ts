@@ -123,8 +123,65 @@ let systemSpawnDeadlineMs: number | null = null;
 export function setSystemSpawnDeadline(deadlineMs: number | null): void {
   systemSpawnDeadlineMs = deadlineMs;
 }
-const runSystem: typeof spawnSystem = (name, args, opts) =>
-  spawnSystem(name, args, systemSpawnDeadlineMs === null ? opts : { ...opts, timeout: Math.max(1, systemSpawnDeadlineMs - Date.now()) });
+/** The deadline every tool spawned here is bounded by now (epoch ms), or null when none is set. */
+export function currentSystemSpawnDeadline(): number | null {
+  return systemSpawnDeadlineMs;
+}
+
+/**
+ * Run SYNCHRONOUS `fn` with every system tool it spawns here bounded to `ms` from now (ruling 11eac91d): the previous
+ * deadline is saved and restored in a finally, so a throw restores it too. A tool still running at the deadline is
+ * KILLED (spawnSync's timeout). LIMIT: a process Windows cannot kill is not covered by this bound. While a deadline is
+ * set, only SUCCESSES are cached (the SID, the owner token, a chain verdict): a failure that may only be the deadline
+ * is returned, never cached. `fn` must not return a promise: the bound ends when it returns.
+ */
+export function withSystemSpawnDeadline<T>(ms: number, fn: () => T): T {
+  const previous = systemSpawnDeadlineMs;
+  systemSpawnDeadlineMs = Date.now() + ms;
+  try {
+    return fn();
+  } finally {
+    systemSpawnDeadlineMs = previous;
+  }
+}
+/** TESTS ONLY: a stand-in for spawnSystem, and the platform runSystem judges by (null: the real ones). */
+export const fsPermsSeamsForTests: { spawn: typeof spawnSystem | null; platform: NodeJS.Platform | null } = { spawn: null, platform: null };
+
+/** STATUS_DLL_INIT_FAILED: a Windows process that died while LOADING, before it ran (3221225794). */
+export const DLL_INIT_FAILED = 0xc0000142;
+/** A system tool's run, with how many attempts it took, how long, and whether it died while loading on every attempt. */
+type SystemRun = ReturnType<typeof spawnSystem> & { attempts: number; elapsedMs: number; diedLoading: boolean };
+
+/**
+ * A system tool by its trusted path (spawnSystem), bounded by the caller's deadline. A run that DIED WHILE LOADING
+ * (MEASURED on windows-2022 CI: "powershell exit 3221225794" for 1 of 8 racing readers) is run ONE more time, at once,
+ * only when ALL hold: win32, exit 0xC0000142, no signal, no spawn error, stdout and stderr empty; with a deadline, only
+ * if time is left. Any other failure (exit 1 included: its cause is unknown, a retry would hide it) is returned as is.
+ * `diedLoading` marks a run that died that way on its LAST attempt: its callers do not cache what it failed to read.
+ */
+const runSystem = (name: Parameters<typeof spawnSystem>[0], args: string[], opts: Parameters<typeof spawnSystem>[2]): SystemRun => {
+  const spawn = fsPermsSeamsForTests.spawn ?? spawnSystem;
+  const started = Date.now();
+  const once = () => spawn(name, args, systemSpawnDeadlineMs === null ? opts : { ...opts, timeout: Math.max(1, systemSpawnDeadlineMs - Date.now()) });
+  const diedLoading = (r: ReturnType<typeof spawnSystem>) =>
+    (fsPermsSeamsForTests.platform ?? process.platform) === "win32" && r.status === DLL_INIT_FAILED && r.signal === null && !r.error && !r.stdout && !r.stderr;
+  let r = once();
+  let attempts = 1;
+  if (diedLoading(r) && (systemSpawnDeadlineMs === null || systemSpawnDeadlineMs - Date.now() > 0)) {
+    r = once();
+    attempts = 2;
+    if (r.status === 0) log.warn("[fs-perms] RETRIED 0xC0000142");
+  }
+  return Object.assign(r, { attempts, elapsedMs: Date.now() - started, diedLoading: diedLoading(r) });
+};
+
+/** A failed run, named: its exit in decimal and hex (or its signal or spawn error), attempts, elapsed ms, and its output. */
+function describeRun(r: SystemRun): string {
+  const how =
+    r.status !== null ? `exit ${r.status} (0x${(r.status >>> 0).toString(16).toUpperCase()})` : r.signal ? `signal ${r.signal}` : `no exit status${r.error ? ` (${r.error.message})` : ""}`;
+  const out = (r.stderr || r.stdout || "").trim().slice(0, 200);
+  return `${how}, ${r.attempts} attempt${r.attempts === 1 ? "" : "s"}, ${r.elapsedMs} ms${out ? `: ${out}` : ", no output"}`;
+}
 
 let currentUserSid: string | null | undefined;
 let currentUserSidFailure: string | null = null;
@@ -133,8 +190,11 @@ export function windowsUserSid(): string | null {
   if (currentUserSid !== undefined) return currentUserSid;
   const r = runSystem("whoami", ["/user", "/fo", "csv", "/nh"], { encoding: "utf-8", windowsHide: true });
   const m = r.status === 0 ? /"(S-1-[0-9-]+)"\s*$/m.exec(r.stdout ?? "") : null;
+  currentUserSidFailure = m ? null : r.error instanceof SystemBinaryError ? r.error.message : `whoami ${describeRun(r)}`;
+  // NOT cached when the failure may be transient: under a deadline only a success is cached (ruling 11eac91d), and a
+  // whoami that died while loading on both attempts is never cached. The next check runs it again.
+  if (!m && (systemSpawnDeadlineMs !== null || r.diedLoading)) return null;
   currentUserSid = m ? m[1] : null;
-  currentUserSidFailure = m ? null : r.error instanceof SystemBinaryError ? r.error.message : `whoami exit ${r.status}: ${(r.stderr || r.stdout || "").trim().slice(0, 200)}`;
   return currentUserSid;
 }
 
@@ -147,6 +207,14 @@ export function sidUnreadable(): string {
 export function _resetWindowsUserSidForTests(): void {
   currentUserSid = undefined;
   currentUserSidFailure = null;
+}
+
+/** Tests only: forget the cached SID AND the cached owner token (how icacls writes this user), as a fresh process has. */
+export function _resetFsPermsCachesForTests(): void {
+  _resetWindowsUserSidForTests();
+  ownerSddlToken = undefined;
+  ownerTokenUnreadNow = false;
+  windowsOwnerProbeNote = "not probed";
 }
 
 const describeSid = (sid: string) => (FORBIDDEN_SIDS[sid] ? `${FORBIDDEN_SIDS[sid]} (${sid})` : sid);
@@ -168,7 +236,7 @@ export function restrictToOwnerWindows(path: string, isDir: boolean): string[] {
   const grant = isDir ? `*${sid}:(OI)(CI)F` : `*${sid}:F`;
   const r = runSystem("icacls", [path, "/inheritance:r", "/grant:r", grant], { encoding: "utf-8", windowsHide: true });
   if (r.status !== 0) {
-    const fault = `${path}: icacls could not restrict the ACL (exit ${r.status}): ${(r.stderr || r.stdout || "").trim()}`;
+    const fault = `${path}: icacls could not restrict the ACL (${describeRun(r)})`;
     log.warn(`[fs-perms] ${fault}`);
     return [fault];
   }
@@ -189,7 +257,14 @@ export function restrictToOwnerWindows(path: string, isDir: boolean): string[] {
   }
   // `/remove *SID` drops that SID's grant AND deny ACEs. An alias the map below does not know cannot be removed by
   // SID: it stays, and is reported as a fault (fail closed where the caller requires owner-only).
-  for (const f of foreign) if (/^S-1-[0-9-]+$/.test(f)) runSystem("icacls", [path, "/remove", `*${f}`], { encoding: "utf-8", windowsHide: true });
+  // A removal that failed is NAMED (review R1 of #577); the read-back below still decides, and fails closed.
+  const removeFailures: string[] = [];
+  for (const f of foreign) {
+    if (!/^S-1-[0-9-]+$/.test(f)) continue;
+    const rr = runSystem("icacls", [path, "/remove", `*${f}`], { encoding: "utf-8", windowsHide: true });
+    if (rr.status !== 0) removeFailures.push(`icacls /remove *${f}: ${describeRun(rr)}`);
+  }
+  if (removeFailures.length > 0) log.warn(`[fs-perms] ${path}: a removal failed: ${removeFailures.join("; ")}`);
   const left = faults();
   if (left.length > 0) log.warn(`[fs-perms] ${left.join("; ")}`);
   return left;
@@ -352,7 +427,7 @@ export function windowsOwner(path: string): string {
     named: { RELAY_OWNER_PATH: path }, // the clean base + the one variable the script reads (SEC-22 (ii))
   });
   const owner = r.status === 0 ? sddlOwner(r.stdout ?? "") : null;
-  if (!owner) throw new Error(`the owner of "${path}" could not be read (powershell exit ${r.status}): ${(r.stderr || r.stdout || "").trim().slice(0, 200)}`);
+  if (!owner) throw new Error(`the owner of "${path}" could not be read (powershell ${describeRun(r)})`);
   return owner;
 }
 
@@ -373,7 +448,12 @@ export function windowsOwnerFault(path: string): string | null {
   } catch (err) {
     return `${path}: ${(err as Error).message}`;
   }
-  if (owner === user || owner === windowsOwnerSddlToken() || owner === SYSTEM_SID || owner === ADMINISTRATORS_SID) return null;
+  if (owner === user || owner === SYSTEM_SID || owner === ADMINISTRATORS_SID) return null;
+  const token = windowsOwnerSddlToken();
+  if (owner === token) return null;
+  // The owner may be this user's own spelling, which could not be read this time (a tool died while loading): never a
+  // verdict, and never cached by a caller ("could not be read").
+  if (token === null && ownerTokenUnreadNow) return `${path}: this user's SDDL spelling could not be read, so its owner ${describeSid(owner)} cannot be judged (${windowsOwnerProbeNote})`;
   return `${path}: owned by ${describeSid(owner)}, not by this user or SYSTEM; fix it with: icacls "${path}" /setowner "%USERNAME%"`;
 }
 
@@ -392,7 +472,10 @@ function windowsDaclSddl(path: string): string {
   const tmp = pathJoin(osTmpdir(), `relay-acl-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.sddl`);
   try {
     const r = runSystem("icacls", [path, "/save", tmp], { encoding: "utf-8", windowsHide: true });
-    if (r.status !== 0) throw new Error(`icacls /save failed for "${path}" (exit ${r.status}): ${(r.stderr || r.stdout || "").trim()}`);
+    if (r.status !== 0) {
+      const msg = `icacls /save failed for "${path}" (${describeRun(r)})`;
+      throw r.diedLoading ? new DiedLoadingError(msg) : new Error(msg);
+    }
     const raw = fs.readFileSync(tmp);
     // icacls writes UTF-16LE (with or without a BOM): the file's lines are the path, then its SDDL.
     const text = raw.toString(raw[0] === 0xff && raw[1] === 0xfe ? "utf16le" : raw.includes(0) ? "utf16le" : "utf8").replace(/^\uFEFF/, "");
@@ -412,10 +495,18 @@ export function windowsForeignAllowSids(path: string): string[] {
   const owner = windowsUserSid();
   if (!owner) throw new Error(sidUnreadable());
   const ownerToken = windowsOwnerSddlToken();
+  // Without this user's spelling (its probe's tool died while loading), its own ACE would read as foreign: a verdict
+  // computed without the token is never made (a throw: callers never cache it).
+  if (ownerToken === null && ownerTokenUnreadNow) throw new Error(`this user's SDDL spelling could not be read (${windowsOwnerProbeNote})`);
   return windowsAllowSids(path).filter((s) => s !== owner && s !== ownerToken && s !== SYSTEM_SID);
 }
 
+/** A tool that died while loading on both attempts: what it was to read is NOT cached (the next check runs it again). */
+class DiedLoadingError extends Error {}
+
 let ownerSddlToken: string | null | undefined;
+/** The owner token was not read THIS time because a tool died while loading (nothing cached; the next call probes again). */
+let ownerTokenUnreadNow = false;
 /**
  * How icacls WRITES the current user in SDDL. Usually the SID itself, but a domain-relative account gets an ALIAS
  * (MEASURED on windows-2022: the runner's user is the machine's built-in Administrator, RID 500, which SDDL writes
@@ -428,32 +519,60 @@ let ownerSddlToken: string | null | undefined;
 export let windowsOwnerProbeNote = "not probed";
 export function windowsOwnerSddlToken(): string | null {
   if (ownerSddlToken !== undefined) return ownerSddlToken;
+  ownerTokenUnreadNow = false;
+  // A null token is NOT cached when it may be transient: under a deadline only a success is cached (ruling 11eac91d),
+  // and a probe whose tool died while loading is never cached. Then it is "unread now": the verdicts that need it say
+  // "could not be read" (never cached by a caller), and the next call probes again.
+  const settle = (token: string | null, transient: boolean): string | null => {
+    if (token === null && (transient || systemSpawnDeadlineMs !== null)) {
+      ownerTokenUnreadNow = true;
+      return null;
+    }
+    ownerSddlToken = token;
+    return token;
+  };
   const sid = windowsUserSid();
   if (!sid) {
     windowsOwnerProbeNote = sidUnreadable();
-    return (ownerSddlToken = null);
+    // the SID itself was not cached (transient): neither is this
+    return settle(null, currentUserSid === undefined);
   }
+  let transient = false;
+  let token: string | null = null;
   const dir = fs.mkdtempSync(pathJoin(osTmpdir(), "relay-owner-probe-"));
   try {
     const probe = pathJoin(dir, "probe");
     fs.writeFileSync(probe, "");
     const r = runSystem("icacls", [probe, "/inheritance:r", "/grant:r", `*${sid}:F`], { encoding: "utf-8", windowsHide: true });
+    if (r.diedLoading) throw new DiedLoadingError(`icacls ${describeRun(r)}`);
     // A new file can carry EXPLICIT (non-inherited) ACEs that /inheritance:r keeps: MEASURED on windows-2022, the
     // probe still read [S-1-5-18, S-1-5-32-544, LA]. Remove every SID-spelled ACE that is not the user's, then the
     // one token left is the user's spelling.
     const before = r.status === 0 ? windowsAllowSids(probe) : [];
-    for (const t of before) if (/^S-1-[0-9-]+$/.test(t) && t !== sid) runSystem("icacls", [probe, "/remove", `*${t}`], { encoding: "utf-8", windowsHide: true });
+    // Each /remove is CHECKED (review R1 of #577): one that died while loading on both attempts leaves its ACE, so the
+    // probe would read 2+ tokens and cache a null for good: it is not cached instead (DiedLoadingError). A remove that
+    // failed any other way keeps the old caching, but is named in the note.
+    const removeFailures: string[] = [];
+    for (const t of before) {
+      if (!/^S-1-[0-9-]+$/.test(t) || t === sid) continue;
+      const rr = runSystem("icacls", [probe, "/remove", `*${t}`], { encoding: "utf-8", windowsHide: true });
+      if (rr.diedLoading) throw new DiedLoadingError(`icacls /remove *${t}: ${describeRun(rr)}`);
+      if (rr.status !== 0) removeFailures.push(`icacls /remove *${t}: ${describeRun(rr)}`);
+    }
     const tokens = r.status === 0 ? windowsAllowSids(probe) : [];
-    ownerSddlToken = tokens.length === 1 ? tokens[0] : null;
+    token = tokens.length === 1 ? tokens[0] : null;
     windowsOwnerProbeNote =
-      r.status !== 0 ? `icacls exit ${r.status}: ${(r.stderr || r.stdout || "").trim()}` : `user ${sid} written as [${tokens.join(", ")}] (before removing the others: [${before.join(", ")}])`;
+      (r.status !== 0 ? `icacls ${describeRun(r)}` : `user ${sid} written as [${tokens.join(", ")}] (before removing the others: [${before.join(", ")}])`) +
+      (removeFailures.length ? `; a removal failed: ${removeFailures.join("; ")}` : "");
   } catch (err) {
-    ownerSddlToken = null;
+    token = null;
     windowsOwnerProbeNote = `probe failed: ${(err as Error).message}`;
+    // a probe whose tool died while loading on both attempts
+    if (err instanceof DiedLoadingError) transient = true;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-  return ownerSddlToken;
+  return settle(token, transient);
 }
 
 /**
