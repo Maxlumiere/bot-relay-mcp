@@ -18,9 +18,6 @@
  * itself spawns no children: that is context, not the guarantee).
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 
 /**
  * stop()'s ONE deadline, PRE-REGISTERED, the same on every OS: every attempt on every observer, and
@@ -172,34 +169,28 @@ export async function killObserverTree(p: ChildProcess, run: RunHelper = untrack
   }
 }
 
-let clockFile: string | null = null;
 /**
- * One end of a time window that a Windows process's creation time must fall in: "from" is read just before the start,
- * "to" just after it. On Windows it is the write time of a small file, so both ends and the creation time come from
- * Windows. Date.now() will not do there: MEASURED on windows-2022 (run 51771984807), it lay behind the creation time of
- * a process that had already started, by 2 to 6 ms, in every repeat of 2 of 3 jobs. Why is not known.
- * Rounded outwards, because a creation time is cut to whole milliseconds and a write time is not. The write time, never
- * the file's own creation time: Windows can give a file made again under the same name its old one. A file that cannot
- * be written throws. The folder is this worker's own (os.tmpdir() is, under the suite's setup).
+ * How long after the END of a time window a Windows process may be dated and still count as made inside it, in ms.
+ * MEASURED on windows-2022 (runs 51771984807 and 51773570087: 6 jobs, 180 repeats): Windows dated a process up to 6 ms
+ * after our own later reading of the time, whether Date.now() or the write time of a file. Why is not known. 50 is about
+ * eight times that. The START has no margin: it was never closer than 41 ms, and a miss there says "before-window".
+ * NAMED LIMIT: the end keeps out the children of a LATER process that was given the parent's number. One is let in only if
+ * that process took the number, started, and started its child, all within these 50 ms of the parent's exit.
+ * TRIPWIRE: a printed lag above 25 ms (outside the rows that make one), or an "after-window" on a process that is ours,
+ * goes back to design review. The number is not raised quietly.
  */
-export function windowClock(end: "from" | "to"): number {
-  if (process.platform !== "win32") return Date.now();
-  clockFile ??= path.join(fs.mkdtempSync(path.join(os.tmpdir(), "window-clock-")), "now");
-  fs.writeFileSync(clockFile, end);
-  const t = fs.statSync(clockFile).mtimeMs;
-  return end === "from" ? Math.floor(t) : Math.ceil(t);
-}
+export const CLOCK_SLACK_MS = 50;
 
 /**
  * An observer's life, for the Windows child window: from just BEFORE its spawn to its exit event (null while it lives).
- * Both are windowClock's.
+ * Both are Date.now(), which on Windows can lie behind a process's creation time: see CLOCK_SLACK_MS.
  */
 const LIFE = new WeakMap<ChildProcess, { from: number; to: number | null }>();
-/** Records an observer's life. `before`: windowClock("from") taken before its spawn. */
+/** Records an observer's life. `before`: Date.now() taken before its spawn. */
 export function recordLife(p: ChildProcess, before: number): void {
   const life: { from: number; to: number | null } = { from: before, to: null };
   LIFE.set(p, life);
-  p.once("exit", () => (life.to = windowClock("to")));
+  p.once("exit", () => (life.to = Date.now()));
 }
 const hasExited = (p: ChildProcess): boolean => p.exitCode !== null || p.signalCode !== null;
 
@@ -232,10 +223,11 @@ export async function windowsKillTree(p: ChildProcess, run: RunHelper, budget: (
  * End-Tree ID PARENT FROM TO CALLED: ends process ID and its descendants, if it IS the process meant. It opens the process
  * first: while that handle is open, Windows cannot give the number to another process, so the parent read by number and
  * the creation time read from the handle are this process's, and the kill goes through the same handle. Another
- * parent, or a creation outside FROM..TO (ms epoch): left alone. Its own children are looked up while the handle is
+ * parent, or a creation before FROM or more than CLOCK_SLACK_MS after TO (ms epoch): left alone. Its own children are looked up while the handle is
  * still held, so they are truly its.
  *
- * It SAYS what it did, one line per process: its id and one word, then what it judged by.
+ * It SAYS what it did, one line per process: its id and one word, then what it judged by. `lag`, only when above 0: how
+ * many ms after TO Windows dated the process.
  *   ended          it ran, it was killed, and its handle confirmed the exit
  *   gone           Windows has no process of that number, or the held handle says it has exited
  *   other-parent, before-window, after-window    a stranger: left alone
@@ -247,7 +239,7 @@ const END_TREE = [
   "$ErrorActionPreference = 'Stop'",
   "$script:bad = $false",
   "function End-Tree([int]$id, [int]$parent, [long]$from, [long]$to, [long]$called) {",
-  "  $word = 'failed'; $was = '-'; $made = '-'; $why = ''; $h = $null; $kids = @(); $end = 0",
+  "  $word = 'failed'; $was = '-'; $made = '-'; $lag = ''; $why = ''; $h = $null; $kids = @(); $end = 0",
   "  try {",
   // It may exit between being found and being opened: then the second try says so, by the one error that means it.
   "    for ($try = 1; $null -eq $h; $try++) {",
@@ -263,9 +255,10 @@ const END_TREE = [
   "    if ($null -eq $c) { $word = 'no-row'; return }",
   "    $was = $c.ParentProcessId",
   "    $made = ([DateTimeOffset]$h.StartTime).ToUnixTimeMilliseconds()",
+  "    if ($made -gt $to) { $lag = ' lag=' + ($made - $to) }",
   "    if ($was -ne $parent) { $word = 'other-parent'; return }",
   "    if ($made -lt $from) { $word = 'before-window'; return }",
-  "    if ($made -gt $to) { $word = 'after-window'; return }",
+  `    if ($made -gt $to + ${CLOCK_SLACK_MS}) { $word = 'after-window'; return }`,
   "    if ($h.HasExited) { $done = 'gone' } else {",
   "      $h.Kill()",
   "      if (-not $h.WaitForExit(5000)) { throw 'still running after its kill' }",
@@ -279,7 +272,7 @@ const END_TREE = [
   "  } finally {",
   "    if ($word -eq 'failed' -or $word -eq 'no-row') { $script:bad = $true }",
   "    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()",
-  "    [Console]::Out.WriteLine(\"END-TREE $id $word parent=$was wanted=$parent made=$made from=$from to=$to called=$called now=$now$why\")",
+  "    [Console]::Out.WriteLine(\"END-TREE $id $word parent=$was wanted=$parent made=$made from=$from to=$to called=$called now=$now$lag$why\")",
   "    if ($null -ne $h) { $h.Dispose() }",
   "  }",
   "}",
@@ -290,7 +283,10 @@ export interface EndLine { pid: number; word: string; line: string }
 /** `ok`: false when a process that is ours could not be judged or ended, or End-Tree said nothing about `pid`. A stranger left alone is ok. */
 export interface EndTree { ok: boolean; lines: EndLine[] }
 
-/** Windows: ends process `pid` and its descendants, only if it is a child of `parent` created during `life` (END_TREE). */
+/**
+ * Windows: ends process `pid` and its descendants, only if it is a child of `parent` created during `life` (END_TREE).
+ * A line with a lag is printed, so that the lag can be followed (CLOCK_SLACK_MS).
+ */
 export async function windowsEndTree(pid: number, parent: number, life: { from: number; to: number }, run: RunHelper = untrackedRun, timeoutMs = 15_000): Promise<EndTree> {
   const k = await run("powershell.exe", psArgs(`${END_TREE}\nEnd-Tree ${pid} ${parent} ${life.from} ${life.to} ${Date.now()}\nif ($script:bad) { exit 1 }`), { timeoutMs });
   const lines = k.stdout
@@ -298,6 +294,7 @@ export async function windowsEndTree(pid: number, parent: number, life: { from: 
     .map((l) => /^END-TREE (\d+) (\S+) /.exec(l.trim()))
     .filter((m): m is RegExpExecArray => m !== null)
     .map((m) => ({ pid: Number(m[1]), word: m[2]!, line: sanitizeDiagnostic(m.input, 400) }));
+  for (const l of lines) if (/ lag=\d/.test(l.line)) process.stderr.write(`[end-tree] ${l.line}\n`);
   return { ok: !k.error && !k.timedOut && k.status === 0 && lines.some((l) => l.pid === pid), lines };
 }
 
@@ -310,14 +307,13 @@ export async function windowsTreeGone(p: ChildProcess, run: RunHelper, budget: (
 }
 
 /** An EXITED observer's life. One never recorded has an empty life: no process counts as its child. */
-function lifeOf(p: ChildProcess): { from: number; to: number } {
+export function lifeOf(p: ChildProcess): { from: number; to: number } {
   const l = LIFE.get(p);
-  return l ? { from: l.from, to: l.to ?? windowClock("to") } : { from: 0, to: -1 };
+  return l ? { from: l.from, to: l.to ?? Date.now() } : { from: 0, to: -1 };
 }
 
-/** Windows: the pids naming `pid` as their parent and created during `life` (a process created before or after it
- * only shares the number); null when the query fails,
- * times out, or the budget is spent (never a confirmation). */
+/** Windows: the pids naming `pid` as their parent and created during `life`, or up to CLOCK_SLACK_MS after
+ * it (one created earlier or later only shares the number); null when the query fails, times out, or the budget is spent (never a confirmation). */
 async function windowsChildren(pid: number, life: { from: number; to: number }, run: RunHelper, budget: () => number): Promise<number[] | null> {
   if (capped(20_000, budget) <= 0) return null;
   const q = `Get-CimInstance -ClassName Win32_Process -Filter 'ParentProcessId=${pid}' | ForEach-Object { [string]$_.ProcessId + ' ' + $_.CreationDate.ToUniversalTime().ToString('o') }`;
@@ -326,7 +322,7 @@ async function windowsChildren(pid: number, life: { from: number; to: number }, 
   return r.stdout
     .split("\n")
     .map((l) => /^(\d+) (\S+)/.exec(l.trim()))
-    .filter((m): m is RegExpExecArray => m !== null && Date.parse(m[2]!) >= life.from && Date.parse(m[2]!) <= life.to)
+    .filter((m): m is RegExpExecArray => m !== null && Date.parse(m[2]!) >= life.from && Date.parse(m[2]!) <= life.to + CLOCK_SLACK_MS)
     .map((m) => Number(m[1]));
 }
 
@@ -653,7 +649,7 @@ export function startArgvSampler(
     );
   };
   const startObserver = (cmd: string, args: string[]): Observer => {
-    const before = windowClock("from");
+    const before = Date.now();
     const p = spawn(cmd, args, { stdio: ["pipe", "pipe", "ignore"], detached: process.platform !== "win32", windowsHide: true });
     track(p);
     recordLife(p, before);

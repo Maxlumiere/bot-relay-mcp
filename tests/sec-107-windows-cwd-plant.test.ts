@@ -30,7 +30,7 @@ import path from "path";
 import { spawn, spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import { windowsProgram } from "../src/system-binary.js";
-import { windowClock, windowsEndTree, type EndLine } from "./_helpers/argv-sampler.js";
+import { windowsEndTree, type EndLine } from "./_helpers/argv-sampler.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."); // never URL.pathname: it keeps %20
 const WIN = process.platform === "win32";
@@ -155,18 +155,19 @@ interface Dirs {
 }
 
 let d: Dirs;
-/** A process a child started: its pid, the child that started it, and the time around that child's run (windowClock). */
+/** A process a child started: its pid, the child that started it, and Date.now() just before and just after that child's run. */
 interface Started { pid: number; parent: number; from: number; to: number }
 const started: Started[] = [];
 
 /**
  * Ends a recorded process and what it started, only while the number is still that process's: a child of the recorded
- * parent, created during the recorded run. NAMED LIMIT: one that has already exited hides its own children.
- * Prints what End-Tree said about every process it did not end, and returns all of it.
+ * parent, created during the recorded run (CLOCK_SLACK_MS says how exactly). NAMED LIMIT: one that has already exited hides its own children.
+ * Prints what End-Tree said about every process it did not end (a line with a lag is printed by windowsEndTree), and
+ * returns all of it.
  */
 async function killTree(s: Started): Promise<EndLine[]> {
   const r = await windowsEndTree(s.pid, s.parent, s);
-  for (const l of r.lines) if (l.word !== "ended") process.stderr.write(`[sec107] cleanup: ${l.line}\n`);
+  for (const l of r.lines) if (l.word !== "ended" && !/ lag=/.test(l.line)) process.stderr.write(`[sec107] cleanup: ${l.line}\n`);
   if (!r.ok) process.stderr.write(`[sec107] cleanup: process ${s.pid} could not be ended\n`);
   return r.lines;
 }
@@ -197,9 +198,9 @@ function childEnv(extra: Record<string, string>): Record<string, string> {
 }
 
 function runChild(mode: string, cwd: string, extra: Record<string, string> = {}): Record<string, unknown> {
-  const from = windowClock("from");
+  const from = Date.now();
   const r = spawnSync(process.execPath, [d.child, mode, path.join(REPO, "dist")], { cwd, env: childEnv(extra), encoding: "utf-8", timeout: 60_000 });
-  const to = windowClock("to");
+  const to = Date.now();
   let out: Record<string, unknown>;
   try {
     const line = (r.stdout ?? "").split("\n").filter((l) => l.startsWith(JSON_MARK)).pop();
@@ -299,11 +300,11 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
   };
   /** A process started by a child of this test that has since exited, recorded as runChild records it. */
   const orphan = (): Started => {
-    const from = windowClock("from");
+    const from = Date.now();
     const r = spawnSync(process.execPath, ["-e", `const c = require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(LONG)}], { stdio: "ignore", detached: true }); c.unref(); console.log(c.pid);`], { encoding: "utf-8", timeout: 30_000 });
     const pid = Number(r.stdout);
     if (!Number.isInteger(pid) || pid <= 1) throw new Error(`HARNESS: no pid from the starter: ${JSON.stringify([r.status, r.stdout, r.stderr])}`);
-    return { pid, parent: r.pid, from, to: windowClock("to") };
+    return { pid, parent: r.pid, from, to: Date.now() };
   };
 
   const wordOf = (said: EndLine[], pid: number) => said.find((l) => l.pid === pid)?.word;
