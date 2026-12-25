@@ -976,7 +976,7 @@ describe("the Windows tree kill never reaches a process it does not own (scripte
       const c = { cmd, args, script: scriptOf(args) };
       calls.push(c);
       const ended = killed([c]).map((k) => `END-TREE ${k} ended parent=${pid} wanted=${pid} made=1 from=0 to=2 called=2 now=2`);
-      return { status: cmd === "taskkill" ? 128 : 0, stdout: (isList(c, pid) ? children : ended).join("\r\n"), timedOut: false, survived: false };
+      return { status: cmd === "taskkill" ? 128 : 0, stdout: (isList(c, pid) ? children : ended).map((l) => `${l}\r\n`).join(""), timedOut: false, survived: false };
     };
     return { calls, run };
   };
@@ -1050,19 +1050,73 @@ describe("the Windows tree kill never reaches a process it does not own (scripte
     expect(killed(h.calls)).toEqual([1111, 3333]);
   });
 
-  it("End-Tree's answer decides: no line about the process, an exit 1 or a cut is NOT ok; a stranger left alone or one already gone is", async () => {
-    const answer = async (stdout: string, more: object = {}) => {
-      const run: RunHelper = async () => ({ status: 0, stdout, timedOut: false, survived: false, ...more });
-      return windowsEndTree(71, 7, { from: 1, to: 9 }, run);
-    };
-    const said = (pid: number, word: string) => `END-TREE ${pid} ${word} parent=7 wanted=7 made=5 from=1 to=9 called=9 now=9\r\n`;
+  const answer = async (stdout: string, more: object = {}) => {
+    const run: RunHelper = async () => ({ status: 0, stdout, timedOut: false, survived: false, ...more });
+    return windowsEndTree(71, 7, { from: 1, to: 9 }, run);
+  };
+  const said = (pid: number, word: string, more = "") => `END-TREE ${pid} ${word} parent=7 wanted=7 made=5 from=1 to=9 called=9 now=9${more}\r\n`;
+
+  it("End-Tree's answer decides: no line about the process, an exit 1 or a run that timed out is NOT ok; a stranger left alone or one already gone is", async () => {
     expect((await answer("")).ok, "silence").toBe(false);
     expect((await answer(said(72, "ended"))).ok, "a line about another process only").toBe(false);
     expect((await answer(said(71, "no-row"), { status: 1 })).ok, "exit 1").toBe(false);
-    expect((await answer(said(71, "ended"), { status: null, timedOut: true })).ok, "cut").toBe(false);
+    expect((await answer(said(71, "ended"), { status: null, timedOut: true })).ok, "timed out").toBe(false);
     for (const word of ["ended", "gone", "other-parent", "before-window", "after-window"]) expect((await answer(said(71, word))).ok, word).toBe(true);
     const tree = await answer(said(72, "gone") + said(71, "ended"));
     expect(tree.lines.map((l) => [l.pid, l.word])).toEqual([[72, "gone"], [71, "ended"]]);
+  });
+
+  it.each<[string, string, boolean]>([
+    ["KNOWN-GOOD: whole lines, its child's too", said(72, "gone") + said(71, "ended"), true],
+    ["KNOWN-GOOD: a line with a lag", said(71, "ended", " lag=3"), true],
+    ["KNOWN-GOOD: a stray line of PowerShell's beside it", `WARNING: something else\r\n${said(71, "ended")}\r\n`, true],
+    ["its line is CUT after the word", "END-TREE 71 ended p\r\n", false],
+    ["its line is CUT before the last number", said(71, "ended").replace("now=9", "now="), false],
+    ["the output is CUT inside the last number (no newline at its end)", said(71, "ended").trimEnd(), false],
+    ["a line about its child is CUT", `${said(71, "ended")}END-TREE 72 en\r\n`, false],
+    ["a line has no process number", `${said(71, "ended")}END-TREE\r\n`, false],
+    ["a word End-Tree does not have", said(71, "nonsense"), false],
+    ["\"failed\", though the exit code is 0", said(71, "failed", " why=Access is denied"), false],
+    ["\"no-row\" about its child, though the exit code is 0", said(72, "no-row") + said(71, "ended"), false],
+    ["two lines about it", said(71, "ended") + said(71, "gone"), false],
+  ])("End-Tree's answer, exit 0: %s", async (_what, stdout, ok) => {
+    expect((await answer(stdout)).ok, JSON.stringify(stdout)).toBe(ok);
+  });
+
+  /** An observer that has exited, and a child list that answers `list`. */
+  const withList = async (list: { status?: number; stdout: string }) => {
+    const { p } = node("");
+    await exitOf(p);
+    const h = scripted(p.pid!);
+    const run: RunHelper = async (cmd, args, opts) => (isList({ cmd, args, script: scriptOf(args) }, p.pid!) ? { status: 0, timedOut: false, survived: false, ...list } : h.run(cmd, args, opts));
+    return { ended: await windowsKillTree(p, run), gone: await windowsTreeGone(p, run) };
+  };
+
+  it("a child list that FAILED: the tree is not reported ended, nor gone", async () => {
+    expect(await withList({ status: 1, stdout: "" })).toMatchObject({ ended: false, gone: false });
+  });
+
+  it("CONTROL: a child list that is empty, or only blank lines: ended, and gone", async () => {
+    expect(await withList({ stdout: "" })).toMatchObject({ ended: true, gone: true });
+    expect(await withList({ stdout: "\r\n\r\n" })).toMatchObject({ ended: true, gone: true });
+  });
+
+  it.each([
+    ["no process number", "Get-CimInstance : something went wrong"],
+    ["a number and no time", "4242"],
+    ["a time that is none", "4242 yesterday"],
+    ["a time CUT short", "4242 2026-12-25T11:00:00.12"],
+    ["a number with more behind it", "4242x 2026-12-25T11:00:00.1234567Z"],
+  ])("a child list with a line that cannot be read (%s): the tree is not reported ended, nor gone", async (_what, bad) => {
+    expect(await withList({ stdout: `${bad}\r\n` })).toMatchObject({ ended: false, gone: false });
+  });
+
+  it("the child list's query stops at its first error, so that a half-done list is an exit 1", async () => {
+    const { p } = node("");
+    await exitOf(p);
+    const h = scripted(p.pid!);
+    await windowsTreeGone(p, h.run);
+    expect(h.calls.map((c) => c.script)).toEqual([expect.stringMatching(/^\$ErrorActionPreference = 'Stop'/)]);
   });
 
   /**
