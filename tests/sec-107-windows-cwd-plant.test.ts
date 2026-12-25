@@ -30,7 +30,7 @@ import path from "path";
 import { spawn, spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import { windowsProgram } from "../src/system-binary.js";
-import { windowsEndTree } from "./_helpers/argv-sampler.js";
+import { windowsEndTree, type EndLine } from "./_helpers/argv-sampler.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."); // never URL.pathname: it keeps %20
 const WIN = process.platform === "win32";
@@ -162,9 +162,13 @@ const started: Started[] = [];
 /**
  * Ends a recorded process and what it started, only while the number is still that process's: a child of the recorded
  * parent, created during the recorded run. NAMED LIMIT: one that has already exited hides its own children.
+ * Prints what End-Tree said about every process it did not end, and returns all of it.
  */
-async function killTree(s: Started): Promise<void> {
-  if (!(await windowsEndTree(s.pid, s.parent, s))) process.stderr.write(`[sec107] cleanup: process ${s.pid} could not be ended\n`);
+async function killTree(s: Started): Promise<EndLine[]> {
+  const r = await windowsEndTree(s.pid, s.parent, s);
+  for (const l of r.lines) if (l.word !== "ended") process.stderr.write(`[sec107] cleanup: ${l.line}\n`);
+  if (!r.ok) process.stderr.write(`[sec107] cleanup: process ${s.pid} could not be ended\n`);
+  return r.lines;
 }
 
 /** Every ".ran" marker under the test's folders, as "<folder>\<plant>" → its content. */
@@ -302,25 +306,31 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
     return { pid, parent: r.pid, from, to: Date.now() };
   };
 
+  const wordOf = (said: EndLine[], pid: number) => said.find((l) => l.pid === pid)?.word;
+
   it("the cleanup, KNOWN-GOOD: a process a child started is ended after that child has exited", async () => {
     const s = orphan();
     expect(runs(s.pid), "it runs before the cleanup").toBe(true);
-    await killTree(s);
-    for (let i = 0; i < 100 && runs(s.pid); i++) await new Promise((r) => setTimeout(r, 50));
-    expect(runs(s.pid)).toBe(false);
+    const said = await killTree(s);
+    // "ended" is the exit seen through the process's own handle. Its number proves nothing afterwards: a new process may have it.
+    expect(wordOf(said, s.pid), `End-Tree said: ${JSON.stringify(said)}`).toBe("ended");
   }, 60_000);
 
   it("the cleanup: a recorded pid that is now ANOTHER process's is left alive", async () => {
     const s = orphan();
     const bystander = spawn(process.execPath, ["-e", LONG], { stdio: "ignore" });
+    let own: EndLine[] = [];
     try {
-      await killTree({ ...s, pid: bystander.pid! });
+      const said = await killTree({ ...s, pid: bystander.pid! });
+      expect(wordOf(said, bystander.pid!), `left alone for its parent: ${JSON.stringify(said)}`).toBe("other-parent");
       await new Promise((r) => setTimeout(r, 500));
       expect(bystander.exitCode === null && bystander.signalCode === null, "the bystander still runs").toBe(true);
     } finally {
       bystander.kill("SIGKILL");
-      await killTree(s);
+      own = await killTree(s);
     }
+    // The row would also pass if NOTHING were ever ended: this one is.
+    expect(wordOf(own, s.pid), `End-Tree said: ${JSON.stringify(own)}`).toBe("ended");
   }, 60_000);
 
   it("CONTROL: a bare cmd.exe started from the planted folder runs the PLANT (the premise, on this runner)", () => {

@@ -202,42 +202,82 @@ export async function windowsKillTree(p: ChildProcess, run: RunHelper, budget: (
   const life = lifeOf(p);
   for (const child of (await windowsChildren(p.pid, life, run, budget)) ?? []) {
     if (capped(10_000, budget) <= 0) return false;
-    ok = (await windowsEndTree(child, p.pid, life, run, capped(10_000, budget))) && ok;
+    ok = (await windowsEndTree(child, p.pid, life, run, capped(10_000, budget))).ok && ok;
   }
   return ok;
 }
 
 /**
- * End-Tree ID PARENT FROM TO: ends process ID and its descendants, if it IS the process meant. It opens the process
+ * End-Tree ID PARENT FROM TO CALLED: ends process ID and its descendants, if it IS the process meant. It opens the process
  * first: while that handle is open, Windows cannot give the number to another process, so the parent read by number and
  * the creation time read from the handle are this process's, and the kill goes through the same handle. Another
  * parent, or a creation outside FROM..TO (ms epoch): left alone. Its own children are looked up while the handle is
- * still held, so they are truly its. Exit 1: a process that is ours could not be opened or ended.
+ * still held, so they are truly its.
+ *
+ * It SAYS what it did, one line per process: its id and one word, then what it judged by.
+ *   ended          it ran, it was killed, and its handle confirmed the exit
+ *   gone           Windows has no process of that number, or the held handle says it has exited
+ *   other-parent, before-window, after-window    a stranger: left alone
+ *   no-row         it lives, but Windows shows no row for it, twice: not judged, a FAILURE
+ *   failed         it could not be opened, read or ended: a FAILURE, with the reason
+ * Exit 1 after a failure; the other processes are still handled.
  */
 const END_TREE = [
   "$ErrorActionPreference = 'Stop'",
-  "function End-Tree([int]$id, [int]$parent, [long]$from, [long]$to) {",
-  "  try { $h = [System.Diagnostics.Process]::GetProcessById($id) } catch { return }", // no such process
+  "$script:bad = $false",
+  "function End-Tree([int]$id, [int]$parent, [long]$from, [long]$to, [long]$called) {",
+  "  $word = 'failed'; $was = '-'; $made = '-'; $why = ''; $h = $null; $kids = @(); $end = 0",
   "  try {",
-  "    [void]$h.Handle",
-  "    $c = Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId=$id\"",
-  "    if ($null -eq $c) { return }",
+  // It may exit between being found and being opened: then the second try says so, by the one error that means it.
+  "    for ($try = 1; $null -eq $h; $try++) {",
+  "      try { $h = [System.Diagnostics.Process]::GetProcessById($id) } catch { if ($_.Exception.InnerException -is [ArgumentException]) { $word = 'gone'; return }; throw }",
+  "      try { [void]$h.Handle } catch { $h.Dispose(); $h = $null; if ($try -ge 2) { throw } }",
+  "    }",
+  "    $c = $null",
+  "    for ($try = 1; $try -le 2 -and $null -eq $c; $try++) {",
+  "      if ($try -gt 1) { Start-Sleep -Milliseconds 200 }",
+  "      $c = Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId=$id\"",
+  "      if ($null -eq $c -and $h.HasExited) { $word = 'gone'; return }",
+  "    }",
+  "    if ($null -eq $c) { $word = 'no-row'; return }",
+  "    $was = $c.ParentProcessId",
   "    $made = ([DateTimeOffset]$h.StartTime).ToUnixTimeMilliseconds()",
-  "    if ($c.ParentProcessId -ne $parent -or $made -lt $from -or $made -gt $to) { return }",
-  "    if (-not $h.HasExited) { $h.Kill(); if (-not $h.WaitForExit(5000)) { throw 'still running after its kill' } }",
+  "    if ($was -ne $parent) { $word = 'other-parent'; return }",
+  "    if ($made -lt $from) { $word = 'before-window'; return }",
+  "    if ($made -gt $to) { $word = 'after-window'; return }",
+  "    if ($h.HasExited) { $done = 'gone' } else {",
+  "      $h.Kill()",
+  "      if (-not $h.WaitForExit(5000)) { throw 'still running after its kill' }",
+  "      $done = 'ended'",
+  "    }",
   "    $end = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()",
-  "    foreach ($k in @(Get-CimInstance -ClassName Win32_Process -Filter \"ParentProcessId=$id\")) { End-Tree $k.ProcessId $id $made $end }",
-  "  } finally { $h.Dispose() }",
+  "    $kids = @(Get-CimInstance -ClassName Win32_Process -Filter \"ParentProcessId=$id\")",
+  "    $word = $done",
+  "    foreach ($k in $kids) { End-Tree $k.ProcessId $id $made $end $called }",
+  "  } catch { $word = 'failed'; $why = ' why=' + ($_.Exception.Message -replace '\\s+', ' ')",
+  "  } finally {",
+  "    if ($word -eq 'failed' -or $word -eq 'no-row') { $script:bad = $true }",
+  "    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()",
+  "    [Console]::Out.WriteLine(\"END-TREE $id $word parent=$was wanted=$parent made=$made from=$from to=$to called=$called now=$now$why\")",
+  "    if ($null -ne $h) { $h.Dispose() }",
+  "  }",
   "}",
 ].join("\n");
 
-/**
- * Windows: ends process `pid` and its descendants, only if it is a child of `parent` created during `life` (END_TREE).
- * Resolves false when a process that is ours could not be ended; a stranger left alone is true.
- */
-export async function windowsEndTree(pid: number, parent: number, life: { from: number; to: number }, run: RunHelper = untrackedRun, timeoutMs = 15_000): Promise<boolean> {
-  const k = await run("powershell.exe", psArgs(`${END_TREE}\nEnd-Tree ${pid} ${parent} ${life.from} ${life.to}`), { timeoutMs });
-  return !k.error && !k.timedOut && k.status === 0;
+/** What End-Tree did with one process: its id, the word, and its whole line. */
+export interface EndLine { pid: number; word: string; line: string }
+/** `ok`: false when a process that is ours could not be judged or ended, or End-Tree said nothing about `pid`. A stranger left alone is ok. */
+export interface EndTree { ok: boolean; lines: EndLine[] }
+
+/** Windows: ends process `pid` and its descendants, only if it is a child of `parent` created during `life` (END_TREE). */
+export async function windowsEndTree(pid: number, parent: number, life: { from: number; to: number }, run: RunHelper = untrackedRun, timeoutMs = 15_000): Promise<EndTree> {
+  const k = await run("powershell.exe", psArgs(`${END_TREE}\nEnd-Tree ${pid} ${parent} ${life.from} ${life.to} ${Date.now()}\nif ($script:bad) { exit 1 }`), { timeoutMs });
+  const lines = k.stdout
+    .split("\n")
+    .map((l) => /^END-TREE (\d+) (\S+) /.exec(l.trim()))
+    .filter((m): m is RegExpExecArray => m !== null)
+    .map((m) => ({ pid: Number(m[1]), word: m[2]!, line: sanitizeDiagnostic(m.input, 400) }));
+  return { ok: !k.error && !k.timedOut && k.status === 0 && lines.some((l) => l.pid === pid), lines };
 }
 
 /** The Windows half of treeGone: "gone" is the observer's own HANDLE having exited, never its number. Exported for the sampler's own tests. */
