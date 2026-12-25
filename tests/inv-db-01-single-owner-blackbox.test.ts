@@ -109,6 +109,8 @@ interface Proc {
   child: ChildProcess;
   pid: number | undefined;
   port?: number;
+  /** Its RELAY_DB_PATH: a start timeout names these files' sizes. */
+  dbPath?: string;
   stderr: () => string;
   stdout: () => string;
   exited: () => ExitInfo | null;
@@ -158,7 +160,7 @@ function launch(label: string, env: NodeJS.ProcessEnv, stdinPipe = false, argv: 
       }
     });
   });
-  const p: Proc = { label, child, pid: child.pid, stderr: () => err, stdout: () => out, exited: () => exitInfo, exit };
+  const p: Proc = { label, child, pid: child.pid, dbPath: env.RELAY_DB_PATH, stderr: () => err, stdout: () => out, exited: () => exitInfo, exit };
   procs.push(p);
   return p;
 }
