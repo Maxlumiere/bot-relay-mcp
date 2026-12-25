@@ -155,18 +155,20 @@ interface Dirs {
 }
 
 let d: Dirs;
-/** A process a child started: its pid, the child that started it, and the time (ms epoch) around that child's run. */
+/** A process a child started: its pid, the child that started it, and Date.now() just before and just after that child's run. */
 interface Started { pid: number; parent: number; from: number; to: number }
 const started: Started[] = [];
 
 /**
  * Ends a recorded process and what it started, only while the number is still that process's: a child of the recorded
- * parent, created during the recorded run. NAMED LIMIT: one that has already exited hides its own children.
- * Prints what End-Tree said about every process it did not end, and returns all of it.
+ * parent, created during the recorded run (CLOCK_SLACK_MS says how exactly). NAMED LIMIT: one that has already exited
+ * hides its own children.
+ * Prints what End-Tree said about every process it did not end (a line with a lag is printed by windowsEndTree), and
+ * returns all of it.
  */
 async function killTree(s: Started): Promise<EndLine[]> {
   const r = await windowsEndTree(s.pid, s.parent, s);
-  for (const l of r.lines) if (l.word !== "ended") process.stderr.write(`[sec107] cleanup: ${l.line}\n`);
+  for (const l of r.lines) if (l.word !== "ended" && !/ lag=/.test(l.line)) process.stderr.write(`[sec107] cleanup: ${l.line}\n`);
   if (!r.ok) process.stderr.write(`[sec107] cleanup: process ${s.pid} could not be ended\n`);
   return r.lines;
 }
