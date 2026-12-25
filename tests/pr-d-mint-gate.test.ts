@@ -22,6 +22,7 @@ import type { Server as HttpServer } from "http";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { startArgvSampler, argvSamplerProbe, argvVerdict } from "./_helpers/argv-sampler.js";
 import { reportCoverageGap } from "./_helpers/coverage-gap.js";
+import { STAGE_TAG, describeRacer, raceNoteSpawn, raceNotesIn, raceReport } from "./_helpers/race-note.mjs";
 
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pr-d-")));
 process.env.RELAY_DB_PATH = path.join(ROOT, "relay.db");
@@ -35,6 +36,8 @@ const { _resetAuthRejectionAuditForTests } = await import("../src/auth-rejection
 const { decryptContent } = await import("../src/encryption.js");
 const { checkMintGate, prepareMintSecret, mintSecretHome } = await import("../src/mint-gate.js");
 const { mintSecretPath, readMintSecret, ensureMintSecret } = await import("../src/mint-secret.js");
+const fsPerms = await import("../src/fs-perms.js");
+const { spawnSystem } = await import("../src/system-binary.js");
 
 afterAll(() => {
   db.closeDb(); // Windows cannot delete an open database file (EBUSY)
@@ -288,6 +291,29 @@ describe("the daemon's start (Q4, Q5, Q8)", () => {
   });
 });
 
+/** One racing process: it waits for `go`, then makes sure the secret exists and reads it. `plant` (the rows below only): JS run at that point. */
+function raceChild(dir: string, plant: { first?: string; tools?: string; afterGo?: string } = {}): string {
+  const dist = (f: string) => JSON.stringify(pathToFileURL(path.resolve("dist", f)).href);
+  const helper = JSON.stringify(new URL("./_helpers/race-note.mjs", import.meta.url).href);
+  // Written with writeSync: a process that dies right after must not lose the line.
+  const stage = (s: string) => `writeSync(2, ${JSON.stringify(`${STAGE_TAG}${s}\n`)});`;
+  // Windows: a system tool that fails says so on stderr, and whether PowerShell had reached our script (it changes no result).
+  const notes = `if (process.platform === "win32") { const seams = (await import(${dist("fs-perms.js")})).fsPermsSeamsForTests; let inner = (await import(${dist("system-binary.js")})).spawnSystem; ${plant.tools ?? ""} seams.spawn = (await import(${helper})).raceNoteSpawn(inner, (l) => writeSync(2, l)); }`;
+  return `import { writeSync } from "node:fs"; ${plant.first ?? ""} const { ensureMintSecret, readMintSecret } = await import(${dist("mint-secret.js")}); ${notes} ${stage("loaded")} const go = Number(process.argv[1]); while (Date.now() < go) {} ${stage("go")} ${plant.afterGo ?? ""} try { ensureMintSecret(${JSON.stringify(dir)}); ${stage("made")} const secret = readMintSecret(${JSON.stringify(dir)}); ${stage("read")} console.log("OK " + secret); } catch (e) { console.log("ERR " + e.message); }`;
+}
+const runRaceChild = (code: string, go: string, program = process.execPath) =>
+  new Promise<{ out: string; err: string; code: number | null; signal: NodeJS.Signals | null; spawnError: string | null; ms: number }>((resolve) => {
+    const t0 = Date.now();
+    const p = spawn(program, ["--no-warnings", "--input-type=module", "-e", code, go], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    p.stdout.on("data", (d: Buffer) => (out += d));
+    p.stderr.on("data", (d: Buffer) => (err += d));
+    // A program that cannot be started may emit no "close": the first of the two settles it.
+    p.on("error", (e) => resolve({ out: out.trim(), err, code: null, signal: null, spawnError: e.message, ms: Date.now() - t0 }));
+    p.on("close", (code, signal) => resolve({ out: out.trim(), err, code, signal, spawnError: null, ms: Date.now() - t0 }));
+  });
+
 describe("the secret file under concurrency", () => {
   it("8 processes racing the FIRST start, 5 rounds: none crashes, all read ONE secret, no temp file left (MEASURED before: 30/30 rounds crashed)", async () => {
     const dir = fs.mkdtempSync(path.join(ROOT, "race-"));
@@ -295,23 +321,164 @@ describe("the secret file under concurrency", () => {
     // after the build). CI and the publish gate build before the tests; a stale dist fails the race loudly.
     const mod = path.resolve("dist/mint-secret.js");
     expect(fs.existsSync(mod), "dist/mint-secret.js is built (npm run build)").toBe(true);
-    const child = `const { ensureMintSecret, readMintSecret } = await import(${JSON.stringify(pathToFileURL(mod).href)}); const go = Number(process.argv[1]); while (Date.now() < go) {} try { ensureMintSecret(${JSON.stringify(dir)}); console.log("OK " + readMintSecret(${JSON.stringify(dir)})); } catch (e) { console.log("ERR " + e.message); }`;
-    const runOne = (go: string) =>
-      new Promise<string>((resolve) => {
-        const p = spawn(process.execPath, ["--no-warnings", "--input-type=module", "-e", child, go], { stdio: ["ignore", "pipe", "pipe"] });
-        let out = "";
-        p.stdout.on("data", (d: Buffer) => (out += d));
-        p.on("close", () => resolve(out.trim()));
-      });
+    const child = raceChild(dir);
     for (let round = 0; round < 5; round++) {
       fs.rmSync(path.join(dir, "secrets"), { recursive: true, force: true });
-      const go = String(Date.now() + 600);
-      const outs = await Promise.all(Array.from({ length: 8 }, () => runOne(go)));
-      expect(outs.filter((o) => !o.startsWith("OK ")), `round ${round}: ${outs.join("\n")}`).toEqual([]);
-      expect(new Set(outs).size, `round ${round}`).toBe(1);
-      expect(fs.readdirSync(path.join(dir, "secrets")), `round ${round}`).toEqual(["mint.secret"]);
+      // From BEFORE the spawns: a process that dies while loading dies before the common start.
+      const from = Date.now();
+      const go = String(from + 600);
+      const ran = await Promise.all(Array.from({ length: 8 }, () => runRaceChild(child, go)));
+      const to = Date.now();
+      const outs = ran.map((x) => x.out);
+      const files = fs.existsSync(path.join(dir, "secrets")) ? fs.readdirSync(path.join(dir, "secrets")) : [];
+      const good = outs.every((o) => o.startsWith("OK ")) && new Set(outs).size === 1 && files.join() === "mint.secret";
+      const why = `round ${round}:\n${ran.map((x, i) => describeRacer(i + 1, x)).join("\n")}${good ? "" : `\n${await raceReport({ from, go: Number(go), to, stderrs: ran.map((x) => x.err) })}`}`;
+      expect(outs.filter((o) => !o.startsWith("OK ")), why).toEqual([]);
+      expect(new Set(outs).size, why).toBe(1);
+      expect(files, why).toEqual(["mint.secret"]);
     }
   }, 60_000);
+});
+
+describe("the race row's note: had our script started when PowerShell failed?", () => {
+  type Spawn = NonNullable<(typeof fsPerms.fsPermsSeamsForTests)["spawn"]>;
+  type Run = ReturnType<Spawn>;
+  const PS = (args: string[]) => args[args.indexOf("-Command") + 1]!;
+  const result = (status: number | null, stdout = "", stderr = "", signal: NodeJS.Signals | null = null) => ({ pid: 1, output: [null, stdout, stderr], stdout, stderr, status, signal }) as unknown as Run;
+  afterEach(() => {
+    fsPerms.fsPermsSeamsForTests.spawn = null;
+    fsPerms._resetFsPermsCachesForTests();
+  });
+  /** The owner read of ROOT with `inner` as the system tools, wrapped or not: its answer or its error, and the notes. */
+  function read(inner: Spawn, wrapped = true) {
+    let err = "";
+    fsPerms.fsPermsSeamsForTests.spawn = wrapped ? (raceNoteSpawn(inner, (l: string) => (err += l)) as Spawn) : inner;
+    try {
+      return { owner: fsPerms.windowsOwner(ROOT), error: null, notes: raceNotesIn(err), err };
+    } catch (e) {
+      return { owner: null, error: (e as Error).message.replace(/\d+ ms/, "N ms"), notes: raceNotesIn(err), err };
+    }
+  }
+  /** Scripted tools, every OS: what PowerShell would print for a script that begins with the STARTED line, or not. */
+  const scripted = (status: number | null, afterStart: string | null, stderr = ""): Spawn =>
+    ((_tool: string, args: string[]) => result(status, afterStart === null ? "" : `${/WriteLine\('STARTED'\)/.test(PS(args)) ? "STARTED\r\n" : ""}${afterStart}`, stderr)) as unknown as Spawn;
+
+  it("a silent exit 1 BEFORE our script: started is false, and the read still fails with today's words", () => {
+    const r = read(scripted(1, null));
+    expect(r.error).toMatch(/could not be read \(powershell exit 1 \(0x1\), 1 attempt, N ms, no output\)/);
+    expect(r.error).toBe(read(scripted(1, null), false).error);
+    expect(r.notes).toHaveLength(1);
+    expect(r.notes[0]).toMatchObject({ tool: "powershell", status: 1, signal: null, started: false, stdout: "", stderr: "" });
+  });
+
+  it("a silent exit 1 AFTER our script started: started is true, and the read still fails with today's words", () => {
+    const r = read(scripted(1, ""));
+    expect(r.error).toMatch(/no output\)/);
+    expect(r.error, "STARTED never reaches src").toBe(read(scripted(1, ""), false).error);
+    expect(r.notes).toHaveLength(1);
+    expect(r.notes[0]).toMatchObject({ tool: "powershell", status: 1, started: true, stdout: "STARTED\r\n" });
+  });
+
+  it("a null status is noted with its signal, and a script's own error text stays as it is", () => {
+    const killed = read(((_t: string, _a: string[]) => result(null, "", "", "SIGTERM")) as unknown as Spawn);
+    expect(killed.notes[0]).toMatchObject({ status: null, signal: "SIGTERM", started: false });
+    const threw = read(scripted(1, "", "boom"));
+    expect(threw.error).toMatch(/: boom\)/);
+    expect(threw.notes[0]).toMatchObject({ started: true, stderr: "boom" });
+  });
+
+  it("a good read returns the same owner with the wrapper and without it, and leaves no note", () => {
+    const good = scripted(0, "O:BA\r\n");
+    const r = read(good);
+    expect(r.owner).toBe(read(good, false).owner);
+    expect(r.owner).toBe("S-1-5-32-544");
+    expect(r.err).toBe("");
+  });
+
+  it("whoami and icacls pass through unchanged; a failing one is noted, started null, never with its arguments", () => {
+    for (const tool of ["whoami", "icacls"]) {
+      const seen: unknown[] = [];
+      const back = result(5, "out", "Access is denied.");
+      let err = "";
+      const args = ["C:\\private-path", "-Command", "x"];
+      const opts = { encoding: "utf-8" };
+      const got = raceNoteSpawn((...a: unknown[]) => { seen.push(...a); return back; }, (l: string) => (err += l))(tool, args, opts);
+      expect(got, "the very same result").toBe(back);
+      expect(seen[1], "the very same arguments").toBe(args);
+      expect(seen[2]).toBe(opts);
+      expect(raceNotesIn(err)[0]).toMatchObject({ tool, status: 5, started: null, stderr: "Access is denied." });
+      expect(err).not.toContain("private-path");
+    }
+  });
+
+  it("a failed round's report holds its start, its end and every note", async () => {
+    let err = "";
+    raceNoteSpawn(() => result(1), (l: string) => (err += l))("powershell", ["-Command", "x"], {});
+    const report = await raceReport({ from: Date.UTC(2026, 0, 2, 3, 4, 5), to: Date.UTC(2026, 0, 2, 3, 4, 6), stderrs: ["some other line\n", err] });
+    expect(report).toContain("2026-01-02T03:04:05.000Z");
+    expect(report).toContain("2026-01-02T03:04:06.000Z");
+    expect(report).toMatch(/RACE-NOTE \{.*"started":false/);
+  }, 60_000);
+
+  const raced = async (plant: Parameters<typeof raceChild>[1]) => describeRacer(8, await runRaceChild(raceChild(fs.mkdtempSync(path.join(ROOT, "racer-")), plant), "0"));
+
+  it("a racer that exits by itself with a code and no output is reported with that code and the LAST stage it reached", async () => {
+    expect(await raced({ first: "process.exit(7);" })).toMatch(/^racer 8: no output, exit 7 \(0x7\), \d+ ms, last stage none, stderr empty$/);
+    expect(await raced({ afterGo: "process.exit(7);" })).toMatch(/^racer 8: no output, exit 7 \(0x7\), \d+ ms, last stage go, stderr empty$/);
+    // Dead DURING the wait: a clock that stands still, and an exit after 5,000 looks at it.
+    const waiting = raceChild(fs.mkdtempSync(path.join(ROOT, "racer-")), { first: "let looks = 0; Date.now = () => { if (++looks > 5000) process.exit(7); return 0; };" });
+    expect(describeRacer(8, await runRaceChild(waiting, "1"))).toMatch(/exit 7 \(0x7\), \d+ ms, last stage loaded, /);
+    const died = { out: "", err: "", code: 3221225794, signal: null, spawnError: null, ms: 12 };
+    expect(describeRacer(8, died)).toBe("racer 8: no output, exit 3221225794 (0xC0000142), 12 ms, last stage none, stderr empty");
+  }, 60_000);
+
+  it("a good racer is reported with its answer and stage read; the secret is never on its stderr", async () => {
+    const dir = fs.mkdtempSync(path.join(ROOT, "racer-"));
+    const r = await runRaceChild(raceChild(dir), "0");
+    expect(r.out, r.err).toMatch(/^OK \S{20,}$/);
+    expect(describeRacer(1, r)).toMatch(/^racer 1: OK \S+, exit 0 \(0x0\), \d+ ms, last stage read, /);
+    expect(r.err).toMatch(/loaded[^]*go[^]*made[^]*read/);
+    expect(r.err).not.toContain(r.out.slice(3));
+  }, 60_000);
+
+  it("a racer's stderr is in its line: the first 2,000 characters, then the end, without the note and stage lines", async () => {
+    const line = await raced({ first: `process.stderr.write("the first words " + "x".repeat(5000) + '\\nRACE-NOTE {"a":1}\\nthe last words\\n'); await new Promise((r) => setTimeout(r, 200)); process.exit(1);` });
+    expect(line).toMatch(/^racer 8: no output, exit 1 \(0x1\), \d+ ms, last stage none, stderr: the first words /);
+    expect(line).toMatch(/the last words$/);
+    expect(line).not.toContain("RACE-NOTE");
+    expect(line.length).toBeLessThan(2_700);
+  }, 60_000);
+
+  it("a racer that could not be started, and one ended by a signal, are reported as that", async () => {
+    expect(describeRacer(4, await runRaceChild("", "0", path.join(ROOT, "no-such-program")))).toMatch(/^racer 4: no output, not started \(.*ENOENT.*\), \d+ ms, last stage none, stderr empty$/);
+    expect(describeRacer(5, { out: "", err: "", code: null, signal: "SIGKILL", spawnError: null, ms: 3 })).toBe("racer 5: no output, signal SIGKILL, 3 ms, last stage none, stderr empty");
+  }, 60_000);
+
+  it.runIf(process.platform === "win32")("Windows, the REAL PowerShell: a planted silent exit 1 before and after STARTED, and a good read with the same owner", () => {
+    // `inner` gets the script as the wrapper made it: drop all of it, or stop it right after its first statement.
+    const planted = (edit: (script: string) => string): Spawn =>
+      ((tool: Parameters<Spawn>[0], args: string[], opts: Parameters<Spawn>[2]) => spawnSystem(tool, args.map((a, i) => (args[i - 1] === "-Command" ? edit(a) : a)), opts)) as Spawn;
+    const before = read(planted(() => "exit 1"));
+    expect(before.error).toMatch(/powershell exit 1 \(0x1\), 1 attempt, N ms, no output/);
+    expect(before.notes).toEqual([expect.objectContaining({ status: 1, started: false })]);
+    const after = read(planted((s) => s.replace(";", ";exit 1;")));
+    expect(after.error).toMatch(/powershell exit 1 \(0x1\), 1 attempt, N ms, no output/);
+    expect(after.notes).toEqual([expect.objectContaining({ status: 1, started: true })]);
+    const good = read(spawnSystem);
+    expect(good.owner, good.error ?? "").toMatch(/^S-1-/);
+    expect(good.owner).toBe(read(spawnSystem, false).owner);
+  }, 120_000);
+
+  it.runIf(process.platform === "win32")("Windows: a racing process whose PowerShell dies silently answers ERR, and the round's report names it with the event log of that time", async () => {
+    const dir = fs.mkdtempSync(path.join(ROOT, "race-note-"));
+    const from = Date.now();
+    const plant = `const real = inner; inner = (t, a, o) => real(t, t === "powershell" ? a.map((x, i) => (a[i - 1] === "-Command" ? "exit 1" : x)) : a, o);`;
+    const r = await runRaceChild(raceChild(dir, { tools: plant }), "0");
+    expect(r.out, r.err).toMatch(/^ERR .*powershell exit 1 \(0x1\)/s);
+    const report = await raceReport({ from, to: Date.now(), stderrs: [r.err] });
+    expect(report).toMatch(/RACE-NOTE \{"tool":"powershell".*"started":false/);
+    expect(report.split("event log, Windows PowerShell:")[1], report).toMatch(/Event ID:/);
+  }, 120_000);
 });
 
 describe("the hooks send the secret without exposing it (Q2)", () => {

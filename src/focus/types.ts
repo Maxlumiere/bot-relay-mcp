@@ -44,6 +44,11 @@ export interface FocusCommand {
 export interface FocusDriverContext {
   /** Returns true when `binary` is on the current PATH. Mocked in tests. */
   hasBinary(binary: string): boolean;
+  /**
+   * #107: the ABSOLUTE path of a program the Windows driver starts, or null. Never a bare name: Windows looks in the
+   * working folder first. Production: windowsProgram (src/system-binary.ts). Mocked in tests.
+   */
+  resolveProgram(binary: string): string | null;
   /** Injects a platform override for testing; in production this matches process.platform. */
   platform: FocusPlatform;
 }
