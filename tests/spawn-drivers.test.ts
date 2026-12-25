@@ -496,7 +496,7 @@ describe("spawn_agent input: a Windows drive-letter path, on Windows only", () =
   const FIELDS = ["cwd", "brief_file_path"] as const;
   const DRIVE = ["C:\\Users\\me\\my project", "d:\\work", "C:\\a_b-c.d\\e", "C:\\work\\"];
 
-  it.each(FIELDS)("%s: a drive-letter path is accepted on Windows, and reaches the driver as given", (field) => {
+  it.each(FIELDS)("%s: a drive-letter path is accepted on Windows, and normalizeCwd leaves it as given", (field) => {
     on("win32");
     for (const v of DRIVE) {
       const r = parse({ [field]: v });
@@ -515,7 +515,7 @@ describe("spawn_agent input: a Windows drive-letter path, on Windows only", () =
     }
   });
 
-  it.each(["linux", "darwin"] as const)("on %s a drive-letter path is refused at the boundary, before anything is registered; a POSIX path is accepted", (p) => {
+  it.each(["linux", "darwin"] as const)("on %s a drive-letter path is refused by the schema; a POSIX path is accepted", (p) => {
     on(p);
     for (const field of FIELDS) {
       for (const v of DRIVE) expect(parse({ [field]: v }).success, `${field} ${v}`).toBe(false);
@@ -551,7 +551,7 @@ describe("spawn_agent input: a Windows drive-letter path, on Windows only", () =
   });
 });
 
-describe("spawn_agent on Windows: a caller's folder and brief file must be on this machine", () => {
+describe("spawn_agent on Windows: a network path is not accepted as a caller's folder or brief file", () => {
   const REAL_PLATFORM = process.platform;
   const REAL_PROFILE = process.env.USERPROFILE;
   const on = (p: NodeJS.Platform) => Object.defineProperty(process, "platform", { value: p, configurable: true });

@@ -197,7 +197,7 @@ export function validateBriefPath(raw: string): { path: string } {
   // Allowlist — defense-in-depth even though Zod already checked (the same rule: src/types.ts).
   if (!isSpawnPath(raw)) {
     throw new Error(
-      `brief_file_path contains characters outside the allowlist [A-Za-z0-9_./ -]: "${raw}"`
+      `brief_file_path contains characters outside the allowlist (letters, digits, _ . - space, and the separators): "${raw}"`
     );
   }
   let stat: fs.Stats;

@@ -1332,7 +1332,7 @@
         "type": "string",
         "maxLength": 1024,
         "pattern": "^(?:\\/[A-Za-z0-9_./ -]+|[A-Za-z]:\\\\[A-Za-z0-9_.\\\\ -]+)$",
-        "description": "v2.1.4 (I10): absolute path to a task-brief file the spawned agent should read FIRST. The relay validates that the file exists at spawn time, is readable, and is <=10KB. When set, the default KICKSTART prompt appends a sentence telling the agent to read this file as the canonical source for its task scope — trust-anchored fix for respawned-agent context loss (inbox messages are not durable). macOS only for v2.1.4; Linux/Windows drivers ignore (no KICKSTART on those platforms yet)."
+        "description": "v2.1.4 (I10): absolute path to a task-brief file the spawned agent should read FIRST. The relay validates that the file exists at spawn time, is readable, and is <=10KB. When set, the default KICKSTART prompt appends a sentence telling the agent to read this file as the canonical source for its task scope — trust-anchored fix for respawned-agent context loss (inbox messages are not durable). Works on macOS, Linux and Windows."
       },
       "cli": {
         "type": "string",
