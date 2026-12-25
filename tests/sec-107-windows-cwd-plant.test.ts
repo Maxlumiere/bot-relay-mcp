@@ -27,9 +27,10 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { spawnSync } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import { windowsProgram } from "../src/system-binary.js";
+import { windowsEndTree, type EndLine } from "./_helpers/argv-sampler.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."); // never URL.pathname: it keeps %20
 const WIN = process.platform === "win32";
@@ -81,6 +82,7 @@ try {
   } else if (mode.startsWith("spawn-")) {
     const { spawnAgent } = await import(dist("spawn/dispatcher.js"));
     out.result = spawnAgent({ name: "sec107-agent", role: "probe", capabilities: [], cwd: process.env.SEC107_AGENT_CWD }, undefined, undefined, "win32");
+    out.spawnReturnedAt = Date.now();
   } else if (mode.startsWith("diag-")) {
     // MEASURED, report only: the exact command spawn_agent would start, run NOT detached, its output captured.
     process.env.RELAY_SPAWN_DRY_RUN = "1";
@@ -153,10 +155,22 @@ interface Dirs {
 }
 
 let d: Dirs;
-const started: number[] = [];
+/** A process a child started: its pid, the child that started it, and Date.now() just before and just after that child's run. */
+interface Started { pid: number; parent: number; from: number; to: number }
+const started: Started[] = [];
 
-function killTree(pid: number): void {
-  spawnSync(path.win32.join(process.env.SystemRoot!, "System32", "taskkill.exe"), ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", timeout: 15_000 });
+/**
+ * Ends a recorded process and what it started, only while the number is still that process's: a child of the recorded
+ * parent, created during the recorded run (CLOCK_SLACK_MS says how exactly). NAMED LIMIT: one that has already exited
+ * hides its own children.
+ * Prints what End-Tree said about every process it did not end (a line with a lag is printed by windowsEndTree), and
+ * returns all of it.
+ */
+async function killTree(s: Started): Promise<EndLine[]> {
+  const r = await windowsEndTree(s.pid, s.parent, s);
+  for (const l of r.lines) if (l.word !== "ended" && !/ lag=/.test(l.line)) process.stderr.write(`[sec107] cleanup: ${l.line}\n`);
+  if (!r.ok) process.stderr.write(`[sec107] cleanup: process ${s.pid} could not be ended\n`);
+  return r.lines;
 }
 
 /** Every ".ran" marker under the test's folders, as "<folder>\<plant>" → its content. */
@@ -185,7 +199,9 @@ function childEnv(extra: Record<string, string>): Record<string, string> {
 }
 
 function runChild(mode: string, cwd: string, extra: Record<string, string> = {}): Record<string, unknown> {
+  const from = Date.now();
   const r = spawnSync(process.execPath, [d.child, mode, path.join(REPO, "dist")], { cwd, env: childEnv(extra), encoding: "utf-8", timeout: 60_000 });
+  const to = Date.now();
   let out: Record<string, unknown>;
   try {
     const line = (r.stdout ?? "").split("\n").filter((l) => l.startsWith(JSON_MARK)).pop();
@@ -193,18 +209,40 @@ function runChild(mode: string, cwd: string, extra: Record<string, string> = {})
   } catch {
     throw new Error(`the child printed no JSON (status ${r.status}, error ${r.error?.message ?? "none"}): stdout ${JSON.stringify(r.stdout)} stderr ${JSON.stringify(r.stderr)}`);
   }
-  for (const pid of (out.pids as number[]) ?? []) started.push(pid);
+  out.stderr = r.stderr ?? "";
+  for (const pid of (out.pids as number[]) ?? []) started.push({ pid, parent: r.pid, from, to });
   if (out.threw) throw new Error(`the child threw: ${out.threw}`);
   return out;
 }
 
-/** Waits until the sentinel ran or a plant ran (bounded), then kills every recorded process tree. */
-async function settle(budgetMs = 30_000): Promise<void> {
+/**
+ * How long a detached spawn may take to reach the agent CLI. MEASURED on windows-2022: the whole rows took 13 to 33 s,
+ * and one chain did not arrive within the former 30 s (run 51569175375). It bounds the wait; it is no speed bar. A
+ * spawn that gets slower still passes, so every spawn row PRINTS its time.
+ */
+const REACH_BUDGET_MS = 90_000;
+/** A spawn row's limit: child 60 s + wait 90 s + attached run 60 s + cleanup, so the row's own assertion speaks first. */
+const SPAWN_ROW_LIMIT_MS = 300_000;
+
+/**
+ * Waits until the sentinel ran or a plant ran (bounded), then kills every recorded process tree. With `spawned` (the
+ * child's output) it prints, before any assertion, the time from the spawn's return to the sentinel (the marker's own
+ * write time) and, apart from it, the time the cleanup took.
+ */
+async function settle(budgetMs = REACH_BUDGET_MS, spawned?: Record<string, unknown>): Promise<void> {
   const until = Date.now() + budgetMs;
   while (Date.now() < until && !fs.existsSync(sentinelMarker()) && plantsThatRan().length === 0) await new Promise((r) => setTimeout(r, 200));
   // A plant may run a moment after the sentinel (a later step in the same chain): one more short look.
   await new Promise((r) => setTimeout(r, 1_500));
-  while (started.length) killTree(started.pop()!);
+  const waitEnded = Date.now();
+  while (started.length) await killTree(started.pop()!);
+  const cleanupMs = Date.now() - waitEnded;
+  if (!spawned) return;
+  const returnedAt = Number(spawned.spawnReturnedAt);
+  const reach = fs.existsSync(sentinelMarker())
+    ? `${Math.round(fs.statSync(sentinelMarker()).mtimeMs - returnedAt)} ms from the spawn's return to the agent CLI`
+    : `the agent CLI was not reached in ${waitEnded - returnedAt} ms`;
+  process.stderr.write(`[sec107] timing (${expect.getState().currentTestName}): ${reach}; cleanup ${cleanupMs} ms; plants that ran: ${plantsThatRan().length}\n`);
 }
 
 describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the working folder", () => {
@@ -247,9 +285,55 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
     for (const k of Object.keys(markers())) fs.rmSync(k, { force: true });
   });
 
-  afterAll(() => {
-    while (started.length) killTree(started.pop()!);
+  afterAll(async () => {
+    while (started.length) await killTree(started.pop()!);
   });
+
+  // Windows gives an exited process's number to a new one: a recorded pid may name a stranger by the time of the cleanup.
+  const LONG = "setTimeout(() => {}, 60000)";
+  const runs = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  /** A process started by a child of this test that has since exited, recorded as runChild records it. */
+  const orphan = (): Started => {
+    const from = Date.now();
+    const r = spawnSync(process.execPath, ["-e", `const c = require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(LONG)}], { stdio: "ignore", detached: true }); c.unref(); console.log(c.pid);`], { encoding: "utf-8", timeout: 30_000 });
+    const pid = Number(r.stdout);
+    if (!Number.isInteger(pid) || pid <= 1) throw new Error(`HARNESS: no pid from the starter: ${JSON.stringify([r.status, r.stdout, r.stderr])}`);
+    return { pid, parent: r.pid, from, to: Date.now() };
+  };
+
+  const wordOf = (said: EndLine[], pid: number) => said.find((l) => l.pid === pid)?.word;
+
+  it("the cleanup, KNOWN-GOOD: a process a child started is ended after that child has exited", async () => {
+    const s = orphan();
+    expect(runs(s.pid), "it runs before the cleanup").toBe(true);
+    const said = await killTree(s);
+    // "ended" is the exit seen through the process's own handle. Its number proves nothing afterwards: a new process may have it.
+    expect(wordOf(said, s.pid), `End-Tree said: ${JSON.stringify(said)}`).toBe("ended");
+  }, 60_000);
+
+  it("the cleanup: a recorded pid that is now ANOTHER process's is left alive", async () => {
+    const s = orphan();
+    const bystander = spawn(process.execPath, ["-e", LONG], { stdio: "ignore" });
+    let own: EndLine[] = [];
+    try {
+      const said = await killTree({ ...s, pid: bystander.pid! });
+      expect(wordOf(said, bystander.pid!), `left alone for its parent: ${JSON.stringify(said)}`).toBe("other-parent");
+      await new Promise((r) => setTimeout(r, 500));
+      expect(bystander.exitCode === null && bystander.signalCode === null, "the bystander still runs").toBe(true);
+    } finally {
+      bystander.kill("SIGKILL");
+      own = await killTree(s);
+    }
+    // The row would also pass if NOTHING were ever ended: this one is.
+    expect(wordOf(own, s.pid), `End-Tree said: ${JSON.stringify(own)}`).toBe("ended");
+  }, 60_000);
 
   it("CONTROL: a bare cmd.exe started from the planted folder runs the PLANT (the premise, on this runner)", () => {
     const out = runChild("control-bare-cmd", d.plantedCwd);
@@ -262,14 +346,14 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
    *   1. the REAL spawn (detached, as the relay does it), then a bounded wait for the sentinel or a plant;
    *   2. the EXACT command spawn_agent builds (RELAY_SPAWN_DRY_RUN), run NOT detached, so the chain's own result is
    *      seen. MEASURED on windows-2022 (run 51240868927): a DETACHED powershell sub-driver never reached the agent
-   *      CLI, on the unfixed code and on the fix alike; the same command NOT detached did, in about 0.5 s. That is a
-   *      separate, earlier defect, reported and not fixed here. So the sentinel is REQUIRED from phase 1 only for the
-   *      cmd sub-driver, and from phase 2 always: "no plant ran" can never pass because nothing ran at all.
+   *      CLI, on the unfixed code and on the fix alike; the same command NOT detached did, in about 0.5 s. The
+   *      detached-spawn fix retires the powershell sub-driver as a direct launch (wt, then cmd), so the sentinel is
+   *      REQUIRED from phase 1 on every row, and from phase 2 always: "no plant ran" can never pass because nothing ran.
    * No plant may run in either phase. Returns the working folder the sentinel recorded.
    */
   async function spawnRow(cwd: string, extra: Record<string, string>, detachedMustReach: boolean): Promise<string> {
     const real = runChild("spawn-row", cwd, extra);
-    await settle();
+    await settle(REACH_BUDGET_MS, real);
     const detachedReached = fs.existsSync(sentinelMarker());
     const plantsDetached = plantsThatRan();
     fs.rmSync(sentinelMarker(), { force: true }); // the attached phase must reach the agent CLI on its own (Codex R1 nit)
@@ -283,26 +367,26 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
   }
 
   it.each([
-    ["auto (no RELAY_TERMINAL_APP)", {}, false],
-    ["RELAY_TERMINAL_APP=powershell", { RELAY_TERMINAL_APP: "powershell" }, false],
+    ["auto (no RELAY_TERMINAL_APP)", {}, true],
+    ["RELAY_TERMINAL_APP=powershell", { RELAY_TERMINAL_APP: "powershell" }, true],
     ["RELAY_TERMINAL_APP=cmd", { RELAY_TERMINAL_APP: "cmd" }, true],
   ])("spawn_agent, %s, started from the PLANTED folder: no plant runs, and the real chain reaches the agent CLI", async (_label, extra, detachedMustReach) => {
     expect(await spawnRow(d.plantedCwd, { ...extra, SEC107_AGENT_CWD: d.cleanCwd }, detachedMustReach)).toBe(d.cleanCwd);
-  }, 120_000);
+  }, SPAWN_ROW_LIMIT_MS);
 
   it.each([
     ["RELAY_TERMINAL_APP=cmd", { RELAY_TERMINAL_APP: "cmd" }, true],
-    ["RELAY_TERMINAL_APP=powershell", { RELAY_TERMINAL_APP: "powershell" }, false],
+    ["RELAY_TERMINAL_APP=powershell", { RELAY_TERMINAL_APP: "powershell" }, true],
   ])("spawn_agent, %s, into an agent folder holding plants: no plant runs there (its powershell.exe, its claude.exe)", async (_label, extra, detachedMustReach) => {
     expect(await spawnRow(d.cleanCwd, { ...extra, SEC107_AGENT_CWD: d.agentDir }, detachedMustReach), "the agent CLI started in the agent's folder").toBe(d.agentDir);
-  }, 120_000);
+  }, SPAWN_ROW_LIMIT_MS);
 
   it.each([
     ["RELAY_TERMINAL_APP=cmd", { RELAY_TERMINAL_APP: "cmd" }, true],
-    ["RELAY_TERMINAL_APP=powershell", { RELAY_TERMINAL_APP: "powershell" }, false],
+    ["RELAY_TERMINAL_APP=powershell", { RELAY_TERMINAL_APP: "powershell" }, true],
   ])("spawn_agent, %s, into a folder named with an ampersand, a percent sign and a caret: entered LITERALLY (no expansion, no command split), and no plant runs", async (_label, extra, detachedMustReach) => {
     expect(await spawnRow(d.cleanCwd, { ...extra, SEC107_AGENT_CWD: d.metaAgentDir }, detachedMustReach), "the folder's name taken literally").toBe(d.metaAgentDir);
-  }, 120_000);
+  }, SPAWN_ROW_LIMIT_MS);
 
   it("the spawn probe (is wt.exe installed?) started from the PLANTED folder: no plant runs, and an installed program (cmd.exe) IS found", () => {
     const out = runChild("has-binary", d.plantedCwd);
@@ -331,6 +415,24 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
     expect((out.started as { status?: number })?.status, "the real powershell ran `exit 0`").toBe(0);
   });
 
+  /**
+   * The detached-spawn fix: RELAY_TERMINAL_APP=powershell no longer launches powershell directly (a DETACHED powershell
+   * never reached the agent CLI on windows-2022). It maps to the cmd path, which starts powershell inside it, and the
+   * relay WARNS that it did.
+   */
+  it("RELAY_TERMINAL_APP=powershell maps to the cmd path: the REAL detached spawn reaches the agent CLI, and logs exactly ONE WARN naming the mapping", async () => {
+    // Codex #569 R1: through the real DETACHED launch (spawn-row), never a dry run run attached: the row must not pass
+    // with no agent started. The warning is read from that same spawn's stderr.
+    const out = runChild("spawn-row", d.cleanCwd, { RELAY_TERMINAL_APP: "powershell", SEC107_AGENT_CWD: d.cleanCwd });
+    await settle(REACH_BUDGET_MS, out);
+    const r = out.result as { driverName?: string };
+    expect(plantsThatRan(), `no planted program ran (result ${JSON.stringify(r)})`).toEqual([]);
+    expect(fs.existsSync(sentinelMarker()), `the REAL detached chain reached the agent CLI (result ${JSON.stringify(r)})`).toBe(true);
+    expect(r.driverName, `the driver chosen (result ${JSON.stringify(r)})`).toBe("cmd");
+    const warns = String(out.stderr).split("\n").filter((l) => /\[warn\].*RELAY_TERMINAL_APP=powershell.*cmd/i.test(l));
+    expect(warns, `exactly ONE WARN for the one spawn (stderr ${JSON.stringify(String(out.stderr).slice(-1500))})`).toHaveLength(1);
+  }, SPAWN_ROW_LIMIT_MS);
+
   it("relay open's program is an absolute System32 path", () => {
     const out = runChild("open-driver", d.plantedCwd);
     expect(path.win32.isAbsolute(String(out.command)), `an absolute program path (got ${JSON.stringify(out.command)})`).toBe(true);
@@ -357,8 +459,8 @@ describe.runIf(WIN)("#107 (Windows): no program the relay starts comes from the 
   }, 60_000);
 
   it("a batch wt.cmd FIRST on PATH is never run (pathProgram matches the exact .exe; no PATHEXT, no cmd.exe parse)", async () => {
-    await spawnRow(d.cleanCwd, { SEC107_PATH_FIRST: d.batchDir, SEC107_AGENT_CWD: d.cleanCwd }, false);
-  }, 120_000);
+    await spawnRow(d.cleanCwd, { SEC107_PATH_FIRST: d.batchDir, SEC107_AGENT_CWD: d.cleanCwd }, true);
+  }, SPAWN_ROW_LIMIT_MS);
 
   /**
    * Codex #567 R1 B2 (design ruling): the PATH walk judges REAL paths. An entry whose realpath equals or
