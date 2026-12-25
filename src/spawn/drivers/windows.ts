@@ -31,6 +31,7 @@ import path from "path";
 import type { SpawnAgentInput } from "../../types.js";
 import type { SpawnCommand, SpawnDriver, DriverContext } from "../types.js";
 import { buildChildEnv, normalizeCwd, escapeSingleQuotesPowershell } from "../validation.js";
+import { startsWithTwoSlashesOnWindows, TWO_SLASHES_REFUSAL } from "../../types.js";
 import { resolveInstanceDbPath } from "../../instance.js";
 import { getAgentCliProfile } from "../../agent-cli-profiles.js";
 import { log } from "../../logger.js";
@@ -259,6 +260,8 @@ export const windowsDriver: SpawnDriver = {
     const powershell = ctx.resolveProgram("powershell.exe") as string;
     const program = ctx.resolveProgram(BINARY_FOR[sub]) as string;
 
+    // The CALLER's folder only, so not in normalizeCwd: the user's own profile folder may lawfully be elsewhere.
+    if (input.cwd && startsWithTwoSlashesOnWindows(input.cwd, "win32")) throw new Error(`Windows spawn: cwd ${TWO_SLASHES_REFUSAL}`);
     const cwd = normalizeCwd(input.cwd || process.env.USERPROFILE || "C:\\", "win32");
     // v2.6.1: token no longer flows via env. The hook resolves identity from
     // the per-instance file vault written by handleSpawnAgent before driver
