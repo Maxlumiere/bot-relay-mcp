@@ -16,6 +16,7 @@
  */
 import { randomBytes } from "crypto";
 import fs from "fs";
+import { startsWithTwoSlashesOnWindows, TWO_SLASHES_REFUSAL } from "../types.js";
 import type { SupportedPlatform } from "./types.js";
 
 /**
@@ -187,6 +188,8 @@ export function validateBriefPath(raw: string): { path: string } {
   if (typeof raw !== "string" || raw.length === 0) {
     throw new Error("brief_file_path must be a non-empty string");
   }
+  // Before the file system is asked anything about it.
+  if (startsWithTwoSlashesOnWindows(raw)) throw new Error(`brief_file_path ${TWO_SLASHES_REFUSAL}`);
   if (!raw.startsWith("/")) {
     throw new Error(`brief_file_path must be an absolute path (starts with /); got "${raw}"`);
   }

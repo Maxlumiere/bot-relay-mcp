@@ -296,12 +296,15 @@ describe("v2.6 — relay mint-token CLI", () => {
   // port so the CLI's daemonListening() returns true, then assert the
   // verbatim stderr phrase.
 
-  function bindListener(port: number): Promise<{ close: () => Promise<void> }> {
+  // Listens on port 0 and returns the port the OS gave: a fixed port in the ephemeral range can already be held by
+  // anything on the host (main went red once on EADDRINUSE).
+  function bindListener(): Promise<{ port: number; close: () => Promise<void> }> {
     return new Promise((resolve, reject) => {
       const srv = net.createServer();
       srv.once("error", reject);
-      srv.listen(port, "127.0.0.1", () => {
+      srv.listen(0, "127.0.0.1", () => {
         resolve({
+          port: (srv.address() as net.AddressInfo).port,
           close: () =>
             new Promise<void>((res) => {
               srv.close(() => res());
@@ -313,8 +316,8 @@ describe("v2.6 — relay mint-token CLI", () => {
 
   it("(12) --json still prints the daemon-running advisory to stderr", async () => {
     // Bind a free port so the test is hermetic vs. any real daemon on :3777.
-    const port = 54897;
-    const listener = await bindListener(port);
+    const listener = await bindListener();
+    const port = listener.port;
     try {
       const r = runMint(["json-warn-check", "--role", "agent", "--json"], {
         RELAY_HTTP_PORT: String(port),
@@ -326,7 +329,7 @@ describe("v2.6 — relay mint-token CLI", () => {
       expect(parsed.success).toBe(true);
       expect(parsed.token).toMatch(/^[A-Za-z0-9_-]{43}$/);
       // stderr MUST carry the verbatim phrase from src/cli/mint-token.ts.
-      expect(r.stderr).toContain("Daemon currently running on 127.0.0.1:54897");
+      expect(r.stderr).toContain(`Daemon currently running on 127.0.0.1:${port}`);
       expect(r.stderr).toContain("Token mint applied to live DB.");
     } finally {
       await listener.close();
@@ -334,15 +337,15 @@ describe("v2.6 — relay mint-token CLI", () => {
   });
 
   it("(13) human-readable mode also emits the daemon-running advisory to stderr", async () => {
-    const port = 54896;
-    const listener = await bindListener(port);
+    const listener = await bindListener();
+    const port = listener.port;
     try {
       const r = runMint(["human-warn-check", "--role", "agent"], {
         RELAY_HTTP_PORT: String(port),
       });
       expect(r.status).toBe(0);
       expect(r.stdout).toMatch(/Minted token for new agent/);
-      expect(r.stderr).toContain("Daemon currently running on 127.0.0.1:54896");
+      expect(r.stderr).toContain(`Daemon currently running on 127.0.0.1:${port}`);
       expect(r.stderr).toContain("agent process");
       expect(r.stderr).toContain("must be restarted with the new RELAY_AGENT_TOKEN");
     } finally {

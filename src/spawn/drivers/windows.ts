@@ -8,14 +8,21 @@
  *
  * Fallback chain:
  *   1. wt.exe          — Windows Terminal (modern default on Win10 21H2+/Win11)
- *   2. powershell.exe  — PowerShell window (universal, every Windows install)
- *   3. cmd.exe         — Legacy fallback
+ *   2. cmd.exe         — runs powershell.exe inside it (every Windows install)
+ * powershell.exe is no longer LAUNCHED directly: started detached it never reached the agent CLI on windows-2022
+ * (see WINDOWS_SUB_DRIVERS). RELAY_TERMINAL_APP=powershell maps to cmd, with a WARN.
  *
  * Command construction avoids cmd.exe quoting landmines by NOT using a
  * monolithic command string. Node's child_process.spawn on Windows with
  * shell:false + an args array passes each arg as a discrete CommandLine
  * segment, bypassing cmd.exe's token splitter entirely for wt.exe and
- * powershell.exe. For the cmd.exe fallback, we use `/C` + separate args.
+ * powershell.exe. For the cmd.exe fallback, we use `/K` + separate args, the
+ * PowerShell script passed as -EncodedCommand so cmd parses none of it (#107).
+ *
+ * #107: every program is started by its ABSOLUTE path (ctx.resolveProgram:
+ * powershell.exe and cmd.exe from %SystemRoot%\System32, wt.exe from PATH
+ * without the working folder). Node on Windows looks for a bare name in the
+ * working folder before PATH, so a bare name would run a planted copy.
  *
  * Env-var propagation is done via the `env` field of child_process.spawn
  * (does NOT require embedding in the command line — handled in the dispatcher).
@@ -24,17 +31,25 @@ import path from "path";
 import type { SpawnAgentInput } from "../../types.js";
 import type { SpawnCommand, SpawnDriver, DriverContext } from "../types.js";
 import { buildChildEnv, normalizeCwd, escapeSingleQuotesPowershell } from "../validation.js";
+import { startsWithTwoSlashesOnWindows, TWO_SLASHES_REFUSAL } from "../../types.js";
 import { resolveInstanceDbPath } from "../../instance.js";
 import { getAgentCliProfile } from "../../agent-cli-profiles.js";
+import { log } from "../../logger.js";
 
-const WINDOWS_SUB_DRIVERS = ["wt", "powershell", "cmd"] as const;
+/**
+ * The sub-drivers the picker may LAUNCH, in order. powershell is retired as a direct launch: started DETACHED (as the
+ * dispatcher starts every terminal), powershell.exe never reached the agent CLI on windows-2022, while the same command
+ * attached did, and so did detached cmd (MEASURED; probably a detached child has no console; not measured on a
+ * desktop). cmd starts powershell INSIDE it (absolute path, encoded script), so the vault prelude still runs there.
+ * RELAY_TERMINAL_APP=powershell is still accepted, and maps to cmd with a WARN.
+ */
+const WINDOWS_SUB_DRIVERS = ["wt", "cmd"] as const;
 type WindowsSubDriver = (typeof WINDOWS_SUB_DRIVERS)[number];
 
-// Binary names the dispatcher probes for on PATH. hasBinary() is expected to
-// strip .exe suffixes if needed for Win32 lookup semantics.
+// The programs each sub-driver starts. #107: never started or probed by these bare names (Windows looks for a bare
+// name in the working folder first): ctx.resolveProgram turns each into an ABSOLUTE path, or null when not installed.
 const BINARY_FOR: Record<WindowsSubDriver, string> = {
   wt: "wt.exe",
-  powershell: "powershell.exe",
   cmd: "cmd.exe",
 };
 
@@ -69,18 +84,20 @@ function buildKickstart(
 }
 
 /**
- * Escape a kickstart prompt for embedding inside a cmd.exe `/K "<cmdline>"`
- * argument. cmd's own quote rules around `&&` chains require doubling any
- * literal `"` so the parser doesn't terminate the outer quoted string. We
- * also double `%` to defuse delayed-expansion `%VAR%` substitution.
- *
- * Defensive only — the brief-pointer sentence has no `"` or `%`. Operator
- * content via RELAY_SPAWN_KICKSTART can contain anything; this keeps the
- * shell parse safe.
+ * #107: the cmd sub-driver hands PowerShell its script as -EncodedCommand (base64 of UTF-16LE), so cmd.exe's parser
+ * never sees the agent folder, the vault path or the kickstart: only [A-Za-z0-9+/=]. A folder named with `&`, `%` or
+ * `^` was split or expanded by cmd in the old `cd /D "<folder>" && powershell.exe -Command "..."` form, and doubling
+ * `%` does not escape it on a cmd command line (only in a batch file).
  */
-function escapeForCmdQuoted(raw: string): string {
-  return raw.replace(/%/g, "%%").replace(/"/g, '""');
+function encodePowerShell(script: string): string {
+  return Buffer.from(script, "utf16le").toString("base64");
 }
+
+/** cmd.exe refuses a command line longer than 8191 characters; leave room for cmd's own path and the flags. */
+const CMD_LINE_BUDGET = 7_600;
+
+/** Characters cmd.exe would act on in an unquoted program path (the absolute powershell.exe it starts). */
+const CMD_META = /[&|<>^%!"()\s]/;
 
 /**
  * v2.6.2 — produce a single-line PowerShell snippet that hydrates
@@ -171,15 +188,19 @@ function buildVaultPreludePowerShell(agentName: string): string {
  */
 function isAvailable(ctx: DriverContext, sub: WindowsSubDriver): boolean {
   // Universal: every sub-driver delegates the vault prelude to powershell.
-  if (!ctx.hasBinary("powershell.exe")) return false;
-  return ctx.hasBinary(BINARY_FOR[sub]);
+  if (ctx.resolveProgram("powershell.exe") === null) return false;
+  return ctx.resolveProgram(BINARY_FOR[sub]) !== null;
+}
+
+/** The override as a launchable sub-driver: "powershell" (retired as a direct launch) maps to "cmd". */
+function overrideSub(ctx: DriverContext): WindowsSubDriver | null {
+  if (ctx.terminalOverride === "powershell") return "cmd";
+  return ctx.terminalOverride && (WINDOWS_SUB_DRIVERS as readonly string[]).includes(ctx.terminalOverride) ? (ctx.terminalOverride as WindowsSubDriver) : null;
 }
 
 function pickSubDriver(ctx: DriverContext): WindowsSubDriver | null {
-  if (ctx.terminalOverride && (WINDOWS_SUB_DRIVERS as readonly string[]).includes(ctx.terminalOverride)) {
-    const sub = ctx.terminalOverride as WindowsSubDriver;
-    if (isAvailable(ctx, sub)) return sub;
-  }
+  const wanted = overrideSub(ctx);
+  if (wanted && isAvailable(ctx, wanted)) return wanted;
   for (const sub of WINDOWS_SUB_DRIVERS) {
     if (isAvailable(ctx, sub)) return sub;
   }
@@ -222,12 +243,24 @@ export const windowsDriver: SpawnDriver = {
     }
 
     const sub = pickSubDriver(ctx);
-    if (!sub) {
-      throw new Error(
-        "Windows spawn: no terminal available. wt.exe / powershell.exe / cmd.exe all missing from PATH. Install Windows Terminal (winget install Microsoft.WindowsTerminal) or set RELAY_TERMINAL_APP."
+    if (ctx.terminalOverride === "powershell" && sub === "cmd") {
+      log.warn(
+        "[spawn] RELAY_TERMINAL_APP=powershell: started through cmd, which runs powershell inside it. A powershell window " +
+          "started on its own (detached) did not reach the agent CLI on Windows, so it is no longer launched directly."
       );
     }
+    if (!sub) {
+      throw new Error(
+        "Windows spawn: no terminal available. Every sub-driver needs powershell.exe (under %SystemRoot%\\System32), and wt.exe (on PATH) or cmd.exe (under %SystemRoot%\\System32); one of them is missing. Install Windows Terminal (winget install Microsoft.WindowsTerminal) or set RELAY_TERMINAL_APP."
+      );
+    }
+    // #107: ABSOLUTE paths only (isAvailable checked both resolve). Never a bare name: Windows would look in the
+    // relay's working folder, and cmd.exe in the agent's folder, before PATH.
+    const powershell = ctx.resolveProgram("powershell.exe") as string;
+    const program = ctx.resolveProgram(BINARY_FOR[sub]) as string;
 
+    // The CALLER's folder only, so not in normalizeCwd: the user's own profile folder may lawfully be elsewhere.
+    if (input.cwd && startsWithTwoSlashesOnWindows(input.cwd, "win32")) throw new Error(`Windows spawn: cwd ${TWO_SLASHES_REFUSAL}`);
     const cwd = normalizeCwd(input.cwd || process.env.USERPROFILE || "C:\\", "win32");
     // v2.6.1: token no longer flows via env. The hook resolves identity from
     // the per-instance file vault written by handleSpawnAgent before driver
@@ -270,51 +303,32 @@ export const windowsDriver: SpawnDriver = {
           inner += ` '${escapeSingleQuotesPowershell(kickstart)}'`;
         }
         if (prelude) inner = `${prelude} ${inner}`;
-        exec = "wt.exe";
-        args = ["-d", cwd, "powershell.exe", "-NoExit", "-Command", inner];
-        break;
-      }
-      case "powershell": {
-        // powershell -NoExit -Command "[<prelude>] Set-Location -LiteralPath '<cwd>'; claude [kickstart]"
-        // -NoExit keeps the window open after claude exits (matches terminal-
-        // emulator convention on other platforms).
-        // v1.9.1 defense-in-depth: cwd quote-escape uses the central helper
-        // (PowerShell's `''` doubling rule) so a future zod relaxation does
-        // not silently create injection surface.
-        // v2.1.5: kickstart is embedded inside the same -Command string as a
-        // PowerShell single-quoted positional arg to claude. PS single-quotes
-        // are literal except for the `''` escape, so this is the safest form.
-        // v2.6.2: prelude prepended; runs in the same PowerShell process so
-        // $env:RELAY_AGENT_TOKEN is set before `claude` is invoked.
-        let inner = `Set-Location -LiteralPath '${escapeSingleQuotesPowershell(cwd)}'; claude`;
-        if (kickstart) {
-          inner += ` '${escapeSingleQuotesPowershell(kickstart)}'`;
-        }
-        if (prelude) inner = `${prelude} ${inner}`;
-        exec = "powershell.exe";
-        args = ["-NoExit", "-Command", inner];
+        exec = program;
+        args = ["-d", cwd, powershell, "-NoExit", "-Command", inner];
         break;
       }
       case "cmd": {
-        // v2.6.2 — delegate the inner shell to powershell.exe so the vault
-        // prelude can run before claude (cmd.exe doesn't have native
-        // equivalents to PS's Get-Content / regex match). Brief Option A:
-        // single PowerShell source of truth across all 3 Windows sub-drivers.
-        // The cmd /K window stays open after powershell exits, matching the
-        // existing /K convention.
-        // /K is its own argv element, the compound "cd /D <cwd> && powershell.exe ..."
-        // is a single argv string. Inner powershell content has no `"` chars
-        // (PS single-quoted literals), so escapeForCmdQuoted is a no-op for
-        // legitimate input — defense-in-depth only.
+        // v2.6.2: cmd delegates the inner shell to powershell so the vault prelude runs before claude (cmd has no
+        // native Get-Content / regex match): one PowerShell source of truth across the 3 sub-drivers. /K keeps the
+        // window open after powershell exits.
+        // #107: cmd starts powershell by its ABSOLUTE path (a bare powershell.exe was found in the agent's folder
+        // first, after `cd /D`), and the script goes as -EncodedCommand, so the folder is entered by Set-Location
+        // -LiteralPath inside PowerShell and cmd parses none of it. Each argument is its own argv element with no
+        // space or quote, so Node passes them to cmd unquoted.
         let psInner = `Set-Location -LiteralPath '${escapeSingleQuotesPowershell(cwd)}'; claude`;
         if (kickstart) {
           psInner += ` '${escapeSingleQuotesPowershell(kickstart)}'`;
         }
         if (prelude) psInner = `${prelude} ${psInner}`;
-        const psInnerEscaped = escapeForCmdQuoted(psInner);
-        const inner = `cd /D "${cwd}" && powershell.exe -NoExit -Command "${psInnerEscaped}"`;
-        exec = "cmd.exe";
-        args = ["/K", inner];
+        if (CMD_META.test(powershell)) {
+          throw new Error(`Windows spawn (cmd): the powershell path ${JSON.stringify(powershell)} holds a character cmd.exe would act on; check SystemRoot, or use Windows Terminal (wt).`);
+        }
+        const encoded = encodePowerShell(psInner);
+        if (program.length + powershell.length + encoded.length > CMD_LINE_BUDGET) {
+          throw new Error(`Windows spawn (cmd): the command would exceed cmd.exe's 8191-character line (a long RELAY_SPAWN_KICKSTART?); shorten it, or use Windows Terminal (wt).`);
+        }
+        exec = program;
+        args = ["/K", powershell, "-NoExit", "-EncodedCommand", encoded];
         break;
       }
     }

@@ -29,7 +29,8 @@ import { SpawnAgentSchema } from "../src/types.js";
 
 function makeCtx(available: string[] = [], terminalOverride: string | null = null): DriverContext {
   const set = new Set(available);
-  return { hasBinary: (n) => set.has(n), terminalOverride };
+  // #107: the Windows driver starts what resolveProgram returns (an absolute path); here a mock path per name.
+  return { hasBinary: (n) => set.has(n), resolveProgram: (n) => (set.has(n) ? `C:\\Mock\\${n}` : null), terminalOverride };
 }
 
 /** Build via the schema (fills the cli default), like the MCP boundary. */

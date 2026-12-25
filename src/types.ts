@@ -204,6 +204,15 @@ const SPAWN_CWD_FORBIDDEN = /[`;$&|<>"'*?\n\r\t\0]/;
 const SPAWN_BRIEF_PATH_PATTERN = /^\/[A-Za-z0-9_./ -]+$/;
 const SPAWN_BRIEF_PATH_FORBIDDEN = SPAWN_CWD_FORBIDDEN;
 
+/**
+ * On Windows a path that starts with two slashes, of either kind, does not name a folder on this machine. A caller's
+ * folder and brief file must, so it is refused there. Elsewhere two leading slashes mean the same as one.
+ */
+export function startsWithTwoSlashesOnWindows(v: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "win32" && /^[\\/]{2}/.test(v);
+}
+export const TWO_SLASHES_REFUSAL = "must not start with two slashes on Windows: it must be on this machine";
+
 export const SpawnAgentSchema = z.object({
   name: z.string()
     .min(1).max(64)
@@ -222,6 +231,7 @@ export const SpawnAgentSchema = z.object({
     .max(1024)
     .regex(SPAWN_CWD_PATTERN, "cwd must be an absolute path (starts with /) containing only [A-Za-z0-9_./ -]")
     .refine((v) => !SPAWN_CWD_FORBIDDEN.test(v), "cwd contains a forbidden character (shell metachar or control char)")
+    .refine((v) => !startsWithTwoSlashesOnWindows(v), `cwd ${TWO_SLASHES_REFUSAL}`)
     .optional()
     .describe("Absolute path working directory for the new terminal. Defaults to user's home."),
   initial_message: z.string().max(10000).optional().describe("Optional message to queue for the new agent before it spawns. It will see this on session start."),
@@ -229,6 +239,7 @@ export const SpawnAgentSchema = z.object({
     .max(1024)
     .regex(SPAWN_BRIEF_PATH_PATTERN, "brief_file_path must be an absolute POSIX path matching [A-Za-z0-9_./ -] (no shell metachars)")
     .refine((v) => !SPAWN_BRIEF_PATH_FORBIDDEN.test(v), "brief_file_path contains a forbidden character (shell metachar or control char)")
+    .refine((v) => !startsWithTwoSlashesOnWindows(v), `brief_file_path ${TWO_SLASHES_REFUSAL}`)
     .optional()
     .describe("v2.1.4 (I10): absolute path to a task-brief file the spawned agent should read FIRST. The relay validates that the file exists at spawn time, is readable, and is <=10KB. When set, the default KICKSTART prompt appends a sentence telling the agent to read this file as the canonical source for its task scope — trust-anchored fix for respawned-agent context loss (inbox messages are not durable). macOS only for v2.1.4; Linux/Windows drivers ignore (no KICKSTART on those platforms yet)."),
   // v2.17.0 (P2 — LLM-agnostic spawn): which agent CLI to launch. A registered
