@@ -11,7 +11,7 @@ const LIB = "tests/_helpers/argv-sampler.ts";
 const ARGV = "tests/argv-sampler.test.ts";
 const original = { [SEC]: fs.readFileSync(SEC, "utf-8"), [LIB]: fs.readFileSync(LIB, "utf-8") };
 const change = (file, from, to) => {
-  const s = fs.readFileSync(file, "utf-8");
+  const s = fs.readFileSync(file, "utf-8").replaceAll("\r\n", "\n"); // a Windows checkout has CRLF
   if (s.split(from).length !== 2) throw new Error(`found ${s.split(from).length - 1} times in ${file}: ${from}`);
   fs.writeFileSync(file, s.replace(from, () => to));
 };
