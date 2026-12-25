@@ -35,11 +35,11 @@ Reporters who prefer attribution here can request entries as part of the disclos
 
 ### What the plaintext audit column holds (`audit_log.params_summary`)
 
-`params_summary` is never encrypted. For a tool call it holds the names and ids in the call, a task's title, the event and host of a webhook, and the LENGTH of a message's text (`content_len`), not the text. `params_json`, encrypted when a keyring is set, holds the tool, the caller, the source and the outcome; it does not hold the text either.
+`params_summary` is never encrypted. For a tool call it holds the names and ids in the call, an agent's role, a task's title, the event and host of a webhook, and the LENGTH of a message's text (`content_len`), not the text. A value of the wrong type is left out. `params_json`, encrypted when a keyring is set, holds the tool, the caller, the source and the outcome (for a rate-limited call: a copy of `params_summary`); it does not hold the text either.
 
 Up to and including 4.0.0 the column also held the first 40 characters of a message's text and the first 80 of a webhook's URL. Rows written then keep them until the audit retention removes them (default 90 days, env `RELAY_AUDIT_LOG_RETENTION_DAYS`; with 0 they are never removed), and so does every backup that holds those rows.
 
-A task's title is plaintext by design, here and in `tasks.title`: do not put a secret in it.
+A task's title and an agent's role are plaintext by design, here and in `tasks.title` and `agents.role`: do not put a secret in them.
 
 ### CSRF is skipped on loopback-dev permissive mode (v2.2.1)
 

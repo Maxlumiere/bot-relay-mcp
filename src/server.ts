@@ -599,7 +599,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
           "When to use: reactive integrations, Slack notifier, audit pipeline, dashboard refresher. For polling-style observation prefer `get_standup` or `peek_inbox_version`. For local UIs the bundled `/dashboard` already consumes the live event stream.\n\n" +
           "Behavior: stores the subscription + optional HMAC `secret` (encrypted at rest with the same keyring the message body uses, v2.1 Phase 4p). Each delivery POSTs the event JSON with `X-Relay-Delivery-ID` + `X-Relay-Idempotency-Key` headers and an `X-Relay-Signature` HMAC-SHA256 if a secret was registered. Outbound URLs are SSRF-validated against the cloud-metadata + private-IP blocklist (v1.10). Events: `message.sent` | `message.broadcast` | `task.posted` | `task.accepted` | `task.completed` | `task.rejected` | `channel.message_posted` | `agent.unregistered` | `agent.spawned` | `'*'`. Optional `filter` (agent name) narrows by sender/recipient.\n\n" +
           "Returns: `{ success: true, webhook_id, url_host, event, filter, has_secret: boolean, resolved_ips: string[], note }`. `url_host` is the host only: keep the full URL yourself, no tool returns it.\n\n" +
-          "Errors: `AUTH_FAILED` (caller needs `webhooks` capability), `URL_BLOCKED` (SSRF target), `INVALID_INPUT`, `RATE_LIMITED`.",
+          "Errors: `AUTH_FAILED` (caller needs `webhooks` capability), `SSRF_REFUSED` (SSRF target), `INVALID_INPUT`, `RATE_LIMITED`.",
         inputSchema: zodToJsonSchema(RegisterWebhookSchema),
       },
       {
@@ -808,8 +808,10 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
       "target_agent_name", "revoker_name", "webhook_id", "event_type",
     ];
     const picked: Record<string, any> = {};
+    // Strings only: every schema has a string under each of these keys. The arguments are not validated yet, so any
+    // other value could hold anything, a message's text included. When the schema refuses it, the row's error names it.
     for (const k of keys) {
-      if (k in args) picked[k] = typeof args[k] === "string" ? args[k].slice(0, 80) : args[k];
+      if (typeof args[k] === "string") picked[k] = args[k].slice(0, 80);
     }
     // A webhook is named by its host: its URL may itself be the credential (src/url-host.ts).
     if ("url" in args) picked.url_host = hostOnly(args.url);

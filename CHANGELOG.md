@@ -9,15 +9,19 @@
   changes. For many services the full address is itself the credential, so no tool returns it: keep it yourself, or read
   it in the dashboard, signed in. To tell apart two webhooks on one host, use their ids. Registering, delivering and
   deleting work as before.
-- **Changed:** the relay's log lines about a webhook name it by its id and host, and the errors of a redirect name the
-  hop and the host.
+- **Changed:** the relay's log lines about a webhook name it by its id and host, and the error of a refused redirect
+  names the hop and the host. A connection error may also show the IP and port it could not reach.
+- **Changed:** a call recorded with `RELAY_RECORD_TRAFFIC` (off by default) holds a webhook's address as scheme and host.
+  Replaying a recording from an older build shows a difference on the two tools above.
 - **Fixed (docs):** the descriptions of `list_webhooks` and `delete_webhook` now say who may call them: an agent with the
-  `webhooks` capability, for any webhook. The rule itself is unchanged.
+  `webhooks` capability, for any webhook. The rule itself is unchanged. `register_webhook` names the error code it
+  returns for a refused address, `SSRF_REFUSED`.
 - **Security:** the audit log's plaintext column (`audit_log.params_summary`) no longer takes the first 40 characters of a
-  message's text, only its length, and it names a webhook by its host. Rows already written are not changed: they, and the
-  backups that hold them, keep the start of a message's text and up to 80 characters of a webhook's address. The audit
-  retention removes the rows (90 days by default; with `RELAY_AUDIT_LOG_RETENTION_DAYS=0`, never). SECURITY.md said that
-  `params_json` holds the full text; it does not, and the section is corrected.
+  message's text, only its length. It names a webhook by its host, and leaves out a value of the wrong type. Rows already
+  written are not changed: they, and the backups that hold them, keep the start of a message's text and up to 80
+  characters of a webhook's address. The audit retention removes the rows (90 days by default; with
+  `RELAY_AUDIT_LOG_RETENTION_DAYS=0`, never). SECURITY.md said that `params_json` holds the full text; it does not, and
+  the section is corrected.
 
 ### Relay mail reaches a session inside a frame, under the relay's notice
 
