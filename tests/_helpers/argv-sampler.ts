@@ -18,6 +18,9 @@
  * itself spawns no children: that is context, not the guarantee).
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 /**
  * stop()'s ONE deadline, PRE-REGISTERED, the same on every OS: every attempt on every observer, and
@@ -169,16 +172,34 @@ export async function killObserverTree(p: ChildProcess, run: RunHelper = untrack
   }
 }
 
+let clockFile: string | null = null;
+/**
+ * One end of a time window that a Windows process's creation time must fall in: "from" is read just before the start,
+ * "to" just after it. On Windows it is the write time of a small file, so both ends and the creation time come from
+ * Windows. Date.now() will not do there: MEASURED on windows-2022 (run 51771984807), it lay behind the creation time of
+ * a process that had already started, by 2 to 6 ms, in every repeat of 2 of 3 jobs. Why is not known.
+ * Rounded outwards, because a creation time is cut to whole milliseconds and a write time is not. The write time, never
+ * the file's own creation time: Windows can give a file made again under the same name its old one. A file that cannot
+ * be written throws. The folder is this worker's own (os.tmpdir() is, under the suite's setup).
+ */
+export function windowClock(end: "from" | "to"): number {
+  if (process.platform !== "win32") return Date.now();
+  clockFile ??= path.join(fs.mkdtempSync(path.join(os.tmpdir(), "window-clock-")), "now");
+  fs.writeFileSync(clockFile, end);
+  const t = fs.statSync(clockFile).mtimeMs;
+  return end === "from" ? Math.floor(t) : Math.ceil(t);
+}
+
 /**
  * An observer's life, for the Windows child window: from just BEFORE its spawn to its exit event (null while it lives).
- * Both, like a process's creation time, are the system clock's.
+ * Both are windowClock's.
  */
 const LIFE = new WeakMap<ChildProcess, { from: number; to: number | null }>();
-/** Records an observer's life. `before`: Date.now() taken before its spawn. */
+/** Records an observer's life. `before`: windowClock("from") taken before its spawn. */
 export function recordLife(p: ChildProcess, before: number): void {
   const life: { from: number; to: number | null } = { from: before, to: null };
   LIFE.set(p, life);
-  p.once("exit", () => (life.to = Date.now()));
+  p.once("exit", () => (life.to = windowClock("to")));
 }
 const hasExited = (p: ChildProcess): boolean => p.exitCode !== null || p.signalCode !== null;
 
@@ -291,7 +312,7 @@ export async function windowsTreeGone(p: ChildProcess, run: RunHelper, budget: (
 /** An EXITED observer's life. One never recorded has an empty life: no process counts as its child. */
 function lifeOf(p: ChildProcess): { from: number; to: number } {
   const l = LIFE.get(p);
-  return l ? { from: l.from, to: l.to ?? Date.now() } : { from: 0, to: -1 };
+  return l ? { from: l.from, to: l.to ?? windowClock("to") } : { from: 0, to: -1 };
 }
 
 /** Windows: the pids naming `pid` as their parent and created during `life` (a process created before or after it
@@ -632,7 +653,7 @@ export function startArgvSampler(
     );
   };
   const startObserver = (cmd: string, args: string[]): Observer => {
-    const before = Date.now();
+    const before = windowClock("from");
     const p = spawn(cmd, args, { stdio: ["pipe", "pipe", "ignore"], detached: process.platform !== "win32", windowsHide: true });
     track(p);
     recordLife(p, before);
