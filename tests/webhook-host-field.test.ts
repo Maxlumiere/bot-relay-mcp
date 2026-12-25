@@ -34,6 +34,8 @@ const { _setWebhookDnsLookupForTests } = await import("../src/url-safety.js");
 const { fireWebhooks, processDueWebhookRetries } = await import("../src/webhooks.js");
 const { startHttpServer } = await import("../src/transport/http.js");
 const { createServer } = await import("../src/server.js");
+const { recordCall, _resetTrafficRecorderForTests } = await import("../src/transport/traffic-recorder.js");
+const { RegisterWebhookSchema } = await import("../src/types.js");
 const db = await import("../src/db.js");
 
 const SECRETS = ["uSeRqQzZyY", "pAsSwWxXvV", "PaThKkJjHhGg", "QuErYmMnNoOp", "LoCaTiOnRrSs"] as const;
@@ -47,6 +49,21 @@ function pieces(text: string): string[] {
   return found;
 }
 const answer = (r: { content: Array<{ text: string }> }) => ({ text: r.content[0].text, json: JSON.parse(r.content[0].text) });
+
+/** An MCP client on a server in this process. */
+async function withClient<T>(use: (client: Client) => Promise<T>): Promise<T> {
+  const [mine, theirs] = InMemoryTransport.createLinkedPair();
+  const server = createServer();
+  await server.connect(theirs);
+  const client = new Client({ name: "webhook-host-field", version: "0" }, { capabilities: {} });
+  await client.connect(mine);
+  try {
+    return await use(client);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+}
 
 const servers: http.Server[] = [];
 async function serve(handler: http.RequestListener): Promise<number> {
@@ -109,12 +126,7 @@ describe("the tools' answers", () => {
   });
 
   it("the tools' descriptions name url_host, and who may call them", async () => {
-    const [mine, theirs] = InMemoryTransport.createLinkedPair();
-    const server = createServer();
-    await server.connect(theirs);
-    const client = new Client({ name: "webhook-host-field", version: "0" }, { capabilities: {} });
-    await client.connect(mine);
-    try {
+    await withClient(async (client) => {
       const { tools } = await client.listTools();
       const text = (name: string) => tools.find((t) => t.name === name)?.description ?? "";
       for (const name of ["register_webhook", "list_webhooks"]) {
@@ -124,10 +136,7 @@ describe("the tools' answers", () => {
       for (const name of ["list_webhooks", "delete_webhook"]) expect(text(name), name).toMatch(/Auth: [^.]*`webhooks` capability/);
       expect(text("list_webhooks")).not.toMatch(/any registered agent/);
       expect(text("delete_webhook")).not.toMatch(/registrant/);
-    } finally {
-      await client.close();
-      await server.close();
-    }
+    });
   });
 });
 
@@ -227,6 +236,58 @@ describe("the errors of a redirect", () => {
   it("a Location that does not parse: neither the header nor the parser's words", async () => {
     const r = await post(() => `http://[${LOCATION}`);
     expect(r.error).toBe("invalid Location header");
+  });
+});
+
+describe("a recorded call (RELAY_RECORD_TRAFFIC)", () => {
+  /** Runs `during` with the recorder on; returns the file's text and its lines. */
+  const record = async (during: () => unknown) => {
+    const file = path.join(DIR, "traffic.jsonl");
+    fs.rmSync(file, { force: true });
+    process.env.RELAY_RECORD_TRAFFIC = file;
+    _resetTrafficRecorderForTests();
+    try {
+      await during();
+    } finally {
+      delete process.env.RELAY_RECORD_TRAFFIC;
+      _resetTrafficRecorderForTests();
+    }
+    const text = fs.readFileSync(file, "utf8");
+    return { text, lines: text.trim().split("\n").map((l) => JSON.parse(l) as { tool: string; args: Record<string, unknown>; response: { isError?: boolean } }) };
+  };
+  const one = async (tool: string, args: Record<string, unknown>) => (await record(() => recordCall({ tool, args, response: {}, transport: "stdio" }))).lines[0].args;
+
+  it("register_webhook, accepted and refused: scheme and host, and no other piece of the address", async () => {
+    const { text, lines } = await withClient(async (client) => {
+      const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args }) as Promise<{ content: Array<{ text: string }> }>;
+      const { agent_token } = answer(await call("register_agent", { name: "recorded", role: "r", capabilities: ["webhooks"] })).json;
+      return record(async () => {
+        await call("register_webhook", { url: address("127.0.0.1:9"), event: "message.sent", agent_token });
+        delete process.env.RELAY_ALLOW_PRIVATE_WEBHOOKS;
+        await call("register_webhook", { url: address("169.254.169.254"), event: "message.sent", agent_token });
+      });
+    });
+    expect(lines.map((l) => [l.tool, l.args.url, l.args.event, !!l.response.isError])).toEqual([
+      ["register_webhook", "http://127.0.0.1/", "message.sent", false],
+      ["register_webhook", "http://169.254.169.254/", "message.sent", true],
+    ]);
+    expect(pieces(text)).toEqual([]);
+  });
+  it.each([
+    ["a name", "hooks.example.test:8443", "http://hooks.example.test/"],
+    ["an IPv4 address", "192.0.2.7:8443", "http://192.0.2.7/"],
+    ["an IPv6 address", "[2001:db8::7]:8443", "http://[2001:db8::7]/"],
+  ])("what is recorded for %s still passes register_webhook's schema, so it can be replayed", async (_what, host, recorded) => {
+    const args = await one("register_webhook", { url: address(host), event: "message.sent" });
+    expect(args.url).toBe(recorded);
+    expect(RegisterWebhookSchema.safeParse(args).success).toBe(true);
+  });
+  it.each([["no host", `mailto:${PATH_}`], ["not a URL", `http://[${PATH_}`], ["not a string", [address("a.test")]]])("register_webhook, %s: redacted", async (_what, url) => {
+    expect(await one("register_webhook", { url, event: "message.sent" })).toEqual({ url: "<REDACTED>", event: "message.sent" });
+  });
+  it("KNOWN-GOOD: another tool's arguments are recorded unchanged", async () => {
+    const args = { from: "a", to: "b", content: address("a.test"), url: address("b.test") };
+    expect(await one("send_message", args)).toEqual(args);
   });
 });
 

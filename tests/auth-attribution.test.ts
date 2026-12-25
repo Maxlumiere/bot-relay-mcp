@@ -252,6 +252,23 @@ describe("v2.1 Phase 4q MED #3 — audit + rate-limit attribution", () => {
     }
   });
 
+  it("(7) a value that is not a string adds none of its text to the row: an accepted call and a refused one", async () => {
+    const tok = await register("shape-writer", ["webhooks"]);
+    await register("shape-reader", []);
+    const text = "ZqXwVyKjHgFdSpOiUzTrEwQmNbLk";
+    // `title` is not an argument of send_message: the call is accepted without it.
+    expect((await rpc("send_message", { from: "shape-writer", to: "shape-reader", content: "hi", title: { content: text } }, tok)).success).toBe(true);
+    expect((await rpc("send_message", { from: "shape-writer", to: ["shape-reader", text], content: "hi" }, tok)).success).toBe(false);
+    expect((await rpc("register_webhook", { url: [`https://hooks.example.test/${text}`], event: "message.sent" }, tok)).success).toBe(false);
+    const sent = rawRows("send_message");
+    const hooks = rawRows("register_webhook");
+    expect([sent.length, hooks.length]).toEqual([2, 1]);
+    expect(pieces(JSON.stringify([sent, hooks]), text)).toEqual([]);
+    // KNOWN-GOOD: the strings beside it are still there.
+    expect(JSON.parse(sent[0].params_summary)).toMatchObject({ from: "shape-writer", to: "shape-reader", content_len: 2 });
+    expect(JSON.parse(hooks[0].params_summary)).toEqual({ event: "message.sent", url_host: null });
+  });
+
   it("(3) register_agent bootstrap audit: agent_name records the new name being registered", async () => {
     const r = await rpc("register_agent", { name: "bootstrap-3", role: "r", capabilities: [] });
     expect(r.success).toBe(true);
