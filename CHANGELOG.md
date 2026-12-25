@@ -25,8 +25,9 @@
   these characters in such a value now becomes `?`. The wake-coverage line stays on one line the same way.
 - **Changed:** the WRONG INSTANCE banner and the Stop hook's watch re-arm text withhold a DB path that is not one line,
   and say so.
-- **Fixed (security):** every other line the hooks print with a value in it, on stdout or stderr, is one line too, and
-  at most 2048 bytes. A longer one is cut and says so. A very long value could use up a hook's whole time.
+- **Fixed (security):** every other status line the hooks print with a value in it, on stdout or stderr, is one line too.
+  It is cut after 2048 bytes and says so. Mail, tasks, the team map and the watch re-arm text keep their own rules. A
+  very long value could use up a hook's whole time.
 - **Changed:** the command shown to release a dead binding puts the path in single quotes, so a shell runs nothing in it.
 - **Fixed:** the Stop hook withheld its re-arm command for a path with a no-break space. It gives it now, and when it
   withholds one it names the part: the DB path or the relay CLI's.
