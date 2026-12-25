@@ -47,7 +47,7 @@ async function holdWriteLock(capMs: number): Promise<{ release: () => Promise<vo
     `const { parentPort, workerData } = require("worker_threads");
      const Database = require(workerData.bsq);
      const c = new Database(workerData.db);
-     c.pragma("busy_timeout = 0");
+     c.pragma("busy_timeout = 5000"); // it waits: the flush of earlier refusals can hold the lock at this instant
      c.exec("BEGIN IMMEDIATE");
      parentPort.postMessage("held");
      let done = false;
