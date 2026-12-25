@@ -12,6 +12,11 @@
 - **Security:** the two accepted `serveStatic` advisories are retired: GHSA-frvp-7c67-39w9 (fixed in 2.0.5) and
   GHSA-rmxm-3fg6-px4f (fixed in 2.1.3).
 
+### Stricter folder check on Windows
+
+- **Security (Windows):** spawn_agent checks `cwd` and `brief_file_path` more strictly, before anything is registered or
+  read. With no `cwd`, your own profile folder is used as before. macOS and Linux are unchanged.
+
 ### Relay mail reaches a session inside a frame, under the relay's notice
 
 - **Security:** the SessionStart hook prints pending mail inside a frame another agent cannot forge. The block opens
