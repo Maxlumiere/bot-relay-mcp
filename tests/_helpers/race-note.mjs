@@ -4,8 +4,10 @@
 // See LICENSE for full terms.
 
 /**
- * What the Windows race row records when a system tool fails (ruling 0790fe13). SEEN on windows-2022: PowerShell exits 1
- * with no output for 1 of 8 racing readers. The open question is whether our script had started. So every PowerShell
+ * What the Windows race row records when a system tool fails (ruling 0790fe13). SEEN on windows-2022: PowerShell exited 1
+ * with no output for 1 of 8 racing readers. FOUND since: another test's helper (tests/_helpers/argv-sampler.ts) killed
+ * by the number of a process that had already exited, and Windows had given that number to a racer or its PowerShell
+ * (probe job 159256758403; fixed in #584). The record stays, to explain any NEW failure of the row: every PowerShell
  * script gets one line in front, which writes STARTED; the line is taken off stdout again, and src sees what it sees
  * without the wrapper. It RECORDS only: it retries nothing and changes no result.
  *
