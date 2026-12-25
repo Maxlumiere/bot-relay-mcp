@@ -121,6 +121,22 @@ async function expiredGraceAgent(name: string): Promise<string> {
   return oldToken;
 }
 
+describe("this file's own lock holder", () => {
+  it("waits for a lock that another connection holds for a moment, and then holds it", async () => {
+    const blocker = await holdWriteLock(1_500); // lets go at its cap, in its own thread
+    const holder = await holdWriteLock(10_000).catch((e: Error) => e);
+    await blocker.release(); // at once when the holder failed
+    if (holder instanceof Error) throw holder;
+    const other = new (createRequire(import.meta.url)(BSQ))(DB_PATH, { timeout: 0 });
+    try {
+      expect(() => other.exec("BEGIN IMMEDIATE"), "the holder said held, and another connection got the lock").toThrow(/locked/);
+    } finally {
+      other.close();
+      await holder.release();
+    }
+  }, 30_000);
+});
+
 describe("item 6, review R1 #6: the piggyback tick runs after authentication and never waits on a held lock", () => {
   // R4 P3-6: an HTTP round trip measures the scheduler and the loopback too, not only a lock wait. The broken behaviour
   // waits busy_timeout (5000 ms) on the held lock; the bound is 1000 ms (5x below that, far above a loaded runner's
