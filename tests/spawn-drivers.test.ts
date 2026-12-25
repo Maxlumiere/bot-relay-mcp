@@ -527,7 +527,7 @@ describe("spawn_agent input: a Windows drive-letter path, on Windows only", () =
     on("win32");
     const bad = [
       "C:", "C:\\", "C:work", "C:/work", "1:\\work", "CC:\\work", " C:\\work", "work\\sub", "\\work",
-      "\\\\host\\share", "\\\\?\\C:\\work", "\\\\.\\pipe\\x", "C:\\file.txt:stream", "C:\\work\n", "C:\\caf\u00e9",
+      "//host/share", "\\\\host\\share", "\\\\?\\C:\\work", "\\\\.\\pipe\\x", "C:\\file.txt:stream", "C:\\work\n", "C:\\caf\u00e9",
       ...[..."`;$&|<>\"'*?\n\r\t\0%^!(){}[]~#@,+="].map((c) => `C:\\a${c}b`),
     ];
     for (const v of bad) expect(parse({ [field]: v }).success, JSON.stringify(v)).toBe(false);
@@ -543,9 +543,76 @@ describe("spawn_agent input: a Windows drive-letter path, on Windows only", () =
     vi.spyOn(fs, "accessSync").mockImplementation(() => undefined);
     on("win32");
     expect(validateBriefPath(v)).toEqual({ path: v });
-    for (const bad of ["C:brief.md", "\\\\host\\share\\brief.md", "C:\\a;b.md", "C:/work/brief.md"]) expect(() => validateBriefPath(bad), bad).toThrow(/absolute|allowlist/);
+    for (const bad of ["C:brief.md", "//host/share/brief.md", "\\\\host\\share\\brief.md", "C:\\a;b.md", "C:/work/brief.md"]) {
+      expect(() => validateBriefPath(bad), bad).toThrow(/absolute|allowlist|two slashes/);
+    }
     on("linux");
     expect(() => validateBriefPath(v)).toThrow(/absolute/);
+  });
+});
+
+describe("spawn_agent on Windows: a caller's folder and brief file must be on this machine", () => {
+  const REAL_PLATFORM = process.platform;
+  const REAL_PROFILE = process.env.USERPROFILE;
+  const on = (p: NodeJS.Platform) => Object.defineProperty(process, "platform", { value: p, configurable: true });
+  afterEach(() => {
+    on(REAL_PLATFORM);
+    if (REAL_PROFILE === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = REAL_PROFILE;
+    vi.restoreAllMocks();
+  });
+  const parse = (over: Record<string, unknown>) => SpawnAgentSchema.safeParse({ name: "w", role: "r", ...over });
+  const FIELDS = ["cwd", "brief_file_path"] as const;
+  const REFUSED = ["//host/share", "//host/share/sub dir", "//./pipe/x", "///host/share"];
+  const MIXED = ["\\\\host\\share", "/\\host/share", "\\/host/share"];
+  const RULE = /two slashes/;
+
+  it.each(FIELDS)("%s: the schema refuses two leading slashes on Windows, by its own rule", (field) => {
+    on("win32");
+    for (const v of REFUSED) {
+      const r = parse({ [field]: v });
+      expect(r.success, v).toBe(false);
+      expect(r.error!.issues.map((x) => x.message).join(" | "), v).toMatch(RULE);
+    }
+    for (const v of MIXED) expect(parse({ [field]: v }).success, v).toBe(false);
+  });
+
+  it("the brief file's own check refuses it before the file system is asked", () => {
+    on("win32");
+    const stat = vi.spyOn(fs, "statSync").mockImplementation((() => ({ isFile: () => true, size: 10 })) as unknown as typeof fs.statSync);
+    const access = vi.spyOn(fs, "accessSync").mockImplementation(() => undefined);
+    for (const v of [...REFUSED, ...MIXED]) expect(() => validateBriefPath(v), v).toThrow(RULE);
+    expect(stat).not.toHaveBeenCalled();
+    expect(access).not.toHaveBeenCalled();
+    // The spy is the one the check uses: a path it takes does reach it.
+    expect(validateBriefPath("/work/brief.md")).toEqual({ path: "/work/brief.md" });
+    expect(stat).toHaveBeenCalledTimes(1);
+  });
+
+  it("the Windows driver refuses it when handed it directly", () => {
+    for (const v of [...REFUSED, ...MIXED]) {
+      expect(() => windowsDriver.buildCommand(baseInput({ cwd: v }), makeCtx(["wt.exe", "powershell.exe"])), v).toThrow(RULE);
+    }
+  });
+
+  it("KNOWN-GOOD: one leading slash on Windows; two on Linux and macOS, where they mean the same as one", () => {
+    on("win32");
+    for (const field of FIELDS) expect(parse({ [field]: "/work/sub" }).success, field).toBe(true);
+    expect(parse({ cwd: "/work//sub" }).success, "two slashes further in").toBe(true);
+    expect(windowsDriver.buildCommand(baseInput({ cwd: "/work/sub" }), makeCtx(["wt.exe", "powershell.exe"])).args).toContain("\\work\\sub");
+    for (const p of ["linux", "darwin"] as const) {
+      on(p);
+      for (const field of FIELDS) expect(parse({ [field]: "//work" }).success, `${p} ${field}`).toBe(true);
+    }
+    vi.spyOn(fs, "statSync").mockImplementation((() => ({ isFile: () => true, size: 10 })) as unknown as typeof fs.statSync);
+    vi.spyOn(fs, "accessSync").mockImplementation(() => undefined);
+    expect(validateBriefPath("//work/brief.md")).toEqual({ path: "//work/brief.md" });
+  });
+
+  it("KNOWN-GOOD: with no folder given, the user's own profile folder is used wherever it is", () => {
+    process.env.USERPROFILE = "\\\\files\\home\\me";
+    const cmd = windowsDriver.buildCommand(baseInput({ cwd: undefined }), makeCtx(["wt.exe", "powershell.exe"]));
+    expect(cmd.args).toContain("\\\\files\\home\\me");
   });
 });
 

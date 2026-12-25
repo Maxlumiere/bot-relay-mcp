@@ -9,6 +9,11 @@
   allowed characters as before. `C:/folder`, `C:folder`, a network path (`\\host\share`) and a drive alone are refused.
   On macOS and Linux a drive-letter path is refused as before, before anything is registered.
 
+### Stricter folder check on Windows
+
+- **Security (Windows):** spawn_agent checks `cwd` and `brief_file_path` more strictly, before anything is registered or
+  read. With no `cwd`, your own profile folder is used as before. macOS and Linux are unchanged.
+
 ### Relay mail reaches a session inside a frame, under the relay's notice
 
 - **Security:** the SessionStart hook prints pending mail inside a frame another agent cannot forge. The block opens
