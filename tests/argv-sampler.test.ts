@@ -14,7 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { startArgvSampler, argvVerdict, sanitizeDiagnostic, witnesses, argvSamplerProbe, killObserverTree, drainSamplers, helperRunner, recordLife, windowsEndTree, windowsKillTree, windowsTreeGone, STOP_BUDGET_MS, STOP_GRACE_MS, type RunHelper, type LiveHelpers } from "./_helpers/argv-sampler.js";
+import { startArgvSampler, argvVerdict, sanitizeDiagnostic, witnesses, argvSamplerProbe, killObserverTree, drainSamplers, helperRunner, recordLife, windowsEndTree, windowsKillTree, windowsTreeGone, windowClock, STOP_BUDGET_MS, STOP_GRACE_MS, type RunHelper, type LiveHelpers } from "./_helpers/argv-sampler.js";
 
 const WIN = process.platform === "win32";
 const W = "the-witness-marker"; // the target's non-secret argv marker
@@ -969,7 +969,7 @@ describe("the Windows tree kill never reaches a process it does not own (scripte
     return { calls, run };
   };
   const node = (code: string) => {
-    const before = Date.now();
+    const before = windowClock("from");
     const p = spawn(process.execPath, ["-e", code], { stdio: "ignore" });
     recordLife(p, before);
     return { p, before };
@@ -1084,6 +1084,12 @@ describe("the Windows tree kill never reaches a process it does not own (scripte
     } finally {
       r.target.kill("SIGKILL");
     }
+  }, 60_000);
+
+  it.runIf(WIN)("Windows, the REAL End-Tree: a number that no process has is \"gone\", which is ok", async () => {
+    const none = 2_147_483_645; // Windows process numbers are multiples of 4
+    const r = await windowsEndTree(none, process.pid, { from: 0, to: windowClock("to") });
+    expect({ ok: r.ok, said: r.lines.map((l) => [l.pid, l.word]) }, JSON.stringify(r)).toEqual({ ok: true, said: [[none, "gone"]] });
   }, 60_000);
 
   it.runIf(WIN)("Windows, the REAL kill: a listed pid born in the window but of ANOTHER PARENT is left alive", async () => {
