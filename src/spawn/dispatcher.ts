@@ -22,6 +22,7 @@ import { spawn as cpSpawn } from "child_process";
 import { execSync } from "child_process";
 import type { SpawnAgentInput } from "../types.js";
 import { log } from "../logger.js";
+import { windowsProgram } from "../system-binary.js";
 import { resolveTerminalOverride } from "./validation.js";
 import type { DriverContext, SpawnCommand, SpawnDriver, SupportedPlatform } from "./types.js";
 import { macosDriver } from "./drivers/macos.js";
@@ -35,13 +36,16 @@ const DRIVERS: Record<SupportedPlatform, SpawnDriver> = {
 };
 
 /**
- * Probe whether a binary resolves on PATH. Uses `command -v` (POSIX) or
- * `where` (Windows). Wrapped in try/catch because both exit non-zero on miss.
+ * Probe whether a binary resolves on PATH. POSIX: `command -v` through /bin/sh (wrapped in try/catch: it exits
+ * non-zero on a miss). Windows (#107): windowsProgram, with NO shell and no subprocess. The old probe ran `where`
+ * through a bare-name cmd.exe shell, and Windows looks for a bare name in the working folder first, so a cmd.exe
+ * planted there ran (and answered "installed" for everything).
  */
 export function defaultHasBinary(name: string): boolean {
+  if (process.platform === "win32") return windowsProgram(name) !== null;
   try {
-    const probe = process.platform === "win32" ? `where "${name}"` : `command -v -- ${JSON.stringify(name)}`;
-    execSync(probe, { stdio: "ignore", shell: process.platform === "win32" ? "cmd.exe" : "/bin/sh" });
+    const probe = `command -v -- ${JSON.stringify(name)}`;
+    execSync(probe, { stdio: "ignore", shell: "/bin/sh" });
     return true;
   } catch {
     return false;
@@ -67,6 +71,7 @@ export function defaultDriverContext(
   }
   return {
     hasBinary: defaultHasBinary,
+    resolveProgram: (name) => windowsProgram(name),
     terminalOverride: override,
   };
 }

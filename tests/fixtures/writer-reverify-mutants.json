@@ -23,8 +23,8 @@
  {
   "name": "hook-component-link-checks-off",
   "file": "hooks/_vault-helpers.sh",
-  "find": "    cur=\"$cur/$part\"\n    if [ -L \"$cur\" ]; then\n      echo \"[bot-relay hook] refusing to write through a link in the instance directory ($part)\" >&2\n      return 1\n    fi\n    made=\"\"\n    if [ ! -d \"$cur\" ]; then\n      ( umask 077 && mkdir \"$cur\" ) 2>/dev/null || { echo \"[bot-relay hook] could not create $part under the instance\" >&2; return 1; }\n      made=1\n    fi\n    if [ -L \"$cur\" ] || [ ! -d \"$cur\" ]; then",
-  "replace": "    cur=\"$cur/$part\"\n    if false; then\n      echo \"[bot-relay hook] refusing to write through a link in the instance directory ($part)\" >&2\n      return 1\n    fi\n    made=\"\"\n    if [ ! -d \"$cur\" ]; then\n      ( umask 077 && mkdir \"$cur\" ) 2>/dev/null || { echo \"[bot-relay hook] could not create $part under the instance\" >&2; return 1; }\n      made=1\n    fi\n    if false; then",
+  "find": "    cur=\"$cur/$part\"\n    if [ -L \"$cur\" ]; then\n      printf '%s\\n' \"[bot-relay hook] refusing to write through a link in the instance directory ($part)\" >&2\n      return 1\n    fi\n    made=\"\"\n    if [ ! -d \"$cur\" ]; then\n      ( umask 077 && mkdir \"$cur\" ) 2>/dev/null || { printf '%s\\n' \"[bot-relay hook] could not create $part under the instance\" >&2; return 1; }\n      made=1\n    fi\n    if [ -L \"$cur\" ] || [ ! -d \"$cur\" ]; then",
+  "replace": "    cur=\"$cur/$part\"\n    if false; then\n      printf '%s\\n' \"[bot-relay hook] refusing to write through a link in the instance directory ($part)\" >&2\n      return 1\n    fi\n    made=\"\"\n    if [ ! -d \"$cur\" ]; then\n      ( umask 077 && mkdir \"$cur\" ) 2>/dev/null || { printf '%s\\n' \"[bot-relay hook] could not create $part under the instance\" >&2; return 1; }\n      made=1\n    fi\n    if false; then",
   "test": "tests/writer-reverify-at-write.test.ts"
  },
  {
@@ -58,8 +58,8 @@
  {
   "name": "hook-temp-exclusive-off",
   "file": "hooks/_vault-helpers.sh",
-  "find": "  tmp=\"$dir/.${file}.$$.${RANDOM}${RANDOM}\"\n  if [ -e \"$tmp\" ] || [ -L \"$tmp\" ]; then\n    echo \"[bot-relay hook] refusing: something already exists at the temp name for $file\" >&2\n    return 1\n  fi\n  if ! ( set -C; umask 077; printf '%s' \"$content\" > \"$tmp\" ) 2>/dev/null; then",
-  "replace": "  tmp=\"$dir/.${file}.$$.${RANDOM}${RANDOM}\"\n  if false; then\n    echo \"[bot-relay hook] refusing: something already exists at the temp name for $file\" >&2\n    return 1\n  fi\n  if ! ( umask 077; printf '%s' \"$content\" > \"$tmp\" ) 2>/dev/null; then",
+  "find": "  tmp=\"$dir/.${file}.$$.${RANDOM}${RANDOM}\"\n  if [ -e \"$tmp\" ] || [ -L \"$tmp\" ]; then\n    printf '%s\\n' \"[bot-relay hook] refusing: something already exists at the temp name for $file\" >&2\n    return 1\n  fi\n  if ! ( set -C; umask 077; printf '%s' \"$content\" > \"$tmp\" ) 2>/dev/null; then",
+  "replace": "  tmp=\"$dir/.${file}.$$.${RANDOM}${RANDOM}\"\n  if false; then\n    printf '%s\\n' \"[bot-relay hook] refusing: something already exists at the temp name for $file\" >&2\n    return 1\n  fi\n  if ! ( umask 077; printf '%s' \"$content\" > \"$tmp\" ) 2>/dev/null; then",
   "test": "tests/writer-reverify-at-write.test.ts"
  },
  {

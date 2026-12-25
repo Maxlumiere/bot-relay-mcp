@@ -364,7 +364,7 @@ export async function spawnDaemonReady(opts: SpawnDaemonReadyOptions): Promise<R
  * EADDRINUSE (mainListenerInUse). The caller classifies the rest from `stderr` (an owner-lock loss, for one).
  */
 export type ContenderOutcome<T> =
-  | { kind: "ready"; rec: T; port: number; baseUrl: string }
+  | { kind: "ready"; rec: T; port: number; baseUrl: string; readyAt: number }
   | { kind: "exited"; rec: T; port: number; code: number | null; signal: NodeJS.Signals | null; inUse: boolean; stderr: string };
 
 /** Contenders still neither ready nor exited at the deadline: they were killed; their stderr is in the message. */
@@ -429,7 +429,7 @@ export async function spawnContenders<T extends { child: ChildProcess; dbPath?: 
         const onData = (chunk: Buffer): void => {
           tails[i]!.push(chunk);
           if (scanner.push(decoder.write(chunk)) && child.exitCode === null && child.signalCode === null) {
-            finish({ kind: "ready", rec, port, baseUrl: `http://${baseHost}:${port}` });
+            finish({ kind: "ready", rec, port, baseUrl: `http://${baseHost}:${port}`, readyAt: performance.now() });
           }
         };
         // 'close', not 'exit': it fires once stderr is drained, so the outcome carries everything the child said.

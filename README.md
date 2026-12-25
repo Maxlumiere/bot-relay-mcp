@@ -152,7 +152,7 @@ It stands watch over `<agent>`'s inbox and prints a wake line the moment new mai
 | `register_agent` | `name`, `role`, `capabilities[]` | Register this terminal as a named agent. Uses upsert — safe to call multiple times. |
 | `unregister_agent` | `name` | Remove an agent from the relay. Idempotent. Fires `agent.unregistered` webhook on success. |
 | `discover_agents` | `role` (optional) | List all registered agents with status (online/offline/unknown). |
-| `spawn_agent` | `name`, `role`, `capabilities`, `cwd?`, `initial_message?` | Spawn a new Claude Code terminal pre-configured as a relay agent. Cross-platform (v1.9): macOS (iTerm2/Terminal.app), Linux (gnome-terminal/konsole/xterm/tmux fallback chain — tmux covers headless servers), Windows (wt.exe/powershell.exe/cmd.exe). See `docs/cross-platform-spawn.md`. |
+| `spawn_agent` | `name`, `role`, `capabilities`, `cwd?`, `initial_message?` | Spawn a new Claude Code terminal pre-configured as a relay agent. Cross-platform (v1.9): macOS (iTerm2/Terminal.app), Linux (gnome-terminal/konsole/xterm/tmux fallback chain — tmux covers headless servers), Windows (wt.exe, then cmd.exe running PowerShell). See `docs/cross-platform-spawn.md`. |
 
 ### Messaging
 
@@ -713,7 +713,7 @@ Caps are locked at first mint (caps are immutable after first registration); `--
 
 - **macOS** — `bin/spawn-agent.sh` (iTerm2 → Terminal.app). Unchanged from v1.6.4, preserves the 3-layer hardening + 19-payload adversarial test suite.
 - **Linux** — `gnome-terminal` → `konsole` → `xterm` → `tmux` fallback chain. The tmux fallback creates a detached session (attach later with `tmux attach -t <agent-name>`) — covers headless servers with no GUI.
-- **Windows** — `wt.exe` (Windows Terminal) → `powershell.exe` → `cmd.exe`.
+- **Windows** — `wt.exe` (Windows Terminal) → `cmd.exe` (which runs PowerShell inside it).
 
 Driver selection: `RELAY_TERMINAL_APP` override (allowlist-gated) > `process.platform` auto-detect > in-driver fallback chain.
 

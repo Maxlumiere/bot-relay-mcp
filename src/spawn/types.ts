@@ -31,6 +31,12 @@ export interface SpawnCommand {
 export interface DriverContext {
   /** Called by the driver to ask "is this binary on PATH?" — mockable in tests. */
   hasBinary: (name: string) => boolean;
+  /**
+   * #107: the ABSOLUTE path of a program the driver will start, or null when it is not installed. The Windows driver
+   * starts and probes programs ONLY through this (never a bare name: Windows looks in the working folder first).
+   * Production: windowsProgram (src/system-binary.ts). Mockable in tests.
+   */
+  resolveProgram: (name: string) => string | null;
   /** Resolved RELAY_TERMINAL_APP override (already allowlist-gated), or null. */
   terminalOverride: string | null;
 }

@@ -33,6 +33,99 @@
 # whole string.
 relay_whole_match() { [[ "$1" =~ $2 ]]; }
 
+# --- ANSWER TEXT ON STDOUT ----------------------------------------------------
+# A SessionStart hook's stdout is the session's context, and its lines begin with "[RELAY]". Text taken from an ANSWER
+# (the relay CLI's stdout, a DB row, the session payload) reaches it only as: a value from a closed list, an integer, a
+# name held to the relay's own agent-name pattern, or a FIXED text chosen here. Never the answer's own words. A line that
+# does not fit is withheld and that is SAID. tests/hook-answer-strings.test.ts holds these lists to src/.
+#
+# RELAY_AGENT_NAME_CHARS: the characters of src/types.ts AGENT_NAME_PATTERN (1 to 64 of them). The functions that match
+# it run in a subshell under LC_ALL=C: in another locale bash can read A-Z as more than ASCII.
+RELAY_AGENT_NAME_CHARS='A-Za-z0-9_.-'
+
+# relay_res_reason_text REASON — the FIXED text for a resolver fault. REASON only selects it.
+relay_res_reason_text() {
+  local t
+  case "$1" in
+    *"node not found"*) t="node not found (the relay CLI runs on node)" ;;
+    *"no relay CLI beside this hook"*) t="no relay CLI beside this hook" ;;
+    *"no time budget left to ask the resolver"*) t="no time budget left to ask the resolver" ;;
+    *"could not create a private temp file"*) t="could not create a private temp file to ask the resolver" ;;
+    "relay where timed out"*) t="relay where timed out" ;;
+    "relay where gave "* | "relay where reported "*) t="relay where gave no valid answer" ;;
+    *"instance resolution is ambiguous"*) t="ambiguous: instances exist and none is selected. Set RELAY_INSTANCE_ID, or run \`relay use-instance <id>\` (\`relay list-instances\` lists them)" ;;
+    *"outside the approved roots"*) t="the relay path is outside the approved roots. Use a path under your home directory or a temp directory" ;;
+    *"is a symbolic link, which is not allowed below the relay home"*) t="the instance directory is a symbolic link, which is not allowed below the relay home" ;;
+    *"does not exist: "*"holds no "*) t="the selected instance was never created. Run \`relay use-instance <id>\` for one that exists (\`relay list-instances\` lists them)" ;;
+    *"names an invalid instance id"* | *"RELAY_INSTANCE_ID "*" is invalid: "*) t="the selected instance id is not a valid one" ;;
+    *) t="the resolver reported a fault" ;;
+  esac
+  printf '%s. Run `relay where` for the details.' "$t"
+}
+
+# relay_known_error_code CODE — CODE when it is one of the relay's own (RELAY_REPLY_ERROR_CODES), else "unknown-error".
+relay_known_error_code() {
+  case "$1" in
+    "" | *[!A-Z0-9_]*) printf 'unknown-error'; return ;;
+  esac
+  case " $RELAY_REPLY_ERROR_CODES " in
+    *" $1 "*) printf '%s' "$1" ;;
+    *) printf 'unknown-error' ;;
+  esac
+}
+
+# relay_bind_line_ok LINE — is LINE exactly the announcement `relay bind` prints (src/cli/bind.ts)? The conversation id
+# comes from the session payload, so it is held to an id's characters.
+relay_bind_line_ok() (
+  LC_ALL=C
+  name="[$RELAY_AGENT_NAME_CHARS]{1,64}"
+  relay_whole_match "$1" "^\[RELAY\] bound ($name|an unnamed window) to conversation [A-Za-z0-9_.:-]{1,128} \((created|refreshed|superseded-and-created), via (clear-carry|fork|launch-intent|transient), window pid [0-9]{1,10} on this host\)\$"
+)
+
+# The most lines src/cli/doorbell.ts hookLines ever builds: two policy lines, the summary, five escalations, "+N more".
+RELAY_DOORBELL_LINES_MAX=9
+
+# relay_doorbell_filter — stdin: what `relay doorbell status --hook` printed. Prints its lines (at most
+# RELAY_DOORBELL_LINES_MAX) that are exactly one of the shapes hookLines builds. Anything else is withheld, and anything
+# past that many is dropped; each is said ONCE.
+relay_doorbell_filter() (
+  LC_ALL=C
+  name="[$RELAY_AGENT_NAME_CHARS]{1,64}"
+  int='[0-9]{1,15}'
+  age='[0-9]{1,15}[smhd]'
+  schema="not an object|unexpected field|missing (version|optIn|wake|pairWakesPerHour)|version must be 1|optIn is not a list|optIn\[$int\] is not an agent name|wake is not a list|wake\[$int\] must have exactly from and to|wake\[$int\]\.from is not an agent name or \*|wake\[$int\]\.to is not (an agent name|opted in)|pairWakesPerHour must be an integer from $int to $int|a duplicate key"
+  why="not the open relay's instance|missing|a link|not a regular file|unreadable|mode too open \(must be 0600\)|not owned by this user|too large|changed while being read|not UTF-8|not JSON|schema: ($schema)"
+  stuck="$name \($int pending, oldest $age\)"
+  held="$name $int, oldest $age"
+  re="^\[RELAY\] (doorbell policy: policy_invalid \(($why)\): no agent can be woken(; live watches that cannot wake: $stuck(, $stuck)*)?"
+  re="$re|doorbell policy: mail held \(no standing to wake\): $held(; $held)*"
+  re="$re|doorbell: waiting for a writer for $age: no relay process holds the DB \(daemon down\? journal mode\?\)"
+  re="$re|doorbell: (healthy|stale|not-installed|disabled), build (CURRENT|STALE|UNKNOWN|INSTALL INCONSISTENT|unknown), (ok|waiting-for-writer|log-full|failing|no condition): $int open escalations?"
+  re="$re|  - $name: (agent_unresponsive|id_stuck), open $age"
+  re="$re|  \+$int more)\$"
+  n=0
+  withheld=0
+  dropped=0
+  line=""
+  while [ "$dropped" -eq 0 ] && { IFS= read -r line || [ -n "$line" ]; }; do
+    if [ "$n" -ge "$RELAY_DOORBELL_LINES_MAX" ]; then
+      [ -z "$line" ] || dropped=1
+    elif relay_whole_match "$line" "$re"; then
+      printf '%s\n' "$line"
+      n=$((n + 1))
+    elif [ -n "$line" ]; then
+      withheld=1
+    fi
+    line=""
+  done
+  if [ "$withheld" -eq 1 ]; then
+    printf '%s\n' "[RELAY] doorbell: a status line was withheld (too long, or not one the relay prints). Run \`relay doorbell status\`."
+  fi
+  if [ "$dropped" -eq 1 ]; then
+    printf '%s\n' "[RELAY] doorbell: status lines past the first $RELAY_DOORBELL_LINES_MAX were dropped. Run \`relay doorbell status\`."
+  fi
+)
+
 # The resolution cache (RELAY_RES_*, exported so this process's $( ) subshells reuse it) is THIS process's own: one
 # inherited from a parent (another hook, another shell) is discarded when the helpers are first sourced here, and
 # re-resolved on demand. The marker is NOT exported, so a child process discards an inherited cache too; a second
@@ -248,10 +341,10 @@ sys.stdout.write(p)' 2>/dev/null
 resolve_relay_db_path() {
   [ "${RELAY_RES_LOADED:-}" = 1 ] || relay_where_load || true
   if [ "${RELAY_RES_KIND:-error}" = error ] || [ -z "${RELAY_RES_DB_PATH:-}" ]; then
-    echo "[bot-relay hook] instance resolution failed: ${RELAY_RES_REASON:-unknown}" >&2
+    printf '%s\n' "[bot-relay hook] instance resolution failed: ${RELAY_RES_REASON:-unknown}" >&2
     return 1
   fi
-  echo "$RELAY_RES_DB_PATH"
+  printf '%s\n' "$RELAY_RES_DB_PATH"
   return 0
 }
 
@@ -261,7 +354,7 @@ resolve_relay_token_path() {
   local name="$1"
   if ! relay_whole_match "$name" '^[A-Za-z0-9_.-]{1,64}$'; then
     # The rejected name is echoed with its control characters neutralised: a newline in it must not start a line.
-    echo "[bot-relay hook] invalid agent name \"${name//[[:cntrl:]]/?}\" for vault path (mirrors AGENT_NAME_RE in src/token-store.ts)" >&2
+    printf '%s\n' "[bot-relay hook] invalid agent name \"${name//[[:cntrl:]]/?}\" for vault path (mirrors AGENT_NAME_RE in src/token-store.ts)" >&2
     return 1
   fi
   local db_path
@@ -269,9 +362,9 @@ resolve_relay_token_path() {
   # Hook PR 3 (as ruled): on a DECLARED remote with a local DB, the vault entries are that remote's own
   # (relay_scope_vault_to_remote), never the local instance's.
   if [ -n "${RELAY_VAULT_SCOPE:-}" ]; then
-    echo "$(dirname "$db_path")/agents/${RELAY_VAULT_SCOPE}/${name}.token"
+    printf '%s\n' "$(dirname "$db_path")/agents/${RELAY_VAULT_SCOPE}/${name}.token"
   else
-    echo "$(dirname "$db_path")/agents/${name}.token"
+    printf '%s\n' "$(dirname "$db_path")/agents/${name}.token"
   fi
   return 0
 }
@@ -566,7 +659,7 @@ case "$RELAY_RUN_GROUP_DECISION" in
   *)
     RELAY_RUN_GROUP_DECISION=$(relay_run_group_decide)
     case "$RELAY_RUN_GROUP_DECISION" in
-      "0 "*) echo "relay hook: step budget covers the direct child only: ${RELAY_RUN_GROUP_DECISION#0 }" >&2 ;;
+      "0 "*) printf '%s\n' "relay hook: step budget covers the direct child only: ${RELAY_RUN_GROUP_DECISION#0 }" >&2 ;;
     esac
     # The relay home is NEVER created here (a hook must not create it: the Stop hook's rule): the cache is kept only
     # where it already exists; elsewhere the mode is decided on every load.
@@ -791,7 +884,7 @@ read_relay_token_from_vault() {
   if ! relay_whole_match "$token" '^[A-Za-z0-9_=.-]{8,128}$'; then
     return 1
   fi
-  echo "$token"
+  printf '%s\n' "$token"
   return 0
 }
 
@@ -814,12 +907,12 @@ read_relay_token_from_vault() {
 resolve_relay_spawn_manifest_path() {
   local name="$1"
   if ! relay_whole_match "$name" '^[A-Za-z0-9_.-]{1,64}$'; then
-    echo "[bot-relay hook] invalid agent name \"${name//[[:cntrl:]]/?}\" for manifest path" >&2
+    printf '%s\n' "[bot-relay hook] invalid agent name \"${name//[[:cntrl:]]/?}\" for manifest path" >&2
     return 1
   fi
   local db_path
   db_path=$(resolve_relay_db_path) || return 1
-  echo "$(dirname "$db_path")/agents/${name}.spawn-manifest"
+  printf '%s\n' "$(dirname "$db_path")/agents/${name}.spawn-manifest"
   return 0
 }
 
@@ -833,11 +926,11 @@ write_relay_spawn_manifest() {
   local name="$1"
   local role="$2"
   if ! relay_whole_match "$name" '^[A-Za-z0-9_.-]{1,64}$'; then
-    echo "[bot-relay hook] refusing to write manifest with malformed name \"$name\"" >&2
+    printf '%s\n' "[bot-relay hook] refusing to write manifest with malformed name \"$name\"" >&2
     return 1
   fi
   if ! relay_whole_match "$role" '^[A-Za-z0-9_.-]{1,64}$'; then
-    echo "[bot-relay hook] refusing to write manifest with malformed role \"$role\"" >&2
+    printf '%s\n' "[bot-relay hook] refusing to write manifest with malformed role \"$role\"" >&2
     return 1
   fi
   # Load the resolver HERE, in this shell: its answer is exported, so the $( ) subshells below inherit it (loaded inside
@@ -982,7 +1075,7 @@ count_fresh_relay_spawn_manifests() {
       count=$((count + 1))
     fi
   done
-  echo "$count"
+  printf '%s\n' "$count"
   return 0
 }
 
@@ -1028,11 +1121,11 @@ relay_ensure_instance_subdir() {
       return 1
     fi
     if [ -L "$inst" ]; then
-      echo "relay: the instance directory instances/$id is a symbolic link, which is not allowed below the relay home. To keep the relay on other storage, move or link the WHOLE relay home (RELAY_HOME / ~/.bot-relay) instead." >&2
+      printf '%s\n' "relay: the instance directory instances/$id is a symbolic link, which is not allowed below the relay home. To keep the relay on other storage, move or link the WHOLE relay home (RELAY_HOME / ~/.bot-relay) instead." >&2
       return 1
     fi
     if [ ! -d "$instances_dir" ] || [ ! -d "$inst" ] || ! { { [ -f "$inst/instance.json" ] && [ ! -L "$inst/instance.json" ]; } || { [ -f "$inst/relay.db" ] && [ ! -L "$inst/relay.db" ]; }; }; then
-      echo "[bot-relay hook] the relay instance \"$id\" is not provisioned (removed or never created): nothing written" >&2
+      printf '%s\n' "[bot-relay hook] the relay instance \"$id\" is not provisioned (removed or never created): nothing written" >&2
       return 1
     fi
     # BOUND to the resolution: the DB path's directory must BE the cached instance directory (both canonicalised the
@@ -1062,20 +1155,20 @@ relay_ensure_instance_subdir() {
     esac
     cur="$cur/$part"
     if [ -L "$cur" ]; then
-      echo "[bot-relay hook] refusing to write through a link in the instance directory ($part)" >&2
+      printf '%s\n' "[bot-relay hook] refusing to write through a link in the instance directory ($part)" >&2
       return 1
     fi
     made=""
     if [ ! -d "$cur" ]; then
-      ( umask 077 && mkdir "$cur" ) 2>/dev/null || { echo "[bot-relay hook] could not create $part under the instance" >&2; return 1; }
+      ( umask 077 && mkdir "$cur" ) 2>/dev/null || { printf '%s\n' "[bot-relay hook] could not create $part under the instance" >&2; return 1; }
       made=1
     fi
     if [ -L "$cur" ] || [ ! -d "$cur" ]; then
-      echo "[bot-relay hook] refusing to write through a link in the instance directory ($part)" >&2
+      printf '%s\n' "[bot-relay hook] refusing to write through a link in the instance directory ($part)" >&2
       return 1
     fi
     if [ -n "$made" ] && ! chmod 0700 "$cur" 2>/dev/null; then
-      echo "[bot-relay hook] could not make $part private (mode 0700): nothing written" >&2
+      printf '%s\n' "[bot-relay hook] could not make $part private (mode 0700): nothing written" >&2
       return 1
     fi
   done <<RELAY_PARTS
@@ -1094,21 +1187,21 @@ relay_write_private_file() {
   local dir="$1" file="$2" content="$3" tmp
   tmp="$dir/.${file}.$$.${RANDOM}${RANDOM}"
   if [ -e "$tmp" ] || [ -L "$tmp" ]; then
-    echo "[bot-relay hook] refusing: something already exists at the temp name for $file" >&2
+    printf '%s\n' "[bot-relay hook] refusing: something already exists at the temp name for $file" >&2
     return 1
   fi
   if ! ( set -C; umask 077; printf '%s' "$content" > "$tmp" ) 2>/dev/null; then
-    echo "[bot-relay hook] could not create a private temp file for $file (refused an existing name)" >&2
+    printf '%s\n' "[bot-relay hook] could not create a private temp file for $file (refused an existing name)" >&2
     return 1
   fi
   if ! chmod 0600 "$tmp" 2>/dev/null; then
     rm -f "$tmp" 2>/dev/null
-    echo "[bot-relay hook] could not make the temp file for $file private (mode 0600)" >&2
+    printf '%s\n' "[bot-relay hook] could not make the temp file for $file private (mode 0600)" >&2
     return 1
   fi
   mv -f "$tmp" "$dir/$file" 2>/dev/null || {
     rm -f "$tmp" 2>/dev/null
-    echo "[bot-relay hook] could not put $file in place" >&2
+    printf '%s\n' "[bot-relay hook] could not put $file in place" >&2
     return 1
   }
   return 0
@@ -1120,7 +1213,7 @@ write_relay_token_to_vault() {
   local name="$1"
   local token="$2"
   if ! relay_whole_match "$token" '^[A-Za-z0-9_=.-]{8,128}$'; then
-    echo "[bot-relay hook] refusing to write malformed token to vault for \"$name\"" >&2
+    printf '%s\n' "[bot-relay hook] refusing to write malformed token to vault for \"$name\"" >&2
     return 1
   fi
   # Load the resolver HERE, in this shell (see write_relay_spawn_manifest).
@@ -1189,10 +1282,10 @@ case "$RELAY_UNAME" in
   MINGW*|MSYS*|CYGWIN*) ;;
   *)
     RELAY_SYS_PS=$(relay_sys_pick "$RELAY_SYS_PS_PATHS") \
-      || echo "relay hook: no system ps qualifies (root-owned, not group/world-writable: $RELAY_SYS_PS_PATHS): the PATH ps runs supervised" >&2
+      || printf '%s\n' "relay hook: no system ps qualifies (root-owned, not group/world-writable: $RELAY_SYS_PS_PATHS): the PATH ps runs supervised" >&2
     if [ "$RELAY_UNAME" = Linux ]; then
       RELAY_SYS_READLINK=$(relay_sys_pick "$RELAY_SYS_READLINK_PATHS") \
-        || echo "relay hook: no system readlink qualifies (root-owned, not group/world-writable: $RELAY_SYS_READLINK_PATHS): the PATH readlink runs supervised" >&2
+        || printf '%s\n' "relay hook: no system readlink qualifies (root-owned, not group/world-writable: $RELAY_SYS_READLINK_PATHS): the PATH readlink runs supervised" >&2
     fi
     ;;
 esac
@@ -1211,7 +1304,7 @@ relay_ps_run() {
   fi
   # A lookup killed by its step deadline is a CUT like a skipped one, and a cut is named: silent, the caller (a pid
   # walk) reads an empty answer and stops as if the chain had ended.
-  [ "$rc" -eq 124 ] && echo "[bot-relay] a process lookup (ps) did not finish within ${RELAY_STEP_SECS}s: the process walk stops there." >&2
+  [ "$rc" -eq 124 ] && printf '%s\n' "[bot-relay] a process lookup (ps) did not finish within ${RELAY_STEP_SECS}s: the process walk stops there." >&2
   return "$rc"
 }
 relay_ps() {
@@ -1550,7 +1643,7 @@ relay_budget_for() {
   if [ "$own" -lt "$left" ]; then RELAY_STEP_SECS="$own"; else RELAY_STEP_SECS="$left"; fi
   if [ "$RELAY_STEP_SECS" -lt 1 ]; then
     RELAY_BUDGET_SKIPPED="${RELAY_BUDGET_SKIPPED:-$step}"
-    echo "[bot-relay] no time budget left for $step (${SECONDS}s of ${RELAY_HOOK_BUDGET_SECS:-10}s spent): skipped." >&2
+    printf '%s\n' "[bot-relay] no time budget left for $step (${SECONDS}s of ${RELAY_HOOK_BUDGET_SECS:-10}s spent): skipped." >&2
     if declare -F relay_budget_skipped >/dev/null 2>&1; then
       relay_budget_skipped "$step"
     fi
