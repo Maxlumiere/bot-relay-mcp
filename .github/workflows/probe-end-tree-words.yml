@@ -1,0 +1,32 @@
+# PROBE, never merged: runs only on its own throwaway branch.
+name: Probe (what the Windows tree kill says)
+
+on:
+  push:
+    branches: ['probe/end-tree-words']
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: ${{ matrix.what }} (windows-2022)
+    runs-on: windows-2022
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { what: 'repeat 1', arg: 'repeat' }
+          - { what: 'repeat 2', arg: 'repeat' }
+          - { what: 'repeat 3', arg: 'repeat' }
+          - { what: 'proof', arg: 'proof' }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run build
+      - run: node tests/probe/end-tree-words.mjs ${{ matrix.arg }}
