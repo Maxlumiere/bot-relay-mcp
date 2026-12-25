@@ -57,6 +57,10 @@ const WINDOWS_TOOLS = {
   reg: ["System32", "reg.exe"],
   powershell: ["System32", "WindowsPowerShell", "v1.0", "powershell.exe"],
   tar: ["System32", "tar.exe"],
+  // #107: the spawn driver's cmd sub-driver (never by bare name: Windows looks in the working folder first).
+  cmd: ["System32", "cmd.exe"],
+  // #107 (Codex R1 B1): `relay open` hands the URL to url.dll's FileProtocolHandler: no shell parses it.
+  rundll32: ["System32", "rundll32.exe"],
 } as const;
 
 /** The FHS directories a Linux system tool may come from: a CLOSED list (ruled 20 Oct). */
@@ -218,6 +222,161 @@ function windowsBinary(name: SystemBinaryName, env: Record<string, string | unde
   }
   if (!st || !st.isFile()) throw new SystemBinaryError(`cannot locate the system ${name}: ${exe} is not a regular file`);
   return exe;
+}
+
+/** The filesystem calls pathProgram makes: a seam for tests (no real Windows tree on a POSIX runner). */
+export interface PathProgramFs {
+  /** What `p` is, following links: a regular file, a link that cannot be followed (Windows: an app alias), other, or absent. */
+  stat(p: string): "file" | "link" | "other" | null;
+  /** The canonical path (links and junctions resolved). THROWS when it cannot be resolved. */
+  realpath(p: string): string;
+  /** A link's own target. THROWS when `p` is not a readable link. */
+  readlink(p: string): string;
+}
+const realPathProgramFs: PathProgramFs = {
+  stat: (p) => {
+    try {
+      const st = fs.statSync(p, { throwIfNoEntry: false });
+      if (st) return st.isFile() ? "file" : "other";
+    } catch {
+      // Windows: an app execution alias (WindowsApps\wt.exe) cannot be opened for stat; lstat reads the link itself.
+    }
+    try {
+      const l = fs.lstatSync(p, { throwIfNoEntry: false });
+      if (!l) return null;
+      return l.isFile() ? "file" : l.isSymbolicLink() ? "link" : "other";
+    } catch {
+      return null;
+    }
+  },
+  realpath: (p) => fs.realpathSync.native(p),
+  readlink: (p) => fs.readlinkSync(p),
+};
+
+/**
+ * #107: the absolute path of one of the USER'S OWN programs (not a system tool), found on PATH the way the user's
+ * shell finds it, MINUS the working folder. Node on Windows (libuv's search_path) looks for a bare program name in the
+ * working folder BEFORE PATH, so the relay never spawns a bare name: it spawns what this returns.
+ *   - Only ABSOLUTE PATH entries are walked. Windows: drive-rooted only (`C:\...`); a relative or empty entry, a
+ *     root-relative `\dir`, a UNC `\\server\share` and the `\\?\` / `\\.\` device forms are SKIPPED, never probed.
+ *     One pair of quotes around an entry is removed first, as Windows does. POSIX: entries starting with `/`.
+ *   - REAL paths are judged against the realpath of the process's working folder (`cwd`, where Windows resolves
+ *     bare names). A bare-name lookup searches that folder ITSELF, so the invariant is the PARENT test: a candidate
+ *     whose realpath's parent IS the working folder is refused, and an entry whose realpath IS the working folder is
+ *     skipped, at a drive root or not (Codex #567 R2: a link elsewhere on PATH to C:\node.exe, cwd C:\). "Under" is
+ *     the extra guard for untrusted trees (a node_modules\.bin of an untrusted repo, or a junction into it): an entry
+ *     or candidate under the working folder is refused too, except when the working folder is a drive or file-system
+ *     root (every path would be under it). The candidate's realpath must be drive-rooted (Windows: not UNC or a
+ *     device path), and THE REALPATH IS RETURNED, so the program spawned is the one checked. A realpath that fails
+ *     (absent, denied, a loop) skips that entry. If the WORKING FOLDER's realpath fails, the walk FAILS CLOSED: null,
+ *     never a lexical guess (resolvePathProgram names that reason for callers that must say it).
+ *   - Windows app execution aliases (WindowsApps\wt.exe) cannot be opened, so their realpath fails: the alias's own
+ *     link target is read and judged instead, and the alias path is returned (the OS maps it to that target).
+ *   - The name is matched EXACTLY. Windows: it must end in `.exe`, and there is no PATHEXT expansion. A `.cmd` or
+ *     `.bat` of the same stem is never returned: spawning a batch file goes through cmd.exe's parser (the Node
+ *     batch-file argument-injection class).
+ * Returns null when no entry passes; never a bare name. The boundary is the same OS user (as for SystemRoot): PATH is
+ * the user's own. Named limit: the check and the spawn are not atomic; changing a PATH directory between them needs
+ * write access to it, which is outside #107 (an untrusted working folder, not an untrusted PATH).
+ * `env`, `platform`, `fsApi` and `cwd` are seams for tests; production passes none.
+ */
+export function pathProgram(
+  name: string,
+  env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
+  fsApi: PathProgramFs = realPathProgramFs,
+  cwd: string = process.cwd(),
+): string | null {
+  return resolvePathProgram(name, env, platform, fsApi, cwd).program;
+}
+
+/** Why pathProgram found nothing: no PATH entry passed, or the working folder's realpath could not be read (fail closed). */
+export type PathProgramMiss = "not-found" | "working-folder-unresolvable";
+
+/** pathProgram, with the reason when it returns null (a caller that must SAY why, e.g. the fleet view's node check). */
+export function resolvePathProgram(
+  name: string,
+  env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
+  fsApi: PathProgramFs = realPathProgramFs,
+  cwd: string = process.cwd(),
+): { program: string; miss?: undefined } | { program: null; miss: PathProgramMiss } {
+  const win = platform === "win32";
+  const P = win ? path.win32 : path.posix;
+  if (!name || /[\\/]/.test(name) || name === "." || name === "..") throw new SystemBinaryError(`pathProgram: "${name}" is not a bare program name`);
+  if (win && !/\.exe$/i.test(name)) throw new SystemBinaryError(`pathProgram: "${name}" must name an .exe exactly on Windows (no PATHEXT expansion: a .cmd/.bat goes through cmd.exe)`);
+  /** A real path the walk may use: drive-rooted on Windows (so never UNC or a device path), absolute on POSIX. */
+  const rooted = (p: string): boolean => (win ? /^[A-Za-z]:\\/.test(p) : p.startsWith("/"));
+  const canon = (p: string): string => {
+    const t = win ? p.replace(/\//g, "\\").toLowerCase() : p;
+    return t.length > (win ? 3 : 1) ? t.replace(win ? /\\+$/ : /\/+$/, "") : t;
+  };
+  let realCwd: string;
+  try {
+    realCwd = canon(fsApi.realpath(cwd));
+  } catch {
+    return { program: null, miss: "working-folder-unresolvable" }; // FAIL CLOSED: never a lexical guess
+  }
+  const cwdIsRoot = win ? /^[a-z]:\\?$/.test(realCwd) : realCwd === "/";
+  const under = (real: string): boolean => !cwdIsRoot && canon(real).startsWith(realCwd + (win ? "\\" : "/"));
+  /** An entry (a folder): the working folder itself, or (not at a root) inside it. */
+  const refuseDir = (real: string): boolean => canon(real) === realCwd || under(real);
+  /** A program file: DIRECTLY in the working folder (the parent test, always), or (not at a root) under it. */
+  const refuseProgram = (real: string): boolean => canon(P.dirname(real)) === realCwd || under(real);
+  // process.env is case-insensitive on Windows; a plain object (a test's env) is not.
+  const raw = win ? (env.Path ?? env.PATH ?? Object.entries(env).find(([k]) => k.toLowerCase() === "path")?.[1]) : env.PATH;
+  for (const part of (raw ?? "").split(win ? ";" : ":")) {
+    const dir = win && part.length >= 2 && part.startsWith('"') && part.endsWith('"') ? part.slice(1, -1) : part;
+    if (win ? !/^[A-Za-z]:\\/.test(dir.replace(/\//g, "\\")) : !dir.startsWith("/")) continue;
+    let realDir: string;
+    try {
+      realDir = fsApi.realpath(dir);
+    } catch {
+      continue;
+    }
+    if (!rooted(realDir) || refuseDir(realDir)) continue;
+    const candidate = P.join(dir, name);
+    const kind = fsApi.stat(candidate);
+    if (kind !== "file" && !(win && kind === "link")) continue;
+    let real: string | null = null;
+    try {
+      real = fsApi.realpath(candidate);
+    } catch {
+      real = null;
+    }
+    if (real !== null) {
+      if (!rooted(real) || refuseProgram(real)) continue;
+      return { program: real };
+    }
+    if (!(win && kind === "link")) continue;
+    // An app execution alias: judge its link target, spawn the alias.
+    let target: string;
+    try {
+      target = fsApi.readlink(candidate);
+    } catch {
+      continue;
+    }
+    if (!rooted(target) || refuseProgram(target)) continue;
+    return { program: candidate };
+  }
+  return { program: null, miss: "not-found" };
+}
+
+/**
+ * #107: a program a Windows spawn site starts, by ABSOLUTE path, or null when there is none. powershell.exe and
+ * cmd.exe are system tools (systemBinary: %SystemRoot%\System32, SystemRoot validated); anything else (wt.exe, the
+ * Windows Terminal app execution alias in the user's WindowsApps folder) is the user's own program (pathProgram).
+ * Never a bare name, so never the working folder's copy.
+ */
+export function windowsProgram(name: string, env: Record<string, string | undefined> = process.env): string | null {
+  const system: Record<string, WindowsToolName> = { "powershell.exe": "powershell", "cmd.exe": "cmd" };
+  try {
+    const tool = system[name.toLowerCase()];
+    return tool ? systemBinary(tool, env, "win32") : pathProgram(name, env, "win32");
+  } catch (err) {
+    if (err instanceof SystemBinaryError) return null;
+    throw err;
+  }
 }
 
 /**

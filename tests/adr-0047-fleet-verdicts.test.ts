@@ -582,6 +582,12 @@ describe("judgeFleet", () => {
       expect(other.daemon).toMatchObject({ verdict: "UNKNOWN", reason: expect.stringMatching(/not recognisable as a relay install/) });
     });
   });
+  it("the node on PATH could not be judged (the working folder is unresolvable): a warning SAYS so, never silence", () => {
+    const j = V.judgeFleet(snapshot({ nodeOnPath: { cannotJudge: "the working folder is unresolvable" } as never }), judgeFs);
+    expect(j.connectors[0].warnings).toEqual(["the node on PATH cannot be judged: the working folder is unresolvable"]);
+    expect(j.connectors[0].verdict, "a warning never changes a verdict").toBe("CURRENT");
+  });
+
   it("warnings never change a verdict: another node on PATH, another install than the daemon's", () => {
     const j = V.judgeFleet(snapshot({ nodeOnPath: "v24.1.0", rows: [row(11, 2, { install_dir: "/opt/relay2" })], installed: () => installedOk() }), judgeFs);
     expect(j.connectors[0].verdict).toBe("CURRENT");

@@ -31,6 +31,7 @@ import { fileURLToPath } from "url";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
+import { ownerEndpointPath } from "../src/owner-endpoint.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Budgeted hook steps read a FIXED clock of 0 (RELAY_TEST_CLOCK, tests/_helpers/hook-budget-tree.ts): bash SECONDS
@@ -86,8 +87,16 @@ afterAll(async () => {
   if (h) await stopAndRemove(h.daemon, h.root);
 });
 
+interface HookRun {
+  status: number | null;
+  signal: NodeJS.Signals | null;
+  ms: number;
+  stdout: string;
+  stderr: string;
+}
+
 /** Run check-relay.sh (first register, daemon mints the token). */
-function runHook(name: string, opts: { caps?: string; title?: string } = {}): void {
+function runHook(name: string, opts: { caps?: string; title?: string } = {}): HookRun {
   const env: Record<string, string> = {
     HOME: h.root,
     PATH: process.env.PATH || "/usr/bin:/bin",
@@ -101,30 +110,38 @@ function runHook(name: string, opts: { caps?: string; title?: string } = {}): vo
     RELAY_TEST_CLOCK: "0",
   };
   if (opts.title !== undefined) env.RELAY_TERMINAL_TITLE = opts.title;
-  spawnSync("bash", [CLAUDE_HOOK], { encoding: "utf-8", timeout: 12_000, env, input: "" });
+  const t0 = performance.now();
+  const r = spawnSync("bash", [CLAUDE_HOOK], { encoding: "utf-8", timeout: 12_000, env, input: "" });
+  return { status: r.status, signal: r.signal, ms: Math.round(performance.now() - t0), stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 }
 
 const registered = (name: string): boolean =>
   sql(h.dbPath, `SELECT COUNT(*) FROM agents WHERE name='${name}';`) === "1";
 
+/** `harm` is what the row is about; the hook's own account says whether it was that, or a run that never got to register. */
+function expectRegistered(name: string, run: HookRun, harm: string): void {
+  const account = `status ${run.status}, signal ${run.signal}, ${run.ms} ms\n--- stdout ---\n${run.stdout.slice(-3000)}\n--- stderr ---\n${run.stderr.slice(-3000)}`;
+  expect(registered(name), `${harm}, or the hook never registered it: ${account}`).toBe(true);
+}
+
 describe("v2.18.0 — check-relay.sh JSON hardening (end-to-end vs a real daemon)", () => {
   it("FIX 1: a hostile title still REGISTERS the agent, with the title DROPPED", () => {
-    runHook("cr-hostile-title", { title: 'evil","injected":"x' });
-    expect(registered("cr-hostile-title"), "hostile title malformed the register JSON").toBe(true);
+    const run = runHook("cr-hostile-title", { title: 'evil","injected":"x' });
+    expectRegistered("cr-hostile-title", run, "the hostile title malformed the register JSON");
     expect(sql(h.dbPath, `SELECT IFNULL(terminal_title_ref,'') FROM agents WHERE name='cr-hostile-title';`)).toBe("");
   });
 
   it("FIX 1: a newline-bearing title still registers, title dropped", () => {
-    runHook("cr-nl-title", { title: "line1\nline2" });
-    expect(registered("cr-nl-title")).toBe(true);
+    const run = runHook("cr-nl-title", { title: "line1\nline2" });
+    expectRegistered("cr-nl-title", run, "the newline in the title malformed the register JSON");
     expect(sql(h.dbPath, `SELECT IFNULL(terminal_title_ref,'') FROM agents WHERE name='cr-nl-title';`)).toBe("");
   });
 
   it("FIX 2: an EMPTY token (double comma) → valid caps JSON, agent registers", () => {
     // "a,,b" passes the whole-string allowlist but the middle empty token failed
     // the per-token filter; the old `next` dropped the closing `]`.
-    runHook("cr-dbl-comma", { caps: "alpha,,beta" });
-    expect(registered("cr-dbl-comma"), "empty token malformed the caps JSON").toBe(true);
+    const run = runHook("cr-dbl-comma", { caps: "alpha,,beta" });
+    expectRegistered("cr-dbl-comma", run, "the empty token malformed the caps JSON");
     expect(JSON.parse(sql(h.dbPath, `SELECT capabilities FROM agents WHERE name='cr-dbl-comma';`))).toEqual([
       "alpha",
       "beta",
@@ -132,18 +149,41 @@ describe("v2.18.0 — check-relay.sh JSON hardening (end-to-end vs a real daemon
   });
 
   it("FIX 2: a LEADING comma (empty first token) → valid caps, agent registers", () => {
-    runHook("cr-lead-comma", { caps: ",solo" });
-    expect(registered("cr-lead-comma")).toBe(true);
+    const run = runHook("cr-lead-comma", { caps: ",solo" });
+    expectRegistered("cr-lead-comma", run, "the leading comma malformed the caps JSON");
     expect(JSON.parse(sql(h.dbPath, `SELECT capabilities FROM agents WHERE name='cr-lead-comma';`))).toEqual(["solo"]);
   });
 
   it("regression: a normal title + caps still register intact", () => {
-    runHook("cr-normal", { title: "my agent 1", caps: "build,test" });
-    expect(registered("cr-normal")).toBe(true);
+    const run = runHook("cr-normal", { title: "my agent 1", caps: "build,test" });
+    expectRegistered("cr-normal", run, "a normal title and caps");
     expect(sql(h.dbPath, `SELECT terminal_title_ref FROM agents WHERE name='cr-normal';`)).toBe("my agent 1");
     expect(JSON.parse(sql(h.dbPath, `SELECT capabilities FROM agents WHERE name='cr-normal';`))).toEqual([
       "build",
       "test",
     ]);
+  });
+
+  // The rows above say only that the agent is not registered. The hook has its own reasons to skip the registration, which
+  // it names, and which have nothing to do with the JSON: here, a daemon whose owner record is not there. LAST: it hides
+  // the daemon's record for one run.
+  it("CONTROL: a row that finds no registration prints what the hook said: its status, signal, time and output", () => {
+    const record = ownerEndpointPath(h.dbPath);
+    fs.renameSync(record, `${record}.away`);
+    let run: HookRun;
+    try {
+      run = runHook("cr-no-record");
+    } finally {
+      fs.renameSync(`${record}.away`, record);
+    }
+    let said = "";
+    try {
+      expectRegistered("cr-no-record", run, "the harm");
+    } catch (err) {
+      said = (err as Error).message;
+    }
+    expect(said).toMatch(/the harm, or the hook never registered it: status 0, signal null, \d+ ms/);
+    expect(said, "the hook's stderr").toContain("no credential is sent this session start: this DB has no valid owner record");
+    expect(said, "the hook's stdout").toContain("VERDICT=DEGRADED");
   });
 });
