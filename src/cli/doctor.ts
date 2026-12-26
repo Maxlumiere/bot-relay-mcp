@@ -46,7 +46,7 @@ async function checkConfig(configPath: { path: string } | { fault: string }): Pr
     const raw = fs.readFileSync(p, "utf-8");
     JSON.parse(raw);
   } catch (err) {
-    return { name: "config.json", status: "FAIL", detail: `unparseable: ${jsonReadFault(err)}` };
+    return { name: "config.json", status: "FAIL", detail: `${p} is unparseable: ${jsonReadFault(err)}` };
   }
   try {
     const { validateConfigAndEnv, loadConfig } = await import("../config.js");
@@ -474,7 +474,7 @@ function checkHooks(): CheckResult {
     }
     return { name: "Claude Code hooks", status: "WARN", detail: `only ${seen.join(", ") || "none"} configured (missing: ${["SessionStart", "PostToolUse", "Stop"].filter((h) => !seen.includes(h)).join(", ")})` };
   } catch (err) {
-    return { name: "Claude Code hooks", status: "WARN", detail: `parse failed: ${jsonReadFault(err)}` };
+    return { name: "Claude Code hooks", status: "WARN", detail: `${p} is unparseable: ${jsonReadFault(err)}` };
   }
 }
 

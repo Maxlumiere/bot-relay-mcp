@@ -93,6 +93,7 @@ describe("a file that is not valid JSON is named, and not quoted", () => {
     const out = relay(["doctor"]);
     expect(piecesIn(out)).toEqual([]);
     expect(out).toMatch(line);
+    expect(out).toContain(`${path.join(home, rel)} is unparseable: not valid JSON`);
   });
 });
 
