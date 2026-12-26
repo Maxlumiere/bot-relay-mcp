@@ -126,9 +126,11 @@ async function relayDb(): Promise<{ dbm: typeof import("../src/db.js"); file: st
   return { dbm, file: process.env.RELAY_DB_PATH };
 }
 /**
- * A POSIX FIFO (thread-hang-native.mjs blocks opening it). `releaseAfterStop()` registers its release AFTER the worker's
- * own stop was registered, so it runs FIRST (cleanups run in reverse): opening the FIFO for writing releases the
- * blocked call, and only then can the worker's termination, and so its stop, complete.
+ * A POSIX FIFO (thread-hang-native.mjs blocks opening it for reading until a writer has it open). Call it BEFORE
+ * started(), and `releaseAfterStop()` AFTER it: cleanups run in reverse, so the release runs first, then the worker's
+ * stop, then the handle's close. The release opens the FIFO read-write and KEEPS that handle until the stop has
+ * returned: the blocked open returns, and so does one the body makes only later (a row that failed early). A writer
+ * that opens and closes at once releases only a reader already blocked.
  */
 function hangFifo(): { path: string; releaseAfterStop: () => void } {
   const fifo = path.join(tempDir("ckpt-fifo-"), "hang.fifo");
@@ -136,12 +138,13 @@ function hangFifo(): { path: string; releaseAfterStop: () => void } {
   const prev = process.env.CKPT_HANG_FIFO;
   process.env.CKPT_HANG_FIFO = fifo;
   cleanups.push(() => void (process.env.CKPT_HANG_FIFO = prev));
+  let held: number | null = null;
+  cleanups.push(() => {
+    if (held !== null) fs.closeSync(held);
+    held = null;
+  });
   const release = () => {
-    try {
-      fs.closeSync(fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK)); // ENXIO: no reader left
-    } catch {
-      /* no reader: nothing blocked */
-    }
+    held = fs.openSync(fifo, fs.constants.O_RDWR | fs.constants.O_NONBLOCK); // never waits for a reader
   };
   return { path: fifo, releaseAfterStop: () => void cleanups.push(release) };
 }
