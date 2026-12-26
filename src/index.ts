@@ -16,6 +16,7 @@ import { installDeadHandleExit } from "./dead-handle.js";
 import { registerConfigSecret } from "./secret-registry.js";
 import { closeDb, getDb, initializeDb, registerBeforeCloseDb } from "./db.js";
 import { setProcessCheckpointWorker, startCheckpointWorker } from "./checkpoint-worker.js";
+import { startDaemonDurability } from "./daemon-durability.js";
 import { markInstanceServer, markStdioServer, ownedDbPath } from "./sqlite-compat.js";
 import { OWNER_PEEK_HOST } from "./owner-endpoint.js";
 import { onShutdown, shutdown, SHUTDOWN_PHASE, waitBudgetMs } from "./shutdown.js";
@@ -286,8 +287,11 @@ async function main(): Promise<void> {
   // Ruling d3c4beb2 (b): EVERY path that closes the daemon connection (closeDb) stops the worker first, synchronously.
   // Ruling 11e9fcb4 (1b): its answer is whether the worker's connection is CONFIRMED closed; when not, closeDb refuses
   // (a restore, say), except the shutdown's own close for exit below.
-  registerBeforeCloseDb(() => checkpointWorker.stopSync());
+  registerBeforeCloseDb(() => checkpointWorker.stopSync(), "the checkpoint worker (its connection did not close)");
   onShutdown(SHUTDOWN_PHASE.LISTENERS, "checkpoint worker stopped", () => checkpointWorker.stop());
+  // ADR-0056 PR-A: the daemon connection's durability pragmas (read back and logged), its commit accounting and the WAL
+  // barrier (its catch-up only: no effect waits on it yet). Closed before the connection closes, on every close path.
+  const durability = startDaemonDurability(getDb());
 
   let httpServer: HttpServer | null = null;
 
@@ -375,6 +379,8 @@ async function main(): Promise<void> {
   // arrive after it, and before the DB closes.
   // Review R2 P2-d: its synchronous SQLite wait is capped (AFTER_FLUSH_RESERVE_MS above).
   onShutdown(SHUTDOWN_PHASE.LISTENERS, "auth-rejection audit flushed", (ctx) => flushAuthRejectionAudit({ final: true, budgetMs: ctx.deadlineAt - Date.now() - AFTER_FLUSH_RESERVE_MS }));
+  // ADR-0056 PR-A: after the last writer above, the barrier stops (its in-flight syncs awaited within the budget).
+  onShutdown(SHUTDOWN_PHASE.LISTENERS, "durability barrier stopped", (ctx) => durability.stop(waitBudgetMs(ctx, 1_000)));
   onShutdown(SHUTDOWN_PHASE.DB, "database closed", () => closeDb({ forExit: true }));
   // The exit codes are each transport's, unchanged: a process with a stdio session (stdio, both) exits 130 / 143 / 129
   // (its auto-unregister's POSIX convention, v2.8); an HTTP-only daemon exits 0 on SIGINT / SIGTERM (a graceful stop)

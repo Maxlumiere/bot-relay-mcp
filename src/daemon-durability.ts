@@ -1,0 +1,106 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * ADR-0056 PR-A, the daemon's boot step (§2.1 as corrected by rev 4 points 3 and 7, §2.5, the barrier core of §2.2,
+ * §2.7). Run ONLY by the server's boot path (src/index.ts), after initializeDb(): never by initializeDb itself, a CLI
+ * opener, a backup or a conversion, whose connections keep today's effective NORMAL (rev 4 point 3).
+ *
+ * On the daemon's NATIVE connection:
+ * - the pragmas: `synchronous = NORMAL` (today's effective value under WAL, now explicit instead of a compile default),
+ *   `fullfsync = 1` and `checkpoint_fullfsync = 1` (every sync SQLite itself issues uses F_FULLFSYNC on macOS). They are
+ *   READ BACK and logged: the boot line is evidence, not an intention;
+ * - the commit accounting (src/commit-accounting.ts) and the durability barrier with its -wal handle
+ *   (src/durable-barrier.ts), closed before the connection closes on every close path.
+ * NO effect site waits on the barrier yet (PR-G): this is inert on the wire; its catch-up syncs the WAL off the loop.
+ *
+ * wasm: nothing here applies (its write-back is its own durability, rev 3 §2.1): the process barrier resolves at once.
+ */
+import { getDbPath, registerBeforeCloseDb } from "./db.js";
+import { driverOf, type CompatDatabase } from "./sqlite-compat.js";
+import { installCommitAccounting, type CommitAccounting } from "./commit-accounting.js";
+import { DurabilityBarrier, setProcessBarrier, walSyncPrimitive, type WalPrimitiveOptions } from "./durable-barrier.js";
+import { log } from "./logger.js";
+
+export interface DaemonDurability {
+  barrier: DurabilityBarrier;
+  accounting: CommitAccounting | null;
+  /** The read-back values (native), or null (wasm). */
+  pragmas: { synchronous: number; fullfsync: number; checkpoint_fullfsync: number } | null;
+  /**
+   * Stop after the in-flight sync, waiting at most `maxWaitMs` for it (the shutdown step). A sync still running past it:
+   * the before-close veto stays registered, so closeDb() waits its own bound and keeps the connection open if it must.
+   */
+  stop(maxWaitMs: number): Promise<void>;
+}
+
+const readPragma = (db: CompatDatabase, name: "synchronous" | "fullfsync" | "checkpoint_fullfsync"): number =>
+  Number((db as unknown as { prepare(s: string): { pluck(): { get(): unknown } } }).prepare(`PRAGMA ${name}`).pluck().get());
+
+export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean; primitive?: WalPrimitiveOptions } = {}): DaemonDurability {
+  if (driverOf(db) !== "native") {
+    const barrier = new DurabilityBarrier({ commitSeq: () => 0, inTransaction: () => false, primitive: null });
+    setProcessBarrier(barrier);
+    log.info("[durable] the daemon connection is wasm: its write-back is its own durability; the barrier resolves at once");
+    return { barrier, accounting: null, pragmas: null, stop: async () => setProcessBarrier(null) };
+  }
+  db.pragma("synchronous = NORMAL");
+  db.pragma("fullfsync = 1");
+  db.pragma("checkpoint_fullfsync = 1");
+  const pragmas = {
+    synchronous: readPragma(db, "synchronous"),
+    fullfsync: readPragma(db, "fullfsync"),
+    checkpoint_fullfsync: readPragma(db, "checkpoint_fullfsync"),
+  };
+  log.info(
+    `[durable] daemon connection (ADR-0056 §2.1): synchronous=${pragmas.synchronous} fullfsync=${pragmas.fullfsync} checkpoint_fullfsync=${pragmas.checkpoint_fullfsync} (read back)`,
+  );
+  const native = db as unknown as Parameters<typeof installCommitAccounting>[0];
+  // RELAY_DURABLE_DIAG=1 (a measurement only, ruling 8b37261b point 3): the data_version check's cost per call.
+  const accounting = installCommitAccounting(native, { diag: opts.diag ?? process.env.RELAY_DURABLE_DIAG === "1" });
+  const barrier = new DurabilityBarrier({
+    commitSeq: accounting.commitSeq,
+    refresh: accounting.checkForeign,
+    inTransaction: () => native.inTransaction,
+    primitive: walSyncPrimitive(getDbPath(), opts.primitive),
+  });
+  const offAdvance = accounting.onAdvance(() => barrier.noteCommit());
+  barrier.noteCommit(); // the inherited state (seq 1) is not known durable yet
+  setProcessBarrier(barrier);
+  const detach = () => {
+    offAdvance();
+    accounting.uninstall();
+    setProcessBarrier(null);
+  };
+  // Review R1 A2: the -wal handle closes BEFORE the connection on every close path. A hung sync reports NOT READY
+  // (db.ts closeDb's contract, #553 ruling 11e9fcb4 (1b)): the close is refused by name, except the shutdown's close
+  // for exit.
+  const offClose = registerBeforeCloseDb(({ forExit }) => {
+    // A3 (review R2): the exit's close waits for nothing more. stop() has already waited within the shutdown's budget, and
+    // a second wait here would block the event loop, which the hard-exit timer cannot interrupt.
+    if (!(forExit ? barrier.closeSync(0, true) : barrier.closeSync())) {
+      // Ruling fd2f1ff6 (2): a REFUSED close (not for the exit) leaves the daemon running, so the barrier returns to
+      // service (the waiters on the hung sync were rejected; new ones are served once it settles). For the exit it
+      // stays closed: no effect is released on its account after the daemon connection's close.
+      if (!forExit) barrier.reopen();
+      return false;
+    }
+    detach();
+    return true;
+  }, "the durability barrier (a WAL sync still running: its -wal handle stays open)");
+  return {
+    barrier,
+    accounting,
+    pragmas,
+    async stop(maxWaitMs: number) {
+      if (!(await barrier.close(maxWaitMs))) {
+        log.error(`[durable] the WAL sync is still running after ${maxWaitMs} ms: the handle stays open, and so will the daemon connection`);
+        return;
+      }
+      offClose();
+      detach();
+    },
+  };
+}
