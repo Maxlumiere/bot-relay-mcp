@@ -84,11 +84,19 @@ function buildKickstart(
   );
 }
 
-/** The ONE script both sub-drivers hand PowerShell: the vault prelude (if any), then the folder, then the agent CLI. */
+/**
+ * Loads the module that holds the script's own cmdlets (Test-Path, Get-Content, Set-Location) by its full path. Otherwise
+ * PowerShell searches every module folder for the first of them, which took 12 to 27 s on a CI runner whose module cache
+ * was never saved. Import-Module itself is in PowerShell's core, so nothing is searched for it. If it fails, its error
+ * shows in the agent's window and the script goes on: the search is then done as before.
+ */
+const LOAD_MANAGEMENT_MODULE = "Microsoft.PowerShell.Core\\Import-Module -Name ($PSHOME + '\\Modules\\Microsoft.PowerShell.Management');";
+
+/** The ONE script both sub-drivers hand PowerShell: its module, the vault prelude (if any), the folder, the agent CLI. */
 function buildPowerShellScript(prelude: string, cwd: string, kickstart: string | null): string {
   const enter = `Set-Location -LiteralPath '${escapeSingleQuotesPowershell(cwd)}'; claude`;
   const run = kickstart ? `${enter} '${escapeSingleQuotesPowershell(kickstart)}'` : enter;
-  return prelude ? `${prelude} ${run}` : run;
+  return [LOAD_MANAGEMENT_MODULE, prelude, run].filter(Boolean).join(" ");
 }
 
 /**

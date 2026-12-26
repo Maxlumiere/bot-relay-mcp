@@ -370,7 +370,7 @@ describe("v2.6.2 — Windows FIX 1 vault prelude (cross-platform parity)", () =>
     expect(inner).not.toMatch(/Test-Path -LiteralPath/);
     // The Set-Location + claude form is still present (driver still works,
     // just without the launching-shell prelude — daemon FIX 2/R2/R3 covers).
-    expect(inner).toMatch(/^Set-Location -LiteralPath '.*'; claude$/);
+    expect(inner).toMatch(/^Microsoft\.PowerShell\.Core\\Import-Module [^;]*; Set-Location -LiteralPath '.*'; claude$/);
   });
 
   it("cross-driver invariant: the wt and cmd sub-drivers embed the SAME prelude shape", () => {
@@ -392,7 +392,7 @@ describe("v2.6.2 — Windows FIX 1 vault prelude (cross-platform parity)", () =>
     // #107: the cmd sub-driver's script is -EncodedCommand; decoded, it is the same PowerShell script.
     const cmdPrelude = extractPrelude(cmdScript(cmd.args));
     expect(wtPrelude).toBe(psPrelude);
-    expect(psPrelude.startsWith("if ([string]::IsNullOrEmpty")).toBe(true);
+    expect(psPrelude).toMatch(/^Microsoft\.PowerShell\.Core\\Import-Module [^;]*; if \(\[string\]::IsNullOrEmpty/);
     expect(cmdPrelude).toBe(psPrelude);
   });
 });
@@ -1192,6 +1192,20 @@ describe("the wt sub-driver: Windows Terminal starts a new tab at every unescape
     expect(script).toBe(cmdScript(build(cmdCtx(), over, kickstart).args));
     expect(script.includes("$env:RELAY_AGENT_TOKEN"), "the prelude is there exactly when the name allows it").toBe(over.name === "worker-1");
     if (kickstart !== undefined) expect(script).toContain(`claude '${kickstart}'`);
+  });
+
+  // The script's own cmdlets (Test-Path, Get-Content, Set-Location) are in this module. PowerShell searches every module
+  // folder for a cmdlet whose module is not loaded.
+  it.each([
+    ["with the vault prelude", { name: "worker-1" }],
+    ["without it", { name: "has space" }],
+  ])("the script FIRST loads PowerShell's own Management module by its full path, for wt and for cmd: %s", (_label, over) => {
+    const load = "Microsoft.PowerShell.Core\\Import-Module -Name ($PSHOME + '\\Modules\\Microsoft.PowerShell.Management'); ";
+    for (const script of [wtScript(build(wtCtx(), over).args), cmdScript(build(cmdCtx(), over).args)]) {
+      expect(script.slice(0, load.length)).toBe(load);
+      expect(script.slice(load.length), "then the script as before").toMatch(over.name === "worker-1" ? /^if \(\[string\]::IsNullOrEmpty/ : /^Set-Location -LiteralPath /);
+      expect(script.split("Import-Module"), "loaded once").toHaveLength(2);
+    }
   });
 
   // The public cwd rule refuses ";"; the user's own profile folder does not pass through it.
