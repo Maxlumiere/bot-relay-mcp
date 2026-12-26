@@ -24,8 +24,9 @@
  * Events are assigned to a workload's WINDOW by strace's wall-clock stamp (CLOCK_REALTIME, the clock Date.now() reads).
  *
  * THE RULE (pre-registered), two-sided against tests/fixtures/fsync-count-baseline.json: commits EXACTLY the baseline;
- * WAL frames inside the baseline's band; non-checkpoint fsyncs EXACTLY 0; |checkpoints - frames/1000| <= 1. A decrease
- * is red too. The baseline moves only in its own commit, with a reason.
+ * WAL frames inside the baseline's band; non-checkpoint fsyncs EXACTLY 0; |checkpoints - frames/1000| <= 1;
+ * over the whole run, |total checkpoints - total frames/1000| <= 1. A decrease is red too. The baseline moves only in
+ * its own commit, with a reason.
  */
 import fs from "node:fs";
 import os from "node:os";
