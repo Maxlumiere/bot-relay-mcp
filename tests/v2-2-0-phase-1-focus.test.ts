@@ -164,6 +164,12 @@ describe("v2.2.0 Phase 1 — focus drivers (command construction)", () => {
     expect(cmd.args[3]).toContain(`AppActivate('it''s')`);
   });
 
+  it.each([["U+0027", "'"], ["U+2018", "\u2018"], ["U+2019", "\u2019"], ["U+201A", "\u201A"], ["U+201B", "\u201B"]])("(2f) quoting: %s in the title is doubled with itself, in both places", (_code, q) => {
+    const script = windowsDriver.buildCommand(`one ${q} two`, { ...ctxWithBins, platform: "win32" }).args[3];
+    expect(script).toContain(`AppActivate('one ${q}${q} two')`);
+    expect(script).toContain(`'no matching window titled one ${q}${q} two'`);
+  });
+
   it("(2g) dispatcher resolveDriver returns null for unsupported platform", () => {
     // @ts-expect-error — intentionally pass an unsupported platform
     expect(resolveDriver("freebsd")).toBeNull();

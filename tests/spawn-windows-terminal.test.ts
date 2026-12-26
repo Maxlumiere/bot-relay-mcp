@@ -24,6 +24,8 @@ import { fileURLToPath } from "url";
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WT_DIR = process.env.RELAY_TEST_WT_DIR ?? "";
 const KICKSTART = "first; then the second; done";
+/** Every character PowerShell reads as a single quote, alone and in pairs. */
+const QUOTES = "it's, it\u2018s, it\u2019s, it\u201As, it\u201Bs; '' \u2018\u2019 \u201A\u201B end";
 
 const CHILD_MJS = `import { pathToFileURL } from "node:url";
 const { spawnAgent } = await import(pathToFileURL(process.argv[2]).href);
@@ -143,6 +145,40 @@ try {
     c.on("error", (err) => process.stderr.write(`[wt] ${err}\n`));
     c.unref();
   }
+
+  /** PowerShell's own parser reads a script (nothing is run): its parse errors, and the agent CLI's arguments. */
+  function parse(script: string): { errors: number; args: string[] } {
+    const r = powershell(`
+$tokens = $null
+$errors = $null
+$source = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${Buffer.from(script, "utf16le").toString("base64")}'))
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
+[Console]::Out.WriteLine("ERRORS:$($errors.Count)")
+foreach ($c in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'claude' }, $true)) {
+  foreach ($e in @($c.CommandElements)[1..($c.CommandElements.Count)]) {
+    if ($null -eq $e) { continue }
+    $text = if ($e -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $e.Value } else { "not a plain string: $($e.Extent.Text)" }
+    [Console]::Out.WriteLine("ARG:" + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($text)))
+  }
+}`);
+    const lines = r.stdout.split(/\r?\n/);
+    const errors = lines.find((l) => l.startsWith("ERRORS:"));
+    if (r.status !== 0 || errors === undefined) throw new Error(`the parser gave no answer (status ${r.status}): ${r.stdout} ${r.stderr}`);
+    return { errors: Number(errors.slice("ERRORS:".length)), args: lines.filter((l) => l.startsWith("ARG:")).map((l) => Buffer.from(l.slice("ARG:".length), "base64").toString("utf16le")) };
+  }
+
+  it("QUOTING: PowerShell's parser reads the driver's script without an error, and the kickstart as ONE string, unchanged", () => {
+    const { args } = spawnAgent({ RELAY_SPAWN_DRY_RUN: "1", RELAY_SPAWN_KICKSTART: QUOTES }).dryRunCommand!;
+    const script = Buffer.from(args[args.length - 1], "base64").toString("utf16le");
+    const got = parse(script);
+    // CONTROL: the same script with only the ASCII quote doubled. The parser must be able to tell the two apart.
+    const at = script.lastIndexOf("; claude '");
+    expect(at, "the script ends with the agent CLI and its kickstart").toBeGreaterThan(0);
+    const control = parse(`${script.slice(0, at)}; claude '${QUOTES.replace(/'/g, "''")}'`);
+    process.stderr.write(`[wt] parser: driver ${JSON.stringify(got)}; ASCII-only doubling ${JSON.stringify(control)}\n`);
+    expect(control, "ASCII-only doubling does not give it back").not.toEqual({ errors: 0, args: [QUOTES] });
+    expect(got).toEqual({ errors: 0, args: [QUOTES] });
+  }, 180_000);
 
   // The only row with the real spawn's small env: without PATHEXT in it PowerShell did not find the stand-in. PowerShell
   // also needs up to about 27 s there to find its own modules on a runner whose module cache was never saved. 90 s bounds
