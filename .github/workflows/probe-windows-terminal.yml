@@ -26,4 +26,4 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: node tools/ci/fetch-windows-terminal.mjs "${{ runner.temp }}/wt"
-      - run: node tools/ci/probe-wt-env.mjs
+      - run: npx vitest run tests/spawn-windows-terminal.test.ts --reporter=verbose

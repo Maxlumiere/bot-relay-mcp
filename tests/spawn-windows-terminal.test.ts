@@ -55,10 +55,20 @@ describe.runIf(process.platform === "win32" && WT_DIR !== "")("spawn_agent throu
   });
   beforeEach(() => fs.rmSync(marker, { force: true }));
 
-  /** Ends the processes started from OUR unpacked copy, by their program's folder: never another Windows Terminal. */
+  /**
+   * Ends the processes started from OUR unpacked copy, by their program's folder, and what they started (PowerShell stays
+   * open and holds the test's folder): never another Windows Terminal.
+   */
   afterEach(() => {
     const ps = path.join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const script = `Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${WT_DIR.replace(/'/g, "''")}\\', 'OrdinalIgnoreCase') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+    const script = [
+      "$all = @(Get-CimInstance Win32_Process)",
+      `$ours = @($all | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${WT_DIR.replace(/'/g, "''")}\\', 'OrdinalIgnoreCase') })`,
+      // A parent's id can be used again: a child is never older than its parent.
+      "$kids = @($all | Where-Object { $c = $_; $ours | Where-Object { $_.ProcessId -eq $c.ParentProcessId -and $_.CreationDate -le $c.CreationDate } })",
+      "$ids = @(($kids + $ours) | ForEach-Object { $_.ProcessId } | Sort-Object -Unique)",
+      "if ($ids.Count) { Stop-Process -Id $ids -Force -ErrorAction SilentlyContinue; Wait-Process -Id $ids -Timeout 20 -ErrorAction SilentlyContinue }",
+    ].join("\n");
     spawnSync(ps, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { timeout: 60_000 });
   }, 70_000);
 
@@ -89,8 +99,9 @@ describe.runIf(process.platform === "win32" && WT_DIR !== "")("spawn_agent throu
     c.unref();
   }
 
-  // The real spawn passes a small env, and PowerShell then needs up to about 23 s to find its own modules on a runner
-  // whose module cache was never saved. 90 s bounds the wait; it is no speed bar.
+  // The only row with the real spawn's small env: without PATHEXT in it PowerShell did not find the stand-in. PowerShell
+  // also needs up to about 23 s there to find its own modules on a runner whose module cache was never saved. 90 s bounds
+  // the wait; it is no speed bar.
   it("REAL WT: the spawned agent CLI is reached, in a folder named with a semicolon, with its whole kickstart and its name", async () => {
     spawnAgent();
     const got = await reached(90_000);
@@ -98,7 +109,7 @@ describe.runIf(process.platform === "win32" && WT_DIR !== "")("spawn_agent throu
     expect(got.record).toEqual([`cwd=${work}`, `arg=${KICKSTART}`, "name=wt-agent"]);
   }, 180_000);
 
-  it("REAL WT CONTROL: the same script as a plain -Command never reaches the agent CLI; encoded, with the same env, it does", async () => {
+  it("REAL WT CONTROL: the same script as a plain -Command never reaches the agent CLI; encoded, with the same full env, it does", async () => {
     const { exec, args } = spawnAgent({ RELAY_SPAWN_DRY_RUN: "1" }).dryRunCommand!;
     expect(args[args.length - 2]).toBe("-EncodedCommand");
     start(exec, args);
