@@ -471,7 +471,10 @@ let connectionErrorState = false;
  * unit-test import path.
  */
 let reconnectSupervisor: ReconnectSupervisor | undefined;
-/** Shows why Tether stopped, and what to do. The settings are the user's own paths, never a credential. */
+/**
+ * Shows why Tether stopped, and what to do. The relay's text does not show the value of RELAY_ENCRYPTION_KEYRING_PATH,
+ * because a key can be written there by mistake; the values of the other three settings are shown.
+ */
 function showPathSettingsStop(what: string, reason: string): void {
   log(`${what} stopped: ${reason}`);
   void vscode.window.showErrorMessage(
