@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### The release gate no longer reads a present tarball file as missing
+
+- **Fixed (gate):** the "npm pack contents" step checks for each required file with no pipe. It piped the pack
+  listing into `grep -q` under `set -o pipefail`. Once the listing outgrew a pipe's buffer, the early match killed the
+  writer, and pipefail reported the file as missing. That could fail the gate at random.
+
 ### An answer's text never starts a line of its own at session start
 
 - **Fixed (security):** the SessionStart hook (`hooks/check-relay.sh`) prints into the agent's context. Eight places
@@ -71,8 +77,9 @@
   Server 2022 runner, while `cmd` running the same PowerShell did. PowerShell was the automatic pick whenever Windows
   Terminal was absent, so on such a host spawn_agent could start nothing. Whether a desktop session behaves the same
   was not measured.
-- **Changed:** `RELAY_TERMINAL_APP=powershell` is still accepted. It now uses the `cmd` path, and the relay logs one
-  warning per spawn saying so (at the `warn` level, so `RELAY_LOG_LEVEL=error` hides it).
+- **Changed:** `RELAY_TERMINAL_APP=powershell` is still accepted. It now uses the `cmd` path, or
+  `wt` when `cmd.exe` is missing, and the relay logs one warning per spawn naming the program it picked (at the `warn`
+  level, so `RELAY_LOG_LEVEL=error` hides it).
 - **Changed:** a long kickstart now needs Windows Terminal. Without `wt`, a `RELAY_SPAWN_KICKSTART` that would push
   cmd's command line past its 8191 characters stops the spawn with an error that names Windows Terminal. Before, such
   a host got the PowerShell path, which cmd's line limit does not bind.
