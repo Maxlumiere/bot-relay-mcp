@@ -455,7 +455,7 @@ describe("§5.3 relay re-encrypt flow", () => {
     const progress = getDb()
       .prepare("SELECT table_name, status, rows_processed FROM reencryption_progress")
       .all() as Array<{ table_name: string; status: string; rows_processed: number }>;
-    expect(progress.length).toBe(5); // 5 encrypted-column targets
+    expect(progress.length).toBe(6); // 6 encrypted-column targets
     for (const p of progress) {
       expect(p.status).toBe("completed");
     }
