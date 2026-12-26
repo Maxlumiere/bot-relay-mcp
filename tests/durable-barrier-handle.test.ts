@@ -93,7 +93,8 @@ describe("the descriptor's flags (conditions 1 and 2), MEASURED per OS", () => {
 });
 
 describe("identity (condition 3)", () => {
-  it("a REPLACED -wal fails closed (a named error, nothing marked durable); the next sync reopens the new file, for later commits", async () => {
+  // Ruling 0a80a63e (L): the daemon's connection still writes to the OLD file, so a sync of the new one certifies nothing.
+  it("a REPLACED -wal fails closed and LATCHES: nothing marked durable, and a LATER commit is still rejected (KNOWN-BAD: a reopen of the new file would sync it and resolve)", async () => {
     held();
     let seq = 2;
     const b = new DurabilityBarrier({ commitSeq: () => seq, inTransaction: () => false, primitive: walSyncPrimitive(DB), catchUpMs: 60_000 });
@@ -118,16 +119,72 @@ describe("identity (condition 3)", () => {
     expect(failed?.code).toBe("wal-replaced");
     expect(b.durableSeq(), "nothing marked durable by a sync of another inode").toBe(2);
     seq = 4;
-    await b.durable(4);
-    expect(b.durableSeq()).toBe(4);
+    const later = await b.durable(4).then(() => null, (e) => e);
+    expect(later?.code, "a commit after the replacement").toBe("wal-replaced");
+    expect(b.durableSeq()).toBe(2);
+    expect(b.state()).toBe("failed");
+    // THE KNOWN-BAD, demonstrated: a fresh handle on the path syncs the NEW file, and that sync succeeds.
+    const fresh = walSyncPrimitive(DB);
+    cleanups.push(() => fresh.close());
+    await fresh.sync();
+  });
+
+  it("THE FSYNC ITSELF FAILS in the sync thread (planted EIO, once): reported apart ('fsync-failed'), the barrier latches, and the retry that WOULD succeed never runs", async () => {
+    held();
+    let seq = 2;
+    const b = new DurabilityBarrier({ commitSeq: () => seq, inTransaction: () => false, primitive: walSyncPrimitive(DB, { _failFsyncsForTests: 1 } as never), catchUpMs: 60_000 });
+    cleanups.push(() => b.closeSync());
+    const failed = await b.durable(2).then(() => null, (e) => e);
+    expect(failed?.code).toBe("fsync-failed");
+    seq = 3;
+    const later = await b.durable(3).then(() => null, (e) => e);
+    expect(later?.code).toBe("fsync-failed");
+    expect(b.durableSeq()).toBe(0);
+    expect(b.stats().syncs).toBe(1);
+  });
+
+  it.skipIf(!UNIX || process.getuid?.() === 0)("A STAT ERROR in the sync thread (the directory made unsearchable) is NOT the fsync's: it is retried, and the retry makes the commit durable", async () => {
+    held();
+    let seq = 2;
+    const b = new DurabilityBarrier({ commitSeq: () => seq, inTransaction: () => false, primitive: walSyncPrimitive(DB), catchUpMs: 60_000 });
+    cleanups.push(() => b.closeSync());
+    await b.durable(2);
+    seq = 3;
+    let failed: { code?: string } | null;
+    fs.chmodSync(DIR, 0o000);
+    try {
+      failed = await b.durable(3).then(() => null, (e) => e);
+    } finally {
+      fs.chmodSync(DIR, 0o700);
+    }
+    expect(failed?.code).toBe("sync-failed");
+    expect(b.state()).toBe("ok");
+    await b.durable(3);
+    expect(b.durableSeq()).toBe(3);
+  });
+
+  it("A COMPLETED CLOSE IS FINAL at the primitive (A2): reopen() refuses, and a sync after it is still 'closed'", async () => {
+    held();
+    const p = walSyncPrimitive(DB);
+    cleanups.push(() => p.close());
+    await p.sync();
+    expect(p.close()).toBe(true);
+    expect(p.reopen!()).toBe(false);
+    const e = await p.sync().then(() => null, (err) => err);
+    expect(e?.code).toBe("closed");
   });
 
   it.skipIf(!UNIX)("a -wal replaced WHILE the sync runs fails closed AT COMPLETION (review R1 A1): the old inode's sync certifies nothing", async () => {
     held();
-    const p = walSyncPrimitive(DB, { _pauseAfterFsyncMsForTests: 600 } as never);
+    let ctl: Int32Array | null = null;
+    const p = walSyncPrimitive(DB, { _pauseAfterFsyncMsForTests: 1_500, _onThreadForTests: (_w: unknown, c: Int32Array) => (ctl = c) } as never);
     cleanups.push(() => void p.close());
     const s = p.sync().then(() => null, (e) => e);
-    await new Promise((r) => setTimeout(r, 200)); // inside the sync (its pause after the fsync)
+    const end = Date.now() + 10_000;
+    while (ctl === null || Atomics.load(ctl as Int32Array, 2) === 0) {
+      if (Date.now() > end) throw new Error("the sync thread never reached its pause after the fsync");
+      await new Promise((r) => setTimeout(r, 5));
+    }
     const r = spawnSync(process.execPath, [path.join(FIX, "replace-wal.cjs"), DB], { encoding: "utf8" });
     expect(r.stdout).toContain("REPLACED");
     const e = await s;

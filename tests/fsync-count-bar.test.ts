@@ -376,6 +376,19 @@ describe("review R1 (#546) A1/A2: the trace analysis fails CLOSED (pure; always 
     const rw = run([open(9, "O_RDWR|O_CREAT|O_CLOEXEC, 0644"), frame("10.000000"), page("10.000100"), sync(9), EXIT], "exit 0");
     expect([rw.counts.w.fsyncs.barrier, rw.counts.w.fsyncs.nonCheckpoint], "KNOWN-BAD: SQLite's own read-write descriptor").toEqual([0, 1]);
   });
+  // Codex R2 B2: the barrier's label is for ONE read-only -wal descriptor at a time and ONE sync thread; any other is red.
+  const roOpen = (t: string, fd: number) => `100  ${t} openat(AT_FDCWD<${R}>, ${q(`${DBF}-wal`)}, O_RDONLY|O_NOFOLLOW|O_CLOEXEC) = ${fd}<${DBF}-wal>`;
+  const syncBy = (tid: number, t: string, fd: number) => `${tid}  ${t} fsync(${fd}<${DBF}-wal>) = 0`;
+  it("THE BARRIER'S IDENTITY, CONTROL: one descriptor, closed and opened again, synced by one thread: its syncs are counted", () => {
+    const r = run([roOpen("9.500000", 9), frame("10.000000"), page("10.000100"), syncBy(200, "10.300000", 9), `100  10.400000 close(9<${DBF}-wal>) = 0`, roOpen("10.500000", 9), syncBy(200, "10.600000", 9), EXIT]);
+    expect(r.counts.w.fsyncs.barrier).toBe(2);
+  });
+  it("THE BARRIER'S IDENTITY, KNOWN-BAD: a SECOND read-only -wal descriptor while the first is open is red by name, never the allowance", () => {
+    expect(() => run([roOpen("9.500000", 9), roOpen("9.600000", 10), frame("10.000000"), page("10.000100"), syncBy(200, "10.500000", 10), EXIT])).toThrow(/BARRIER IDENTITY .*second read-only -wal descriptor/);
+  });
+  it("THE BARRIER'S IDENTITY, KNOWN-BAD: a sync on the barrier's descriptor by ANOTHER thread is red by name", () => {
+    expect(() => run([roOpen("9.500000", 9), frame("10.000000"), page("10.000100"), syncBy(200, "10.300000", 9), syncBy(201, "10.500000", 9), EXIT])).toThrow(/BARRIER IDENTITY .*thread 201/);
+  });
   it("A1: a rename of a database file during the run is an INSTRUMENT FAULT (later fsyncs would otherwise drop silently)", () => {
     const lines = [frame("10.000000"), `100  10.100000 renameat2(AT_FDCWD, ${q(`${DBF}-wal`)}, AT_FDCWD, ${q(`${DBF}-wal.old`)}, 0) = 0`, `100  10.200000 fsync(5<${DBF}-wal.old>) = 0`, EXIT];
     expect(() => run(lines)).toThrow(/INSTRUMENT FAULT.*renameat2.*relay\.db-wal/);

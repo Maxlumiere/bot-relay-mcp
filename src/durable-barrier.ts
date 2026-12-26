@@ -384,6 +384,13 @@ export interface WalPrimitiveOptions {
   _flagsForTests?: number;
   /** A row seam: the thread pauses this long after each fsync, before its completion check. */
   _pauseAfterFsyncMsForTests?: number;
+  /** A row seam: the thread's first N fsyncs throw EIO in place of running. */
+  _failFsyncsForTests?: number;
+  /**
+   * A row seam: each sync thread as it starts, with its control buffer (0 BUSY, 1 CLOSED, 2 the pauses begun: the
+   * handshake that a sync is inside its pause).
+   */
+  _onThreadForTests?: (worker: Worker, ctl: Int32Array) => void;
 }
 
 /** The sync thread's body: plain JS run with eval (no file to resolve), builtins through process.getBuiltinModule. */
@@ -392,6 +399,7 @@ const fs = process.getBuiltinModule("fs");
 const { parentPort, workerData } = process.getBuiltinModule("worker_threads");
 const st = new Int32Array(workerData.ctl);
 const pause = new Int32Array(new SharedArrayBuffer(4));
+let failFsyncs = workerData.failFsyncs;
 parentPort.on("message", (m) => {
   Atomics.add(st, 0, 1);
   try {
@@ -401,8 +409,12 @@ parentPort.on("message", (m) => {
       return !!s && String(s.dev) === m.dev && String(s.ino) === m.ino;
     };
     if (!same()) return parentPort.postMessage({ id: m.id, err: "wal-replaced" });
+    if (failFsyncs-- > 0) throw Object.assign(new Error("a planted fsync error"), { code: "EIO" });
     fs.fsyncSync(m.fd);
-    if (workerData.pauseMs > 0) Atomics.wait(pause, 0, 0, workerData.pauseMs);
+    if (workerData.pauseMs > 0) {
+      Atomics.add(st, 2, 1);
+      Atomics.wait(pause, 0, 0, workerData.pauseMs);
+    }
     if (!same()) return parentPort.postMessage({ id: m.id, err: "wal-replaced" });
     parentPort.postMessage({ id: m.id });
   } catch (e) {
@@ -418,8 +430,8 @@ export function walSyncPrimitive(dbPath: string, opts: WalPrimitiveOptions = {})
   const member = opts._memberForTests ?? "-wal";
   const flags = opts._flagsForTests ?? WAL_OPEN_FLAGS;
   const closeWaitMs = opts.closeWaitMs ?? 2000;
-  // ctl[0] BUSY (the thread is inside a sync), ctl[1] CLOSED (the main thread is closing: start nothing).
-  const ctl = new Int32Array(new SharedArrayBuffer(8));
+  // ctl[0] BUSY (the thread is inside a sync), ctl[1] CLOSED (the main thread is closing: start nothing), ctl[2] a row seam.
+  const ctl = new Int32Array(new SharedArrayBuffer(12));
   type Handle = { fd: number; dev: bigint; ino: bigint; real: string; outstanding: number; retired: boolean };
   let h: Handle | null = null;
   const retired: Handle[] = [];
@@ -448,8 +460,9 @@ export function walSyncPrimitive(dbPath: string, opts: WalPrimitiveOptions = {})
   };
   const thread = (real: string): Worker => {
     if (worker) return worker;
-    worker = new Worker(SYNC_THREAD, { eval: true, execArgv: [], workerData: { ctl: ctl.buffer, path: real, pauseMs: opts._pauseAfterFsyncMsForTests ?? 0 } });
+    worker = new Worker(SYNC_THREAD, { eval: true, execArgv: [], workerData: { ctl: ctl.buffer, path: real, pauseMs: opts._pauseAfterFsyncMsForTests ?? 0, failFsyncs: opts._failFsyncsForTests ?? 0 } });
     worker.unref();
+    opts._onThreadForTests?.(worker, ctl);
     worker.on("message", (m: { id: number; err?: string; detail?: string }) => {
       const p = pending.get(m.id);
       if (!p) return;

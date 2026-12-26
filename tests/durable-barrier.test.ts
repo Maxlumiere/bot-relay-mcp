@@ -24,7 +24,7 @@ delete process.env.RELAY_AGENT_TOKEN;
 delete process.env.RELAY_AGENT_NAME;
 
 const dbm = await import("../src/db.js");
-const { DurabilityBarrier, DEFAULT_DEADLINE_MS, DEFAULT_CATCH_UP_MS, gateRequest } = await import("../src/durable-barrier.js");
+const { DurabilityBarrier, DurabilityError, DEFAULT_DEADLINE_MS, DEFAULT_CATCH_UP_MS, gateRequest } = await import("../src/durable-barrier.js");
 const { installCommitAccounting } = await import("../src/commit-accounting.js");
 const { startDaemonDurability } = await import("../src/daemon-durability.js");
 const { requestContext } = await import("../src/request-context.js");
@@ -73,6 +73,7 @@ function controlled(auto = false) {
       close() {
         st.closes++;
         st.closedWhileInFlight = st.inFlight;
+        return true;
       },
     },
   };
@@ -179,21 +180,138 @@ describe("the barrier core (§2.2) and its failure policy (§2.7, row 13)", () =
     expect(b.stats().cancelled).toBe(2);
   });
 
-  it("A SYNC ERROR fails the waiters it covered (named, no path); the next waiter starts a new sync (the retry)", async () => {
+  // THE LATCH (ruling 0a80a63e, L): after a failed fsync the kernel may mark the pages clean, so a retry that succeeds
+  // proves nothing about them (USENIX ATC 2020, "Can Applications Recover from fsync Failures?").
+  const fsyncFailed = () => new DurabilityError("fsync-failed" as never, "the WAL fsync failed (EIO)");
+
+  it("A FAILED FSYNC LATCHES the barrier until the restart: its waiter and every later one above durableSeq reject by name, durableSeq stays, NO second sync starts, ONE error line; a seq already durable still resolves", async () => {
+    const errors = vi.spyOn(log, "error").mockImplementation(() => undefined);
+    cleanups.push(() => errors.mockRestore());
+    let seq = 1;
+    const { b, st } = barrierWith({ seq: () => seq, deadlineMs: 300 });
+    const first = b.durable(1);
+    st.calls[0].resolve();
+    await first;
+    seq = 2;
+    const covered = settled(b.durable(2));
+    seq = 3;
+    const queued = settled(b.durable(3)); // not covered by the running sync: it waits for the next one
+    st.calls[1].reject(fsyncFailed());
+    const later = settled(b.durable(3)); // same turn as the failure's report
+    await tick();
+    const after = settled(b.durable(3));
+    for (const p of [covered, queued, later, after]) {
+      const r = (await p) as { ok: boolean; e: { code: string; message: string } };
+      expect(r.ok).toBe(false);
+      expect(r.e.code).toBe("fsync-failed");
+      expect(r.e.message).not.toMatch(/relay\.db/);
+    }
+    expect(b.durableSeq()).toBe(1);
+    expect(st.calls.length, "no second sync after the failed one").toBe(2);
+    expect(b.state()).toBe("failed");
+    await b.durable(1);
+    expect(errors.mock.calls.length, "one ERROR line").toBe(1);
+    expect(String(errors.mock.calls[0]![0])).toMatch(/durability FAILED .*restart/);
+    expect(b.closeSync(), "close works as before").toBe(true);
+    expect(b.state()).toBe("closed");
+  });
+
+  it("THE LATCH with TWO syncs in flight: the first fails, the second (already queued) SUCCEEDS: durableSeq does not move and its waiter rejects", async () => {
+    const errors = vi.spyOn(log, "error").mockImplementation(() => undefined);
+    cleanups.push(() => errors.mockRestore());
+    let seq = 1;
+    const { b, st } = barrierWith({ seq: () => seq, deadlineMs: 200 });
+    void settled(b.durable(1));
+    await until(() => b.stats().deadlineFailures === 1, 2_000, "the first sync overdue");
+    await tick();
+    seq = 2;
+    const second = settled(b.durable(2));
+    expect(st.calls.length).toBe(2);
+    st.calls[0].reject(fsyncFailed());
+    await tick();
+    st.calls[1].resolve();
+    await tick();
+    expect(b.durableSeq()).toBe(0);
+    expect(((await second) as { e: { code: string } }).e.code).toBe("fsync-failed");
+    expect(b.state()).toBe("failed");
+  });
+
+  it("THE LATCH stops the catch-up: no sync starts over 3 catch-up periods of new commits after it", async () => {
+    const errors = vi.spyOn(log, "error").mockImplementation(() => undefined);
+    cleanups.push(() => errors.mockRestore());
+    let seq = 1;
+    const { b, st } = barrierWith({ seq: () => seq, catchUpMs: 100 });
+    b.noteCommit();
+    await until(() => st.calls.length === 1, 2_000, "the catch-up's sync");
+    st.calls[0].reject(fsyncFailed());
+    const end = Date.now() + 350;
+    while (Date.now() < end) {
+      seq++;
+      b.noteCommit();
+      await sleep(10);
+    }
+    expect(st.calls.length).toBe(1);
+    expect(b.durableSeq()).toBe(0);
+  });
+
+  it("CONTROL: an error that is NOT the fsync's (an open, a stat) fails its waiter (named, no path) and is RETRIED: the next waiter's sync makes it durable", async () => {
     let seq = 2;
     const { b, st } = barrierWith({ seq: () => seq });
     const p = settled(b.durable(2));
-    st.calls[0].reject(Object.assign(new Error("EIO: i/o error, fsync '/secret/path/relay.db-wal'"), { code: "EIO" }));
+    st.calls[0].reject(Object.assign(new Error("EMFILE: too many open files, open '/secret/path/relay.db-wal'"), { code: "EMFILE" }));
     const r = (await p) as { ok: false; e: { code: string; message: string } };
     expect(r.e.code).toBe("sync-failed");
     expect(r.e.message).not.toMatch(/secret|relay\.db/);
     expect(b.durableSeq()).toBe(0);
+    expect(b.state()).toBe("ok");
     seq = 3;
     const q = b.durable(3);
     expect(st.calls.length).toBe(2);
     st.calls[1].resolve();
     await q;
     expect(b.durableSeq()).toBe(3);
+  });
+
+  it("THE WARN of a lasting, retried failure (ruling 0a80a63e, A5): the first at once, then at most one a minute with the count, one line when it works again", async () => {
+    const warns = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+    const infos = vi.spyOn(log, "info").mockImplementation(() => undefined);
+    let skew = 0;
+    const realNow = Date.now;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => realNow() + skew);
+    cleanups.push(() => (warns.mockRestore(), infos.mockRestore(), now.mockRestore()));
+    const { b, st } = barrierWith({ seq: () => 1 });
+    const fail = async () => {
+      const p = settled(b.durable(1));
+      st.calls[st.calls.length - 1].reject(new DurabilityError("wal-absent", "the -wal file does not exist"));
+      await p;
+    };
+    const lines = (spy: { mock: { calls: unknown[][] } }) => spy.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith("[durable]"));
+    for (let i = 0; i < 5; i++) await fail();
+    expect(lines(warns).length, "5 failures, one line").toBe(1);
+    skew = 61_000;
+    await fail();
+    await fail();
+    expect(lines(warns).length, "a minute later, one more").toBe(2);
+    expect(lines(warns)[1], "with the count since the last line").toMatch(/\b5 (?:failures|times)\b/);
+    const ok = b.durable(1);
+    st.calls[st.calls.length - 1].resolve();
+    await ok;
+    expect([...lines(warns).slice(2), ...lines(infos)].length, "one line when it works again").toBe(1);
+  });
+
+  it("A COMPLETED CLOSE IS FINAL (A2): reopen() after it refuses, touches the primitive not at all, and the barrier stays closed", async () => {
+    let reopens = 0;
+    const b = new DurabilityBarrier({
+      commitSeq: () => 1,
+      inTransaction: () => false,
+      primitive: { sync: async () => undefined, close: () => true, reopen: () => (reopens++, true) } as never,
+      catchUpMs: 60_000,
+    });
+    expect(b.closeSync()).toBe(true);
+    expect(b.reopen()).toBe(false);
+    expect(reopens).toBe(0);
+    expect(b.state()).toBe("closed");
+    expect(((await settled(b.durable(1))) as { e: { code: string } }).e.code).toBe("closed");
   });
 
   it("INSIDE A TRANSACTION durable() throws synchronously (it could certify uncommitted work)", () => {
@@ -329,6 +447,53 @@ describe("the commit accounting (§2.5, row 11)", () => {
     expect(db.inTransaction, "the COMMIT ran").toBe(false);
     expect(db.prepare("SELECT count(*) FROM ms").pluck().get(), "the row is committed").toBe(1);
     expect(acc.commitSeq()).toBe(s0 + 1);
+  });
+
+  // Codex R2 A1: the exec's first statement committed on its own (autocommit), then the exec left a transaction OPEN.
+  for (const [what, sql, throws, before] of [
+    ["from outside a transaction, the exec throwing", "INSERT INTO lo VALUES (1); BEGIN; SELECT * FROM no_such_table_a1", true, null],
+    ["from outside a transaction, the exec succeeding", "INSERT INTO lo VALUES (1); BEGIN", false, null],
+    ["from INSIDE a transaction, the exec throwing", "COMMIT; BEGIN; SELECT * FROM no_such_table_a1", true, "BEGIN; INSERT INTO lo VALUES (1)"],
+    ["from INSIDE a transaction, the exec succeeding", "COMMIT; BEGIN", false, "BEGIN; INSERT INTO lo VALUES (1)"],
+  ] as const) {
+    it(`an exec that COMMITS and leaves a transaction open advances it although a ROLLBACK follows (A1): ${what}`, () => {
+      const { db, acc } = accounted();
+      db.exec("CREATE TABLE lo (x)");
+      if (before !== null) db.exec(before);
+      const s0 = acc.commitSeq();
+      if (throws) expect(() => db.exec(sql)).toThrow(/no such table/);
+      else db.exec(sql);
+      expect(db.inTransaction, "a transaction is open").toBe(true);
+      db.exec("ROLLBACK");
+      expect(db.prepare("SELECT count(*) FROM lo").pluck().get(), "the row is committed").toBe(1);
+      expect(acc.commitSeq(), "an extra advance is allowed, a missed one never").toBeGreaterThan(s0);
+    });
+  }
+
+  it("a transaction left open by an exec that wrote in it is still a WRITING transaction: its COMMIT advances again (A1: txnWrote stays set)", () => {
+    const { db, acc } = accounted();
+    db.exec("CREATE TABLE lw (x)");
+    db.exec("BEGIN; INSERT INTO lw VALUES (1)");
+    const s0 = acc.commitSeq();
+    db.exec("COMMIT");
+    expect(acc.commitSeq()).toBe(s0 + 1);
+  });
+
+  it("a write statement that THROWS may have committed rows (INSERT OR FAIL; A1b): it counts as a write, outside a transaction and inside one", () => {
+    const { db, acc } = accounted();
+    db.exec("CREATE TABLE orf (id INTEGER PRIMARY KEY)");
+    const partial = (a: number, b: number) => db.prepare(`INSERT OR FAIL INTO orf SELECT ${a} UNION ALL SELECT ${a} UNION ALL SELECT ${b}`);
+    const rows = () => db.prepare("SELECT count(*) FROM orf").pluck().get();
+    let s0 = acc.commitSeq();
+    expect(() => partial(1, 2).run()).toThrow(/UNIQUE/);
+    expect(rows(), "the row before the failure is committed").toBe(1);
+    expect(acc.commitSeq(), "outside a transaction").toBeGreaterThan(s0);
+    db.exec("BEGIN");
+    expect(() => partial(3, 4).run()).toThrow(/UNIQUE/);
+    s0 = acc.commitSeq();
+    db.exec("COMMIT");
+    expect(rows()).toBe(2);
+    expect(acc.commitSeq(), "the COMMIT of a transaction whose only write threw").toBeGreaterThan(s0);
   });
 
   it("durable() inside an open transaction throws; a transaction function returning a promise is refused by the driver and advances nothing", () => {
@@ -703,6 +868,11 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     expect(bad(WORKER_FILE, worker.replace('db.pragma("fullfsync = 1");', 'db.pragma("fullfsync = 1");\n    idDb.pragma("fullfsync = 1");')), "KNOWN-BAD: another connection").not.toEqual([]);
     expect(bad(WORKER_FILE, worker.replace('db.pragma("fullfsync = 1");', 'db.exec("PRAGMA fullfsync = 1");')), "KNOWN-BAD: another call shape").not.toEqual([]);
     expect(bad(WORKER_FILE, worker.replace("db = openNativeDb(cfg.dbPath,", "db = openNativeDb(otherPath,")), "KNOWN-BAD: db is not the worker's own open").not.toEqual([]);
+    // A SHADOWED connection (Codex R2 B3): the two exact statements inside a function whose parameter is also named db.
+    const both = /( *)db\.pragma\("checkpoint_fullfsync = 1"\);\n *db\.pragma\("fullfsync = 1"\);/;
+    expect(both.test(worker), "the mutation site").toBe(true);
+    const shadowed = worker.replace(both, '    const configure = (db: CompatDatabase) => {\n      db.pragma("checkpoint_fullfsync = 1");\n      db.pragma("fullfsync = 1");\n    };\n    configure(idDb);');
+    expect(bad(WORKER_FILE, shadowed), "KNOWN-BAD: a shadowing parameter named db").not.toEqual([]);
     expect(bad(WORKER_FILE, worker), "CONTROL: the real worker file").toEqual([]);
     // journal_size_limit KNOWN-BADS, each from the real controller file (or the daemon-durability file) with ONE change.
     const ctl = files.find((f) => f.rel === LIMIT_FILE)!.text;
@@ -810,9 +980,15 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     return { count: () => n };
   }
   /** A barrier whose sync hangs 2.5 s past its fsync, its close bound 200 ms; one waiter on that sync, and its gated effect. */
-  async function hungBarrier(db: any): Promise<{ d: ReturnType<typeof startDaemonDurability>; waiter: Promise<"resolved" | "rejected">; fired: () => boolean }> {
-    const d = startDaemonDurability(db, { primitive: { _pauseAfterFsyncMsForTests: 2_500, closeWaitMs: 200 } } as never);
-    cleanups.push(() => d.stop(5_000)); // after the hung sync ends: the barrier closes and its before-close step goes
+  async function hungBarrier(
+    db: any,
+    { pauseMs = 2_500, closeWaitMs = 200 as number | null } = {},
+  ): Promise<{ d: ReturnType<typeof startDaemonDurability>; waiter: Promise<"resolved" | "rejected">; fired: () => boolean; threads: { worker: any; ctl: Int32Array }[] }> {
+    const threads: { worker: any; ctl: Int32Array }[] = [];
+    const d = startDaemonDurability(db, {
+      primitive: { _pauseAfterFsyncMsForTests: pauseMs, ...(closeWaitMs === null ? {} : { closeWaitMs }), _onThreadForTests: (worker: unknown, ctl: Int32Array) => threads.push({ worker, ctl }) },
+    } as never);
+    cleanups.push(() => d.stop(pauseMs + 2_500)); // after the hung sync ends: the barrier closes and its before-close step goes
     db.prepare(`CREATE TABLE hung_${Math.random().toString(36).slice(2, 8)} (x)`).run();
     let effect = false;
     const waiter = d.barrier.durable(d.accounting!.commitSeq()).then(
@@ -822,8 +998,8 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
       },
       () => "rejected" as const,
     );
-    await sleep(300); // the thread is inside its sync's pause
-    return { d, waiter, fired: () => effect };
+    await until(() => threads.length === 1 && Atomics.load(threads[0]!.ctl, 2) === 1, 10_000, "the thread inside its sync's pause");
+    return { d, waiter, fired: () => effect, threads };
   }
 
   it("A HUNG SYNC at closeDb() WITHOUT forExit (ruling on #554 at close, 3): REFUSED by name (the barrier named), the connection AND the -wal handle stay open; once the sync ends, the retry closes both", { timeout: 15_000 }, async () => {
@@ -852,6 +1028,7 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     }
     expect(closedAt, "the retry closed once the sync ended (within 5 s)").toBeGreaterThanOrEqual(0);
     expect(dbm.peekDb()).toBeNull();
+    expect(walCloses.count(), "the retry closed the -wal descriptor, exactly once (Codex R2 B1)").toBe(1);
   });
 
   it("A HUNG SYNC at closeDb({ forExit: true }) (ruling on #554 at close, 2): the close goes on with a WARN; (a) the waiter on that sync is REJECTED, never resolved, and its gated effect never fires; (b) our code closes no -wal descriptor before the daemon connection's close returns", { timeout: 15_000 }, async () => {
@@ -874,6 +1051,68 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     await sleep(2_600); // past the hung sync's end
     expect(h.fired(), "(a) no gated effect, ever, on that barrier's account").toBe(false);
     expect(warns.mock.calls.map((c) => c.map(String).join(" ")).join("\n"), "the WARN names the barrier").toMatch(/durability barrier/);
+  });
+
+  it("THE EXIT'S CLOSE IS FINAL (A2): after closeDb({ forExit: true }) over a hung sync, reopen() refuses and the barrier stays closed", { timeout: 15_000 }, async () => {
+    const db = dbm.getDb() as any;
+    const h = await hungBarrier(db);
+    dbm.closeDb({ forExit: true });
+    expect(h.d.barrier.reopen()).toBe(false);
+    expect(h.d.barrier.state()).toBe("closed");
+    await h.waiter;
+  });
+
+  it("THE EXIT DOES NOT WAIT TWICE (A3): after stop() used its budget on a hung sync, closeDb({ forExit: true }) does not block the loop; the WARN names the barrier and the waiter is rejected", { timeout: 20_000 }, async () => {
+    const warns = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+    const errors = vi.spyOn(log, "error").mockImplementation(() => undefined);
+    cleanups.push(() => (warns.mockRestore(), errors.mockRestore()));
+    const db = dbm.getDb() as any;
+    const h = await hungBarrier(db, { pauseMs: 3_500, closeWaitMs: null }); // the PRODUCTION close bound
+    await h.d.stop(100);
+    const t0 = performance.now();
+    dbm.closeDb({ forExit: true });
+    const blockedMs = performance.now() - t0;
+    console.log(`[A3] closeDb({ forExit: true }) after a spent budget blocked the loop ${blockedMs.toFixed(0)} ms`);
+    expect(blockedMs, "no second wait (the primitive's own bound is 2000 ms)").toBeLessThan(1_000);
+    expect(warns.mock.calls.map((c) => c.map(String).join(" ")).join("\n")).toMatch(/closing for the process exit.*durability barrier/);
+    expect(await h.waiter).toBe("rejected");
+    expect(h.fired()).toBe(false);
+  });
+
+  it("A SYNC THREAD THAT DIES IDLE (A4) is replaced: the next durable() resolves on a new thread with its OWN control buffer", { timeout: 15_000 }, async () => {
+    const db = dbm.getDb() as any;
+    const h = await hungBarrier(db, { pauseMs: 1 });
+    expect(await h.waiter).toBe("resolved");
+    await until(() => Atomics.load(h.threads[0]!.ctl, 0) === 0, 5_000, "the thread idle");
+    await h.threads[0]!.worker.terminate();
+    db.prepare("CREATE TABLE after_idle_death (x)").run();
+    const next = await settled(h.d.barrier.durable(h.d.accounting!.commitSeq()));
+    expect(next.ok, String((next as { e?: Error }).e)).toBe(true);
+    expect(h.threads.length, "a new thread").toBe(2);
+    expect(h.threads[1]!.ctl.buffer === h.threads[0]!.ctl.buffer, "its own control buffer").toBe(false);
+    expect(h.d.barrier.state()).toBe("ok");
+  });
+
+  it("A SYNC THREAD THAT DIES INSIDE A SYNC (A4) loses the answer: the waiter rejects at once by name, the barrier LATCHES, and closeDb() still succeeds and closes the -wal descriptor once", { timeout: 15_000 }, async () => {
+    const errors = vi.spyOn(log, "error").mockImplementation(() => undefined);
+    cleanups.push(() => errors.mockRestore());
+    const db = dbm.getDb() as any;
+    const h = await hungBarrier(db, { pauseMs: 8_000 });
+    cleanups.push(() => void Atomics.store(h.threads[0]!.ctl, 0, 0)); // a red run leaves BUSY at 1: no later row may inherit it
+    const walCloses = walCloseCounter();
+    const t0 = performance.now();
+    await h.threads[0]!.worker.terminate();
+    expect(await h.waiter).toBe("rejected");
+    expect(performance.now() - t0, "at the thread's exit, not at the 5 s deadline").toBeLessThan(3_000);
+    expect(h.d.barrier.state()).toBe("failed");
+    db.prepare("CREATE TABLE after_busy_death (x)").run();
+    const next = (await settled(h.d.barrier.durable(h.d.accounting!.commitSeq()))) as { ok: boolean; e: { code: string } };
+    expect(next.ok).toBe(false);
+    expect(next.e.code).toBe("sync-lost");
+    expect(h.threads.length, "no new sync").toBe(1);
+    expect(() => dbm.closeDb()).not.toThrow();
+    expect(dbm.peekDb()).toBeNull();
+    expect(walCloses.count()).toBe(1);
   });
 
   it("RETURN TO SERVICE (ruling fd2f1ff6 (2)): after a REFUSED close (no forExit) the barrier serves again: once the hung sync settles, a NEW durable() resolves and its gated effect fires", { timeout: 15_000 }, async () => {
