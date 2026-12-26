@@ -26,16 +26,23 @@
  *      the SAME resolver keys as the loaded job, else FAIL "plist changed since
  *      load" (a restart would load the file); a newline in ANY plist value makes
  *      the line-based launchctl rendering ambiguous: CANNOT-VERIFY;
+ *      The START COMMAND too: a shell or a wrapper can change any setting after
+ *      launchd has set it, so the job must start `node` on a build's
+ *      dist/index.js, both by full path, with flags the new build's own parser
+ *      takes; the loaded program and arguments must equal the plist's. Anything
+ *      else is CANNOT-VERIFY (what it starts cannot be seen) or FAIL (the new
+ *      build would refuse the flags). The build it starts is printed, not
+ *      required to be this one: the gate may run from another checkout;
  *   4. daemon identity: the job's pid must be the :PORT listener, and the
  *      snapshot is bound to that process's START TIME;
  *   5. the new resolver (`bin/relay where --json` under ONLY the resolver keys;
  *      HOME absent ⇒ the directory-service home, labeled) must name a DB whose
- *      (device, inode) is among the files that pid holds open (`lsof -F Din`).
+ *      (device, inode) is among the files that pid holds open (`lsof -F fDin`).
  *      Identity, not names: lsof escapes control characters in names, so a name
  *      match can be ambiguous; no filename heuristic either
  *      (RELAY_DB_PATH=/tmp/team.sqlite is a DB like any other);
  *   6. immediately before PASS, everything is observed AGAIN (the job, its pid
- *      and start time, the resolver env, the listener, the open DB): a daemon
+ *      and start time, its start command, the resolver env, the listener, the open DB): a daemon
  *      that restarted mid-gate (a KeepAlive crash-restart gets a new pid) or
  *      changed in any way is CANNOT-VERIFY.
  * Linux: /proc/<pid>/environ (NUL-delimited) of the listener; with no modelled
@@ -43,8 +50,14 @@
  * mismatch is FAIL. Any other platform: CANNOT-VERIFY.
  *
  * Outcomes: PASS (exit 0) · FAIL (1) · CANNOT-VERIFY (3).
- * Secrets: the printed output carries ONLY RESOLVER_ENV_KEYS values; a parse
- * failure names a line NUMBER, never its text.
+ * The config file and the key file (NAMED_ONLY) are held to the same rules as the
+ * resolver keys: read from the job only, equal to the plist's, unchanged at the
+ * second observation, and handed to the new build, whose `relay where` refuses a
+ * relative one. So a job the new build would refuse to start with is a FAIL.
+ * Secrets: the printed output carries ONLY RESOLVER_ENV_KEYS values; a NAMED_ONLY
+ * setting is printed by name, never its value; of the start command, the paths of
+ * node and dist/index.js and the NAMES of accepted flags, never another argument;
+ * a parse failure names a line NUMBER, never its text.
  */
 import fs from "fs";
 import os from "os";
@@ -53,13 +66,16 @@ import { spawnSync } from "child_process";
 import { spawnSystem, type SystemBinaryName } from "./system-binary.js";
 import { fileURLToPath } from "url";
 import { RESOLVER_ENV_KEYS } from "./instance.js";
+import { PATH_SETTINGS } from "./path-settings.js";
+import { relativeSettingFault } from "./resolve-instance.js";
 import { processStartedAt } from "./liveness.js";
+import { parseCliFlags } from "./cli.js";
 
 export type GateOutcome = "PASS" | "FAIL" | "CANNOT-VERIFY";
 export interface GateResult {
   outcome: GateOutcome;
   reason: string;
-  /** Printable facts. Built ONLY from resolver-key values, pids, ports and paths. */
+  /** Printable facts. Built ONLY from resolver-key values, pids, ports, paths and flag names. */
   details: string[];
 }
 type Ok<T> = ({ ok: true } & T) | { ok: false; error: string };
@@ -70,6 +86,10 @@ export interface GateDeps {
   uid: number;
   launchctlPrint(target: string): Ok<{ text: string }>;
   plutilEnv(plistPath: string): Ok<{ json: string }>;
+  /** The plist's ProgramArguments, as JSON. */
+  plutilArgs(plistPath: string): Ok<{ json: string }>;
+  /** The plist's own Program key; null when it has none. */
+  plutilProgram(plistPath: string): Ok<{ program: string | null }>;
   listenerPids(port: number): Ok<{ pids: number[] }>;
   openFiles(pid: number): Ok<{ files: OpenFile[] }>;
   procEnviron(pid: number): Ok<{ raw: Buffer }>;
@@ -77,7 +97,8 @@ export interface GateDeps {
   processStart(pid: number): import("./liveness.js").ProcessStart;
   dsHome(): string;
   runWhere(env: Record<string, string>): { status: number; stdout: string; stderr: string };
-  realpath(p: string): string | null;
+  /** The real path of a regular FILE, following symlinks; null for anything else. */
+  realFile(p: string): string | null;
   /** (device, inode) of a path, following symlinks; null when it cannot be stat'ed. */
   fileId(p: string): FileId | null;
 }
@@ -94,7 +115,7 @@ export interface OpenFile {
 }
 
 /**
- * Parse `lsof -F Din` output: one record per `f` (file descriptor) field, with
+ * Parse `lsof -F fDin` output: one record per `f` (file descriptor) field, with
  * `D` (device, hex), `i` (inode, decimal) and `n` (name) fields. Names are for
  * display only: membership uses (dev, ino).
  */
@@ -128,7 +149,11 @@ export const DEFAULT_PORT = 3777;
 /** Every external command gets this bound (one wait each, all bounded). */
 const CMD_TIMEOUT_MS = 10_000;
 const RELAY_BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "relay");
-const KEYS: ReadonlySet<string> = new Set(RESOLVER_ENV_KEYS);
+/** The path settings the resolver does not read (the config file, the key file): checked, and printed by name only. */
+const NAMED_ONLY: readonly string[] = PATH_SETTINGS.filter((k) => !(RESOLVER_ENV_KEYS as readonly string[]).includes(k));
+/** Every variable the gate takes from the daemon's job, compares, and hands to the new build. */
+const GATE_KEYS: readonly string[] = [...RESOLVER_ENV_KEYS, ...NAMED_ONLY];
+const KEYS: ReadonlySet<string> = new Set(GATE_KEYS);
 
 /** A system tool by its trusted absolute path (SEC-22: spawnSystem), never by name; one that cannot be located fails here. */
 function cmd(bin: SystemBinaryName, args: string[]): Ok<{ stdout: string }> {
@@ -150,6 +175,17 @@ export function defaultGateDeps(): GateDeps {
       const r = cmd("plutil", ["-extract", "EnvironmentVariables", "json", "-o", "-", plistPath]);
       return r.ok ? { ok: true, json: r.stdout } : r;
     },
+    plutilArgs: (plistPath) => {
+      const r = cmd("plutil", ["-extract", "ProgramArguments", "json", "-o", "-", plistPath]);
+      return r.ok ? { ok: true, json: r.stdout } : r;
+    },
+    plutilProgram: (plistPath) => {
+      const r = spawnSystem("plutil", ["-extract", "Program", "raw", "-n", "-o", "-", plistPath], { encoding: "utf-8", timeout: CMD_TIMEOUT_MS });
+      if (r.error) return { ok: false, error: `plutil: ${r.error.message}` };
+      if (r.status === null) return { ok: false, error: `plutil exited ${r.signal}` };
+      // plutil fails when the key is absent. The same file has just given its ProgramArguments, so it can be read.
+      return { ok: true, program: r.status === 0 ? r.stdout : null };
+    },
     listenerPids: (port) => {
       const r = spawnSystem("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], { encoding: "utf-8", timeout: CMD_TIMEOUT_MS });
       if (r.error) return { ok: false, error: `lsof: ${r.error.message}` };
@@ -158,8 +194,12 @@ export function defaultGateDeps(): GateDeps {
       return { ok: true, pids: [...new Set(r.stdout.split("\n").filter((l) => /^\d+$/.test(l)).map(Number))] };
     },
     openFiles: (pid) => {
-      const r = cmd("lsof", ["-nP", "-p", String(pid), "-FDin"]);
-      return r.ok ? { ok: true, files: parseLsofF(r.stdout) } : r;
+      // `f` is asked for by name: it starts each record, and not every lsof prints it unasked.
+      const r = cmd("lsof", ["-nP", "-p", String(pid), "-FfDin"]);
+      if (!r.ok) return r;
+      const files = parseLsofF(r.stdout);
+      // A running process has open files: none means the list was not read, not that the DB is elsewhere.
+      return files.length > 0 ? { ok: true, files } : { ok: false, error: "lsof listed no open file" };
     },
     procEnviron: (pid) => {
       try {
@@ -175,9 +215,10 @@ export function defaultGateDeps(): GateDeps {
       const r = spawnSync(process.execPath, [RELAY_BIN, "where", "--json"], { encoding: "utf-8", timeout: CMD_TIMEOUT_MS, env });
       return { status: r.status ?? -1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
     },
-    realpath: (p) => {
+    realFile: (p) => {
       try {
-        return fs.realpathSync.native(p);
+        const real = fs.realpathSync.native(p);
+        return fs.statSync(real).isFile() ? real : null;
       } catch {
         return null;
       }
@@ -202,6 +243,9 @@ export type LaunchctlParse =
       pid: number | null;
       plistPath: string | null;
       state: string | null;
+      /** What the job starts; null when launchctl prints none. */
+      program: string | null;
+      args: string[] | null;
       /** Line numbers of resolver-key entries found anywhere but an environment section. */
       strayResolverKeyLines: number[];
     }
@@ -213,7 +257,8 @@ export type LaunchctlParse =
  * its depth (leading tabs), `}` at the same depth closes it, and every line in a
  * block sits exactly one tab deeper. Empty lines appear only between top-level
  * fields. The environment sections are the top-level blocks named in
- * ENV_SECTIONS; each of their lines must be `KEY => VALUE`. Values are kept as
+ * ENV_SECTIONS; each of their lines must be `KEY => VALUE`. In the top-level
+ * `arguments` block each line is one argument, whatever it looks like. Values are kept as
  * LISTS so a duplicate is visible to the caller. Errors name line numbers only:
  * a line may hold a secret.
  */
@@ -222,10 +267,11 @@ export function parseLaunchctlPrint(text: string): LaunchctlParse {
   const lines = (text.endsWith("\n") ? text.slice(0, -1) : text).split("\n");
   const sections = Object.fromEntries(ENV_SECTIONS.map((s) => [s, new Map<string, string[]>()])) as Record<SectionName, Map<string, string[]>>;
   const seen = new Set<SectionName>();
-  const top: Record<string, string[]> = { pid: [], path: [], state: [] };
+  const top: Record<string, string[]> = { pid: [], path: [], state: [], program: [] };
+  let args: string[] | null = null;
   const stray: number[] = [];
   if (!/^\S.* = \{$/.test(lines[0] ?? "")) return { ok: false, error: "line 1 is not the `<service> = {` header" };
-  const stack: Array<{ depth: number; env: SectionName | null }> = [{ depth: 0, env: null }];
+  const stack: Array<{ depth: number; env: SectionName | null; args?: boolean }> = [{ depth: 0, env: null }];
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i];
     const where = `line ${i + 1}`;
@@ -255,7 +301,12 @@ export function parseLaunchctlPrint(text: string): LaunchctlParse {
       sections[block.env].set(entry[1], vals);
       continue;
     }
+    // In the arguments block too: a forged value elsewhere could open one to hide the real entries behind it.
     if (entry && KEYS.has(entry[1])) stray.push(i + 1);
+    if (block.args) {
+      args!.push(rest);
+      continue;
+    }
     const opener = / (?:=|=>) \{$/.test(rest);
     if (opener) {
       const name = rest.replace(/ (?:=|=>) \{$/, "");
@@ -265,11 +316,16 @@ export function parseLaunchctlPrint(text: string): LaunchctlParse {
         if (seen.has(env)) return { ok: false, error: `the "${env}" section appears twice (${where})` };
         seen.add(env);
       }
-      stack.push({ depth: tabs, env });
+      const isArgs = tabs === 1 && name === "arguments";
+      if (isArgs) {
+        if (args) return { ok: false, error: `the "arguments" block appears twice (${where})` };
+        args = [];
+      }
+      stack.push({ depth: tabs, env, args: isArgs });
       continue;
     }
     if (tabs === 1) {
-      const field = /^(pid|path|state) = (.*)$/.exec(rest);
+      const field = /^(pid|path|state|program) = (.*)$/.exec(rest);
       if (field) top[field[1]].push(field[2]);
     }
   }
@@ -281,7 +337,7 @@ export function parseLaunchctlPrint(text: string): LaunchctlParse {
   for (const k of Object.keys(top)) if (top[k].length > 1) return { ok: false, error: `the top-level "${k}" field appears ${top[k].length} times` };
   const pid = top.pid[0] !== undefined && /^\d+$/.test(top.pid[0]) ? Number(top.pid[0]) : null;
   if (top.pid[0] !== undefined && pid === null) return { ok: false, error: "the pid field is not a number" };
-  return { ok: true, sections, pid, plistPath: top.path[0] ?? null, state: top.state[0] ?? null, strayResolverKeyLines: stray };
+  return { ok: true, sections, pid, plistPath: top.path[0] ?? null, state: top.state[0] ?? null, program: top.program[0] ?? null, args, strayResolverKeyLines: stray };
 }
 
 const result = (outcome: GateOutcome, reason: string, details: string[]): GateResult => ({ outcome, reason, details });
@@ -309,6 +365,11 @@ function resolveAndMatch(env: Record<string, string>, pid: number, deps: GateDep
     return { outcome: result("CANNOT-VERIFY", `the new resolver (relay where --json) gave no parseable result (exit ${w.status})`, details) };
   }
   if (res.kind === "error") {
+    // The new build's own words quote every value it refuses: with a NAMED_ONLY one among them, only names are passed on.
+    const refused = PATH_SETTINGS.filter((k) => relativeSettingFault(k, env[k]) !== null);
+    if (refused.some((k) => NAMED_ONLY.includes(k))) {
+      return { outcome: result("FAIL", `the new build would refuse to start: ${refused.join(" and ")} in the daemon's environment must be an absolute path`, details) };
+    }
     return { outcome: result("FAIL", `the NEW resolver fails under the daemon's environment (the new build would refuse to start): ${res.reason}`, details) };
   }
   const dbPath = String(res.db_path);
@@ -326,8 +387,8 @@ function resolveAndMatch(env: Record<string, string>, pid: number, deps: GateDep
   return { match: { dbPath, id } };
 }
 
-/** The resolver keys of one env map, duplicates refused. */
-function pickResolverKeys(entries: Map<string, string[]>, where: string): Ok<{ env: Record<string, string> }> {
+/** The GATE_KEYS of one env map, duplicates refused. */
+function pickGateKeys(entries: Map<string, string[]>, where: string): Ok<{ env: Record<string, string> }> {
   const env: Record<string, string> = {};
   for (const [k, vals] of entries) {
     if (!KEYS.has(k)) continue;
@@ -339,11 +400,56 @@ function pickResolverKeys(entries: Map<string, string[]>, where: string): Ok<{ e
 
 function printable(env: Record<string, string>, homeFromDs: boolean): string[] {
   const out = RESOLVER_ENV_KEYS.filter((k) => k in env).map((k) => `resolver env: ${k}=${env[k]}${k === "HOME" && homeFromDs ? " (directory-service home: HOME is not in the job environment)" : ""}`);
-  return out.length ? out : ["resolver env: (none of the resolver keys is set)"];
+  if (!out.length) out.push("resolver env: (none of the resolver keys is set)");
+  return [...out, ...NAMED_ONLY.filter((k) => k in env).map((k) => `path setting: ${k} is set (value not printed)`)];
 }
 
 function sameKeys(a: Record<string, string>, b: Record<string, string>): string[] {
   return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => a[k] !== b[k]).sort();
+}
+
+const sameList = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((v, i) => v === b[i]);
+
+/**
+ * What the job starts, loaded and in the plist. Returns the outcome when it is not a start this gate can see
+ * through, or null, with the start's printable facts added to `details`. No argument is ever quoted.
+ */
+function checkStart(loaded: { program: string | null; args: string[] | null }, plistPath: string, deps: GateDeps, details: string[]): GateResult | null {
+  const cannot = (reason: string) => result("CANNOT-VERIFY", reason, details);
+  const { program, args } = loaded;
+  if (!args) return cannot("launchctl print shows no arguments block for the job: the gate cannot see what this job starts");
+  const pa = deps.plutilArgs(plistPath);
+  if (!pa.ok) return cannot(`cannot read ProgramArguments from ${plistPath} (${pa.error})`);
+  let inPlist: unknown;
+  try {
+    inPlist = JSON.parse(pa.json);
+  } catch {
+    return cannot(`ProgramArguments in ${plistPath} is not valid JSON`);
+  }
+  if (!Array.isArray(inPlist)) return cannot(`ProgramArguments in ${plistPath} is not a list`);
+  if (inPlist.some((a) => typeof a !== "string" || /[\r\n]/.test(a))) {
+    return cannot(`an argument in ${plistPath} holds a newline or is not a string: launchctl's line-based rendering is ambiguous`);
+  }
+  if (program === null || program !== args[0]) {
+    return cannot("the job's program is not its first argument (a Program key of its own in the plist?): the gate cannot see what this job starts");
+  }
+  const pp = deps.plutilProgram(plistPath);
+  if (!pp.ok) return cannot(`cannot read Program from ${plistPath} (${pp.error})`);
+  if (!sameList(args, inPlist as string[]) || (pp.program !== null && pp.program !== program)) {
+    return result("FAIL", "plist changed since load: bootout/bootstrap first (the job's start command differs)", details);
+  }
+  const real = args.slice(0, 2).map((a) => (path.isAbsolute(a) ? deps.realFile(a) : null));
+  if (!real[0] || path.basename(real[0]) !== "node" || !real[1] || !real[1].split(path.sep).join("/").endsWith("/dist/index.js")) {
+    return cannot("the gate cannot see what this job starts: it expects the full path of node, then the full path of a build's dist/index.js, then only the server's own flags (no shell, no wrapper, no flag of node's)");
+  }
+  details.push(`job starts: ${args[1]} (with ${args[0]})`);
+  // The parser's own words quote what it refuses: they are not passed on.
+  const flags = parseCliFlags(args.slice(2));
+  if (flags.error) return result("FAIL", "the new build would refuse the job's arguments (not printed) and not start: compare them with `node dist/index.js --help`", details);
+  if (flags.help || flags.version) return result("FAIL", "the job's arguments hold --help or --version: the new build would print that and exit, not serve", details);
+  const names = Object.keys(flags.flags).map((k) => `--${k}`);
+  if (names.length) details.push(`job flags: ${names.join(", ")} (values not printed)`);
+  return null;
 }
 
 function gateLaunchd(opts: { label: string; port: number }, deps: GateDeps): GateResult {
@@ -357,13 +463,13 @@ function gateLaunchd(opts: { label: string; port: number }, deps: GateDeps): Gat
   // A resolver key outside the plist's own section (launchctl setenv, the default
   // environment) comes from a channel this gate does not model: never guessed.
   for (const s of ["inherited environment", "default environment"] as const) {
-    const stray = RESOLVER_ENV_KEYS.filter((k) => parsed.sections[s].has(k));
+    const stray = GATE_KEYS.filter((k) => parsed.sections[s].has(k));
     if (stray.length) return result("CANNOT-VERIFY", `${stray.join(", ")} set in the "${s}" (outside the plist; launchctl setenv?): unset it, then bootout/bootstrap`, details);
   }
   if (parsed.strayResolverKeyLines.length) {
     return result("CANNOT-VERIFY", `a resolver variable appears outside the environment sections (line ${parsed.strayResolverKeyLines.join(", ")}): the output cannot be trusted`, details);
   }
-  const loaded = pickResolverKeys(parsed.sections.environment, "the job environment");
+  const loaded = pickGateKeys(parsed.sections.environment, "the job environment");
   if (!loaded.ok) return result("CANNOT-VERIFY", loaded.error, details);
 
   if (parsed.state !== "running" || parsed.pid === null) {
@@ -396,8 +502,11 @@ function gateLaunchd(opts: { label: string; port: number }, deps: GateDeps): Gat
   for (const [k, v] of plistEntries) if (KEYS.has(k)) fromPlist[k] = v as string;
   const changed = sameKeys(loaded.env, fromPlist);
   if (changed.length) {
-    return result("FAIL", `plist changed since load: bootout/bootstrap first (resolver keys differ: ${changed.join(", ")})`, details);
+    return result("FAIL", `plist changed since load: bootout/bootstrap first (these settings differ: ${changed.join(", ")})`, details);
   }
+
+  const start = checkStart(parsed, parsed.plistPath, deps, details);
+  if (start) return start;
 
   const listeners = deps.listenerPids(opts.port);
   if (!listeners.ok) return result("CANNOT-VERIFY", `cannot find the :${opts.port} listener (${listeners.error})`, details);
@@ -422,16 +531,16 @@ function gateLaunchd(opts: { label: string; port: number }, deps: GateDeps): Gat
   // Everything above is ONE snapshot of a live system. Observe it all again
   // immediately before PASS: any change means the snapshot is not the daemon
   // the restart replaces (a KeepAlive crash-restart mid-gate gets a new pid).
-  const drift = revalidateLaunchd(target, { pid, started, env: loaded.env, port: opts.port, db: m.match.id }, deps);
+  const drift = revalidateLaunchd(target, { pid, started, env: loaded.env, args: parsed.args!, port: opts.port, db: m.match.id }, deps);
   if (drift) return result("CANNOT-VERIFY", `the daemon changed during the gate (${drift}): run the gate again`, details);
-  details.push("re-validated: same job, pid, start time, resolver env, listener and open DB");
+  details.push("re-validated: same job, pid, start time, start command, resolver env, listener and open DB");
   return result("PASS", "the new resolver names the DB the running daemon holds open", details);
 }
 
 /** The second observation before PASS. Returns what changed, or null. */
 function revalidateLaunchd(
   target: string,
-  was: { pid: number; started: string; env: Record<string, string>; port: number; db: FileId },
+  was: { pid: number; started: string; env: Record<string, string>; args: string[]; port: number; db: FileId },
   deps: GateDeps,
 ): string | null {
   const lc = deps.launchctlPrint(target);
@@ -439,10 +548,12 @@ function revalidateLaunchd(
   const p = parseLaunchctlPrint(lc.text);
   if (!p.ok) return "launchctl print is no longer parseable";
   if (p.state !== "running" || p.pid !== was.pid) return `the job's pid is now ${p.pid ?? "none"}, not ${was.pid}`;
-  if (p.strayResolverKeyLines.length || ["inherited environment", "default environment"].some((s) => RESOLVER_ENV_KEYS.some((k) => p.sections[s as SectionName].has(k)))) {
+  if (p.strayResolverKeyLines.length || ["inherited environment", "default environment"].some((s) => GATE_KEYS.some((k) => p.sections[s as SectionName].has(k)))) {
     return "a resolver variable appeared outside the environment section";
   }
-  const env = pickResolverKeys(p.sections.environment, "the job environment");
+  // `was` passed checkStart, so its program was its first argument.
+  if (p.program !== was.args[0] || !p.args || !sameList(p.args, was.args)) return "the job's start command changed";
+  const env = pickGateKeys(p.sections.environment, "the job environment");
   if (!env.ok || sameKeys(env.env, was.env).length) return "the job's resolver environment changed";
   const now = deps.processStart(was.pid);
   if (now.kind === "gone") return `pid ${was.pid} is gone`;
@@ -472,7 +583,7 @@ function gateLinux(opts: { label: string; port: number }, deps: GateDeps): GateR
     const k = e.slice(0, eq);
     entries.set(k, [...(entries.get(k) ?? []), e.slice(eq + 1)]);
   }
-  const running = pickResolverKeys(entries, `/proc/${pid}/environ`);
+  const running = pickGateKeys(entries, `/proc/${pid}/environ`);
   if (!running.ok) return result("CANNOT-VERIFY", running.error, details);
   const env = { ...running.env };
   const homeFromDs = !("HOME" in env);
