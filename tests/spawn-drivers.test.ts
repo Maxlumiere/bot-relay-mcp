@@ -1160,6 +1160,20 @@ describe("the wt sub-driver: Windows Terminal starts a new tab at every unescape
     if (kickstart !== undefined) expect(script).toContain(`claude '${kickstart}'`);
   });
 
+  // The script's own cmdlets (Test-Path, Get-Content, Set-Location) are in this module. PowerShell searches every module
+  // folder for a cmdlet whose module is not loaded.
+  it.each([
+    ["with the vault prelude", { name: "worker-1" }],
+    ["without it", { name: "has space" }],
+  ])("the script FIRST loads PowerShell's own Management module by its full path, for wt and for cmd: %s", (_label, over) => {
+    const load = "Microsoft.PowerShell.Core\\Import-Module -Name ($PSHOME + '\\Modules\\Microsoft.PowerShell.Management'); ";
+    for (const script of [wtScript(build(wtCtx(), over).args), cmdScript(build(cmdCtx(), over).args)]) {
+      expect(script.slice(0, load.length)).toBe(load);
+      expect(script.slice(load.length), "then the script as before").toMatch(over.name === "worker-1" ? /^if \(\[string\]::IsNullOrEmpty/ : /^Set-Location -LiteralPath /);
+      expect(script.split("Import-Module"), "loaded once").toHaveLength(2);
+    }
+  });
+
   // The public cwd rule refuses ";"; the user's own profile folder does not pass through it.
   it.each(["C:\\a;b", "C:\\;x", "C:\\a;;b;", "C:\\plain"])("the folder %s reaches Windows Terminal unchanged, as one argument", (folder) => {
     const { cwd, script } = wtParts(build(wtCtx(), { cwd: folder }).args);
