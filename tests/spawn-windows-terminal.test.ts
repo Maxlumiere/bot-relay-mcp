@@ -31,6 +31,12 @@ const r = spawnAgent({ name: "wt-agent", role: "probe", capabilities: [], cwd: p
 process.stdout.write("\\nWT_JSON:" + JSON.stringify(r) + "\\n");
 `;
 
+/** Runs a script in Windows PowerShell, passed encoded. */
+function powershell(script: string): { status: number | null; stdout: string; stderr: string } {
+  const ps = path.join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return spawnSync(ps, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf-8", timeout: 60_000 });
+}
+
 describe.runIf(process.platform === "win32" && WT_DIR !== "")("spawn_agent through a real Windows Terminal", () => {
   let bin: string;
   let work: string;
@@ -56,20 +62,59 @@ describe.runIf(process.platform === "win32" && WT_DIR !== "")("spawn_agent throu
   beforeEach(() => fs.rmSync(marker, { force: true }));
 
   /**
-   * Ends the processes started from OUR unpacked copy, by their program's folder, and what they started (PowerShell stays
-   * open and holds the test's folder): never another Windows Terminal.
+   * Ends the processes started from OUR unpacked copy, found by their program's folder, and what they started (PowerShell
+   * stays open and holds the test's folder): never another Windows Terminal. An id can be used again once its process has
+   * ended, so each listed process is opened first, and its start time and image path are checked on that handle. While a
+   * handle is held its id stays taken. Only the held handles are killed and waited for. A failure prints one line and does
+   * not fail the row.
    */
   afterEach(() => {
-    const ps = path.join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const script = [
-      "$all = @(Get-CimInstance Win32_Process)",
-      `$ours = @($all | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${WT_DIR.replace(/'/g, "''")}\\', 'OrdinalIgnoreCase') })`,
-      // A parent's id can be used again: a child is never older than its parent.
-      "$kids = @($all | Where-Object { $c = $_; $ours | Where-Object { $_.ProcessId -eq $c.ParentProcessId -and $_.CreationDate -le $c.CreationDate } })",
-      "$ids = @(($kids + $ours) | ForEach-Object { $_.ProcessId } | Sort-Object -Unique)",
-      "if ($ids.Count) { Stop-Process -Id $ids -Force -ErrorAction SilentlyContinue; Wait-Process -Id $ids -Timeout 20 -ErrorAction SilentlyContinue }",
-    ].join("\n");
-    spawnSync(ps, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { timeout: 60_000 });
+    const script = `
+Add-Type -Namespace WtTest -Name Native -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool QueryFullProcessImageNameW(IntPtr process, uint flags, System.Text.StringBuilder name, ref uint size);'
+function Say($id, $why) { [Console]::Out.WriteLine("[wt] cleanup, process $($id): $why") }
+function Hold($row) {
+  $p = $null
+  try {
+    $p = [System.Diagnostics.Process]::GetProcessById([int]$row.ProcessId)
+    $h = $p.Handle
+    $name = New-Object System.Text.StringBuilder 32768
+    $size = [uint32]32768
+    if (-not [WtTest.Native]::QueryFullProcessImageNameW($h, 0, $name, [ref]$size)) { throw 'left alone: its image path cannot be read' }
+    if ([Math]::Abs(($p.StartTime - $row.CreationDate).TotalSeconds) -gt 1) { throw 'left alone: its start time is not the listed one' }
+    if (-not $name.ToString().Equals([string]$row.ExecutablePath, [StringComparison]::OrdinalIgnoreCase)) { throw 'left alone: its image path is not the listed one' }
+    [pscustomobject]@{ Row = $row; Process = $p }
+  } catch {
+    Say $row.ProcessId $_.Exception.Message
+    if ($p) { $p.Dispose() }
+  }
+}
+$held = @()
+try {
+  $ours = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${WT_DIR.replace(/'/g, "''")}\\', 'OrdinalIgnoreCase') } | ForEach-Object { Hold $_ })
+  $held = $ours
+  # A child is never older than its parent: an older process only names a parent id that was used before.
+  $kids = @(Get-CimInstance Win32_Process | Where-Object {
+    $c = $_
+    -not ($ours | Where-Object { $_.Row.ProcessId -eq $c.ProcessId }) -and
+      ($ours | Where-Object { $_.Row.ProcessId -eq $c.ParentProcessId -and $_.Row.CreationDate -le $c.CreationDate })
+  } | ForEach-Object { Hold $_ })
+  $held = $kids + $ours
+  foreach ($x in $held) {
+    try { if (-not $x.Process.HasExited) { $x.Process.Kill() } } catch { Say $x.Row.ProcessId $_.Exception.Message }
+  }
+  $until = [DateTime]::UtcNow.AddSeconds(20)
+  foreach ($x in $held) {
+    try {
+      $left = [int][Math]::Max(0, ($until - [DateTime]::UtcNow).TotalMilliseconds)
+      if (-not $x.Process.WaitForExit($left)) { Say $x.Row.ProcessId 'still running 20 s after the kill' }
+    } catch { Say $x.Row.ProcessId $_.Exception.Message }
+  }
+  [Console]::Out.WriteLine("[wt] cleanup: $($ours.Count) from our copy and $($kids.Count) they started, ended by handle")
+} finally {
+  foreach ($x in $held) { $x.Process.Dispose() }
+}`;
+    const r = powershell(script);
+    process.stderr.write(r.status === 0 ? r.stdout : `[wt] cleanup did not finish (status ${r.status}): ${r.stdout} ${r.stderr}\n`);
   }, 70_000);
 
   function env(extra: Record<string, string> = {}): Record<string, string> {
