@@ -74,11 +74,13 @@ TypeScript-native driver. Tries two terminal hosts in order: Windows Terminal, t
 | `wt.exe` | Windows Terminal (Win10 21H2+, Win11 default) | `<wt.exe> -d <cwd> <powershell.exe> -NoExit -EncodedCommand <script>` |
 | `cmd.exe` | Fallback, always present | `<cmd.exe> /K <powershell.exe> -NoExit -EncodedCommand <script>` |
 
-`<script>` is the same for both, in base64 of UTF-16LE: `[vault prelude] Set-Location -LiteralPath '<cwd>'; claude ['<kickstart>']`.
+`<script>` is the same for both, in base64 of UTF-16LE: `<load module>; [vault prelude] Set-Location -LiteralPath '<cwd>'; claude ['<kickstart>']`.
+
+**The module line:** the script first loads PowerShell's own `Microsoft.PowerShell.Management` module by its full path (`$PSHOME`). Without it, on a CI runner with no saved module cache, PowerShell searched every module folder for the script's first cmdlet. If the module does not load, the agent's window shows the reason and the script goes on.
 
 **Windows Terminal and `;`:** Windows Terminal starts a new tab at every `;` in its arguments unless a backslash precedes it. The encoded script holds none, and one in the folder's name is passed as `\;`.
 
-**How long a kickstart can be:** encoding makes the script about 2.7 times longer. Through cmd (an 8,191-character line) the whole script may be about 2,800 characters, and through Windows Terminal (32,767) about 11,900. When a brief enables the kickstart, a `RELAY_SPAWN_KICKSTART` that does not fit stops the spawn with an error naming the limit.
+**How long a kickstart can be:** encoding makes the script about 2.7 times longer. Through cmd (an 8,191-character line) the whole script may be about 2,800 characters, and through Windows Terminal (32,767) about 11,900. With the vault prelude and usual paths, that leaves about 2,200 characters for a `RELAY_SPAWN_KICKSTART` through cmd, and about 11,000 through Windows Terminal. When a brief enables the kickstart, a `RELAY_SPAWN_KICKSTART` that does not fit stops the spawn with an error naming the limit.
 
 **powershell.exe is not launched on its own.** Started detached, as every terminal is, a lone powershell.exe never reached the agent CLI on a Windows Server 2022 runner (MEASURED; not measured on a desktop), while cmd running the same PowerShell inside it did. So `RELAY_TERMINAL_APP=powershell` is still accepted, but it maps to the cmd path (Windows Terminal when `cmd.exe` is missing), and the relay logs one warning per spawn naming the program it picked (at the `warn` level: `RELAY_LOG_LEVEL=error` hides it).
 

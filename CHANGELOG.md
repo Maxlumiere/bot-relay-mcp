@@ -32,6 +32,8 @@
   escaped.
 - **Fixed (Windows):** spawn_agent passes `PATHEXT` on. Without it, PowerShell under Windows Terminal did not find an
   agent CLI that is a `.cmd` file, such as an npm-installed `claude`.
+- **Fixed (Windows):** the start script loads the PowerShell module it needs by its full path. On a CI runner with a cold
+  module cache, PowerShell searched every module folder first, and the agent started many seconds late.
 - **Fixed (Windows):** quoting: a curly single quote in the kickstart, in a path or in a window's title reaches PowerShell
   unchanged.
 - **Changed (Windows):** encoding makes the script about 2.7 times longer. When a brief enables the kickstart, a
