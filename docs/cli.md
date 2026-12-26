@@ -135,7 +135,7 @@ Run it with the NEW build before restarting the daemon onto it. It passes only w
 - **Linux:** the environment of the process listening on the port (`/proc/PID/environ`). No service manager is modelled, so a match is CANNOT-VERIFY; a mismatch fails.
 - **The config file and the key file:** `RELAY_CONFIG_PATH` and `RELAY_ENCRYPTION_KEYRING_PATH` are held to the same rules as the resolver's variables. A value that is not a full path fails, because the new build would refuse to start with it. An empty value counts as not set, and a value that holds a line break is CANNOT-VERIFY.
 - **Printed:** the resolver's variables (`relay where --env-keys`), and those two settings by name, never their value. Of the start command, the paths of `node` and `dist/index.js` and the names of the flags. Nothing else of the daemon's job.
-- **Not covered:** a doorbell job. Check the four path settings (`RELAY_HOME`, `RELAY_DB_PATH`, `RELAY_CONFIG_PATH`, `RELAY_ENCRYPTION_KEYRING_PATH`) in its plist by hand: with a relative one it does not start (exit 1).
+- **Not covered:** a doorbell job. Check the four path settings (`RELAY_HOME`, `RELAY_DB_PATH`, `RELAY_CONFIG_PATH`, `RELAY_ENCRYPTION_KEYRING_PATH`) in its plist by hand: with a relative one it does not start (exit 1). Nor `NODE_OPTIONS` in the daemon's job: it can make node load other code first, and the gate does not look at it.
 
 Exit: 0 PASS, 1 FAIL, 3 CANNOT-VERIFY (for example: not a loaded launchd job, an environment it cannot parse unambiguously, a resolver variable set with `launchctl setenv`, or the WASM driver, which holds no DB file open), 2 usage.
 
