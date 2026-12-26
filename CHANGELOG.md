@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+### The release gate no longer reads a present tarball file as missing
+
+- **Fixed (gate):** the "npm pack contents" step checks for each required file with no pipe. It piped the pack
+  listing into `grep -q` under `set -o pipefail`. Once the listing outgrew a pipe's buffer, the early match killed the
+  writer, and pipefail reported the file as missing. That could fail the gate at random.
+
+### An answer's text never starts a line of its own at session start
+
+- **Fixed (security):** the SessionStart hook (`hooks/check-relay.sh`) prints into the agent's context. Eight places
+  printed text from an answer there with no check, or with only a partial one, so that text could pass as the hook's own
+  verdict line: the resolver's fault reason and its flat-DB warning, the window's bind announcement, the doorbell lines,
+  the opt-in team map, the register reply's `error_code`, the configured relay path in the RELAY MUTE banner, and the
+  error text of the relay-config self-check. Each is now a value from a closed list, an integer, a name held to the relay's agent-name pattern, one line of printable text, or a fixed text.
+- **Changed:** a resolver fault shows a fixed text that names the fix, then points at `relay where`; the resolver's own
+  words go to stderr. An `error_code` the relay does not have reads `unknown-error`.
+- **Fixed:** the hook showed at most 7 doorbell lines and dropped the rest in silence, but the relay can print 9. It shows
+  9, and says so when it drops any.
+- **Fixed (security):** the hook prints a value with `printf`, never `echo`. With bash's `xpg_echo` on, which the environment
+  can cause, `echo` turned a printable backslash-n in a checked value into a line break.
+- **New lines:** a bind announcement or doorbell line that is too long, or is not one the relay prints, is withheld, and a
+  fixed line says so. The team map counts the names it withheld.
+- **Not covered:** the free text inside the verdict line's own reason, the DB path in the WRONG INSTANCE banner, and an
+  agent name in the wake-coverage line.
+
+### The versions an install gets are the versions we test: `@hono/node-server` 2.x, MCP SDK 1.32.3
+
+- **Changed:** the `@hono/node-server` override is gone from both manifests, and both lockfiles have 2.1.13. An override
+  applies only in this repository, so the relay was tested on 1.x while an install already resolved 2.x. For an install
+  nothing changes. 2.x needs node 20 or later; the relay requires 22.
+- **Changed:** the `@modelcontextprotocol/sdk` floor is `~1.32.3`, the version an install already resolved. A request
+  whose list has many bad entries now gets an error that names at most 10 of them.
+- **Security:** the two accepted `serveStatic` advisories are retired: GHSA-frvp-7c67-39w9 (fixed in 2.0.5) and
+  GHSA-rmxm-3fg6-px4f (fixed in 2.1.3).
+
+### Stricter folder check on Windows
+
+- **Security (Windows):** spawn_agent checks `cwd` and `brief_file_path` more strictly, before anything is registered or
+  read. With no `cwd`, your own profile folder is used as before. macOS and Linux are unchanged.
+
 ### Relay mail reaches a session inside a frame, under the relay's notice
 
 - **Security:** the SessionStart hook prints pending mail inside a frame another agent cannot forge. The block opens
@@ -85,7 +124,7 @@
   `parse5` comes in through `@vscode/vsce`, the packaging tool, whose own range (`^8.0.1`) admits the fix: no override.
   Development only: neither package is in the extension's bundle or in the npm package.
 
-### `@hono/node-server` 1.19.20
+### `@hono/node-server` 1.19.20 (then 2.x, above)
 
 - **Security:** the `@hono/node-server` override floor rises to `^1.19.20` in both manifests. 1.19.20 fixes six advisories.
   Four are in the request listener that serves the legacy `/mcp` door: GHSA-fc93-c74h-77mv (when writing a response

@@ -50,6 +50,7 @@ const COUNT_EXPECTED = [
   "COUNT BAR KNOWN-BAD: synchronous=FULL",
   "COUNT BAR KNOWN-BAD: wal_autocheckpoint lowered",
   "COUNT BAR KNOWN-BAD: a 50 ms PERIOD trigger restored on the checkpoint worker",
+  "COUNT BAR KNOWN-GOOD: every fsync held back",
   "COUNT BAR KNOWN-GOOD: the same workloads under injected io pressure",
 ];
 
