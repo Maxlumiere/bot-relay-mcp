@@ -23,6 +23,21 @@
   `RELAY_AUDIT_LOG_RETENTION_DAYS=0`, never). SECURITY.md said that `params_json` holds the full text; it does not, and
   the section is corrected.
 
+### Windows Terminal gets the whole start script
+
+- **Fixed (Windows):** spawn_agent through Windows Terminal (`wt`, the first pick when it is installed) passed PowerShell
+  its script as plain text. Windows Terminal starts a new tab at every `;` in its arguments, so PowerShell got
+  only the text before the first one and the agent never started, while spawn_agent answered `ok: true` (measured with
+  Windows Terminal 1.25). The script now goes encoded, the same one as through `cmd`, and a `;` in the folder's name is
+  escaped.
+- **Fixed (Windows):** spawn_agent passes `PATHEXT` on. Without it, PowerShell under Windows Terminal did not find an
+  agent CLI that is a `.cmd` file, such as an npm-installed `claude`.
+- **Fixed (Windows):** quoting: a curly single quote in the kickstart, in a path or in a window's title reaches PowerShell
+  unchanged.
+- **Changed (Windows):** encoding makes the script about 2.7 times longer. When a brief enables the kickstart, a
+  `RELAY_SPAWN_KICKSTART` of more than about 11,000 characters now stops a spawn through Windows Terminal, with an error
+  that names the limit.
+
 ### Key rotation covers channel messages, and `--verify-clean` answers only what it has checked
 
 - **Fixed:** `relay re-encrypt` missed channel messages. They are encrypted like the other content, but the command
@@ -192,7 +207,7 @@
 - **Fixed (Windows, `RELAY_TERMINAL_APP=cmd`):** the spawned terminal hands PowerShell its script as `-EncodedCommand`
   and no longer runs `cd /D "<folder>"`, so cmd parses no folder name. The driver enters a folder whose name holds `&`,
   `%` or `^` literally if it is ever given one; spawn_agent's public `cwd` rule still refuses those characters. A command that would pass cmd's 8191-character line limit is refused, with
-  a pointer to `RELAY_TERMINAL_APP=powershell`.
+  a pointer to Windows Terminal.
 
 ### The first `/health` after the listening line is cheap
 
