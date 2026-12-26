@@ -34,9 +34,9 @@ process.stdout.write("\\nWT_JSON:" + JSON.stringify(r) + "\\n");
 `;
 
 /** Runs a script in Windows PowerShell, passed encoded. */
-function powershell(script: string): { status: number | null; stdout: string; stderr: string } {
+function powershell(script: string, env: NodeJS.ProcessEnv = process.env): { status: number | null; stdout: string; stderr: string } {
   const ps = path.join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  return spawnSync(ps, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf-8", timeout: 60_000 });
+  return spawnSync(ps, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { env, encoding: "utf-8", timeout: 60_000 });
 }
 
 describe.runIf(process.platform === "win32" && WT_DIR !== "")("spawn_agent through a real Windows Terminal", () => {
@@ -178,6 +178,29 @@ foreach ($c in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Lan
     process.stderr.write(`[wt] parser: driver ${JSON.stringify(got)}; ASCII-only doubling ${JSON.stringify(control)}\n`);
     expect(control, "ASCII-only doubling does not give it back").not.toEqual({ errors: 0, args: [QUOTES] });
     expect(got).toEqual({ errors: 0, args: [QUOTES] });
+  }, 180_000);
+
+  // In plain PowerShell, without Windows Terminal. A user's profile can set $ErrorActionPreference = 'Stop': an error then
+  // ends a script.
+  it("GUARD: a module that does not load does not stop the script: the agent CLI is reached, and the reason is shown", () => {
+    const { args } = spawnAgent({ RELAY_SPAWN_DRY_RUN: "1" }).dryRunCommand!;
+    const parts = Buffer.from(args[args.length - 1], "base64").toString("utf16le").split("Microsoft.PowerShell.Management");
+    expect(parts, "the module's folder is named exactly once").toHaveLength(2);
+    const broken = parts.join("Bot.Relay.NoSuchModule");
+    const run = (script: string) => {
+      fs.rmSync(marker, { force: true });
+      const r = powershell(`$ErrorActionPreference = 'Stop'; ${script}`, env());
+      const reachedCli = fs.existsSync(marker);
+      process.stderr.write(`[wt] module missing: agent CLI reached ${reachedCli}, status ${r.status}, output ${JSON.stringify(r.stdout.trim().slice(0, 300))}\n`);
+      return { reachedCli, stdout: r.stdout };
+    };
+    const guarded = run(broken);
+    expect(guarded.reachedCli, "the agent CLI is reached").toBe(true);
+    expect(guarded.stdout).toContain("bot-relay: a PowerShell module did not load: ");
+    // CONTROL: the same script with the module line unguarded.
+    const unguarded = broken.replace(/^try \{ (.*?) -ErrorAction Stop \} catch \{ [^}]* \};/, "$1;");
+    expect(unguarded, "the guard was taken off").not.toBe(broken);
+    expect(run(unguarded).reachedCli, "unguarded: the script stops at the module line").toBe(false);
   }, 180_000);
 
   // The only row with the real spawn's small env: without PATHEXT in it PowerShell did not find the stand-in. Before

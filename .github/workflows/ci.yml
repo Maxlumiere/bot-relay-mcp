@@ -658,7 +658,7 @@ jobs:
         run: npx vitest run tests/spawn-windows-terminal.test.ts --reporter=verbose --reporter=json --outputFile.json=wt-win.json
       - name: "spawn_agent through a real Windows Terminal: the rows PASSED (not skipped, not filtered away)"
         if: ${{ !cancelled() }}
-        run: node tools/ci/require-rows-passed.mjs wt-win.json "the spawned agent CLI is reached, in a folder named with a semicolon" "the same script as a plain -Command never reaches the agent CLI" "PowerShell's parser reads the driver's script without an error"
+        run: node tools/ci/require-rows-passed.mjs wt-win.json "the spawned agent CLI is reached, in a folder named with a semicolon" "the same script as a plain -Command never reaches the agent CLI" "PowerShell's parser reads the driver's script without an error" "a module that does not load does not stop the script"
 
   # REQUIRED CHECK. macOS launchd side-effect guard. The Ubuntu jobs structurally CANNOT catch a test that shells
   # to real `launchctl` — init.ts's daemon bootstrap is darwin-gated, so a `runInit` test that forgets

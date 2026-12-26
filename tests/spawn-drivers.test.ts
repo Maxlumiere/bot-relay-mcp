@@ -370,7 +370,7 @@ describe("v2.6.2 — Windows FIX 1 vault prelude (cross-platform parity)", () =>
     expect(inner).not.toMatch(/Test-Path -LiteralPath/);
     // The Set-Location + claude form is still present (driver still works,
     // just without the launching-shell prelude — daemon FIX 2/R2/R3 covers).
-    expect(inner).toMatch(/^Microsoft\.PowerShell\.Core\\Import-Module [^;]*; Set-Location -LiteralPath '.*'; claude$/);
+    expect(inner).toMatch(/^try \{ Microsoft\.PowerShell\.Core\\Import-Module [^;]*\}; Set-Location -LiteralPath '.*'; claude$/);
   });
 
   it("cross-driver invariant: the wt and cmd sub-drivers embed the SAME prelude shape", () => {
@@ -392,7 +392,7 @@ describe("v2.6.2 — Windows FIX 1 vault prelude (cross-platform parity)", () =>
     // #107: the cmd sub-driver's script is -EncodedCommand; decoded, it is the same PowerShell script.
     const cmdPrelude = extractPrelude(cmdScript(cmd.args));
     expect(wtPrelude).toBe(psPrelude);
-    expect(psPrelude).toMatch(/^Microsoft\.PowerShell\.Core\\Import-Module [^;]*; if \(\[string\]::IsNullOrEmpty/);
+    expect(psPrelude).toMatch(/^try \{ Microsoft\.PowerShell\.Core\\Import-Module [^;]*\}; if \(\[string\]::IsNullOrEmpty/);
     expect(cmdPrelude).toBe(psPrelude);
   });
 });
@@ -1049,9 +1049,9 @@ describe("v2.1.5 brief_file_path KICKSTART wiring (I10 cross-platform completion
       expect(wtScript(cmd.args)).toContain(`claude 'one ${q}${q} two'`);
     });
 
-    it("quoting: a single quote in the brief's path is doubled exactly once in the script", () => {
-      const cmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["wt.exe", "powershell.exe"]), "C:\\it's\\brief.md");
-      expect(wtScript(cmd.args)).toContain("claude 'Your full brief lives at `C:\\it''s\\brief.md`.");
+    it.each(PS_SINGLE_QUOTES)("quoting: %s in the brief's path is doubled exactly once in the script", (_code, q) => {
+      const cmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["wt.exe", "powershell.exe"]), `C:\\it${q}s\\brief.md`);
+      expect(wtScript(cmd.args)).toContain(`claude 'Your full brief lives at \`C:\\it${q}${q}s\\brief.md\`.`);
     });
 
     it("(#107) cmd kickstart with embedded `\"` and `%` reaches PowerShell unchanged (the script is -EncodedCommand: cmd never parses it)", () => {
@@ -1205,7 +1205,10 @@ describe("the wt sub-driver: Windows Terminal starts a new tab at every unescape
     ["with the vault prelude", { name: "worker-1" }],
     ["without it", { name: "has space" }],
   ])("the script FIRST loads PowerShell's own Management module by its full path, for wt and for cmd: %s", (_label, over) => {
-    const load = "Microsoft.PowerShell.Core\\Import-Module -Name ($PSHOME + '\\Modules\\Microsoft.PowerShell.Management'); ";
+    const load =
+      "try { Microsoft.PowerShell.Core\\Import-Module -Name ($PSHOME + '\\Modules\\Microsoft.PowerShell.Management') -ErrorAction Stop } " +
+      "catch { 'bot-relay: a PowerShell module did not load: ' + $_ }; ";
+    expect(load.slice(0, -2), "one statement: no semicolon inside").not.toContain(";");
     for (const script of [wtScript(build(wtCtx(), over).args), cmdScript(build(cmdCtx(), over).args)]) {
       expect(script.slice(0, load.length)).toBe(load);
       expect(script.slice(load.length), "then the script as before").toMatch(over.name === "worker-1" ? /^if \(\[string\]::IsNullOrEmpty/ : /^Set-Location -LiteralPath /);
