@@ -12,6 +12,7 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
+import { pathSettingFaults } from "../path-settings.js";
 import { resolveInstance, configPathFor } from "../instance.js";
 import { withDeadline } from "../http-deadline.js";
 import { RelayClientError as RelayClientErrorClass } from "./relay-client.js";
@@ -704,6 +705,19 @@ async function checkForeignKeyOrphans(): Promise<CheckResult> {
   return { name: "foreign keys", status: "WARN", detail: `orphaned rows (${parts.join(", ")}): left in place, nothing deleted` };
 }
 
+/** Print the local report; the exit code (1 when a check failed). */
+function report(results: CheckResult[]): number {
+  process.stdout.write("=== relay doctor ===\n");
+  let failCount = 0;
+  for (const r of results) {
+    const tag = r.status === "PASS" ? "  PASS " : r.status === "WARN" ? "  WARN " : "  FAIL ";
+    process.stdout.write(`${tag}${r.name}: ${r.detail}\n`);
+    if (r.status === "FAIL") failCount += 1;
+  }
+  process.stdout.write(`\nResult: ${failCount === 0 ? "healthy" : `${failCount} failure(s)`}\n`);
+  return failCount === 0 ? 0 : 1;
+}
+
 export async function run(argv: string[]): Promise<number> {
   if (argv.includes("--help") || argv.includes("-h")) {
     process.stdout.write(
@@ -713,6 +727,17 @@ export async function run(argv: string[]): Promise<number> {
         "compatibility, token auth if RELAY_AGENT_TOKEN is set, auth config).\n"
     );
     return 0;
+  }
+
+  // A refused path setting (path-settings.ts; bin/relay lets doctor run to report it): which relay this environment means
+  // is unknown, so no DB is opened, no daemon or hub is asked, and only the checks that touch no relay path run.
+  const settingFaults = pathSettingFaults(process.env);
+  if (settingFaults.length > 0) {
+    if (argv.includes("--remote")) {
+      for (const f of settingFaults) process.stderr.write(`relay doctor: ${f}\n`);
+      return 1;
+    }
+    return report([...settingFaults.map((detail): CheckResult => ({ name: "path settings", status: "FAIL", detail })), checkHooks(), checkMcpServerPath()]);
   }
 
   // v2.1 Phase 7r: --remote <url> mode. Short-circuits the local-install checks.
@@ -782,14 +807,7 @@ export async function run(argv: string[]): Promise<number> {
   results.push(checkHooks());
   results.push(checkMcpServerPath());
 
-  process.stdout.write("=== relay doctor ===\n");
-  let failCount = 0;
-  for (const r of results) {
-    const tag = r.status === "PASS" ? "  PASS " : r.status === "WARN" ? "  WARN " : "  FAIL ";
-    process.stdout.write(`${tag}${r.name}: ${r.detail}\n`);
-    if (r.status === "FAIL") failCount += 1;
-  }
-  process.stdout.write(`\nResult: ${failCount === 0 ? "healthy" : `${failCount} failure(s)`}\n`);
+  const code = report(results);
   // Close any DB we opened during the check.
   try {
     const { closeDb } = await import("../db.js");
@@ -797,5 +815,5 @@ export async function run(argv: string[]): Promise<number> {
   } catch {
     /* ignore */
   }
-  return failCount === 0 ? 0 : 1;
+  return code;
 }

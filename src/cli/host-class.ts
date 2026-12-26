@@ -10,8 +10,14 @@
  */
 import { classifyHost } from "../host-class.js";
 
+const USAGE = "Usage: relay host-class <host> [--timeout-ms MS]\n";
+
 export async function run(argv: string[]): Promise<number> {
   const [host, ...rest] = argv;
+  if (host === "--help" || host === "-h") {
+    process.stdout.write(USAGE);
+    return 0;
+  }
   let timeoutMs = 2000;
   for (let i = 0; i < rest.length; i++) {
     if (rest[i] === "--timeout-ms") {
@@ -27,7 +33,7 @@ export async function run(argv: string[]): Promise<number> {
     }
   }
   if (typeof host !== "string" || host.length === 0 || host.length > 253) {
-    process.stderr.write("Usage: relay host-class <host> [--timeout-ms MS]\n");
+    process.stderr.write(USAGE);
     return 2;
   }
   const hard = setTimeout(() => {

@@ -8,7 +8,7 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import { validateKeyringStrict } from "./encryption.js";
-import { resolveInstanceConfigPath } from "./instance.js";
+import { configPathSetting, resolveInstanceConfigPath } from "./instance.js";
 import { checkContainment } from "./approved-roots.js";
 
 export interface RelayConfig {
@@ -119,13 +119,12 @@ export function getConfigPath(): string {
   //   RELAY_CONFIG_PATH      → always wins (explicit operator override)
   //   instance_id active     → ~/.bot-relay/instances/<id>/config.json
   //   otherwise              → legacy ~/.bot-relay/config.json
-  if (process.env.RELAY_CONFIG_PATH) return process.env.RELAY_CONFIG_PATH;
   return resolveInstanceConfigPath();
 }
 
 /** The operator's explicit config path (RELAY_CONFIG_PATH), or undefined: "is the config path pinned?" without resolving it. */
 export function configPathOverride(): string | undefined {
-  return process.env.RELAY_CONFIG_PATH || undefined;
+  return configPathSetting();
 }
 
 /**

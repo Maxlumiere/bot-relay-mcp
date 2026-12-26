@@ -27,6 +27,7 @@ import os from "os";
 import * as readline from "readline/promises";
 import { randomUUID } from "crypto";
 import { KEY_ID_SEPARATOR } from "../token-lookup.js";
+import { useTypedDbPath } from "./_instance-db.js";
 
 /** Five encrypted-column targets. table_name values map to this list. */
 interface ColumnTarget {
@@ -131,7 +132,7 @@ export async function run(argv: string[]): Promise<number> {
     return 0;
   }
 
-  if (args.dbPath) process.env.RELAY_DB_PATH = args.dbPath;
+  if (args.dbPath) useTypedDbPath(args.dbPath);
 
   let db: any;
   let keyringInfo: { current: string | null; known_key_ids: string[]; legacy_key_id: string };
