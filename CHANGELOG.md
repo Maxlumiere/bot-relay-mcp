@@ -127,6 +127,14 @@
 - **Security:** the two accepted `serveStatic` advisories are retired: GHSA-frvp-7c67-39w9 (fixed in 2.0.5) and
   GHSA-rmxm-3fg6-px4f (fixed in 2.1.3).
 
+### On Windows, spawn_agent accepts a drive-letter folder
+
+- **Fixed (Windows):** spawn_agent refused every `cwd` and `brief_file_path` that named a drive, because its input rule
+  took only paths that start with `/`. On Windows it now also takes `C:\folder\sub`: a drive letter, a colon, then names
+  with the same allowed characters as before, separated by backslashes. `C:/folder`, `C:folder`, a network path
+  (`\\host\share`) and a drive alone are refused. On macOS and Linux a drive-letter path is refused as before. A drive
+  letter that the user has mapped to a network share is accepted: the relay does not check what is behind a drive letter.
+
 ### Stricter folder check on Windows
 
 - **Security (Windows):** spawn_agent checks `cwd` and `brief_file_path` more strictly, before anything is registered or
