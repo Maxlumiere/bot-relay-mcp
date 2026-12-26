@@ -97,8 +97,8 @@ async function seedLiveRow(opts: { pid: number | null; start: string | null; hos
   closeDb();
 }
 
-function runHook(): { stdout: string; stderr: string; status: number } {
-  const r = spawnSync("bash", [HOOK], {
+function runHook(hook = HOOK): { stdout: string; stderr: string; status: number } {
+  const r = spawnSync("bash", [hook], {
     encoding: "utf-8",
     timeout: 12_000,
     input: "",
@@ -155,6 +155,19 @@ describe.skipIf(!GUID)("ADR-0012 Fork B — dead-anchor diagnostic (same-host)",
     // The exact, copy-pasteable recovery command is named (with the agent name).
     expect(r.stdout).toMatch(/release-binding stale/);
     expect(r.stdout).toMatch(/STALE BINDING/);
+  });
+
+  it("the release command's own path holds a dollar sign, a backtick and a quote: given so that a shell takes it literally", async () => {
+    const odd = path.join(TEST_ROOT, "a$(touch x)`touch y`'b", "bot-relay-mcp");
+    budgetTree(path.dirname(odd), REAL_HOOKS, path.join(REPO_ROOT, "bin"));
+    await seedLiveRow({ pid: DEAD_PID, start: null, host: GUID });
+    const r = runHook(path.join(odd, "hooks", "check-relay.sh"));
+    expect(r.stdout, `precondition: the dead window was found\n${r.stderr}`).toContain("STALE BINDING");
+    const cmd = r.stdout.split("\n").find((l) => l.includes("release-binding stale"))?.replace(/^\[RELAY\] +/, "") ?? "";
+    // The shell's own reading of the command, with node replaced by a printer of its arguments.
+    const seen = spawnSync("bash", ["-c", `node() { printf '%s\\n' "$@"; }; ${cmd}`], { cwd: TEST_ROOT, encoding: "utf-8" });
+    expect(seen.stdout, cmd).toBe(`${odd}/bin/relay\nrelease-binding\nstale\n`);
+    expect(fs.existsSync(path.join(TEST_ROOT, "x")) || fs.existsSync(path.join(TEST_ROOT, "y")), "nothing in the path ran").toBe(false);
   });
 
   it("NO FALSE FIRE: LIVE-reading row + genuinely-LIVE anchor → no UNWAKEABLE (concurrent-terminal crux)", async () => {
