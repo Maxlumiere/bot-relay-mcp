@@ -74,7 +74,9 @@ TypeScript-native driver. Tries two terminal hosts in order: Windows Terminal, t
 | `wt.exe` | Windows Terminal (Win10 21H2+, Win11 default) | `<wt.exe> -d <cwd> <powershell.exe> -NoExit -EncodedCommand <script>` |
 | `cmd.exe` | Fallback, always present | `<cmd.exe> /K <powershell.exe> -NoExit -EncodedCommand <script>` |
 
-`<script>` is the same for both, in base64 of UTF-16LE: `[vault prelude] Set-Location -LiteralPath '<cwd>'; claude ['<kickstart>']`.
+`<script>` is the same for both, in base64 of UTF-16LE: `<load module>; [vault prelude] Set-Location -LiteralPath '<cwd>'; claude ['<kickstart>']`.
+
+**The module line:** the script first loads PowerShell's own `Microsoft.PowerShell.Management` module by its full path (`$PSHOME`). Without it, PowerShell searches every module folder for the script's first cmdlet when its module cache is cold.
 
 **Windows Terminal and `;`:** Windows Terminal starts a new tab at every `;` in its arguments unless a backslash precedes it. The encoded script holds none, and one in the folder's name is passed as `\;`.
 
