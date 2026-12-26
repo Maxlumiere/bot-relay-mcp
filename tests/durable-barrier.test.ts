@@ -796,6 +796,15 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
   const WORKER_SETS = ['db.pragma("checkpoint_fullfsync = 1");', 'db.pragma("fullfsync = 1");'];
   const LIMIT_FILE = "src/checkpoint-worker.ts";
   const LIMIT_STATEMENT = 'const now = Number(daemonDb.pragma("journal_size_limit = 0", { simple: true }));';
+  /** How many times `name` is BOUND in the code: a declaration, a typed or arrow parameter, a catch, a destructured name. */
+  const bindingsOf = (c: string, name: string): number =>
+    [
+      `\\b(?:const|let|var|function|class)\\s+${name}\\b`,
+      `[(,]\\s*${name}\\s*\\??\\s*:`,
+      `(?:\\(\\s*${name}\\s*\\)|\\b${name})\\s*=>`,
+      `\\bcatch\\s*\\(\\s*${name}\\s*\\)`,
+      `[{[,]\\s*${name}\\s*[,}\\]]`,
+    ].reduce((n, re) => n + [...c.matchAll(new RegExp(re, "g"))].length, 0);
   const pragmaScope = (files: ReadonlyArray<{ rel: string; text: string }>): { hits: string[]; violations: string[] } => {
     const hits: string[] = [];
     const violations: string[] = [];
@@ -816,14 +825,8 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
         // Review R2 of #553 (the slice-3 scan's same rule): daemonDb BOUND exactly once, as startCheckpointWorker's
         // parameter; a shadowing binding (a nested typed or arrow parameter, a declaration, a catch, a destructured name)
         // could carry the exact statement on another connection. A call argument is a use, never a binding.
-        const bindings = [
-          ...c.matchAll(/\b(?:const|let|var|function|class)\s+daemonDb\b/g),
-          ...c.matchAll(/[(,]\s*daemonDb\s*\??\s*:/g),
-          ...c.matchAll(/(?:\(\s*daemonDb\s*\)|\bdaemonDb)\s*=>/g),
-          ...c.matchAll(/\bcatch\s*\(\s*daemonDb\s*\)/g),
-          ...c.matchAll(/[{[,]\s*daemonDb\s*[,}\]]/g),
-        ];
-        if (bindings.length !== 1) violations.push(`${rel}: daemonDb is bound ${bindings.length} times (exactly once, as startCheckpointWorker's parameter)`);
+        const bindings = bindingsOf(c, "daemonDb");
+        if (bindings !== 1) violations.push(`${rel}: daemonDb is bound ${bindings} times (exactly once, as startCheckpointWorker's parameter)`);
         continue;
       }
       if (rel !== WORKER_FILE) {
@@ -838,6 +841,10 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
       }
       const assigns = [...c.matchAll(/\bdb\s*=(?!=)\s*([^;]*)/g)].map((m) => m[1].trim());
       if (assigns.length === 0) violations.push(`${rel}: no assignment of db: the connection is not anchored`);
+      // Codex R2 B3 (the controller's same rule, below): db BOUND exactly once; a shadowing binding could carry the two
+      // exact statements on another connection. A call argument is a use, never a binding.
+      const dbBindings = bindingsOf(c, "db");
+      if (dbBindings !== 1) violations.push(`${rel}: db is bound ${dbBindings} times (exactly once, the worker's own connection)`);
       for (const a of assigns) if (!a.startsWith("openNativeDb(cfg.dbPath,")) violations.push(`${rel}: db is assigned from "${a.slice(0, 60)}", not the worker's own open`);
     }
     return { hits, violations };

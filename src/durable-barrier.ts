@@ -20,9 +20,9 @@
  *   Windows only, where a read-only handle cannot be flushed: MEASURED, WAL_OPEN_FLAGS), at the
  *   realpath of `${dbPath}-wal`. Never created: an absent -wal defers the open. This module issues no write of any kind
  *   (a static row pins it).
- * - Identity: the handle's (dev, ino) must equal the path's before every sync. A mismatch FAILS CLOSED: the waiters fail
- *   with a named error, nothing is marked durable by a sync of another inode, and the handle is reopened only for later
- *   commits.
+ * - Identity: the handle's (dev, ino) must equal the path's before and after every sync. A mismatch FAILS CLOSED: nothing
+ *   is marked durable by a sync of another inode, and the barrier LATCHES (below): the daemon's connection still writes to
+ *   the old file, so a sync of the new one would certify nothing.
  * - Closed BEFORE the daemon connection closes, on every path (db.ts registerBeforeCloseDb; on Windows an open handle would
  *   leave the -wal delete-pending at SQLite's last close), never while a sync on it runs: a hung sync keeps BOTH open
  *   (the connection's close is vetoed), so the order is never inverted (review R1 A2).
@@ -38,7 +38,17 @@
  *   durable); waiters that already failed were told so.
  * - Cancellation: a waiter whose AbortSignal fires is removed and rejected; its commit becomes durable with a later sync.
  * - Catch-up: while durableSeq < commitSeq and nobody waits, one background sync at most every `catchUpMs` (1 s).
- * - A sync error fails the waiters it covered; the next demand (or catch-up) retries.
+ * - THE LATCH (ruling 0a80a63e, L): a failed sync is never retried into "durable". After a failed fsync the kernel may mark
+ *   the pages clean, so a retry can report success for data that never reached the disk (USENIX ATC 2020, "Can
+ *   Applications Recover from fsync Failures?"). The barrier goes to state "failed" until the process restarts when
+ *   (a) the fsync itself failed, (b) the -wal was replaced, or (c) the sync thread died inside a sync (its answer is lost).
+ *   Then every waiter and every new durable() above durableSeq rejects by name, durableSeq never moves again (not even by
+ *   a second sync already queued), no sync starts, and ONE error line is logged. close() works as before.
+ *   LIMIT: a restart starts afresh and does not know about the failure (health, doctor and the boot: PR-G).
+ * - Any other sync error (an absent -wal at the first open; an error of the open, the stat or the realpath; a thread that
+ *   died between syncs) fails the waiters it covered; the next demand (or catch-up) retries. Its WARN: the first of a kind
+ *   at once, then at most one a minute with the count, and one line when it works again.
+ * - A completed close is final: reopen() serves only after a close that was refused and was not the exit's.
  * - durable() inside an open transaction THROWS (a programming error: it could certify uncommitted work).
  * - wasm (no WAL): durable() resolves at once.
  */
@@ -46,7 +56,9 @@ import fs from "fs";
 import { Worker } from "worker_threads";
 import { log } from "./logger.js";
 
-export type DurabilityErrorCode = "deadline" | "sync-failed" | "wal-replaced" | "wal-absent" | "unavailable" | "cancelled" | "closed";
+export type DurabilityErrorCode = "deadline" | "sync-failed" | "fsync-failed" | "sync-lost" | "wal-replaced" | "wal-absent" | "unavailable" | "cancelled" | "closed";
+/** The errors after which no later sync can certify the commits (the latch; ruling 0a80a63e). */
+const LATCHING: ReadonlySet<DurabilityErrorCode> = new Set(["fsync-failed", "sync-lost", "wal-replaced"]);
 
 /** A named failure of the barrier. Its message names no path (a reply turns it into the generic error with a ref). */
 export class DurabilityError extends Error {
@@ -62,16 +74,17 @@ export interface SyncPrimitive {
   /**
    * Close, synchronously, waiting at most `waitMs` for an in-flight sync. true: closed now (nothing of it outlives this
    * call). false: a sync is still running (a hung disk) and NOTHING was closed: the caller keeps the daemon connection
-   * open, so the handle never outlives it. Idempotent once it returned true.
+   * open, so the handle never outlives it. Idempotent once it returned true. A close that returned true is final, and so
+   * is one with `final` (the process exit's), whatever it returned: reopen() then refuses.
    */
-  close(waitMs?: number): boolean;
+  close(waitMs?: number, final?: boolean): boolean;
   /** Whether no sync is running (close(0) would succeed). Absent: always idle. */
   idle?(): boolean;
   /**
    * After a close that returned false (nothing was closed): accept syncs again. A new sync queues behind the running one
-   * and runs once it settles. Absent: the primitive cannot return to service.
+   * and runs once it settles. false, touching nothing: the close was final. Absent: the primitive cannot return to service.
    */
-  reopen?(): void;
+  reopen?(): boolean;
 }
 
 export interface BarrierOptions {
@@ -122,6 +135,8 @@ interface InFlight {
 export const DEFAULT_DEADLINE_MS = 5000;
 export const DEFAULT_MAX_IN_FLIGHT = 2;
 export const DEFAULT_CATCH_UP_MS = 1000;
+/** A lasting, retried failure is logged at most this often per kind, after its first line. */
+const WARN_EVERY_MS = 60_000;
 
 export class DurabilityBarrier {
   private durable_ = 0;
@@ -130,7 +145,13 @@ export class DurabilityBarrier {
   private catchUpTimer: NodeJS.Timeout | null = null;
   private lastCatchUpAt = 0;
   private closed = false;
+  /** A completed close, or the exit's: reopen() refuses. */
+  private closedForGood = false;
+  /** The latch: the failure after which nothing more is certified (until the process restarts). */
+  private failed: DurabilityError | null = null;
   private unavailableLogged = false;
+  /** Retried failures by kind: when the last line was logged, and how many came since. */
+  private readonly warned = new Map<DurabilityErrorCode, { at: number; since: number }>();
   private readonly deadline: number;
   private readonly max: number;
   private readonly catchUp: number;
@@ -164,10 +185,14 @@ export class DurabilityBarrier {
   deadlineMs(): number {
     return this.deadline;
   }
-  /** "unavailable": every in-flight slot is taken by an overdue sync, so a new waiter fails at once. */
-  state(): "ok" | "unavailable" | "closed" | "not-applicable" {
+  /**
+   * "unavailable": every in-flight slot is taken by an overdue sync, so a new waiter fails at once (it can recover).
+   * "failed": the latch; it never recovers in this process.
+   */
+  state(): "ok" | "unavailable" | "failed" | "closed" | "not-applicable" {
     if (!this.opts.primitive) return "not-applicable";
     if (this.closed) return "closed";
+    if (this.failed) return "failed";
     return this.allSlotsOverdue() ? "unavailable" : "ok";
   }
 
@@ -188,6 +213,7 @@ export class DurabilityBarrier {
     }
     if (seq <= this.durable_) return Promise.resolve();
     if (this.closed) return Promise.reject(new DurabilityError("closed", "the durability barrier is closed"));
+    if (this.failed) return Promise.reject(this.failed);
     if (opts.signal?.aborted) {
       this.s.cancelled++;
       return Promise.reject(new DurabilityError("cancelled", "the waiter was cancelled"));
@@ -238,23 +264,28 @@ export class DurabilityBarrier {
   /**
    * Stop, and close the primitive SYNCHRONOUSLY (waiting at most `waitMs`, default the primitive's own bound, for an
    * in-flight sync). false: a sync still runs and the primitive is NOT closed (the caller keeps the connection open).
+   * `final`: the process exit's close, which reopen() never undoes, even when it returned false.
    */
-  closeSync(waitMs?: number): boolean {
+  closeSync(waitMs?: number, final = false): boolean {
     this.stopAccepting();
-    return this.opts.primitive ? this.opts.primitive.close(waitMs) : true;
+    const done = this.opts.primitive ? this.opts.primitive.close(waitMs, final) : true;
+    if (done || final) this.closedForGood = true;
+    return done;
   }
 
   /**
    * Ruling fd2f1ff6 (2): back to SERVICE after a close that returned false (a hung sync; the close was refused, so the
    * daemon runs on). The waiters on the hung sync were rejected at the close (they stay rejected); new durable() calls
-   * are served again, their sync running once the hung one settles. Whether it serves again.
+   * are served again, their sync running once the hung one settles. Whether it serves again: false, touching nothing,
+   * after a completed close or the exit's; false also on a latched barrier (its durable() then rejects by that name).
    */
   reopen(): boolean {
-    if (!this.closed) return true;
+    if (this.closedForGood) return false;
+    if (!this.closed) return this.failed === null;
     const p = this.opts.primitive;
-    if (!p || !p.reopen) return false;
-    p.reopen();
+    if (!p || !p.reopen || !p.reopen()) return false;
     this.closed = false;
+    if (this.failed) return false;
     this.armCatchUp();
     this.pump();
     return true;
@@ -267,7 +298,7 @@ export class DurabilityBarrier {
     if (!p) return true;
     const until = Date.now() + maxWaitMs;
     while (p.idle && !p.idle() && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
-    return p.close(0);
+    return this.closeSync(0);
   }
 
   private allSlotsOverdue(): boolean {
@@ -283,7 +314,7 @@ export class DurabilityBarrier {
   }
 
   private pump(): void {
-    if (this.closed || this.waiters.size === 0) return;
+    if (this.closed || this.failed || this.waiters.size === 0) return;
     const covered = Math.max(this.durable_, ...this.inFlight.filter((f) => !f.overdue).map((f) => f.startSeq));
     let need = false;
     for (const w of this.waiters) if (w.seq > covered) need = true;
@@ -295,12 +326,12 @@ export class DurabilityBarrier {
   }
 
   private armCatchUp(): void {
-    if (this.closed || !this.opts.primitive || this.catchUpTimer) return;
+    if (this.closed || this.failed || !this.opts.primitive || this.catchUpTimer) return;
     if (this.opts.commitSeq() <= this.durable_) return;
     const wait = Math.max(this.catchUp, this.lastCatchUpAt + this.catchUp - Date.now());
     this.catchUpTimer = setTimeout(() => {
       this.catchUpTimer = null;
-      if (this.closed || this.opts.commitSeq() <= this.durable_) return;
+      if (this.closed || this.failed || this.opts.commitSeq() <= this.durable_) return;
       // Somebody waits, or a sync runs: demand syncs cover it; check again a period later.
       if (this.waiters.size > 0 || this.inFlight.length > 0) return this.armCatchUp();
       this.lastCatchUpAt = Date.now();
@@ -316,7 +347,7 @@ export class DurabilityBarrier {
       overdue: false,
       timer: setTimeout(() => {
         f.overdue = true;
-        if (this.allSlotsOverdue() && !this.unavailableLogged) {
+        if (!this.failed && this.allSlotsOverdue() && !this.unavailableLogged) {
           this.unavailableLogged = true;
           log.error(`[durable] durability UNAVAILABLE: ${this.inFlight.length} WAL syncs past their ${this.deadline} ms deadline`);
         }
@@ -349,16 +380,48 @@ export class DurabilityBarrier {
     if (err) {
       this.s.failures++;
       const named = err instanceof DurabilityError ? err : new DurabilityError("sync-failed", "the WAL sync failed");
-      log.warn(`[durable] WAL sync failed (${named.code}): ${err.message}`);
-      // A replaced -wal fails EVERY waiter (fail closed); another failure fails the waiters this sync covered.
-      for (const w of [...this.waiters]) if (named.code === "wal-replaced" || w.seq <= f.startSeq) this.drop(w, named);
-    } else {
+      if (LATCHING.has(named.code)) this.latch(named);
+      else {
+        this.warnRetried(named.code, err.message);
+        for (const w of [...this.waiters]) if (w.seq <= f.startSeq) this.drop(w, named);
+      }
+    } else if (!this.failed) {
+      // Latched, a sync that was already queued certifies nothing: its success may cover pages the failed one lost.
       if (f.overdue) this.s.lateCompletions++;
       if (f.startSeq > this.durable_) this.durable_ = f.startSeq;
       for (const w of [...this.waiters]) if (w.seq <= this.durable_) this.drop(w, null);
+      this.noteRecovered();
     }
     this.pump();
     this.armCatchUp();
+  }
+
+  /** The latch: every waiter rejects, no sync starts again, durableSeq never moves. Once; one ERROR line. */
+  private latch(err: DurabilityError): void {
+    if (this.failed) return;
+    this.failed = err;
+    if (this.catchUpTimer) clearTimeout(this.catchUpTimer);
+    this.catchUpTimer = null;
+    log.error(`[durable] durability FAILED (${err.code}): ${err.message}. No later commit is reported durable until the daemon restarts`);
+    for (const w of [...this.waiters]) this.drop(w, err);
+  }
+
+  private warnRetried(code: DurabilityErrorCode, detail: string): void {
+    const now = Date.now();
+    const last = this.warned.get(code);
+    if (last && now - last.at < WARN_EVERY_MS) {
+      last.since++;
+      return;
+    }
+    const count = last ? ` (${last.since + 1} failures since the last line)` : "";
+    log.warn(`[durable] WAL sync failed (${code}), it will be retried: ${detail}${count}`);
+    this.warned.set(code, { at: now, since: 0 });
+  }
+
+  private noteRecovered(): void {
+    if (this.warned.size === 0) return;
+    log.info(`[durable] the WAL sync works again (after: ${[...this.warned.keys()].join(", ")})`);
+    this.warned.clear();
   }
 }
 
@@ -370,6 +433,11 @@ export class DurabilityBarrier {
  * - The THREAD does each sync: an identity check (the path's dev/ino against the handle's), fsyncSync, and the identity
  *   check AGAIN after it (A1): a -wal replaced while the sync was queued or running fails closed ("wal-replaced"), so a
  *   sync of the old inode never certifies the current WAL's commits.
+ * - The thread reports an error of the fsync ITSELF ("fsync-failed") apart from any other ("sync-failed"): only the first
+ *   latches the barrier.
+ * - A thread that DIES (its "exit" event) rejects its waiters and releases their handles, and the next sync gets a new
+ *   thread with its OWN control buffer (the dead one's BUSY may stay at 1 for ever). Dead inside a sync: "sync-lost"
+ *   (the barrier latches); dead between syncs: "sync-failed" (retried).
  * - CLOSE (A2): the handle closes BEFORE the daemon connection, on every path. close() sets a shared CLOSED flag and
  *   waits (bounded, Atomics.wait) until the thread is idle; the thread raises BUSY before it reads CLOSED, so a sync it
  *   has not started yet sees CLOSED and never touches the descriptor. Idle → the descriptor closes now, true. Not idle
@@ -409,8 +477,12 @@ parentPort.on("message", (m) => {
       return !!s && String(s.dev) === m.dev && String(s.ino) === m.ino;
     };
     if (!same()) return parentPort.postMessage({ id: m.id, err: "wal-replaced" });
-    if (failFsyncs-- > 0) throw Object.assign(new Error("a planted fsync error"), { code: "EIO" });
-    fs.fsyncSync(m.fd);
+    try {
+      if (failFsyncs-- > 0) throw Object.assign(new Error("a planted fsync error"), { code: "EIO" });
+      fs.fsyncSync(m.fd);
+    } catch (e) {
+      return parentPort.postMessage({ id: m.id, err: "fsync-failed", detail: String((e && e.code) || e) });
+    }
     if (workerData.pauseMs > 0) {
       Atomics.add(st, 2, 1);
       Atomics.wait(pause, 0, 0, workerData.pauseMs);
@@ -431,12 +503,16 @@ export function walSyncPrimitive(dbPath: string, opts: WalPrimitiveOptions = {})
   const flags = opts._flagsForTests ?? WAL_OPEN_FLAGS;
   const closeWaitMs = opts.closeWaitMs ?? 2000;
   // ctl[0] BUSY (the thread is inside a sync), ctl[1] CLOSED (the main thread is closing: start nothing), ctl[2] a row seam.
-  const ctl = new Int32Array(new SharedArrayBuffer(12));
+  // One buffer per THREAD: a dead thread's BUSY is never read as its successor's.
+  const newCtl = () => new Int32Array(new SharedArrayBuffer(12));
+  let ctl = newCtl();
   type Handle = { fd: number; dev: bigint; ino: bigint; real: string; outstanding: number; retired: boolean };
   let h: Handle | null = null;
   const retired: Handle[] = [];
   let worker: Worker | null = null;
   let closed = false;
+  /** A completed close, or the exit's: reopen() refuses. */
+  let closedForGood = false;
   let nextId = 0;
   const pending = new Map<number, { x: Handle; resolve: () => void; reject: (e: Error) => void }>();
   const closeFd = (x: Handle) => {
@@ -454,16 +530,16 @@ export function walSyncPrimitive(dbPath: string, opts: WalPrimitiveOptions = {})
   const retire = (x: Handle) => {
     if (x.retired) return;
     x.retired = true;
-    if (h === x) h = null; // the NEXT sync reopens, for later commits only
+    if (h === x) h = null; // the barrier latches on a replaced -wal, so it starts no sync that would reopen it
     retired.push(x);
     release(x);
   };
   const thread = (real: string): Worker => {
     if (worker) return worker;
-    worker = new Worker(SYNC_THREAD, { eval: true, execArgv: [], workerData: { ctl: ctl.buffer, path: real, pauseMs: opts._pauseAfterFsyncMsForTests ?? 0, failFsyncs: opts._failFsyncsForTests ?? 0 } });
-    worker.unref();
-    opts._onThreadForTests?.(worker, ctl);
-    worker.on("message", (m: { id: number; err?: string; detail?: string }) => {
+    const w = new Worker(SYNC_THREAD, { eval: true, execArgv: [], workerData: { ctl: ctl.buffer, path: real, pauseMs: opts._pauseAfterFsyncMsForTests ?? 0, failFsyncs: opts._failFsyncsForTests ?? 0 } });
+    worker = w;
+    let threadError = "";
+    w.on("message", (m: { id: number; err?: string; detail?: string }) => {
       const p = pending.get(m.id);
       if (!p) return;
       pending.delete(m.id);
@@ -473,16 +549,32 @@ export function walSyncPrimitive(dbPath: string, opts: WalPrimitiveOptions = {})
       if (!m.err) p.resolve();
       else if (m.err === "wal-replaced") p.reject(new DurabilityError("wal-replaced", "the -wal file is no longer the one this handle syncs"));
       else if (m.err === "closed") p.reject(new DurabilityError("closed", "the WAL handle is closed"));
+      else if (m.err === "fsync-failed") p.reject(new DurabilityError("fsync-failed", `the WAL fsync failed (${m.detail ?? "unknown"})`));
       else p.reject(new DurabilityError("sync-failed", `the WAL sync failed (${m.detail ?? "unknown"})`));
     });
-    worker.on("error", (err: Error) => {
+    w.on("error", (err: Error) => {
+      threadError = `: ${err.message}`; // its "exit" follows, and decides
+    });
+    w.on("exit", () => {
+      if (worker !== w) return; // ended by close()
+      const lost = Atomics.load(ctl, 0) !== 0;
+      worker = null;
+      ctl = newCtl();
+      if (closed) Atomics.store(ctl, 1, 1);
       for (const [id, p] of pending) {
         pending.delete(id);
         p.x.outstanding--;
-        p.reject(new DurabilityError("sync-failed", `the WAL sync thread failed: ${err.message}`));
+        release(p.x);
+        p.reject(
+          lost
+            ? new DurabilityError("sync-lost", `the WAL sync thread died inside a sync${threadError}`)
+            : new DurabilityError("sync-failed", `the WAL sync thread ended${threadError}`),
+        );
       }
     });
-    return worker;
+    w.unref(); // after the listeners: registering "message" references the thread's port again
+    opts._onThreadForTests?.(w, ctl);
+    return w;
   };
   return {
     sync(): Promise<void> {
@@ -503,14 +595,19 @@ export function walSyncPrimitive(dbPath: string, opts: WalPrimitiveOptions = {})
     idle(): boolean {
       return Atomics.load(ctl, 0) === 0;
     },
-    reopen(): void {
+    reopen(): boolean {
       // After a close past its bound (nothing was closed: the handle and the thread are as they were): accept syncs
-      // again. The thread reads CLOSED before each sync, so a sync sent now runs once the hung one has settled.
-      if (!closed) return;
+      // again. The thread reads CLOSED before each sync, so a sync sent now runs once the hung one has settled. After a
+      // close that completed (or the exit's) it refuses: a message still queued to the ending thread must keep seeing
+      // CLOSED, or it would sync a descriptor number that now names another file.
+      if (closedForGood) return false;
+      if (!closed) return true;
       closed = false;
       Atomics.store(ctl, 1, 0);
+      return true;
     },
-    close(waitMs = closeWaitMs): boolean {
+    close(waitMs = closeWaitMs, final = false): boolean {
+      if (final) closedForGood = true;
       if (!closed) {
         closed = true;
         Atomics.store(ctl, 1, 1);
@@ -523,6 +620,7 @@ export function walSyncPrimitive(dbPath: string, opts: WalPrimitiveOptions = {})
         if (left <= 0) return false; // a hung sync: nothing is closed (the caller keeps the connection open)
         Atomics.wait(ctl, 0, busy, left);
       }
+      closedForGood = true;
       if (h) retire(h);
       for (const x of [...retired]) {
         x.outstanding = 0;
@@ -532,8 +630,9 @@ export function walSyncPrimitive(dbPath: string, opts: WalPrimitiveOptions = {})
         pending.delete(id);
         p.reject(new DurabilityError("closed", "the WAL handle is closed"));
       }
-      void worker?.terminate();
-      worker = null;
+      const ending = worker;
+      worker = null; // first: its "exit" is then this close's, not a death
+      void ending?.terminate();
       return true;
     },
   };

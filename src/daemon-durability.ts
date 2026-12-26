@@ -78,7 +78,9 @@ export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean
   // (db.ts closeDb's contract, #553 ruling 11e9fcb4 (1b)): the close is refused by name, except the shutdown's close
   // for exit.
   const offClose = registerBeforeCloseDb(({ forExit }) => {
-    if (!barrier.closeSync()) {
+    // A3 (review R2): the exit's close waits for nothing more. stop() has already waited within the shutdown's budget, and
+    // a second wait here would block the event loop, which the hard-exit timer cannot interrupt.
+    if (!(forExit ? barrier.closeSync(0, true) : barrier.closeSync())) {
       // Ruling fd2f1ff6 (2): a REFUSED close (not for the exit) leaves the daemon running, so the barrier returns to
       // service (the waiters on the hung sync were rejected; new ones are served once it settles). For the exit it
       // stays closed: no effect is released on its account after the daemon connection's close.

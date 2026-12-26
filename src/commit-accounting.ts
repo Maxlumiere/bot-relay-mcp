@@ -11,7 +11,10 @@
  * - It advances when the daemon connection COMMITS:
  *   - a write-capable statement, an `exec` or a writing `pragma` that RETURNS outside a transaction (autocommit). An
  *     `exec` that throws outside a transaction advances too: a multi-statement exec may have committed its first
- *     statements (a spurious advance is allowed; a missed one is not);
+ *     statements (a spurious advance is allowed; a missed one is not). So does an `exec` that can write and leaves a
+ *     transaction OPEN ("INSERT ...; BEGIN", "COMMIT; BEGIN"), whether it returned or threw: a ROLLBACK that follows ends
+ *     only that transaction, not what the exec committed before it;
+ *   - a write-capable statement that THROWS counts as a write: it can have committed rows (INSERT OR FAIL);
  *   - the end of a transaction that wrote, unless it ended by a ROLLBACK or by a failure (a thrown transaction function,
  *     a statement whose error rolled the transaction back). A failed COMMIT that leaves the transaction open ends
  *     nothing. Nested `transaction()` calls are savepoints: they never advance it; the outermost end does, once.
@@ -138,10 +141,13 @@ function mark(a: Account): void {
 
 /**
  * After one operation on the accounted connection. `wasInTxn` is db.inTransaction before it; `wrote` whether it could
- * write; `rollback` whether its SQL is a plain ROLLBACK; `failed` whether it threw.
+ * write; `rollback` whether its SQL is a plain ROLLBACK; `failed` whether it threw (a failed statement that ENDED its
+ * transaction rolled it back: nothing committed); `multi` an exec that may hold several statements, so it may have
+ * committed whatever the transaction state is after it.
  */
-function settle(a: Account, wasInTxn: boolean, op: { wrote: boolean; rollback: boolean; failed: boolean }): void {
+function settle(a: Account, wasInTxn: boolean, op: { wrote: boolean; rollback: boolean; failed: boolean; multi?: boolean }): void {
   const inTxn = a.db.inTransaction;
+  if (inTxn && op.multi) advance(a, "autocommit"); // review R2 A1; the open transaction is tracked below as before
   if (!wasInTxn && !inTxn) {
     if (op.wrote) advance(a, "autocommit");
     mark(a);
@@ -187,7 +193,7 @@ function patchStatementPrototype(proto: any): void {
       try {
         r = orig.apply(this, args);
       } catch (err) {
-        settle(a, was, { wrote: false, rollback: op.rollback, failed: true });
+        settle(a, was, { ...op, failed: true }); // A1b: a write that throws may have written rows (INSERT OR FAIL)
         throw err;
       }
       settle(a, was, op);
@@ -206,7 +212,7 @@ function patchStatementPrototype(proto: any): void {
     const finish = (failed: boolean) => {
       if (settled) return;
       settled = true;
-      settle(a, was, { wrote: failed ? false : stmt.readonly === false, rollback: false, failed });
+      settle(a, was, { ...classify(stmt), failed });
     };
     // The statement steps on next(): it is accounted once it is exhausted, closed, or throws.
     return {
@@ -268,13 +274,13 @@ export function installCommitAccounting(db: NativeDb, opts: { diag?: boolean } =
     const wrote = !TXN_CONTROL_ONLY.test(sql);
     try {
       const r = origExec.call(db, sql);
-      settle(a, was, { wrote, rollback, failed: false });
+      settle(a, was, { wrote, rollback, failed: false, multi: wrote });
       return r;
     } catch (err) {
       // A multi-statement exec may have committed before its throw, outside a transaction or by ending one
       // ("COMMIT; <a failing statement>": review R1 B1). The transaction's REAL state after the call decides, and a
       // spurious advance is allowed: it counts as a commit unless its SQL is a plain ROLLBACK.
-      settle(a, was, { wrote: true, rollback, failed: false });
+      settle(a, was, { wrote: true, rollback, failed: false, multi: wrote });
       throw err;
     }
   };
@@ -286,7 +292,7 @@ export function installCommitAccounting(db: NativeDb, opts: { diag?: boolean } =
       settle(a, was, { wrote, rollback: false, failed: false });
       return r;
     } catch (err) {
-      settle(a, was, { wrote: false, rollback: false, failed: true });
+      settle(a, was, { wrote, rollback: false, failed: true });
       throw err;
     }
   };

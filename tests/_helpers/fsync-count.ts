@@ -382,9 +382,10 @@ export function barrierVerdict(measured: Record<string, Counts>, windowSecs: Rec
 /**
  * THE ANTI-SPIN ROW (ruling 1a9ce28a), pure: over an idle span starting right after boot, the barrier syncs at most
  * ONCE in total (its catch-up of the boot's commits), within the span's first ANTI_SPIN_FIRST_S seconds, and never on
- * the main thread. A barrier that syncs with nothing to do (every tick, every second) is red.
+ * the main thread. The claim is "at most once"; the span's first seconds only leave a slow runner room to run the
+ * catch-up's 1 s timer late (ruling 0a80a63e). A barrier that syncs with nothing to do (every tick, every second) is red.
  */
-export const ANTI_SPIN_FIRST_S = 1.2;
+export const ANTI_SPIN_FIRST_S = 3;
 export function antiSpinVerdict(labelled: ReadonlyArray<{ e: FsEvent; label: Label }>, w: TraceWindow, mainTid: number | null): string[] {
   const syncs = labelled.filter((x) => x.label === "barrier-sync" && x.e.t >= w.from && x.e.t <= w.to);
   const out: string[] = [];
@@ -553,8 +554,16 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * `fsyncDelayMs`: strace holds every fsync of the daemon that long before it runs (a slow disk, without luck); the
  * daemon is then given longer to start.
  */
-export async function liveRun(opts: { knownBad?: KnownBad; fsyncDelayMs?: number; workloads?: readonly Workload[]; onWindow?: (name: string) => void; bootIdleMs?: number } = {}): Promise<LiveRun> {
+type LiveRunOptions = { knownBad?: KnownBad; fsyncDelayMs?: number; workloads?: readonly Workload[]; onWindow?: (name: string) => void; bootIdleMs?: number };
+export async function liveRun(opts: LiveRunOptions = {}): Promise<LiveRun> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "fsync-count-"));
+  try {
+    return await liveRunIn(root, opts);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true }); // also when the start or a workload throws
+  }
+}
+async function liveRunIn(root: string, opts: LiveRunOptions): Promise<LiveRun> {
   const dbPath = path.join(root, "relay.db");
   const trace = path.join(root, "strace.out");
   const env: NodeJS.ProcessEnv = {
@@ -634,12 +643,7 @@ export async function liveRun(opts: { knownBad?: KnownBad; fsyncDelayMs?: number
     }
   }
   const lines = fs.readFileSync(trace, "utf8").split("\n");
-  let analysed: ReturnType<typeof analyzeTrace>;
-  try {
-    analysed = analyzeTrace(lines, fs.realpathSync(root), windows, stop, dbPath, mainTid ?? undefined);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+  const analysed = analyzeTrace(lines, fs.realpathSync(root), windows, stop, dbPath, mainTid ?? undefined);
   const windowSecs = Object.fromEntries(windows.filter((w) => w.name !== "(idle)").map((w) => [w.name, w.to - w.from]));
   return { ...analysed, stop, mainTid, workerEmptied: workerEmptiedFromLog(d.stderr()), windowSecs, windowsAt: windows, daemonStderr: d.stderr() };
 }
@@ -688,13 +692,23 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
   // ASSUMED: one traced process (the daemon spawns nothing during the workloads), so a descriptor number names one
   // file until its close, whichever thread uses it.
   const fds = new Map<string, string>();
-  /** ADR-0056 PR-A: descriptors the barrier opened on -wal READ-ONLY (the only read-only open of a database file). */
+  /**
+   * ADR-0056 PR-A, Codex R2 B2: the barrier's descriptor is the ONE read-only open of the -wal at a time, and ONE thread
+   * runs every sync on it. Any other read-only -wal descriptor or sync thread is red by name (it throws, so no row can
+   * take it for the barrier's allowance), over the whole trace.
+   */
   const barrierFds = new Set<string>();
+  let barrierTid: string | null = null;
+  const notTheBarrier = (why: string): never => {
+    throw new Error(`BARRIER IDENTITY (fsync-count): ${why}`);
+  };
   const pending = new Map<string, { call: string; path: string; ev?: FsEvent; readOnly?: boolean }>();
   const opened = (fd: string, p: string, readOnly: boolean) => {
     fds.set(fd, p);
-    if (readOnly && p === `${dbFile}-wal`) barrierFds.add(fd);
-    else barrierFds.delete(fd);
+    barrierFds.delete(fd);
+    if (!readOnly || p !== `${dbFile}-wal`) return;
+    if (barrierFds.size > 0) notTheBarrier(`a second read-only -wal descriptor (fd ${fd}) opened while fd ${[...barrierFds].join(", ")} is open`);
+    barrierFds.add(fd);
   };
   // The measured span: SQLite itself creates and unlinks -journal at the database's creation, and removes -wal and -shm
   // at the last close (MEASURED, the calibration's trace), so identity changes are faults only between the first
@@ -778,7 +792,13 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
     if (ret && Number(ret[1]) < 0) fault(`a failed ${name} on ${p}: ${line.slice(0, 200)}`);
     const ev = parseStraceLine(line, dbFile);
     if (ev === null || (!SYNCS.has(name) && (ev.len === undefined || ev.head === undefined))) ambiguous(line);
-    if (barrierFds.has(fdm[1])) ev!.barrier = true;
+    if (barrierFds.has(fdm[1])) {
+      ev!.barrier = true;
+      if (SYNCS.has(name)) {
+        barrierTid ??= tid;
+        if (barrierTid !== tid) notTheBarrier(`a sync on the barrier's -wal descriptor by thread ${tid}, its syncs run on thread ${barrierTid}`);
+      }
+    }
     if (unfinished) pending.set(tid, { call: name, path: p, ev: ev! });
     events.push(ev!);
   }

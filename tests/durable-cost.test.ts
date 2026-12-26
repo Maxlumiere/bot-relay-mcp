@@ -79,16 +79,19 @@ describe("ADR-0056 PR-A: the foreign check's cost per effect on the bars' load (
       const phase = async (writer: boolean) => {
         const before = { ...d.barrier.stats(), ...d.accounting!.stats() };
         const timer = writer ? setInterval(() => other.prepare("INSERT INTO cost_foreign VALUES (1)").run(), 50) : null;
-        const end = Date.now() + 1_500;
-        while (Date.now() < end) {
-          const ctx = { transport: "http" as const };
-          await requestContext.run(ctx, async () => {
-            read.get();
-            await gateRequest(d.barrier, ctx);
-          });
-          await new Promise((r) => setTimeout(r, 2));
+        try {
+          const end = Date.now() + 1_500;
+          while (Date.now() < end) {
+            const ctx = { transport: "http" as const };
+            await requestContext.run(ctx, async () => {
+              read.get();
+              await gateRequest(d.barrier, ctx);
+            });
+            await new Promise((r) => setTimeout(r, 2));
+          }
+        } finally {
+          if (timer) clearInterval(timer); // a rejected gate must not leave it writing to a closed connection
         }
-        if (timer) clearInterval(timer);
         const after = { ...d.barrier.stats(), ...d.accounting!.stats() };
         return { syncs: after.syncs - before.syncs, demand: after.demandSyncs - before.demandSyncs, foreign: after.foreign - before.foreign };
       };
