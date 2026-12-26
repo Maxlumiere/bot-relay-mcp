@@ -222,7 +222,7 @@ export async function handleSpawnAgent(input: SpawnAgentInput) {
   // Windows use native TS drivers.
   // v2.6.1: the token no longer flows through the dispatcher — it lives in
   // the vault file. Drivers take undefined for the legacy `token` slot.
-  // v2.1.4 (I10): validatedBriefPath flows through (macOS only today).
+  // v2.1.4 (I10): validatedBriefPath flows through to every driver.
   const result = spawnAgent(
     input,
     undefined,

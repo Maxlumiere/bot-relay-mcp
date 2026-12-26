@@ -32,6 +32,7 @@
  * `$(relay fleet --json)` captures EMPTY instead of a plausible wrong value.
  */
 import fs from "fs";
+import { useTypedDbPath } from "./_instance-db.js";
 
 interface Args {
   json: boolean;
@@ -121,7 +122,7 @@ export async function run(argv: string[]): Promise<number> {
   cannotReadExit = args.deployCheck ? 3 : 1;
 
   // --- resolve the DB (no daemon, same as bind: §2.2 DB-direct) -------------
-  if (args.dbPath) process.env.RELAY_DB_PATH = args.dbPath;
+  if (args.dbPath) useTypedDbPath(args.dbPath);
   {
     // ADR-0048: the ONE strict resolver (RELAY_DB_PATH included: containment).
     const { pinResolvedDbPath } = await import("./_instance-db.js");

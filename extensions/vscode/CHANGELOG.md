@@ -4,6 +4,11 @@ All notable changes to the Tether VSCode extension are documented here. Format f
 
 The marketplace surfaces this file directly on the extension's listing page, so each entry is written for end-users — what changed, why it matters, what to do if anything.
 
+## [Unreleased]
+
+- **A relay path setting that is not a full path stops Tether, and it says why.** The relay refuses `RELAY_HOME`, `RELAY_DB_PATH`, `RELAY_CONFIG_PATH` and `RELAY_ENCRYPTION_KEYRING_PATH` when they are relative (relay 5.0.0). Tether now applies the same check: with such a setting in VS Code's own environment it does not connect, closes a connection it had, does not read the token vault, does not spawn or restart an agent, and does not retry. An agent that is already running goes on. The message names each setting. **What to do:** write the full path where VS Code gets its environment, then restart VS Code. **What Tether cannot see:** a path set only in the terminal's settings (`terminal.integrated.env.*`) or in a shell's start file. There the agent is spawned, and the relay refuses the path itself.
+- **An automatic restart that fails says so.** When the agent's terminal cannot be made again, the status bar shows the error and a message gives the reason. Before, the status stayed at "restarting".
+
 ## [0.10.0] — 2026-10-06 — the token vault is found by the relay's own resolver
 
 Tether used to find the per-instance token vault with its own copy of the relay's instance resolver. The relay's resolver became strict, and the copy did not: with a damaged or ambiguous instance selection, an instance id of `.` or `..`, or a path outside your home and temp directories, the copy could still read a vault the relay itself refuses. Tether now carries the relay's resolver itself, so it can no longer drift.

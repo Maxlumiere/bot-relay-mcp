@@ -9,6 +9,7 @@
  * sqlite_driver (src/convert-journal.ts). Exit: 0 converted (or already converted), 1 refused, 2 usage.
  */
 import { convertJournal, CLOSE_EVERYTHING_FIRST, type ConvertTarget } from "../convert-journal.js";
+import { useTypedDbPath } from "./_instance-db.js";
 
 interface Args {
   to: string | null;
@@ -67,7 +68,7 @@ export async function run(argv: string[]): Promise<number> {
     usage(false);
     return 2;
   }
-  if (args.dbPath) process.env.RELAY_DB_PATH = args.dbPath;
+  if (args.dbPath) useTypedDbPath(args.dbPath);
   process.stderr.write(`relay convert-journal: ${CLOSE_EVERYTHING_FIRST}\n`);
   try {
     const r = await convertJournal({ to: args.to as ConvertTarget, ...(args.dbPath ? { dbPath: args.dbPath } : {}), ...(args.config ? { configPath: args.config } : {}) });

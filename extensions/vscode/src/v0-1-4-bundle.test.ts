@@ -160,6 +160,8 @@ describe("v0.1.4 — bundle correctness", () => {
     // extension.ts's activate() (activation record + the per-WakeGate recordDecision sink).
     // ADR-0048 PR D added resolver-skew.ts (compares the relay's /health resolver
     // revision with the bundled one), imported by extension.ts's health poll.
+    // path-settings-stop.ts (a refused relay path setting stops the connection and
+    // the spawn) is imported by extension.ts and agent-manager.ts.
     expect(srcInputs.sort()).toEqual([
       "src/agent-manager.ts",
       "src/catch-up-wake.ts",
@@ -172,6 +174,7 @@ describe("v0.1.4 — bundle correctness", () => {
       "src/inbox-subscription.ts",
       "src/llm-adapter.ts",
       "src/no-delivery-warn.ts",
+      "src/path-settings-stop.ts",
       "src/pid-binding.ts",
       "src/reconnect-supervisor.ts",
       "src/resolver-skew.ts",
