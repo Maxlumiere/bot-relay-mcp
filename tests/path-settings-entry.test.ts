@@ -28,7 +28,7 @@ const ALL = {
   RELAY_ENCRYPTION_KEYRING_PATH: "state/keyring.json",
 };
 const NAMES = Object.keys(ALL) as (keyof typeof ALL)[];
-const EXEMPT = ["where", "doctor"];
+const EXEMPT = ["where", "doctor", "deploy-gate"];
 
 /** bin/relay's OWN list, read from its text, so a new command joins these rows by itself. */
 const relayText = fs.readFileSync(RELAY_BIN, "utf-8");
@@ -97,7 +97,7 @@ describe("relay: every command", () => {
    * The REAL bin/relay over stand-in command modules that only record being loaded. Never the real modules here: were the
    * check missing, `relay restart` would restart the daemon of whoever runs the suite.
    */
-  it("all four settings relative → exit 78, all four named, and the command's module is never loaded (except the exempt two)", async () => {
+  it("all four settings relative → exit 78, all four named, and the command's module is never loaded (except the exempt three)", async () => {
     const pkg = path.join(dir, "pkg");
     const loaded = path.join(dir, "loaded.txt");
     fs.mkdirSync(path.join(pkg, "bin"), { recursive: true });
@@ -208,7 +208,7 @@ describe("relay: what is exempt", () => {
       const r = await run(RELAY_BIN, ["where", "--json", ...typed], ALL);
       const { kind, reason } = JSON.parse(r.out).resolution as { kind: string; reason: string };
       expect(kind).toBe("error");
-      expect(NAMES.filter((n) => reason.includes(`${n} "`))).toEqual(NAMES);
+      expect(reason.split("; ").map((part) => part.split(" ")[0])).toEqual(NAMES);
       expect(reason).not.toMatch(/[\r\n]/);
       expect(r.status).toBe(1);
     }

@@ -83,11 +83,10 @@ function sourceSignature(): string {
 
 function parseKeysMap(source: string, raw: Record<string, string>): Map<string, Buffer> {
   const out = new Map<string, Buffer>();
-  for (const [keyId, b64] of Object.entries(raw)) {
+  for (const [i, [keyId, b64]] of Object.entries(raw).entries()) {
     if (!KEY_ID_RE.test(keyId)) {
-      throw new Error(
-        `Invalid key_id "${keyId}" in ${source}: must match ${KEY_ID_RE.source}`
-      );
+      // Named by position, never printed: with id and key swapped, this IS the key.
+      throw new Error(`Invalid key_id at entry ${i + 1} of "keys" in ${source}: it must match ${KEY_ID_RE.source}`);
     }
     if (typeof b64 !== "string") {
       throw new Error(`Invalid key value for "${keyId}" in ${source}: expected string`);
@@ -117,9 +116,8 @@ function validateKeyring(kr: { current?: string; keys?: Record<string, unknown> 
     throw new Error(`Keyring from ${source} missing "current" field`);
   }
   if (!KEY_ID_RE.test(kr.current)) {
-    throw new Error(
-      `Keyring from ${source}: "current" key_id "${kr.current}" must match ${KEY_ID_RE.source}`
-    );
+    // Never printed: a key pasted here would be shown whole.
+    throw new Error(`Keyring from ${source}: the "current" key_id must match ${KEY_ID_RE.source}`);
   }
   if (!kr.keys || typeof kr.keys !== "object") {
     throw new Error(`Keyring from ${source} missing "keys" object`);
@@ -176,10 +174,9 @@ function loadKeyring(): Keyring | null {
     let parsed: any;
     try {
       parsed = JSON.parse(envJson);
-    } catch (err) {
-      throw new Error(
-        `RELAY_ENCRYPTION_KEYRING: malformed JSON — ${err instanceof Error ? err.message : String(err)}`
-      );
+    } catch {
+      // Never the parser's own text: it quotes the input, which holds keys.
+      throw new Error("RELAY_ENCRYPTION_KEYRING: not valid JSON");
     }
     const kr = validateKeyring(parsed, "RELAY_ENCRYPTION_KEYRING");
     state.keyring = kr;
@@ -194,21 +191,14 @@ function loadKeyring(): Keyring | null {
     try {
       raw = fs.readFileSync(envPath, "utf-8");
     } catch (err) {
-      throw new Error(
-        `RELAY_ENCRYPTION_KEYRING_PATH="${envPath}": cannot read — ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      );
+      // The value is not shown: a base64 key can start with "/", so a key written here can look like a full path.
+      throw new Error(`RELAY_ENCRYPTION_KEYRING_PATH: cannot read the file it names (${(err as NodeJS.ErrnoException).code ?? "unknown error"})`);
     }
     let parsed: any;
     try {
       parsed = JSON.parse(raw);
-    } catch (err) {
-      throw new Error(
-        `RELAY_ENCRYPTION_KEYRING_PATH="${envPath}": malformed JSON — ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      );
+    } catch {
+      throw new Error(`RELAY_ENCRYPTION_KEYRING_PATH="${envPath}": not valid JSON`);
     }
     const kr = validateKeyring(parsed, `RELAY_ENCRYPTION_KEYRING_PATH (${envPath})`);
     // Soft-warn on wider-than-0600 perms, matching Phase 4c.4 discipline.
@@ -380,25 +370,53 @@ export function backupKeyFingerprint(keyId: string): string | null {
   return crypto.createHmac("sha256", key).update(BACKUP_KEY_FINGERPRINT_LABEL).digest().subarray(0, 16).toString("hex");
 }
 
-const B64 = "[A-Za-z0-9+/]+={0,2}";
-const V2_SHAPE = new RegExp(`^enc:([a-zA-Z0-9_.-]+):(${B64}):(${B64})$`);
-const V1_SHAPE = new RegExp(`^enc1:(${B64}):(${B64})$`);
+/** A stored value taken apart: the key id it names (null: the old `enc1:` form, which names none), its IV and payload. */
+interface Envelope {
+  keyId: string | null;
+  iv: Buffer;
+  payload: Buffer;
+}
+
+/**
+ * THE one place that takes a stored value apart: the reader (decryptContent), the scan (parseEnvelope) and
+ * classifyStored all go through it, so what one of them reads the others see. base64 is read as Buffer reads it, so a
+ * space, a line break or the URL-safe alphabet inside a field changes nothing. null: no ciphertext prefix. `malformed`:
+ * a separator is missing.
+ */
+function splitEnvelope(stored: string): Envelope | { malformed: string } | null {
+  const v2 = stored.startsWith(V2_PREFIX);
+  if (!v2 && !stored.startsWith(V1_PREFIX)) return null;
+  let keyId: string | null = null;
+  let rest = stored.slice(v2 ? V2_PREFIX.length : V1_PREFIX.length);
+  if (v2) {
+    const sep = rest.indexOf(":");
+    if (sep < 0) return { malformed: "Malformed v2 ciphertext: missing key_id separator" };
+    keyId = rest.slice(0, sep);
+    rest = rest.slice(sep + 1);
+  }
+  const sep = rest.indexOf(":");
+  if (sep < 0) return { malformed: `Malformed ${v2 ? "v2" : "v1"} ciphertext: missing iv separator` };
+  return { keyId, iv: Buffer.from(rest.slice(0, sep), "base64"), payload: Buffer.from(rest.slice(sep + 1), "base64") };
+}
+
+/** The lengths decryption needs: a 12-byte IV, and a payload longer than the GCM tag. */
+const lengthsFit = (e: Envelope): boolean => e.iv.length === IV_LEN && e.payload.length > TAG_LEN;
 
 /**
  * SEC-23: THE classifier of a stored value (one module: backup's secret count, restore's staged scan and its
  * decrypt probe all use it; there is no second copy of "is this ciphertext real").
  *
- * parseEnvelope: whether `stored` has the SHAPE of a ciphertext envelope: a v2 `enc:<key_id>:<iv>:<payload>` with a
- * valid key id, or a legacy `enc1:<iv>:<payload>` (keyId null: the keyring's legacy id); strict base64; a 12-byte
- * iv and a payload longer than the GCM tag (what decryptWithKeyId requires). A shape is not proof: only
- * classifyStored's authenticated decrypt is.
+ * parseEnvelope: whether `stored` has the SHAPE of a ciphertext envelope, as the reader takes it apart
+ * (splitEnvelope): a v2 `enc:<key_id>:<iv>:<payload>` with a key id a keyring can hold, or a legacy
+ * `enc1:<iv>:<payload>` (keyId null: the keyring's legacy id), with the lengths decryption needs. A plain text can have
+ * that shape by chance; the reader refuses to read such a text too. A shape is not proof: only classifyStored's
+ * authenticated decrypt is.
  */
 export function parseEnvelope(stored: string): { keyId: string | null } | null {
-  const m = V2_SHAPE.exec(stored);
-  const parts = m ? [m[2], m[3]] : V1_SHAPE.exec(stored)?.slice(1, 3);
-  if (!parts) return null;
-  if (Buffer.from(parts[0], "base64").length !== IV_LEN || Buffer.from(parts[1], "base64").length <= TAG_LEN) return null;
-  return { keyId: m ? m[1] : null };
+  const e = splitEnvelope(stored);
+  if (!e || "malformed" in e || !lengthsFit(e)) return null;
+  if (e.keyId !== null && !KEY_ID_RE.test(e.keyId)) return null;
+  return { keyId: e.keyId };
 }
 
 export type UnverifiableReason = "no_keyring" | "key_not_held" | "auth_failed" | "keyring_unreadable";
@@ -482,33 +500,15 @@ export function encryptContent(plaintext: string): string {
  */
 export function decryptContent(stored: string | null): string | null {
   if (stored === null) return null;
-  if (stored.startsWith(V2_PREFIX)) {
-    // v2 versioned: enc:<key_id>:<iv_b64>:<payload_b64>
-    const body = stored.slice(V2_PREFIX.length);
-    const firstSep = body.indexOf(":");
-    if (firstSep < 0) throw new Error("Malformed v2 ciphertext: missing key_id separator");
-    const keyId = body.slice(0, firstSep);
-    const rest = body.slice(firstSep + 1);
-    const secondSep = rest.indexOf(":");
-    if (secondSep < 0) throw new Error("Malformed v2 ciphertext: missing iv separator");
-    const ivB64 = rest.slice(0, secondSep);
-    const payloadB64 = rest.slice(secondSep + 1);
-    return decryptWithKeyId(keyId, ivB64, payloadB64);
-  }
-  if (stored.startsWith(V1_PREFIX)) {
-    // Legacy v1: enc1:<iv_b64>:<payload_b64> — implicit key_id from legacyKeyId.
-    const kr = loadKeyring();
-    const legacyId = kr ? kr.legacyKeyId : DEFAULT_LEGACY_KEY_ID;
-    const body = stored.slice(V1_PREFIX.length);
-    const sep = body.indexOf(":");
-    if (sep < 0) throw new Error("Malformed v1 ciphertext: missing iv separator");
-    return decryptWithKeyId(legacyId, body.slice(0, sep), body.slice(sep + 1));
-  }
-  // Plaintext pass-through — pre-encryption row.
-  return stored;
+  // The old form names no key: it is read under the keyring's legacy id.
+  const legacyId = stored.startsWith(V1_PREFIX) ? (loadKeyring()?.legacyKeyId ?? DEFAULT_LEGACY_KEY_ID) : null;
+  const e = splitEnvelope(stored);
+  if (!e) return stored; // plaintext pass-through: a row from before encryption
+  if ("malformed" in e) throw new Error(e.malformed);
+  return decryptWithKeyId(e.keyId ?? legacyId!, e);
 }
 
-function decryptWithKeyId(keyId: string, ivB64: string, payloadB64: string): string {
+function decryptWithKeyId(keyId: string, e: Envelope): string {
   const kr = loadKeyring();
   if (!kr) {
     throw new Error(
@@ -523,9 +523,8 @@ function decryptWithKeyId(keyId: string, ivB64: string, payloadB64: string): str
         `Add it back to decrypt, or run \`relay re-encrypt\` from an environment that has it.`
     );
   }
-  const iv = Buffer.from(ivB64, "base64");
-  const payload = Buffer.from(payloadB64, "base64");
-  if (iv.length !== IV_LEN || payload.length < TAG_LEN + 1) {
+  const { iv, payload } = e;
+  if (!lengthsFit(e)) {
     throw new Error(`Malformed ciphertext: bad iv or payload length (key_id="${keyId}")`);
   }
   const ct = payload.subarray(0, payload.length - TAG_LEN);

@@ -255,7 +255,7 @@ describe("the relay CLI", () => {
     ["purge-history", ["someone"], 0, has(/agent row: +exists/)],
     ["purge-agents", [], 0, has(/someone/)],
     ["recover", ["someone", "--dry-run"], 0, has(/Found registration for "someone"/)],
-    ["re-encrypt", ["--from", "a", "--to", "b"], 0, () => expect(row("SELECT count(*) AS n FROM agents"), "made there").toEqual({ n: 0 })],
+    ["re-encrypt", ["--from", "a", "--to", "b", "--yes"], 0, () => expect(row("SELECT content FROM messages WHERE id = 'planted'"), "moved to key b").toEqual({ content: expect.stringMatching(/^enc:b:/) })],
     ["mint-token", ["another"], 0, () => expect(row("SELECT name FROM agents WHERE name = 'another'")).toEqual({ name: "another" })],
     ["bind", [], 0, () => expect(row("SELECT agent_name FROM agent_bindings WHERE conversation_id = 's1'")).toEqual({ agent_name: "someone" })],
     ["release-binding", ["someone"], 3, has(/cannot verify "someone" is dead/)], // it found the row; a 2020 row has no live anchor to judge
@@ -271,14 +271,21 @@ describe("the relay CLI", () => {
     expect(takes.map((f) => f.replace(/\.ts$/, "")).sort()).toEqual(VERBS.map(([v]) => v).sort());
   });
 
+  const ring = (current: string) => JSON.stringify({ current, keys: { a: Buffer.alloc(32, 1).toString("base64"), b: Buffer.alloc(32, 2).toString("base64") } });
+
   it.each(VERBS)("KNOWN-GOOD: relay %s --db-path ./state/relay.db reaches that database", (verb, rest, exit, reached) => {
     fs.rmSync(typed());
-    if (verb !== "re-encrypt") { // it makes the DB itself; the others read what is seeded here
-      expect(relay(["mint-token", "someone"], { RELAY_DB_PATH: typed() }).status, "precondition: the DB and its agent").toBe(0);
-      const db = new Database(typed());
-      db.prepare("UPDATE agents SET last_seen = '2020-01-01T00:00:00.000Z' WHERE name = 'someone'").run();
-      db.close();
+    expect(relay(["mint-token", "someone"], { RELAY_DB_PATH: typed() }).status, "precondition: the DB and its agent").toBe(0);
+    const db = new Database(typed());
+    db.prepare("UPDATE agents SET last_seen = '2020-01-01T00:00:00.000Z' WHERE name = 'someone'").run();
+    if (verb === "re-encrypt") {
+      process.env.RELAY_ENCRYPTION_KEYRING = ring("a");
+      _resetKeyringCacheForTests();
+      const content = encryptContent("a message under the old key");
+      expect(content, "precondition: a value under key a").toMatch(/^enc:a:/);
+      db.prepare("INSERT INTO messages (id, from_agent, to_agent, content, priority, status, created_at) VALUES ('planted', 'x', 'y', ?, 'normal', 'pending', ?)").run(content, new Date().toISOString());
     }
+    db.close();
     if (verb === "fleet") {
       const b = relay(["bind"], { RELAY_DB_PATH: typed(), CLAUDE_PID: ANCHOR_PID, RELAY_AGENT_NAME: "in-the-typed-db" });
       expect(b.status, `precondition: a binding to list: ${b.err}`).toBe(0);
@@ -286,7 +293,7 @@ describe("the relay CLI", () => {
     const r = relay([verb, ...rest, "--db-path", "./state/relay.db"], {
       CLAUDE_PID: ANCHOR_PID,
       RELAY_AGENT_NAME: "someone",
-      RELAY_ENCRYPTION_KEYRING: JSON.stringify({ current: "b", keys: { a: Buffer.alloc(32, 1).toString("base64"), b: Buffer.alloc(32, 2).toString("base64") } }),
+      RELAY_ENCRYPTION_KEYRING: ring("b"),
     });
     expect(r.status, r.out + r.err).toBe(exit);
     reached(r);
@@ -330,6 +337,11 @@ describe("a refused setting is never replaced by the default relay", () => {
     return { status, err };
   }
   const token = { RELAY_AGENT_NAME: "someone", RELAY_AGENT_TOKEN: "t".repeat(32) };
+  /** A real DB at home: without one fleet stops before its request, whatever the settings are. */
+  function realDbAtHome() {
+    expect(relay(["mint-token", "someone"]).status, "precondition: a DB at home").toBe(0);
+    expect(fs.existsSync(path.join(home, ".bot-relay", "relay.db")), "precondition: it is the default one").toBe(true);
+  }
   const VERBS: [string, string[]][] = [
     ["whoami", []],
     ["send", ["other", "hello"]],
@@ -343,7 +355,7 @@ describe("a refused setting is never replaced by the default relay", () => {
     it.each(VERBS.flatMap(([v, a]) => ["RELAY_CONFIG_PATH", "RELAY_HOME"].map((k) => [v, k, a] as [string, string, string[]])))(
       "relay %s with a relative %s: refused by name, nothing is asked",
       async (verb, key, rest) => {
-        relay(["re-encrypt", "--from", "a", "--to", "b"]); // a real DB at home, so fleet reaches its request
+        realDbAtHome();
         const r = await relayAsync([verb, ...rest], { ...token, [key]: "state/x" });
         expect(r.status, r.err).not.toBe(0);
         expect(r.err).toMatch(new RegExp(`${key}.*absolute`));
@@ -353,7 +365,7 @@ describe("a refused setting is never replaced by the default relay", () => {
     );
 
     it("CONTROL: with no refused setting fleet does ask that listener, and another config fault still means the default relay", async () => {
-      relay(["re-encrypt", "--from", "a", "--to", "b"]);
+      realDbAtHome();
       await relayAsync(["fleet", "--connectors"], token);
       expect(hits, "no fault").toBeGreaterThan(0);
       process.env.RELAY_INSTANCE_ID = "missing"; // fleet itself never gets that far: it refuses to open the DB

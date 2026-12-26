@@ -26,9 +26,10 @@ export const PATH_SETTINGS_EXIT = 78;
 
 /**
  * The commands that run all the same. `where` is read-only and answers with the faults as its own error, which the
- * hooks parse; `doctor` reports them. A new command is checked unless it is added here.
+ * hooks parse; `doctor` reports them; `deploy-gate` judges the daemon's job, whose settings it reads itself, and uses
+ * none of its own shell's. A new command is checked unless it is added here.
  */
-const EXEMPT_COMMANDS: readonly string[] = ["where", "doctor"];
+const EXEMPT_COMMANDS: readonly string[] = ["where", "doctor", "deploy-gate"];
 
 /** Does `relay <sub> <rest>` run whatever the path settings say? The list above, and a command's own help. */
 export function exemptFromPathSettings(sub: string, rest: readonly string[]): boolean {

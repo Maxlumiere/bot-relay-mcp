@@ -16,6 +16,8 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "fs";
+import os from "os";
+import path from "path";
 import { linuxDriver } from "../src/spawn/drivers/linux.js";
 import { windowsDriver } from "../src/spawn/drivers/windows.js";
 import { macosDriver } from "../src/spawn/drivers/macos.js";
@@ -36,6 +38,9 @@ const WIN_PATHS: Record<string, string> = {
 const WT = WIN_PATHS["wt.exe"];
 const PS = WIN_PATHS["powershell.exe"];
 const CMD = WIN_PATHS["cmd.exe"];
+
+/** PowerShell reads each of these as a single quote, and two in a row inside a string as the first one. */
+const PS_SINGLE_QUOTES = [["U+0027", "'"], ["U+2018", "\u2018"], ["U+2019", "\u2019"], ["U+201A", "\u201A"], ["U+201B", "\u201B"]] as const;
 
 /** The cmd sub-driver's PowerShell script: args = ["/K", <powershell>, "-NoExit", "-EncodedCommand", <base64 UTF-16LE>]. */
 function cmdScript(args: string[]): string {
@@ -312,6 +317,18 @@ describe("v2.6.2 — Windows FIX 1 vault prelude (cross-platform parity)", () =>
     expect(inner!.indexOf("$env:RELAY_AGENT_TOKEN")).toBeLessThan(inner!.indexOf("Set-Location"));
   });
 
+  it.each(PS_SINGLE_QUOTES)("quoting: %s in the vault's path is doubled with itself", (_code, q) => {
+    const saved = process.env.RELAY_DB_PATH;
+    process.env.RELAY_DB_PATH = path.join(os.tmpdir(), `one ${q} two`, "relay.db");
+    try {
+      const cmd = windowsDriver.buildCommand(baseInput({ name: "build-agent", cwd: "C:\\work" }), makeCtx(["wt.exe", "powershell.exe"]));
+      expect(wtScript(cmd.args)).toContain(`$__bvp = '${path.join(os.tmpdir(), `one ${q}${q} two`, "agents", "build-agent.token")}'`);
+    } finally {
+      if (saved === undefined) delete process.env.RELAY_DB_PATH;
+      else process.env.RELAY_DB_PATH = saved;
+    }
+  });
+
   it("the PowerShell script cmd.exe starts embeds the vault prelude before Set-Location", () => {
     const ctx = makeCtx(["powershell.exe", "cmd.exe"]);
     const cmd = windowsDriver.buildCommand(baseInput({ name: "build-agent", cwd: "C:\\work" }), ctx);
@@ -432,6 +449,12 @@ describe("resolveTerminalOverride — platform-aware allowlist gating", () => {
 // --- Env var propagation ---
 
 describe("buildChildEnv — principle of least authority", () => {
+  it("windows passes PATHEXT: without it PowerShell does not find claude.cmd on PATH", () => {
+    const ext = ".COM;.EXE;.BAT;.CMD";
+    expect(buildChildEnv("me", "r", [], "win32", { PATHEXT: ext }).PATHEXT).toBe(ext);
+    expect(buildChildEnv("me", "r", [], "linux", { PATHEXT: ext })).not.toHaveProperty("PATHEXT");
+  });
+
   it("propagates RELAY_* prefix vars from parent env, but NOT RELAY_AGENT_TOKEN (v2.6.1)", () => {
     const parentEnv = {
       PATH: "/usr/bin",
@@ -1020,6 +1043,12 @@ describe("v2.1.5 brief_file_path KICKSTART wiring (I10 cross-platform completion
       expect(cmdScript(cmd.args)).toContain("'it''s a test'");
     });
 
+    it.each(PS_SINGLE_QUOTES)("quoting: %s in the kickstart is doubled with itself", (_code, q) => {
+      process.env.RELAY_SPAWN_KICKSTART = `one ${q} two`;
+      const cmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["wt.exe", "powershell.exe"]), briefPath);
+      expect(wtScript(cmd.args)).toContain(`claude 'one ${q}${q} two'`);
+    });
+
     it("(#107) cmd kickstart with embedded `\"` and `%` reaches PowerShell unchanged (the script is -EncodedCommand: cmd never parses it)", () => {
       process.env.RELAY_SPAWN_KICKSTART = 'say "hi" 100%';
       // v2.6.2 R1: cmd requires powershell — use override to force cmd path.
@@ -1138,6 +1167,17 @@ describe("the wt sub-driver: Windows Terminal starts a new tab at every unescape
   it("CONTROL: the model splits a plain -Command script at its first semicolon, and keeps an escaped one", () => {
     expect(wtCommands(["-d", "C:\\w", PS, "-Command", "Set-Location 'C:\\w'; claude"])).toEqual([["-d", "C:\\w", PS, "-Command", "Set-Location 'C:\\w'"], [" claude"]]);
     expect(wtCommands(["a\\;b", ";c"])).toEqual([["a;b"], ["c"]]);
+  });
+
+  it.each([["wt", wtCtx], ["cmd", cmdCtx]] as const)("the env the driver returns has PATHEXT (%s)", (_sub, ctx) => {
+    const saved = process.env.PATHEXT;
+    process.env.PATHEXT = ".EXE;.CMD";
+    try {
+      expect(build(ctx(), {}).env.PATHEXT).toBe(".EXE;.CMD");
+    } finally {
+      if (saved === undefined) delete process.env.PATHEXT;
+      else process.env.PATHEXT = saved;
+    }
   });
 
   // "has space" fails the vault's name rule, so its script has no prelude.

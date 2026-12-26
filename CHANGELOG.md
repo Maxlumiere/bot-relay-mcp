@@ -2,15 +2,63 @@
 
 ## Unreleased
 
+### BREAKING: the webhook tools name a webhook by its host
+
+- **Changed (BREAKING):** `register_webhook` (when it succeeds and when it refuses) and `list_webhooks` return `url_host`,
+  the host of the address, in place of `url`. It is null when the address does not parse. Nothing else in the answers
+  changes. For many services the full address is itself the credential, so no tool returns it: keep it yourself, or read
+  it in the dashboard, signed in. To tell apart two webhooks on one host, use their ids. Registering, delivering and
+  deleting work as before.
+- **Changed:** the relay's log lines about a webhook name it by its id and host, and the error of a refused redirect
+  names the hop and the host. A connection error may also show the IP and port it could not reach.
+- **Changed:** a call recorded with `RELAY_RECORD_TRAFFIC` (off by default) holds a webhook's address as scheme and host.
+  Replaying a recording from an older build shows a difference on the two tools above.
+- **Fixed (docs):** the descriptions of `list_webhooks` and `delete_webhook` now say who may call them: an agent with the
+  `webhooks` capability, for any webhook. The rule itself is unchanged. `register_webhook` names the error code it
+  returns for a refused address, `SSRF_REFUSED`.
+- **Security:** the audit log's plaintext column (`audit_log.params_summary`) no longer takes the first 40 characters of a
+  message's text, only its length. It names a webhook by its host, and leaves out a value of the wrong type. Rows already
+  written are not changed: they, and the backups that hold them, keep the start of a message's text and up to 80
+  characters of a webhook's address. The audit retention removes the rows (90 days by default; with
+  `RELAY_AUDIT_LOG_RETENTION_DAYS=0`, never). SECURITY.md said that `params_json` holds the full text; it does not, and
+  the section is corrected.
+
 ### Windows Terminal gets the whole start script
 
 - **Fixed (Windows):** spawn_agent through Windows Terminal (`wt`, the first pick when it is installed) passed PowerShell
-  its script as plain text. Windows Terminal starts a new tab at every `;` in its arguments, so PowerShell should have
-  got only the text before the first one, and the rest opened as other tabs, while spawn_agent answered `ok: true`. The
-  script now goes encoded, the same one as through `cmd`, and a `;` in the folder's name is escaped. This was read in
-  Windows Terminal's source; it was not run with a real `wt`.
+  its script as plain text. Windows Terminal starts a new tab at every `;` in its arguments, so PowerShell got
+  only the text before the first one and the agent never started, while spawn_agent answered `ok: true` (measured with
+  Windows Terminal 1.25). The script now goes encoded, the same one as through `cmd`, and a `;` in the folder's name is
+  escaped.
+- **Fixed (Windows):** spawn_agent passes `PATHEXT` on. Without it, PowerShell under Windows Terminal did not find an
+  agent CLI that is a `.cmd` file, such as an npm-installed `claude`.
 - **Changed (Windows):** encoding makes the script about 2.7 times longer. Through Windows Terminal, a
   `RELAY_SPAWN_KICKSTART` of more than about 11,000 characters now stops the spawn with an error that names the limit.
+
+### Key rotation covers channel messages, and `--verify-clean` answers only what it has checked
+
+- **Fixed:** `relay re-encrypt` missed channel messages. They are encrypted like the other content, but the command
+  neither moved them to the new key nor counted them, so `--verify-clean` could call a key safe while channel messages
+  still needed it, and removing that key made them unreadable. It now moves and counts them. If you removed a key and
+  reading a channel now fails, put the key back, run `relay re-encrypt --from <old> --to <new>`, and ask again. The
+  relay keeps channel messages for 7 days.
+- **Changed:** `relay re-encrypt --verify-clean KEY_ID` scans every column of every table instead of a fixed list, and
+  names the DB it read. It says SAFE only when the keys loaded, the DB already existed, the keyring holds KEY_ID, KEY_ID
+  is not the current key, and no stored value needs it. A value in the old `enc1:` form that does not decrypt under the
+  legacy id blocks every retirement, because its key is unknown. When a key is not safe to retire, the output says for
+  each kind of blocker how to clear it.
+- **Fixed:** the scan for encrypted values, which `--verify-clean` and `relay backup` share, now sees every value the
+  relay can read. It passed over a value with a space or a line break inside its base64, and every table whose name
+  starts with `sqlite` and any one character. A backup could leave such a value's key out of the keys it lists, so
+  `relay restore` did not ask for it, and could count a webhook secret as stored in plain text when it was encrypted.
+- **Fixed:** `relay re-encrypt --from KEY_ID` moves the rows of exactly that id. With an `_` in the id, or another id that
+  differs only in case, it also took the rows of the other key. The purge SQL in `docs/key-rotation.md` had the same
+  fault, and could wipe readable rows of another key.
+- **Security:** a keyring that cannot be loaded is reported without quoting any of it. The error could show the start of a
+  key, or a whole key written where its id belongs.
+- **Changed:** `relay re-encrypt` exits 2, before it opens the DB, when the keys cannot be loaded or none is configured,
+  and when there is no DB at the path (it used to create one). `--verify-clean` also exits 2 for a KEY_ID that is not in
+  the keyring, so ask before you remove the key.
 
 ### BREAKING (5.0.0): the relay's path settings must be full paths
 
@@ -20,13 +68,25 @@
   too: only a shell expands it. So is a Windows path with no drive (`\folder`). **If you set one of these to a relative
   path, write the full path.**
 - **Where:** the server does not start (exit 2), the doorbell job does not start (exit 1), and every `relay` command
-  stops before it reads or changes anything (exit 78, used for nothing else). Each refused setting is named. Three
+  stops before it reads or changes anything (exit 78, used for nothing else). Each refused setting is named. Four
   things still run: a command's help (`relay help`, `relay <command> --help`), `relay where`, which answers with the
-  error, and `relay doctor`, which lists the settings to fix.
+  error, `relay doctor`, which lists the settings to fix, and `relay deploy-gate`, which judges the daemon's job and not
+  your shell.
 - **A typed path does not excuse the environment:** with a relative `RELAY_DB_PATH` set, a command stops even when it is
   given `--db-path`; the same goes for `--config`. With no relative setting in the environment, a relative path typed on
   the command line works as before.
 - **An empty typed `--config` is refused** (`--config=` or `--config ""`; exit 2). It is not taken for a path.
+- **Before you upgrade a daemon:** `relay deploy-gate`, run from the new build, checks `RELAY_CONFIG_PATH` and
+  `RELAY_ENCRYPTION_KEYRING_PATH` in the daemon's job too. It says FAIL when one is set to a path that is not full, or
+  differs from the plist. It prints these two by name, never their value.
+- **The gate also checks what the job starts** (macOS): the full path of `node`, then of a build's `dist/index.js`, then
+  flags the new build takes. A shell or a wrapper is CANNOT-VERIFY, because it can change a setting where the gate cannot
+  see it; before, such a job could get PASS. Flags the new build would refuse are a FAIL. A doorbell job is not covered:
+  check the path settings in its plist by hand.
+- **On Linux the gate could not read the daemon's open files** and answered FAIL for a daemon on the right DB. It reads
+  them now; a list that cannot be read is CANNOT-VERIFY.
+- **Changed:** the error for a config file or a keyring that cannot be read names the file or the setting and the reason,
+  and quotes nothing of the content. The same holds for `relay doctor`.
 
 ### The release gate no longer reads a present tarball file as missing
 
