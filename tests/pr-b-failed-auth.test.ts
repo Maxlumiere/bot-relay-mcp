@@ -1082,6 +1082,8 @@ export function ceilingVerdict(label: string, readings: Array<Pick<Reading, "hea
   const freezes: string[] = [];
   const hostStalls: string[] = [];
   const hostIoStalls: string[] = [];
+  // Exempt breaches that dropped a sample (ruling 95c96a05 (4)): a FAIL still names them, WITHOUT the tripwire's text.
+  const droppedExempt: string[] = [];
   readings.forEach((r, i) => {
     if (!Array.isArray(r.sentinelGaps)) {
       throw new Error(`INSTRUMENT FAULT (${label}): reading ${i + 1} has no sentinel stream${r.sentinelFault ? ` (${r.sentinelFault})` : ""}, so the exemption rule cannot be applied; no ceiling verdict is possible`);
@@ -1102,12 +1104,17 @@ export function ceilingVerdict(label: string, readings: Array<Pick<Reading, "hea
       else {
         // The host-I/O exemption (tests/_helpers/host-io-exemption.ts): ALL of its conditions, or the freeze stands.
         const x = hostIoExemption(b, r.sentinelGaps, CEILING_MS, hostIo);
-        if (x.exempt) hostIoStalls.push(`${at}; ${x.why}`);
-        else freezes.push(`${at}; no host-I/O exemption: ${x.why}`);
+        if (x.exempt) {
+          hostIoStalls.push(`${at}; ${x.why}`);
+          if (x.dropped) droppedExempt.push(`${at}; ${x.why.replace(/^HOST-IO NOT_EVALUATED: /, "")}`);
+        } else freezes.push(`${at}; no host-I/O exemption: ${x.why}`);
       }
     }
   });
-  if (freezes.length) return { verdict: "FAIL", why: `a single reading over the ${CEILING_MS} ms ceiling NOT covered by the sentinel's own stall (a freeze: its UNCOVERED time is itself over the ceiling): ${freezes.join("; ")}` };
+  if (freezes.length) {
+    const also = droppedExempt.length ? `; another breach met the host-I/O conditions: ${droppedExempt.join("; ")}` : "";
+    return { verdict: "FAIL", why: `a single reading over the ${CEILING_MS} ms ceiling NOT covered by the sentinel's own stall (a freeze: its UNCOVERED time is itself over the ceiling): ${freezes.join("; ")}${also}` };
+  }
   if (hostIoStalls.length) {
     const also = hostStalls.length ? `; and sentinel-covered: ${hostStalls.join("; ")}` : "";
     return { verdict: "NOT_EVALUATED", why: `HOST-IO NOT_EVALUATED: over the ${CEILING_MS} ms ceiling and uncovered by the sentinel, but a host I/O wait by every pre-registered condition (re-run under (4); tripwire: 3 in any 30 runs → design review): ${hostIoStalls.join("; ")}${also}` };
@@ -1835,6 +1842,36 @@ describe("the timing-bar decision rule (pure; always runs; not matched by the is
     // a second, unexplained freeze in the same bar: FAIL wins over the exempt one
     const other = rd({ eldMax: 600, breaches: [loop(50_000, 600)] });
     expect(ceilingVerdict("t", [freeze, other], ev()).verdict).toBe("FAIL");
+  });
+  it("THE CEILING's HOST-I/O EXEMPTION, REPLAYED (ruling b01a19dc): job 158538364355's A/A control, round 3 (/health 522.9 ms, loop-delay 514.0 ms; 12 fsync samples in state D on the daemon's -wal, then R running at 515 ms of a 520 ms stall) reads NOT_EVALUATED as HOST-IO, not FAIL", () => {
+    // The auth arm's nine rounds as the job's BAR line printed them; the sentinel's max gap was 0.0 in every round.
+    const health = [24.5, 25.1, 522.9, 36.8, 25.0, 40.7, 24.3, 24.1, 46.3];
+    const eld = [7.5, 8.7, 514.0, 18.4, 26.9, 31.8, 15.6, 14.7, 27.7];
+    const S = 1798024903485;
+    const WAL = "/tmp/pr-b-c0vEOC/relay.db-wal";
+    // The log prints the breaches' LENGTHS, not where they start: both are placed at the stall's start (any placement
+    // overlapping the stall by 23 ms or more reads the same).
+    const readings = health.map((h, i) => ({
+      healthMax: h,
+      eldMax: eld[i]!,
+      breaches: i === 2 ? [{ from: S, to: S + 522.9, kind: "/health" as const }, { from: S, to: S + 514.0, kind: "loop-delay" as const }] : [],
+      sentinelGaps: [],
+    }));
+    const d = (atMs: number) => ({ atMs, state: "D", syscall: "fsync", wchan: "jbd2_log_wait_commit", fdTarget: WAL });
+    const samples = [...[153, 183, 214, 244, 273, 304, 334, 364, 395, 424, 455, 485].map(d), { atMs: 515, state: "R", syscall: "running", wchan: "0" }];
+    const hostIo: HostIoEvidence = { offcpu: { supported: true, records: [{ startedAtMs: S, durationMs: 520, samples, ioSomeAvg10: 55.89 }] }, dbFiles: ["/tmp/pr-b-c0vEOC/relay.db", WAL], countBar: { verdict: "PASS" } };
+    const v = ceilingVerdict("A/A control vs control", readings, hostIo);
+    expect(v.verdict, v.why).toBe("NOT_EVALUATED");
+    expect(v.why).toMatch(/^HOST-IO NOT_EVALUATED: /);
+    expect(v.why, "both of round 3's breaches are exempt").toMatch(/round 3 \/health 522\.9 ms.*HOST-IO NOT_EVALUATED: every one of 12 conclusive samples.*round 3 loop-delay 514\.0 ms.*HOST-IO NOT_EVALUATED: every one of 12 conclusive samples/);
+    // ruling 95c96a05 (4): a FREEZE in another round makes the bar FAIL; its line still names round 3's drop, and never
+    // carries the tripwire's text (the tripwire counts "HOST-IO NOT_EVALUATED" lines)
+    const frozen = readings.map((r, i) => (i === 5 ? { ...r, eldMax: 600, breaches: [{ from: S + 60_000, to: S + 60_600, kind: "loop-delay" as const }] } : r));
+    const f = ceilingVerdict("A/A control vs control", frozen, hostIo);
+    expect(f.verdict, f.why).toBe("FAIL");
+    expect(f.why).toMatch(/round 6 loop-delay 600\.0 ms/);
+    expect(f.why).toMatch(/another breach met the host-I\/O conditions: round 3 \/health 522\.9 ms.*R running at 515 ms, dropped/);
+    expect(f.why).not.toContain("HOST-IO NOT_EVALUATED");
   });
   it("T-A BREACH DIAGNOSTICS (review R1): EVERY breached reading of EVERY arm gets a line with its round and counters, whatever the verdict picks: a covered auth breach beside a FAIL, and a control-arm breach the ceiling never judges", () => {
     const r = (o: Partial<Reading> = {}): Reading => ({ healthMax: 30, eldMax: 20, eldHist: 20, mainGapCount: 0, tickerBusy: 0, shed: 0, breaches: [], sentinelGaps: [], sentinelMax: 0, loadGapMax: 0, gcMax: 0, windowFrom: 0, ...o });

@@ -1630,10 +1630,12 @@ describe("item 6, review R7: every unregister statement on one deadline; none wi
     const savedInterval = process.env.RELAY_AUDIT_LOG_PURGE_INTERVAL;
     process.env.RELAY_AUDIT_LOG_PURGE_INTERVAL = "1"; // this insert drives the piggyback purge
     (db as unknown as Record<string, any>)._resetAuditPurgeCounterForTests();
-    const BUDGET = 600;
+    // Far more than the INSERT's 250 ms wait: a slow machine must not eat it, or src rightly skips the DELETE. The second
+    // hold is longer than the budget: a DELETE that waited the INSERT's budget again would still meet the lock.
+    const BUDGET = 3_000;
     const tl = timeline([
       { re: /INSERT INTO audit_log/, run: () => taker.take(250) }, // the INSERT waits ~250 ms, then succeeds
-      { re: /DELETE FROM audit_log WHERE created_at/, run: () => taker.take(1_500) }, // the DELETE meets a held lock
+      { re: /DELETE FROM audit_log WHERE created_at/, run: () => taker.take(4_000) }, // the DELETE meets a held lock
     ]);
     let stepStart = 0;
     let endedAt = 0;
@@ -1657,6 +1659,7 @@ describe("item 6, review R7: every unregister statement on one deadline; none wi
     const ins = tl.at(/INSERT INTO audit_log/);
     const del = tl.at(/DELETE FROM audit_log WHERE created_at/);
     const trail = JSON.stringify({ budget, ins, del, sets: tl.sets });
+    if (ins !== undefined && del === undefined && endedAt - stepStart >= budget - 5) throw new Error(`the INSERT took the whole budget: machine too slow: ${trail}`);
     expect(ins !== undefined && del !== undefined, `the INSERT and the purge DELETE both ran: ${trail}`).toBe(true);
     const rebudget = tl.sets.filter((x) => x.at > ins! && x.at <= del!).pop();
     expect(rebudget, `the DELETE was never re-budgeted (it waited the INSERT's budget again): ${trail}`).toBeDefined();
