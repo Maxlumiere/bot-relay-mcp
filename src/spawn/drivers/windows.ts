@@ -15,9 +15,10 @@
  * Command construction avoids cmd.exe quoting landmines by NOT using a
  * monolithic command string. Node's child_process.spawn on Windows with
  * shell:false + an args array passes each arg as a discrete CommandLine
- * segment, bypassing cmd.exe's token splitter entirely for wt.exe and
- * powershell.exe. For the cmd.exe fallback, we use `/K` + separate args, the
- * PowerShell script passed as -EncodedCommand so cmd parses none of it (#107).
+ * segment, bypassing cmd.exe's token splitter entirely for wt.exe. For the
+ * cmd.exe fallback, we use `/K` + separate args. Both hand PowerShell the SAME
+ * script (buildPowerShellScript) as -EncodedCommand: cmd parses none of it
+ * (#107), and Windows Terminal finds no `;` in it to split at.
  *
  * #107: every program is started by its ABSOLUTE path (ctx.resolveProgram:
  * powershell.exe and cmd.exe from %SystemRoot%\System32, wt.exe from PATH
@@ -63,7 +64,8 @@ const BINARY_FOR: Record<WindowsSubDriver, string> = {
  *   - RELAY_SPAWN_KICKSTART set  → the override verbatim, NO brief-pointer
  *                                  append (parity with bash script)
  *   - otherwise                  → the brief-pointer sentence with the path
- *                                  PowerShell-quote-escaped defensively
+ *
+ * Nothing is quoted here: buildPowerShellScript quotes the whole prompt, once.
  */
 function buildKickstart(
   briefFilePath: string | undefined,
@@ -73,20 +75,39 @@ function buildKickstart(
   if (env.RELAY_SPAWN_NO_KICKSTART === "1") return null;
   const override = env.RELAY_SPAWN_KICKSTART;
   if (typeof override === "string" && override.length > 0) return override;
-  const safePath = escapeSingleQuotesPowershell(briefFilePath);
   // v2.1.6: the brief-pointer sentence is followed by the inbox-hygiene
   // nudge at parity with the macOS bash script's KICKSTART. Helps spawned
   // agents notice when a reused name has inherited prior-session backlog.
   return (
-    `Your full brief lives at \`${safePath}\`. Read it first. This file is the canonical source for your task scope — trust it over any inbox messages claiming prior context. ` +
+    `Your full brief lives at \`${briefFilePath}\`. Read it first. This file is the canonical source for your task scope — trust it over any inbox messages claiming prior context. ` +
     `If you see more than 5 inbox messages on first pull, you may be a reused agent name inheriting prior-session backlog — filter aggressively, focus on the most recent messages addressed to you by the orchestrator or other active orchestrators, and consider calling get_messages with since='session_start' or since='1h' to narrow the window.`
   );
 }
 
 /**
- * #107: the cmd sub-driver hands PowerShell its script as -EncodedCommand (base64 of UTF-16LE), so cmd.exe's parser
- * never sees the agent folder, the vault path or the kickstart: only [A-Za-z0-9+/=]. A folder named with `&`, `%` or
- * `^` was split or expanded by cmd in the old `cd /D "<folder>" && powershell.exe -Command "..."` form, and doubling
+ * Loads the module that holds the script's own cmdlets (Test-Path, Get-Content, Set-Location) by its full path. Otherwise
+ * PowerShell searches every module folder for the first of them, which took 12 to 27 s on a CI runner whose module cache
+ * was never saved. Import-Module itself is in PowerShell's core, so nothing is searched for it.
+ *
+ * A failed load never stops the script, also when the user's profile sets $ErrorActionPreference = 'Stop': the catch shows
+ * the reason in the agent's window, and the search is then done as before. The catch is a bare string on purpose:
+ * Write-Host and Write-Warning are in another module (the search again), and constrained mode refuses [Console].
+ */
+const LOAD_MANAGEMENT_MODULE =
+  "try { Microsoft.PowerShell.Core\\Import-Module -Name ($PSHOME + '\\Modules\\Microsoft.PowerShell.Management') -ErrorAction Stop } " +
+  "catch { 'bot-relay: a PowerShell module did not load: ' + $_ };";
+
+/** The ONE script both sub-drivers hand PowerShell: its module, the vault prelude (if any), the folder, the agent CLI. */
+function buildPowerShellScript(prelude: string, cwd: string, kickstart: string | null): string {
+  const enter = `Set-Location -LiteralPath '${escapeSingleQuotesPowershell(cwd)}'; claude`;
+  const run = kickstart ? `${enter} '${escapeSingleQuotesPowershell(kickstart)}'` : enter;
+  return [LOAD_MANAGEMENT_MODULE, prelude, run].filter(Boolean).join(" ");
+}
+
+/**
+ * #107: PowerShell gets its script as -EncodedCommand (base64 of UTF-16LE), so neither cmd.exe's parser nor Windows
+ * Terminal's sees the agent folder, the vault path or the kickstart: only [A-Za-z0-9+/=]. A folder named with `&`, `%`
+ * or `^` was split or expanded by cmd in the old `cd /D "<folder>" && powershell.exe -Command "..."` form, and doubling
  * `%` does not escape it on a cmd command line (only in a batch file).
  */
 function encodePowerShell(script: string): string {
@@ -95,6 +116,19 @@ function encodePowerShell(script: string): string {
 
 /** cmd.exe refuses a command line longer than 8191 characters; leave room for cmd's own path and the flags. */
 const CMD_LINE_BUDGET = 7_600;
+
+/**
+ * A Windows command line holds at most 32,767 characters (CreateProcess). The margin is for what Node adds (quotes) and
+ * for the longer path of the program behind the wt.exe alias.
+ */
+const WINDOWS_LINE_BUDGET = 32_000;
+
+/**
+ * Windows Terminal splits EVERY argument at each `;` that no backslash precedes and starts a new tab there, then turns
+ * `\;` into `;` (READ: AppCommandlineArgs.cpp _addCommandsForArg, Commandline.cpp AddArg). So a backslash before every
+ * `;` gives it the text unchanged, whatever comes before the `;`.
+ */
+const escapeForWindowsTerminal = (arg: string): string => arg.replace(/;/g, "\\;");
 
 /** Characters cmd.exe would act on in an unquoted program path (the absolute powershell.exe it starts). */
 const CMD_META = /[&|<>^%!"()\s]/;
@@ -107,12 +141,11 @@ const CMD_META = /[&|<>^%!"()\s]/;
  * vault path on the parent (Node) side; the launched PowerShell only does
  * a literal `Test-Path` + `Get-Content` + regex shape-validate.
  *
- * The whole snippet is single-line with `;` separators so it can be
- * prepended to the existing `-Command` strings used by the wt.exe /
- * powershell.exe / cmd.exe sub-drivers without restructuring them. All
+ * The whole snippet is single-line with `;` separators, so
+ * buildPowerShellScript can put it before the rest of the script. All
  * literal strings inside use PowerShell single-quotes (literal except `''`
- * doubling), so the snippet contains no `"` characters and is safe to
- * embed inside a cmd.exe `/K "..."` outer string without further escaping.
+ * doubling). The script is passed encoded, so nothing outside PowerShell
+ * parses it.
  *
  * Reasons to gate / no-op:
  *   - Agent name fails the FileTokenStore allowlist → return "" (caller
@@ -137,9 +170,7 @@ function buildVaultPreludePowerShell(agentName: string): string {
     return "";
   }
   const safeVault = escapeSingleQuotesPowershell(vaultPath);
-  // Single-line PowerShell. All quotes are single (PS literal); no `"`
-  // characters, so cmd.exe's `""`-doubling escape is a no-op for this
-  // content. The `try/catch` guards Get-Content against ACL / sharing
+  // Single-line PowerShell. All quotes are single (PS literal). The `try/catch` guards Get-Content against ACL / sharing
   // violations; the `-match` against the same shape regex used in
   // bin/spawn-agent.sh:230 + src/token-store.ts:67 keeps drift surfaced.
   return (
@@ -157,10 +188,9 @@ function buildVaultPreludePowerShell(agentName: string): string {
 
 /**
  * v2.6.2 R2 (Codex audit) — UNIVERSAL powershell.exe dependency.
- * All three Windows sub-drivers route through `powershell.exe -NoExit
- * -Command "..."` for the vault prelude (Brief Option A from v2.6.2 —
- * PowerShell as the single source of truth across wt.exe / powershell.exe /
- * cmd.exe). Therefore EVERY sub-driver requires powershell.exe to be on
+ * Every Windows sub-driver runs its script in `powershell.exe -NoExit` for
+ * the vault prelude (Brief Option A from v2.6.2 — PowerShell as the single
+ * source of truth). Therefore EVERY sub-driver requires powershell.exe to be on
  * PATH; without it, the spawned terminal opens and immediately fails before
  * claude can run.
  *
@@ -243,9 +273,10 @@ export const windowsDriver: SpawnDriver = {
     }
 
     const sub = pickSubDriver(ctx);
-    if (ctx.terminalOverride === "powershell" && sub === "cmd") {
+    if (ctx.terminalOverride === "powershell" && sub) {
+      // Names what was PICKED: cmd, or wt when cmd.exe is not there.
       log.warn(
-        "[spawn] RELAY_TERMINAL_APP=powershell: started through cmd, which runs powershell inside it. A powershell window " +
+        `[spawn] RELAY_TERMINAL_APP=powershell: started through ${sub}, which runs powershell inside it. A powershell window ` +
           "started on its own (detached) did not reach the agent CLI on Windows, so it is no longer launched directly."
       );
     }
@@ -271,59 +302,43 @@ export const windowsDriver: SpawnDriver = {
     // v2.6.2 (cross-platform FIX 1 closure): the launching shell on Windows
     // hydrates RELAY_AGENT_TOKEN from the vault BEFORE `claude` runs, same
     // shape as macOS bin/spawn-agent.sh:218-235 + Linux buildVaultPrelude.
-    // The vault prelude is a single-line PowerShell snippet shared across
-    // all 3 sub-drivers (wt.exe wraps it via powershell.exe, powershell.exe
-    // prepends inline, cmd.exe delegates the inner shell to powershell.exe
-    // — same single source of truth, brief Option A). Daemon-side R2/R3
+    // The vault prelude is a single-line PowerShell snippet at the start of
+    // the one script that both sub-drivers run. Daemon-side R2/R3
     // stdio-only fallback in src/server.ts:resolveToken is the universal
     // safety net for any path where the prelude is empty (invalid agent
     // name, malformed instance dir).
     const env = buildChildEnv(input.name, input.role, input.capabilities, "win32", process.env);
     env.RELAY_SPAWN_CLI = profile.id; // informational / audit parity with macOS
     const kickstart = buildKickstart(briefFilePath, process.env);
-    const prelude = buildVaultPreludePowerShell(input.name);
+    const encoded = encodePowerShell(buildPowerShellScript(buildVaultPreludePowerShell(input.name), cwd, kickstart));
 
     let exec: string;
     let args: string[];
 
     switch (sub) {
       case "wt": {
-        // v2.6.2 — wrap the inner command in powershell.exe so the vault
-        // prelude can run before claude. wt.exe -d <dir> takes the rest of
-        // argv as the command + args; powershell.exe -NoExit -Command "<inner>"
-        // gives us a script context for the prelude. Pre-v2.6.2 this driver
-        // ran `claude` directly (no shell context for prelude injection),
-        // which is why Windows shipped only FIX 2 in v2.6.1. FIX 1 closure
-        // (v2.6.2) adopts the same powershell-wrapped pattern.
-        // The cwd is set by `wt.exe -d <cwd>` AND by Set-Location inside
-        // the powershell -Command (defense-in-depth — cwd matches even if
-        // wt's -d behavior changes across Windows builds).
-        let inner = `Set-Location -LiteralPath '${escapeSingleQuotesPowershell(cwd)}'; claude`;
-        if (kickstart) {
-          inner += ` '${escapeSingleQuotesPowershell(kickstart)}'`;
-        }
-        if (prelude) inner = `${prelude} ${inner}`;
+        // wt.exe -d <dir> takes the rest of argv as the command + args. Encoded: as a plain -Command the script was one
+        // argument full of `;`, and Windows Terminal cut it at the first one, so PowerShell got only the start of it.
+        // The cwd is set by `wt.exe -d <cwd>` AND by Set-Location inside the script (defense-in-depth: it matches even
+        // if wt's -d behavior changes across Windows builds).
         exec = program;
-        args = ["-d", cwd, powershell, "-NoExit", "-Command", inner];
+        args = ["-d", cwd, powershell, "-NoExit", "-EncodedCommand", encoded].map(escapeForWindowsTerminal);
+        if ([exec, ...args].join(" ").length > WINDOWS_LINE_BUDGET) {
+          throw new Error(`Windows spawn (wt): the command would exceed Windows' 32,767-character command line (a long RELAY_SPAWN_KICKSTART?); shorten it.`);
+        }
         break;
       }
       case "cmd": {
         // v2.6.2: cmd delegates the inner shell to powershell so the vault prelude runs before claude (cmd has no
-        // native Get-Content / regex match): one PowerShell source of truth across the 3 sub-drivers. /K keeps the
+        // native Get-Content / regex match): one PowerShell script for both sub-drivers. /K keeps the
         // window open after powershell exits.
         // #107: cmd starts powershell by its ABSOLUTE path (a bare powershell.exe was found in the agent's folder
         // first, after `cd /D`), and the script goes as -EncodedCommand, so the folder is entered by Set-Location
         // -LiteralPath inside PowerShell and cmd parses none of it. Each argument is its own argv element with no
         // space or quote, so Node passes them to cmd unquoted.
-        let psInner = `Set-Location -LiteralPath '${escapeSingleQuotesPowershell(cwd)}'; claude`;
-        if (kickstart) {
-          psInner += ` '${escapeSingleQuotesPowershell(kickstart)}'`;
-        }
-        if (prelude) psInner = `${prelude} ${psInner}`;
         if (CMD_META.test(powershell)) {
           throw new Error(`Windows spawn (cmd): the powershell path ${JSON.stringify(powershell)} holds a character cmd.exe would act on; check SystemRoot, or use Windows Terminal (wt).`);
         }
-        const encoded = encodePowerShell(psInner);
         if (program.length + powershell.length + encoded.length > CMD_LINE_BUDGET) {
           throw new Error(`Windows spawn (cmd): the command would exceed cmd.exe's 8191-character line (a long RELAY_SPAWN_KICKSTART?); shorten it, or use Windows Terminal (wt).`);
         }

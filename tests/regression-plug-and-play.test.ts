@@ -494,7 +494,7 @@ describe("First-run UX", () => {
     const { _resetKeyringCacheForTests } = await import("../src/encryption.js");
     _resetKeyringCacheForTests();
     const { encryptContent } = await import("../src/encryption.js");
-    expect(() => encryptContent("x")).toThrow(/malformed JSON/);
+    expect(() => encryptContent("x")).toThrow(/not valid JSON/);
     delete process.env.RELAY_ENCRYPTION_KEYRING;
   });
 

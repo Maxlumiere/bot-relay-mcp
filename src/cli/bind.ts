@@ -33,6 +33,7 @@
  * with nothing on stdout, so a capture fails loudly.
  */
 import fs from "fs";
+import { useTypedDbPath } from "./_instance-db.js";
 
 interface Args {
   end: boolean;
@@ -174,7 +175,7 @@ export async function run(argv: string[]): Promise<number> {
   });
 
   // --- the DB: raw handle, busy_timeout only, NO applySchemaSetup ----------
-  if (args.dbPath) process.env.RELAY_DB_PATH = args.dbPath;
+  if (args.dbPath) useTypedDbPath(args.dbPath);
   {
     // ADR-0048: the ONE strict resolver (RELAY_DB_PATH included: containment).
     const { pinResolvedDbPath } = await import("./_instance-db.js");

@@ -71,18 +71,26 @@ TypeScript-native driver. Tries two terminal hosts in order: Windows Terminal, t
 
 | Sub-driver | When | Invocation |
 |---|---|---|
-| `wt.exe` | Windows Terminal (Win10 21H2+, Win11 default) | `<wt.exe> -d <cwd> <powershell.exe> -NoExit -Command "[vault prelude] Set-Location -LiteralPath '<cwd>'; claude"` |
-| `cmd.exe` | Fallback, always present | `<cmd.exe> /K <powershell.exe> -NoExit -EncodedCommand <the same script, base64 UTF-16LE>` |
+| `wt.exe` | Windows Terminal (Win10 21H2+, Win11 default) | `<wt.exe> -d <cwd> <powershell.exe> -NoExit -EncodedCommand <script>` |
+| `cmd.exe` | Fallback, always present | `<cmd.exe> /K <powershell.exe> -NoExit -EncodedCommand <script>` |
 
-**powershell.exe is not launched on its own.** Started detached, as every terminal is, a lone powershell.exe never reached the agent CLI on a Windows Server 2022 runner (MEASURED; not measured on a desktop), while cmd running the same PowerShell inside it did. So `RELAY_TERMINAL_APP=powershell` is still accepted, but it maps to the cmd path, and the relay logs one warning per spawn saying so (at the `warn` level: `RELAY_LOG_LEVEL=error` hides it).
+`<script>` is the same for both, in base64 of UTF-16LE: `<load module>; [vault prelude] Set-Location -LiteralPath '<cwd>'; claude ['<kickstart>']`.
+
+**The module line:** the script first loads PowerShell's own `Microsoft.PowerShell.Management` module by its full path (`$PSHOME`). Without it, on a CI runner with no saved module cache, PowerShell searched every module folder for the script's first cmdlet. If the module does not load, the agent's window shows the reason and the script goes on.
+
+**Windows Terminal and `;`:** Windows Terminal starts a new tab at every `;` in its arguments unless a backslash precedes it. The encoded script holds none, and one in the folder's name is passed as `\;`.
+
+**How long a kickstart can be:** encoding makes the script about 2.7 times longer. Through cmd (an 8,191-character line) the whole script may be about 2,800 characters, and through Windows Terminal (32,767) about 11,900. With the vault prelude and usual paths, that leaves about 2,200 characters for a `RELAY_SPAWN_KICKSTART` through cmd, and about 11,000 through Windows Terminal. When a brief enables the kickstart, a `RELAY_SPAWN_KICKSTART` that does not fit stops the spawn with an error naming the limit.
+
+**powershell.exe is not launched on its own.** Started detached, as every terminal is, a lone powershell.exe never reached the agent CLI on a Windows Server 2022 runner (MEASURED; not measured on a desktop), while cmd running the same PowerShell inside it did. So `RELAY_TERMINAL_APP=powershell` is still accepted, but it maps to the cmd path (Windows Terminal when `cmd.exe` is missing), and the relay logs one warning per spawn naming the program it picked (at the `warn` level: `RELAY_LOG_LEVEL=error` hides it).
 
 **Programs by absolute path (#107):** each `<program>` above is an absolute path, never a bare name, because Windows looks for a bare name in the working folder before PATH. `powershell.exe` and `cmd.exe` come from `%SystemRoot%\System32`. `wt.exe` comes from PATH, walking only drive-rooted entries: the working folder, relative and UNC entries are skipped, and only the exact `wt.exe` is taken (never a `wt.cmd` or `wt.bat`). The cmd sub-driver passes the script encoded, so cmd parses no folder name: a folder named with `&`, `%` or `^` is entered literally.
 
 `-NoExit` / `/K` keep the terminal window open after `claude` finishes — matches the other-platform convention where the emulator stays around as a workbench window.
 
-**Forward-slash CWD normalization:** paths like `C:/work/project` are converted to `C:\work\project` before invocation. The zod-level allowlist still applies.
+**Folder names:** `cwd` and `brief_file_path` take `C:\work\project`, with backslashes, or a path that starts with `/`, which is read on the current drive (`/work/project` becomes `\work\project`). `C:/work/project` is refused by the input rule, and so is any character outside letters, digits, `_`, `.`, `-`, space and the separator, apart from the colon after the drive letter. A drive letter that the user has mapped to a network share is accepted: the relay does not check what is behind a drive letter.
 
-**Defense-in-depth quote escape (v1.9.1):** the PowerShell script's `Set-Location -LiteralPath '<cwd>'` embedding doubles any `'` in cwd using PowerShell's own escape rule (`''`). Today zod rejects `'` in cwd outright; this escape is a defense-in-depth measure for any future schema relaxation.
+**Defense-in-depth quote escape (v1.9.1):** the PowerShell script's `Set-Location -LiteralPath '<cwd>'` embedding doubles any single quote in cwd, straight or curly, with itself: PowerShell's own escape rule (`''`). Today zod rejects `'` in cwd outright; this escape is a defense-in-depth measure for any future schema relaxation.
 
 **Install check (manual):**
 
@@ -104,7 +112,7 @@ Force a specific sub-driver (useful for testing or mixed environments):
 ```bash
 RELAY_TERMINAL_APP=xterm claude         # Linux: force xterm even if GNOME is present
 RELAY_TERMINAL_APP=tmux claude          # Linux: force headless-style session
-RELAY_TERMINAL_APP=powershell claude    # Windows: skip wt.exe, use PowerShell
+RELAY_TERMINAL_APP=powershell claude    # Windows: skip wt.exe, use PowerShell inside cmd
 ```
 
 Override values are allowlist-checked (no arbitrary shell injection via env var). Unknown values fall through to auto-detect with a stderr warning.
@@ -117,7 +125,7 @@ If the forced sub-driver's binary is NOT on PATH, the driver treats it as unavai
 
 Spawned agents inherit a DELIBERATELY narrow env map:
 
-- System essentials: `PATH`, `HOME` / `USERPROFILE`, `LANG`, `TERM`, `SHELL` (POSIX-only), Windows-specific (`SYSTEMROOT`, `APPDATA`, etc.)
+- System essentials: `PATH`, `HOME` / `USERPROFILE`, `LANG`, `TERM`, `SHELL` (POSIX-only), Windows-specific (`PATHEXT`, `SYSTEMROOT`, `APPDATA`, etc.)
 - Any env var prefixed with `RELAY_*`
 - Explicitly set: `RELAY_AGENT_NAME`, `RELAY_AGENT_ROLE`, `RELAY_AGENT_CAPABILITIES` from the spawn call
 

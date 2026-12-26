@@ -40,7 +40,7 @@ import { withDeadline } from "../http-deadline.js";
 import { execSystem } from "../system-binary.js"; // SEC-22: launchctl by its trusted path, never by name
 import readline from "readline/promises";
 import { ensureSecureDir, ensureSecureFile } from "../fs-perms.js";
-import { createInstance, generateInstanceId, resolveActiveInstanceId, resolveInstance, instanceDir, instanceDirNames, configPathForInstance, flatConfigPath } from "../instance.js";
+import { botRelayRoot, createInstance, generateInstanceId, resolveActiveInstanceId, resolveInstance, instanceDir, instanceDirNames, configPathForInstance, flatConfigPath } from "../instance.js";
 import { getConfigPath, configPathOverride } from "../config.js";
 import {
   readJsonSafe,
@@ -56,8 +56,7 @@ import { installDaemon, type InstallDeps, type HealthProbe } from "./launchd.js"
 
 function defaultBotRelayDir(): string {
   // v2.4.0 Part E — honor RELAY_HOME override (test harnesses + ops sandboxes).
-  if (process.env.RELAY_HOME) return process.env.RELAY_HOME;
-  return path.join(os.homedir(), ".bot-relay");
+  return botRelayRoot();
 }
 
 

@@ -40,6 +40,7 @@ import {
   type TetherConfig,
 } from "./config.js";
 import { readVaultToken } from "./vault-path.js";
+import { pathSettingsStop } from "./path-settings-stop.js";
 import { wireTransportDiagnostics } from "./transport-diagnostics.js";
 import { WakeGate, subscribeInboxes, type WakeObservation } from "./inbox-subscription.js";
 import {
@@ -470,6 +471,17 @@ let connectionErrorState = false;
  * unit-test import path.
  */
 let reconnectSupervisor: ReconnectSupervisor | undefined;
+/**
+ * Shows why Tether stopped, and what to do. The relay's text does not show the value of RELAY_ENCRYPTION_KEYRING_PATH,
+ * because a key can be written there by mistake; the values of the other three settings are shown.
+ */
+function showPathSettingsStop(what: string, reason: string): void {
+  log(`${what} stopped: ${reason}`);
+  void vscode.window.showErrorMessage(
+    `Tether: ${what} stopped. ${reason}. Correct it where VS Code gets its environment, then restart VS Code.`,
+  );
+}
+
 function isInErrorState(): boolean {
   return connectionErrorState;
 }
@@ -920,6 +932,19 @@ export async function connect(config: TetherConfig): Promise<void> {
   // previously-flipped error from a prior session is cleared so a manual
   // reconnect (or a config-change-driven reconnect) can recover.
   resetErrorState();
+  const stop = pathSettingsStop(process.env as Record<string, string | undefined>);
+  if (stop !== null) {
+    // After the teardown, so no older connection goes on. NOT the error state: "run Reconnect" is not the remedy.
+    // cancel(): no retry stays scheduled, and a retry that is running this very call does not report "healthy".
+    reconnectSupervisor?.cancel();
+    showPathSettingsStop("connection", stop);
+    if (statusBarItem) {
+      statusBarItem.text = "Tether: stopped (path setting)";
+      statusBarItem.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
+      statusBarItem.show();
+    }
+    return;
+  }
 
   log(`connecting to ${config.endpoint}/mcp; watching ${agentList.length} agent(s): ${agentList.map((a) => `${a.name}(${a.llm})`).join(", ")}`);
   relayEndpoint = config.endpoint; // for the /api/snapshot PID-binding fallback
@@ -1001,7 +1026,11 @@ export async function connect(config: TetherConfig): Promise<void> {
         // indefinite backoff (closes RC-2). Unrecoverable (bad token) → the
         // v0.1.x manual-Reconnect dead-end. Falls back to setErrorState if the
         // supervisor isn't wired yet (shouldn't happen post-activate).
+        // Our own teardown aborts the event stream, and the SDK reports that a
+        // moment later as an error: so the guard of onClose below holds here
+        // too. Only the live transport, or the one being set up, asks for a retry.
         setError: (msg: string) => {
+          if (!connectionLifecycle.shouldReconnectOnClose(t)) return log(`ignored, old connection: ${msg}`);
           if (reconnectSupervisor) {
             reconnectSupervisor.handleError(msg);
           } else {
@@ -1331,6 +1360,11 @@ function buildTerminalApi(): TerminalApi {
 export async function promptForAgentSpec(
   context: vscode.ExtensionContext,
 ): Promise<{ spec: AgentSpec; tokenWasStored: boolean } | null> {
+  const stop = pathSettingsStop(process.env as Record<string, string | undefined>);
+  if (stop !== null) {
+    showPathSettingsStop("spawn", stop);
+    return null;
+  }
   const name = await vscode.window.showInputBox({
     title: "Tether: Spawn Agent — agent name",
     prompt:
@@ -1613,7 +1647,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
     vscode.commands.registerCommand(RESTART_AGENT_COMMAND, () => {
       if (!agentManager) return;
-      agentManager.restart();
+      try {
+        agentManager.restart();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log(`restart failed: ${msg}`);
+        void vscode.window.showErrorMessage(`Tether: restart failed — ${msg}`);
+      }
     }),
     // v0.1.3 [HIGH F10] — palette command to set / clear the agent
     // token via SecretStorage. `password: true` masks the input;

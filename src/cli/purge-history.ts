@@ -21,6 +21,7 @@ import os from "os";
 import fs from "fs";
 import path from "path";
 import * as readline from "readline/promises";
+import { useTypedDbPath } from "./_instance-db.js";
 
 interface Args {
   name: string | null;
@@ -104,7 +105,7 @@ export async function run(argv: string[]): Promise<number> {
 
   // Apply --db-path before the DB init so initializeDb sees it.
   if (args.dbPath) {
-    process.env.RELAY_DB_PATH = args.dbPath;
+    useTypedDbPath(args.dbPath);
   }
   const resolvedDbPath = process.env.RELAY_DB_PATH;
   if (args.dbPath && resolvedDbPath) {

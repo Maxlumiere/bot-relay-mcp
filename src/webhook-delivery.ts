@@ -41,6 +41,7 @@ import { URL } from "url";
 import type { Socket } from "net";
 import type { Duplex } from "stream";
 import { validateWebhookUrl } from "./url-safety.js";
+import { hostOnly } from "./url-host.js";
 
 export interface DeliveryResult {
   statusCode: number | null;
@@ -196,7 +197,7 @@ export async function deliverPinnedPost(input: DeliveryInput): Promise<DeliveryR
       return {
         statusCode: null,
         bodyText: "",
-        error: `too many redirects (> ${MAX_REDIRECTS}) starting at ${input.url}`,
+        error: `too many redirects (> ${MAX_REDIRECTS})`,
       };
     }
     // Resolve the Location URL relative to the current request URL, then
@@ -208,11 +209,11 @@ export async function deliverPinnedPost(input: DeliveryInput): Promise<DeliveryR
     let nextUrl: string;
     try {
       nextUrl = new URL(location, current.url).toString();
-    } catch (err) {
+    } catch {
       return {
         statusCode: null,
         bodyText: "",
-        error: `invalid Location header "${location}": ${err instanceof Error ? err.message : String(err)}`,
+        error: "invalid Location header", // neither the header nor the parser's words: they may hold a credential
       };
     }
     // the redirect target's DNS check runs within the same deadline; its expiry is the delivery's timeout
@@ -222,7 +223,7 @@ export async function deliverPinnedPost(input: DeliveryInput): Promise<DeliveryR
       return {
         statusCode: null,
         bodyText: "",
-        error: `redirect refused (hop ${hop + 1} → ${nextUrl}): ${safety.reason}`,
+        error: `redirect refused (hop ${hop + 1} → ${hostOnly(nextUrl)}): ${safety.reason}`,
       };
     }
     const nextIps = safety.resolvedIps ?? [];
@@ -230,7 +231,7 @@ export async function deliverPinnedPost(input: DeliveryInput): Promise<DeliveryR
       return {
         statusCode: null,
         bodyText: "",
-        error: `redirect refused (hop ${hop + 1} → ${nextUrl}): no validated IP to pin`,
+        error: `redirect refused (hop ${hop + 1} → ${hostOnly(nextUrl)}): no validated IP to pin`,
       };
     }
     // Per RFC 7231 / 9110: 301/302/303 SHOULD rewrite POST to GET; 307/308

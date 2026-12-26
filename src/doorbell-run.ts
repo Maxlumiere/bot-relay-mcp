@@ -46,6 +46,7 @@ import path from "path";
 import { randomUUID } from "crypto";
 import { fileURLToPath } from "url";
 import { LOADED_BUILD } from "./loaded-build.js";
+import { pathSettingFaults } from "./path-settings.js";
 import { resolveInstance, serializeResolution } from "./instance.js";
 import { anchorLivenessVerdict, getOwnHostId, isUtcStartToken, probePid, processStartedAt, startOrNull, type ProcessStart } from "./liveness.js";
 import { performance } from "perf_hooks";
@@ -283,6 +284,13 @@ export async function runDoorbell(argv: string[], opts: DoorbellOptions = {}): P
     process.stderr.write(`doorbell: ${args.error}\n`);
     usage(process.stderr);
     return 2;
+  }
+
+  // The entry check (path-settings.ts), before the lock and the log are written.
+  const settingFaults = pathSettingFaults(process.env);
+  if (settingFaults.length > 0) {
+    for (const f of settingFaults) fail(f);
+    return 1;
   }
 
   const resolution = resolveInstance();

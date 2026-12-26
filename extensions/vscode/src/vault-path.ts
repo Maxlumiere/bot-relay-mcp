@@ -31,6 +31,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { resolveInstance, INSTANCE_ID_RE as RESOLVER_INSTANCE_ID_RE, RESOLVER_REVISION } from "../../../src/resolve-instance.js";
+import { pathSettingsStop } from "./path-settings-stop.js";
 
 /** The resolver revision this bundle carries (compared with the relay's /health). */
 export const BUNDLED_RESOLVER_REVISION = RESOLVER_REVISION;
@@ -75,6 +76,8 @@ export function resolveVaultTokenPath(
  * Read + shape-validate the per-instance vault token for `agentName`, or null.
  *
  * Distinguishes:
+ *   - a relay path setting that is not a full path → null + a log, nothing opened
+ *     (Tether is stopped: path-settings-stop.ts);
  *   - malformed active-instance → FAIL CLOSED: null + a visible `log` (never a
  *     flat-vault fallback that could read the wrong token);
  *   - absent vault file → null silently (the caller falls back to SecretStorage
@@ -89,6 +92,11 @@ export function readVaultToken(
   homeDir: string,
   log: (line: string) => void,
 ): string | null {
+  const stop = pathSettingsStop(env);
+  if (stop !== null) {
+    log(`vault: not read: ${stop}`);
+    return null;
+  }
   const resolved = resolveVaultTokenPath(agentName, env, homeDir);
   if ("miss" in resolved) {
     log(`vault: ${resolved.miss} — NOT falling back to a flat vault (fail-closed to avoid reading the wrong instance's token)`);

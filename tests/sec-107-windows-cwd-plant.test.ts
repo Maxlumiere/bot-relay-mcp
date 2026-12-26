@@ -19,7 +19,8 @@
  * the caller passed. Each row starts the BUILT relay code (dist/) in a child node process whose working folder holds
  * the plants, then asserts that no plant ran. The spawn rows also put a planted `claude.exe` in a PATH folder: it is
  * the SENTINEL that the real chain reached the agent CLI, so "no plant ran" cannot pass because nothing ran at all.
- * Every process a spawn row starts is recorded by pid (the child wraps child_process.spawn) and its tree is killed.
+ * Every process a spawn row starts is recorded by pid (the child wraps child_process.spawn), and the cleanup ends its tree.
+ * A cleanup that could not do so is PRINTED ("could not be ended"); it does not turn the row red.
  *
  * The CONTROL row shows the premise on this runner: a bare `cmd.exe` started from the planted folder runs the plant.
  */

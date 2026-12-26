@@ -19,10 +19,8 @@ export function escapeSingleQuotesPosix(raw: string): string {
   return raw.replace(/'/g, "'\\''");
 }
 
-/** PowerShell single-quote escape: `'` → `''`. */
-export function escapeSingleQuotesPowershell(raw: string): string {
-  return raw.replace(/'/g, "''");
-}
+/** PowerShell single-quote escape: spawn's, so there is one copy of the rule. */
+export { escapeSingleQuotesPowershell } from "../spawn/validation.js";
 
 /** AppleScript double-quote + backslash escape. Same rule as bin/spawn-agent.sh. */
 export function escapeAppleScript(raw: string): string {

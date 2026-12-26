@@ -37,6 +37,8 @@ const ALLOWLIST: Record<string, Allowed> = {
   'src/backup-archive.ts::<module>::file-name:"config.json": 1024 ** 2': { count: 1, why: "an archive member name (its size cap), not a path to the live config" },
   // doctor's report ROW LABEL (the path itself comes from run()'s one resolution).
   'src/cli/doctor.ts::checkConfig::file-name:name: "config.json"': { count: 5, why: "the report row's label, one per outcome" },
+  // The entry check: is the VALUE absolute? The name is an item of its list of settings; nothing is resolved or opened.
+  'src/path-settings.ts::<module>::env-read:"RELAY_CONFIG_PATH"': { count: 1, why: "the entry check's list of path settings: the value's form is judged, no config path comes from it" },
   // Save / restore of the env AROUND one resolution (the value is put back unchanged; nothing is resolved from it).
   "src/cli/doctor.ts::run::env-read:config: process.env.RELAY_CONFIG_PATH": { count: 1, why: "doctor saves the env it pins to the ONE resolution it reports, to restore it" },
   "src/cli/test.ts::run::env-read:originalConfigPath = process.env.RELAY_CONFIG_PATH": { count: 1, why: "relay test saves the operator's override to restore it after its sandbox run" },

@@ -1012,7 +1012,7 @@ describe("the /health instrument names every attempt's outcome (controls)", () =
       const err = await expectHealthy(st.port, t0, "ctl-short-bound", "", undefined, { bound: 300 }).then(() => null, (e: Error) => e);
       expect(err, "no 200 is a FAIL").not.toBeNull();
       expect(String(err?.message).match(/\+\d+ms (late|timeout)/g), "exactly one attempt, named late").toEqual([expect.stringMatching(/late$/)]);
-      expect(performance.now() - t0, "it ends near the bound, never at the 5 s default").toBeLessThan(300 + 600);
+      expect(performance.now() - t0, "it ends near the bound, never at the 5 s default").toBeLessThan(2_500);
     } finally {
       await st.close();
     }

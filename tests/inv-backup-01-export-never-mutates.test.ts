@@ -205,7 +205,7 @@ describe("INV-BACKUP-01: an export never mutates its source DB", () => {
     process.env.RELAY_ENCRYPTION_KEYRING = "{ not json";
     const enc = await import("../src/encryption.js");
     enc._resetKeyringCacheForTests();
-    expect(() => enc.validateKeyringStrict()).toThrow(/malformed JSON/);
+    expect(() => enc.validateKeyringStrict()).toThrow(/not valid JSON/);
     const db = await import("../src/db.js");
     await expect(db.initializeDb()).rejects.toThrow();
   });

@@ -3,7 +3,16 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE for full terms.
 
+import path from "path";
 import type { ResolvedInstance } from "../instance.js";
+
+/**
+ * Hand a typed --db-path to the rest of the verb as RELAY_DB_PATH: as the FULL path, because the setting must be
+ * absolute (resolve-instance.ts relativeSettingFault) while a typed path names the folder the operator is in.
+ */
+export function useTypedDbPath(typed: string): void {
+  process.env.RELAY_DB_PATH = path.resolve(typed);
+}
 
 /** The resolution the current pin was made from (see pinnedResolution). */
 let pinned: { dbPath: string; resolution: ResolvedInstance } | null = null;

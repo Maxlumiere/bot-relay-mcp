@@ -33,6 +33,10 @@ Sensitive fields are redacted **at capture time** with the literal string `<REDA
 - `http_secret`, `password`, `secret`
 - `recovery_token`
 
+`register_webhook`'s `url` is recorded as its scheme and host only (`https://hooks.example.com/`), because for many services the full address is itself the credential. It still passes the tool's schema, so the call can be replayed. An address with no host is recorded as `<REDACTED>`.
+
+Apart from these, arguments and answers are recorded in full, message text included.
+
 If you need to add more, edit `REDACT_KEYS` in `src/transport/traffic-recorder.ts`.
 
 ### Durability + safety
@@ -72,6 +76,8 @@ Non-deterministic fields are **normalized** before comparison:
 | `agent_token`, `plaintext_token`, `csrf_token`, `delivery_id`, `idempotency_key` | Random per run |
 
 Inline UUIDs and ISO timestamps embedded in prose error messages (e.g. the `note:` field) are also replaced with `<uuid>` / `<iso>` sentinels.
+
+A recording from a build before `url_host` differs on `register_webhook` and `list_webhooks`: those answers held `url`. That divergence is expected.
 
 Stable fields that the harness DOES compare strictly:
 

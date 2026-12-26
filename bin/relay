@@ -157,6 +157,7 @@ function printHelp(requested) {
 // top of main), which drains stdout/stderr before process.exit (a bare process.exit cut piped output at 65,536 bytes).
 // `return` after it.
 let exitAfterFlush;
+let exemptFromPathSettings, pathSettingFaults, PATH_SETTINGS_EXIT;
 async function main() {
   // ONE implementation, loaded by DYNAMIC import (ruling c07c9674): a missing or stale build is said in one line.
   // A bare process.exit is safe HERE: nothing has been written yet.
@@ -165,6 +166,13 @@ async function main() {
     if (typeof exitAfterFlush !== "function") throw new Error("no exitAfterFlush export");
   } catch {
     process.stderr.write("relay: build missing or out of date (dist/exit-after-flush.js); run npm run build\n");
+    process.exit(1);
+  }
+  try {
+    ({ exemptFromPathSettings, pathSettingFaults, PATH_SETTINGS_EXIT } = await import("../dist/path-settings.js"));
+    if (typeof pathSettingFaults !== "function") throw new Error("no pathSettingFaults export");
+  } catch {
+    process.stderr.write("relay: build missing or out of date (dist/path-settings.js); run npm run build\n");
     process.exit(1);
   }
   const argv = process.argv.slice(2);
@@ -189,6 +197,17 @@ async function main() {
     process.stderr.write(`relay: unknown subcommand "${sub}"\n\n`);
     printHelp(false); // error path → stderr
     return exitAfterFlush(1);
+  }
+
+  // THE ENTRY CHECK (src/path-settings.ts): a relative path setting stops every command but the exempt ones here, before
+  // its module is loaded, so nothing is read, written or asked under a path the working folder chose.
+  if (!exemptFromPathSettings(sub, rest)) {
+    const faults = pathSettingFaults(process.env);
+    if (faults.length > 0) {
+      for (const f of faults) process.stderr.write(`relay ${sub}: ${f}\n`);
+      process.stderr.write(`relay ${sub}: not run; nothing was read or changed.\n`);
+      return exitAfterFlush(PATH_SETTINGS_EXIT);
+    }
   }
 
   try {

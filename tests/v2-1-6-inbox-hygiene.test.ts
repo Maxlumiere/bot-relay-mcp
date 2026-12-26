@@ -432,7 +432,8 @@ describe("v2.1.6 — kickstart prompt nudge", () => {
     expect(linuxJoined).toMatch(nudgeRegex);
 
     const winCmd = windowsDriver.buildCommand(input, ctx, briefPath);
-    const winJoined = [winCmd.exec, ...winCmd.args].join(" ");
-    expect(winJoined).toMatch(nudgeRegex);
+    // The script is encoded: the last argument, base64 of UTF-16LE.
+    const winScript = Buffer.from(winCmd.args[winCmd.args.length - 1], "base64").toString("utf16le");
+    expect(winScript).toMatch(nudgeRegex);
   });
 });

@@ -105,7 +105,12 @@ export async function run(argv: string[]): Promise<number> {
     process.stdout.write(args.json ? JSON.stringify(RESOLVER_ENV_KEYS) + "\n" : RESOLVER_ENV_KEYS.join("\n") + "\n");
     return 0;
   }
-  let r = resolveInstance(args.dbPath ? { dbPath: args.dbPath } : {});
+  // Exempt from bin/relay's entry check, because the hooks parse this command's error answer: so the check is here, over
+  // the same settings. A typed --db-path does not excuse them.
+  const { pathSettingFaults } = await import("../path-settings.js");
+  const settingFaults = pathSettingFaults(process.env);
+  let r: ReturnType<typeof resolveInstance> =
+    settingFaults.length > 0 ? { kind: "error", reason: settingFaults.join("; ") } : resolveInstance(args.dbPath ? { dbPath: args.dbPath } : {});
   if (args.fields && r.kind !== "error" && /[\r\n]/.test(r.dbPath)) {
     r = { kind: "error", reason: "the resolved DB path contains a line break, which a line-per-field answer cannot carry: refused" };
   } else if (args.fields && r.kind !== "error" && /[\x00-\x1f\x7f]/.test(r.dbPath)) {

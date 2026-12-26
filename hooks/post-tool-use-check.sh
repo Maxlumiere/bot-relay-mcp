@@ -109,7 +109,7 @@ relay_emit_verdict() {
   relay_in_main_shell || return 0
   _l="[RELAY] VERDICT=${RELAY_VERDICT} reason=\"${RELAY_VERDICT_REASON}\"${RELAY_VERDICT_DETAIL}"
   _l="${_l//[[:cntrl:]]/?}" # one line, always (a control character can never start a second verdict line)
-  if [ "${RELAY_VERDICT_STREAM:-stdout}" = "stderr" ]; then echo "$_l" >&2; else echo "$_l"; fi
+  if [ "${RELAY_VERDICT_STREAM:-stdout}" = "stderr" ]; then printf '%s\n' "$_l" >&2; else printf '%s\n' "$_l"; fi
 }
 trap relay_emit_verdict EXIT
 RELAY_VERDICT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -118,9 +118,6 @@ if [ -f "$RELAY_VERDICT_DIR/_verdict.sh" ]; then
   . "$RELAY_VERDICT_DIR/_verdict.sh"
 fi
 
-if [[ "$0" != *"/bot-relay-mcp/hooks/"* ]]; then
-  echo "[bot-relay hook WARNING] \$0 does not contain '/bot-relay-mcp/hooks/' — the install path may be truncated. Quote the command string in .claude/settings.json if the path contains spaces. \$0='$0'" >&2
-fi
 
 AGENT_NAME="${RELAY_AGENT_NAME:-}"
 AGENT_TOKEN="${RELAY_AGENT_TOKEN:-}"
@@ -132,6 +129,9 @@ HTTP_HOST="${RELAY_HTTP_HOST:-127.0.0.1}"
 HOOKS_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=./_vault-helpers.sh
 . "$HOOKS_DIR/_vault-helpers.sh"
+if [[ "$0" != *"/bot-relay-mcp/hooks/"* ]]; then
+  relay_say "[bot-relay hook WARNING] \$0 does not contain '/bot-relay-mcp/hooks/' — the install path may be truncated. Quote the command string in .claude/settings.json if the path contains spaces. \$0='$0'" stderr
+fi
 # This hook's INSTALLED timeout in seconds. The source of truth is
 # src/agent-cli-profiles.ts (the Claude profile's hook list); a test holds the two
 # equal, so a budget change there cannot silently outrun the read deadline here.
@@ -518,9 +518,9 @@ print(json.dumps({
 # endpoint, or the steady state). The verdict is unchanged: the mail was read, and the self-heal is best-effort.
 liveness_heal_skipped() {
   if [ "$2" -eq 124 ]; then
-    echo "[bot-relay] liveness self-heal skipped: $1 did not finish within ${RELAY_STEP_SECS}s" >&2
+    relay_say "[bot-relay] liveness self-heal skipped: $1 did not finish within ${RELAY_STEP_SECS}s" stderr
   else
-    echo "[bot-relay] liveness self-heal skipped: $1 failed" >&2
+    relay_say "[bot-relay] liveness self-heal skipped: $1 failed" stderr
   fi
 }
 
@@ -850,7 +850,7 @@ case "$F1_RC" in
     if [ -n "${RELAY_HTTP_HOST:-}" ] && ! relay_bearer_allowed; then
       # Hook PR 3 (as ruled): a loopback bearer is refused (the port-theft class) unless it is a trusted tunnel.
       MODE=remote
-      echo "[RELAY] mail not read: $(relay_bearer_refusal). Mail may be waiting: call get_messages." >&2
+      relay_say "[RELAY] mail not read: $(relay_bearer_refusal). Mail may be waiting: call get_messages." stderr
     elif [ -n "${RELAY_HTTP_HOST:-}" ]; then
       MODE=remote
       # #433 R1: pinned to the checked address, no curl config, no proxy.
@@ -882,13 +882,24 @@ case "$F1_RC" in
       if relay_budget_for "the owner door read" 3 margin; then
         relay_owner_read "$RELAY_CLI" "$AGENT_NAME" "$RELAY_STEP_SECS"
         _owner_rc=$?
-        if [ "$_owner_rc" -eq 0 ] && relay_budget_for "the owner answer summary" 1 margin \
-          && SUMMARY=$(printf '%s' "$RELAY_OWNER_OUT" | relay_run_streamed "$RELAY_STEP_SECS" env SRC=f1 AN="$AGENT_NAME" python3 -c "$NOTICE_PY" 2>/dev/null); then
-          READ_OK=1
-        else
+        if [ "$_owner_rc" -eq 0 ]; then
+          # The owner ANSWERED: from here a failure is this hook's own reading step, and the verdict says which kind.
+          if relay_budget_for "the owner answer summary" 2 margin; then
+            SUMMARY=$(printf '%s' "$RELAY_OWNER_OUT" | relay_run_streamed "$RELAY_STEP_SECS" env SRC=f1 AN="$AGENT_NAME" python3 -c "$NOTICE_PY" 2>/dev/null)
+            case $? in
+              0) READ_OK=1 ;;
+              124) RELAY_OWNER_WHY="the owner answer summary timed out after ${RELAY_STEP_SECS}s" ;;
+              *) RELAY_OWNER_WHY="the owner door answer could not be read" ;;
+            esac
+          else
+            RELAY_OWNER_WHY="no time budget left for the owner answer summary"
+          fi
+        fi
+        if [ "$READ_OK" -ne 1 ]; then
+          SUMMARY=""
           MODE=owner-unproved
           F1_ERR="${RELAY_OWNER_WHY:-the owner door answer could not be read}"
-          echo "[RELAY] mail not read: ${F1_ERR}. Mail may be waiting: call get_messages." >&2
+          relay_say "[RELAY] mail not read: ${F1_ERR}. Mail may be waiting: call get_messages." stderr
         fi
       else
         RELAY_BUDGET_SKIPPED="${RELAY_BUDGET_SKIPPED:-the owner door read}"
@@ -931,14 +942,14 @@ if command -v relay_verdict_set >/dev/null 2>&1; then
     _f1_why=$(printf '%s' "$F1_ERR" | tr -cd 'A-Za-z0-9 _./:()=,-' | cut -c1-200)
     # DEGRADED = a concluded fault (the verdict contract in _verdict.sh): the
     # local read failed, and nothing was asked of any other relay.
-    relay_verdict_set "DEGRADED" "relay unreadable: ${_f1_why:-the local relay mailbox could not be read}" " agent=\"${AGENT_NAME}\" http_fallback=\"none\""
+    relay_verdict_set "DEGRADED" "relay unreadable: $(relay_verdict_value "${_f1_why:-the local relay mailbox could not be read}")" " agent=\"${AGENT_NAME}\" http_fallback=\"none\""
   elif [ "$MODE" = remote ] && [ -n "${RELAY_BUDGET_SKIPPED:-}" ]; then
     # A step of the remote read was SKIPPED for want of time: a concluded fault.
-    relay_verdict_set "DEGRADED" "no time budget left for ${RELAY_BUDGET_SKIPPED}" " agent=\"${AGENT_NAME}\""
+    relay_verdict_set "DEGRADED" "no time budget left for $(relay_verdict_value "${RELAY_BUDGET_SKIPPED}")" " agent=\"${AGENT_NAME}\""
   elif [ "$MODE" = remote ]; then
     relay_verdict_set "CANNOT-JUDGE" "remote relay read failed (unreachable, unauthorized or no token)" " agent=\"${AGENT_NAME}\""
   elif [ "$MODE" = owner-unproved ]; then
-    relay_verdict_set "CANNOT-JUDGE" "${F1_ERR:-the owner endpoint was not proved}" " agent=\"${AGENT_NAME}\""
+    relay_verdict_set "CANNOT-JUDGE" "$(relay_verdict_value "${F1_ERR:-the owner endpoint was not proved}")" " agent=\"${AGENT_NAME}\""
   else
     relay_verdict_set "CANNOT-JUDGE" "no local relay instance and no remote relay configured" " agent=\"${AGENT_NAME}\""
   fi

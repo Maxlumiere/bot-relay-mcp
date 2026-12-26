@@ -444,7 +444,7 @@ Full runbook at [`docs/key-rotation.md`](./docs/key-rotation.md). In summary:
 
 1. Add the new key to the keyring while keeping the old one (both decrypt; `current` still points to old).
 2. Flip `current` to the new key; restart. New writes use the new key.
-3. `relay re-encrypt --from old_key_id --to new_key_id --yes` — scans + migrates all existing rows across 5 encrypted columns. Resumable.
+3. `relay re-encrypt --from old_key_id --to new_key_id --yes` — scans + migrates all existing rows across 6 encrypted columns. Resumable.
 4. `relay re-encrypt --verify-clean old_key_id` — exit 0 = safe to retire.
 5. Remove the old key from the keyring; restart.
 

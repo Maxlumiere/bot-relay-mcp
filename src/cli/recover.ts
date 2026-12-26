@@ -19,6 +19,7 @@ import net from "net";
 import fs from "fs";
 import path from "path";
 import * as readline from "readline/promises";
+import { useTypedDbPath } from "./_instance-db.js";
 
 interface Args {
   name: string | null;
@@ -123,7 +124,7 @@ export async function run(argv: string[]): Promise<number> {
   }
   // Apply --db-path BEFORE initializeDb reads the env.
   if (args.dbPath) {
-    process.env.RELAY_DB_PATH = args.dbPath;
+    useTypedDbPath(args.dbPath);
   }
 
   // Fail fast if the parent dir doesn't exist — initializeDb would otherwise

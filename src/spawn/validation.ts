@@ -16,7 +16,7 @@
  */
 import { randomBytes } from "crypto";
 import fs from "fs";
-import { startsWithTwoSlashesOnWindows, TWO_SLASHES_REFUSAL } from "../types.js";
+import { isSpawnPath, startsWithTwoSlashesOnWindows, TWO_SLASHES_REFUSAL } from "../types.js";
 import type { SupportedPlatform } from "./types.js";
 
 /**
@@ -40,12 +40,16 @@ export function escapeSingleQuotesPosix(raw: string): string {
  * single-quoted PowerShell string literal. PowerShell's own rule:
  *   'it''s'  →  it's
  *
+ * PowerShell reads U+2018, U+2019, U+201A and U+201B as a single quote too, and
+ * of two in a row it keeps the first. So each of the five is doubled with
+ * ITSELF, and the text comes back unchanged. The one copy: focus uses it too.
+ *
  * Today the zod schema forbids `'` in cwd so this is also a no-op on
  * legitimate input. v1.9.1 defense-in-depth for the Windows powershell
  * driver's `Set-Location -LiteralPath '<cwd>'` path.
  */
 export function escapeSingleQuotesPowershell(raw: string): string {
-  return raw.replace(/'/g, `''`);
+  return raw.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&");
 }
 
 /**
@@ -108,7 +112,8 @@ export function resolveTerminalOverride(
 /**
  * Normalize a CWD path for the target platform.
  *
- * The zod schema validates a POSIX-style path. On Windows, we normalize
+ * The zod schema validates a POSIX-style path, or on Windows also a
+ * drive-letter one. On Windows, we normalize
  * forward slashes to backslashes (lexical only — does not relax the
  * allowlist; forbidden characters remain forbidden).
  *
@@ -190,13 +195,13 @@ export function validateBriefPath(raw: string): { path: string } {
   }
   // Before the file system is asked anything about it.
   if (startsWithTwoSlashesOnWindows(raw)) throw new Error(`brief_file_path ${TWO_SLASHES_REFUSAL}`);
-  if (!raw.startsWith("/")) {
-    throw new Error(`brief_file_path must be an absolute path (starts with /); got "${raw}"`);
+  if (!raw.startsWith("/") && !(process.platform === "win32" && /^[A-Za-z]:\\/.test(raw))) {
+    throw new Error(`brief_file_path must be an absolute path (starts with /, or on Windows with a drive letter and a backslash); got "${raw}"`);
   }
-  // Allowlist — defense-in-depth even though Zod already checked.
-  if (!/^\/[A-Za-z0-9_./ -]+$/.test(raw)) {
+  // Allowlist — defense-in-depth even though Zod already checked (the same rule: src/types.ts).
+  if (!isSpawnPath(raw)) {
     throw new Error(
-      `brief_file_path contains characters outside the allowlist [A-Za-z0-9_./ -]: "${raw}"`
+      `brief_file_path contains characters outside the allowlist (letters, digits, _ . - space, and the separators): "${raw}"`
     );
   }
   let stat: fs.Stats;
@@ -238,10 +243,11 @@ export function buildChildEnv(
 ): Record<string, string> {
   const out: Record<string, string> = {};
 
-  // System essentials — different names on Windows vs POSIX.
+  // System essentials — different names on Windows vs POSIX. PATHEXT: without it PowerShell takes only .CPL as a program's
+  // extension and does not find claude.cmd (cmd sets a default of its own).
   const passThrough: string[] =
     platform === "win32"
-      ? ["PATH", "SYSTEMROOT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "LANG"]
+      ? ["PATH", "PATHEXT", "SYSTEMROOT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "LANG"]
       : ["PATH", "HOME", "LANG", "TERM", "SHELL", "USER"];
 
   for (const key of passThrough) {

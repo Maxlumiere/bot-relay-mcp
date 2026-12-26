@@ -14,6 +14,7 @@ The relay encrypts these columns when a keyring is configured:
 | `tasks` | `description`, `result` | v1.7 |
 | `audit_log` | `params_json` | v1.7 |
 | `webhook_subscriptions` | `secret` | v2.1 Phase 4p |
+| `channel_messages` | `content` | v2.0 |
 
 All use AES-256-GCM. Ciphertext is base64-encoded with a prefix that identifies the key used to produce it.
 
@@ -115,9 +116,9 @@ Restart the daemon. From this point on, every NEW write uses `k2`. Existing rows
 relay re-encrypt --from k1 --to k2 --yes
 ```
 
-Scans all 5 encrypted columns, decrypts rows tagged with `k1`, re-encrypts with `k2`. Resumable — if the process is interrupted, re-run the same command and it picks up where it left off via the `reencryption_progress` table.
+Scans all 6 encrypted columns, decrypts rows tagged with `k1`, re-encrypts with `k2`. Resumable: if the process is interrupted, re-run the same command. An interrupted run is taken over only after 1 hour; until then a re-run skips the column that run was in and exits 3. After that it continues from the last row recorded in the `reencryption_progress` table.
 
-Add `--dry-run` first if you want to see the plan without writes:
+Add `--dry-run` first to see the plan. It moves nothing, but opening the DB still runs the schema setup and the purge of expired rows:
 
 ```bash
 relay re-encrypt --from k1 --to k2 --dry-run
@@ -129,9 +130,25 @@ relay re-encrypt --from k1 --to k2 --dry-run
 relay re-encrypt --verify-clean k1
 ```
 
-Exit 0 = count is zero across all 5 encrypted columns — `k1` is safe to retire. Exit 1 = rows still pending (breakdown printed on stderr).
+Run it with the daemon's own key settings, `RELAY_ENCRYPTION_LEGACY_KEY_ID` included if the daemon has it. The first line names the DB it read: check that it is the daemon's.
+
+- **Exit 0**: no stored value needs `k1` any more, so it is safe to retire. It looks at every column of every table, not only at the 6 above.
+- **Exit 1**: not safe. The breakdown on stdout says what blocks: values or token digests still under `k1`, values in the old form whose key is unknown (these block every retirement), or `k1` being the current key.
+- **Exit 2**: no answer. The keys did not load, `k1` is not in the keyring, or there is no DB at that path. The reason is on stderr.
+
+On exit 1 the output has one line per kind of blocker, with the way to clear it:
+
+- **Values under `k1`, in a column of the table above**: run step 3 again. A row it cannot move is named there.
+- **Values under `k1`, in any other column**: this version cannot move them. Keep the key.
+- **Values in the old form whose key is unknown**: set `RELAY_ENCRYPTION_LEGACY_KEY_ID` as the daemon has it. If it is right already, see "A row that cannot be moved" below.
+- **Token digests**: the relay keeps a keyed digest of each agent's token. It is rewritten under the current key when the agent next authenticates with that token against the restarted daemon, or when the agent gets a new token. The digest of a token that was just rotated goes when its grace period ends. An agent that will never come back, or is revoked, does neither: `relay recover <name>` removes its registration and keeps its messages and tasks.
+
+**Limit:** `--verify-clean` opens the DB for writing (it runs the schema setup and the purge of expired rows, as every start does), so it cannot check a DB on a read-only disk. Check a writable copy instead.
 
 ### Step 5 — Retire the old key
+
+- The daemon must already have been restarted with the new key as `current` (step 2). A daemon still running with the old key keeps writing rows under it.
+- Keep a copy of the old key for as long as you keep any backup made with it. Such a backup cannot be restored without it.
 
 Remove `k1` from the keyring:
 
@@ -150,7 +167,7 @@ The `audit_log.params_json` column has a retention policy (Phase 4c.2) that purg
 
 ### A. Wait for natural purge
 
-Do nothing. After `RELAY_AUDIT_LOG_RETENTION_DAYS` + 1 day, the legacy rows age out via the normal retention piggyback. `--verify-clean` will eventually return 0 without any re-encryption work.
+Do nothing. This works only when retention is on: with `RELAY_AUDIT_LOG_RETENTION_DAYS=0` nothing is ever purged. Otherwise the legacy rows age out via the normal retention piggyback after that many days, and `--verify-clean` will eventually return 0 without any re-encryption work.
 
 This is simpler when the pending count is small and you're in no hurry.
 
@@ -170,8 +187,10 @@ If the key is permanently lost (credential leak forced destruction), the affecte
 
 - **Drop the rows.** If they're not critical, purge them via SQL:
   ```sql
-  UPDATE messages SET content = '<purged>' WHERE content LIKE 'enc:<lost_key_id>:%';
+  UPDATE messages SET content = '<purged>'
+   WHERE substr(content, 1, length('enc:<lost_key_id>:')) = 'enc:<lost_key_id>:';
   ```
+  Do not use `LIKE` here: in it `_` matches any character and case does not count, so a purge for `old_1` would also wipe the readable rows of `OLD_1`.
 - **Restore from backup.** If you have a pre-loss backup + still possess the old key there, `relay restore` + `relay re-encrypt` + restart.
 
 ### "[config] Multiple encryption key sources detected: ..."
@@ -186,7 +205,24 @@ The `relay re-encrypt` command exited with code 3 — one or more tables complet
 relay re-encrypt --from <same-from> --to <same-to> --yes
 ```
 
-It will resume each incomplete table from the last-processed row. Completed tables are skipped.
+A column whose run was interrupted continues from its last recorded row once that run is 1 hour old. Every other column is scanned again from the start, which is harmless: a row that has moved no longer matches. If the same row fails every time, see the next section.
+
+### A row that cannot be moved
+
+`relay re-encrypt` names the row (`reencrypt failed on messages.id="…"`), or `--verify-clean` counts a value in the old form whose key is unknown although `RELAY_ENCRYPTION_LEGACY_KEY_ID` is right. To see which row it is, run `relay re-encrypt --from <legacy id> --to <current>`: it stops at the first one in each column and names it. Either the value is damaged, or it is ordinary text that happens to start like an encrypted value (written before encryption was turned on). The relay cannot read it in either case. While it is there it stops the rest of its column from moving, and it can block the retirement of the key it names, or of every key if it names none.
+
+1. **Repair it from a backup.** If a backup from before the damage holds the row, copy that one value back into it. (`relay restore` replaces the whole DB, newer rows included.)
+2. **Ordinary text:** put one character in front of it and the relay reads it as text again:
+   ```sql
+   UPDATE messages SET content = ' ' || content WHERE id = '<id>';
+   ```
+   Do not do this to a webhook secret, which must stay exactly as it is: register the webhook again.
+3. **Give the row up.** This is your choice, and it loses the content for good:
+   ```sql
+   UPDATE messages SET content = '<purged>' WHERE id = '<id>';
+   ```
+
+Make a backup first (`relay backup`), and use the table, column and id that the command named.
 
 ### Backup/restore across key rotation
 

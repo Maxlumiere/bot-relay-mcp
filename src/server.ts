@@ -70,6 +70,7 @@ import {
 import { handleSpawnAgent } from "./tools/spawn.js";
 import { runAuthorized } from "./authorization-scope.js";
 import { defaultTokenStore } from "./token-store.js";
+import { hostOnly } from "./url-host.js";
 import { getDb, logAudit, getAuthGeneration, abandonPrecondition, checkAndRecordRateLimit, getAgentAuthData, getAgents, resolveAgentByTokenVerdict, explicitCallerCacheGetVerdict, explicitCallerCachePut, markAgentAuthenticated } from "./db.js";
 import { AuthStampBusyError } from "./db.js";
 import { loadConfig } from "./config.js";
@@ -597,8 +598,8 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
           "Subscribe an HTTP endpoint to relay events.\n\n" +
           "When to use: reactive integrations, Slack notifier, audit pipeline, dashboard refresher. For polling-style observation prefer `get_standup` or `peek_inbox_version`. For local UIs the bundled `/dashboard` already consumes the live event stream.\n\n" +
           "Behavior: stores the subscription + optional HMAC `secret` (encrypted at rest with the same keyring the message body uses, v2.1 Phase 4p). Each delivery POSTs the event JSON with `X-Relay-Delivery-ID` + `X-Relay-Idempotency-Key` headers and an `X-Relay-Signature` HMAC-SHA256 if a secret was registered. Outbound URLs are SSRF-validated against the cloud-metadata + private-IP blocklist (v1.10). Events: `message.sent` | `message.broadcast` | `task.posted` | `task.accepted` | `task.completed` | `task.rejected` | `channel.message_posted` | `agent.unregistered` | `agent.spawned` | `'*'`. Optional `filter` (agent name) narrows by sender/recipient.\n\n" +
-          "Returns: `{ success: true, webhook_id, url, event, filter, has_secret: boolean, resolved_ips: string[], note }`.\n\n" +
-          "Errors: `AUTH_FAILED` (caller needs `webhooks` capability), `URL_BLOCKED` (SSRF target), `INVALID_INPUT`, `RATE_LIMITED`.",
+          "Returns: `{ success: true, webhook_id, url_host, event, filter, has_secret: boolean, resolved_ips: string[], note }`. `url_host` is the host only: keep the full URL yourself, no tool returns it.\n\n" +
+          "Errors: `AUTH_FAILED` (caller needs `webhooks` capability), `SSRF_REFUSED` (SSRF target), `INVALID_INPUT`, `RATE_LIMITED`.",
         inputSchema: zodToJsonSchema(RegisterWebhookSchema),
       },
       {
@@ -606,8 +607,8 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
         description:
           "List every webhook subscription registered on the relay.\n\n" +
           "When to use: sanity-checking integrations ('is the Slack notifier still wired up?'), pre-cleanup audits, or building an admin UI. To narrow by event you currently filter client-side from this list.\n\n" +
-          "Behavior: pure read. The raw HMAC `secret` is NEVER returned, each row exposes `has_secret: boolean` only. Auth: any registered agent (subscriptions are observable so admins can audit them, but secrets stay write-only).\n\n" +
-          "Returns: `{ webhooks: { id, url, event, filter, has_secret, created_at }[], count }`.\n\n" +
+          "Behavior: pure read. Each row names its target by `url_host`, the host only (null if the stored URL does not parse): the full URL is not returned, because for many services it is itself the credential. The raw HMAC `secret` is NEVER returned, each row exposes `has_secret: boolean` only. Auth: an agent with the `webhooks` capability.\n\n" +
+          "Returns: `{ webhooks: { id, url_host, event, filter, has_secret, created_at }[], count }`.\n\n" +
           "Errors: `AUTH_FAILED`, `RATE_LIMITED`.",
         inputSchema: zodToJsonSchema(ListWebhooksSchema),
       },
@@ -616,7 +617,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
         description:
           "Tear down a webhook subscription by id.\n\n" +
           "When to use: cleanup when an integration is being retired, when the receiver URL is dead and you do not want delivery-log noise, or when rotating a webhook secret (delete + register fresh).\n\n" +
-          "Behavior: removes the subscription row and its pending entries in `webhook_delivery_log` (deliveries still owed an attempt), in one transaction; its delivered and failed entries stay as history until purged. Auth: the registrant's token, OR an authenticated agent with `webhooks` capability for cross-owner cleanup.\n\n" +
+          "Behavior: removes the subscription row and its pending entries in `webhook_delivery_log` (deliveries still owed an attempt), in one transaction; its delivered and failed entries stay as history until purged. Auth: an agent with the `webhooks` capability; it can delete any subscription, since none records who created it.\n\n" +
           "Returns on success: `{ success: true, webhook_id, note: 'Webhook deleted' }`. Returns on missing-id: `{ success: false, webhook_id, note: 'Webhook not found' }` with `isError: true` — this surfaces as a tool error so callers know the id was already gone (NOT a soft-success).\n\n" +
           "Errors: `AUTH_FAILED`, `INVALID_INPUT`. Missing-id is reported via the `success: false + isError: true` envelope above, not a separate error_code.",
         inputSchema: zodToJsonSchema(DeleteWebhookSchema),
@@ -802,20 +803,20 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     // revoke_token, webhook tools, and send_message carry the subject
     // identifier in params_summary (grep-able for incident review).
     const keys = [
-      "name", "from", "to", "title", "event", "url", "action",
+      "name", "from", "to", "title", "event", "action",
       "task_id", "agent_name", "role", "channel_name",
       "target_agent_name", "revoker_name", "webhook_id", "event_type",
     ];
     const picked: Record<string, any> = {};
+    // Strings only: every schema has a string under each of these keys. The arguments are not validated yet, so any
+    // other value could hold anything, a message's text included. When the schema refuses it, the row's error names it.
     for (const k of keys) {
-      if (k in args) picked[k] = typeof args[k] === "string" ? args[k].slice(0, 80) : args[k];
+      if (typeof args[k] === "string") picked[k] = args[k].slice(0, 80);
     }
-    // v2.1 Phase 4q LOW #6: content gets special handling — 40-char preview
-    // + original length. NEVER full body: privacy + log-size discipline
-    // (encrypted params_json still carries the full structured record for
-    // authorized review under RELAY_ENCRYPTION_KEY).
+    // A webhook is named by its host: its URL may itself be the credential (src/url-host.ts).
+    if ("url" in args) picked.url_host = hostOnly(args.url);
+    // Of a message's text only the length: this column is never encrypted. params_json does not hold the text either.
     if (typeof args.content === "string") {
-      picked.content_preview = args.content.slice(0, 40);
       picked.content_len = args.content.length;
     }
     return JSON.stringify(picked);

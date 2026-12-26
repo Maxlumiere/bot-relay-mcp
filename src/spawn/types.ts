@@ -65,8 +65,7 @@ export interface SpawnDriver {
    * v2.1.4 (I10): optional `briefFilePath` is the absolute path to a durable
    * task brief the spawned agent should read FIRST. macOS passes it as arg 5
    * to bin/spawn-agent.sh (was arg 6 pre-v2.6.1 when token took arg 5).
-   * Linux/Windows drivers ignore (no KICKSTART wired on those platforms —
-   * documented limitation).
+   * The Linux and Windows drivers name it in the prompt they build.
    */
   buildCommand(
     input: SpawnAgentInput,

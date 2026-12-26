@@ -48,6 +48,7 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
+import { useTypedDbPath } from "./_instance-db.js";
 
 interface Args {
   name: string | null;
@@ -117,7 +118,7 @@ export async function run(argv: string[]): Promise<number> {
     usage();
     return 1;
   }
-  if (args.dbPath) process.env.RELAY_DB_PATH = args.dbPath;
+  if (args.dbPath) useTypedDbPath(args.dbPath);
 
   const resolvedDbPath = process.env.RELAY_DB_PATH;
   if (args.dbPath && resolvedDbPath) {

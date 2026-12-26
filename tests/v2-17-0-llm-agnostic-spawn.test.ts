@@ -142,7 +142,8 @@ describe("v2.17.0 P2 — Windows driver", () => {
 
   it("claude (default): builds normally (contains `claude`)", () => {
     const c = windowsDriver.buildCommand(parsed(), ctx);
-    expect(c.args.join(" ")).toContain("claude");
+    // The script is encoded: the last argument, base64 of UTF-16LE.
+    expect(Buffer.from(c.args[c.args.length - 1], "base64").toString("utf16le")).toMatch(/; claude$/);
   });
 
   it("codex: throws a clear 'not supported on Windows' error (codex-relay is POSIX)", () => {

@@ -23,6 +23,7 @@ import os from "os";
 import net from "net";
 import path from "path";
 import fs from "fs";
+import { useTypedDbPath } from "./_instance-db.js";
 
 interface Args {
   name: string | null;
@@ -187,7 +188,7 @@ export async function run(argv: string[]): Promise<number> {
   // the daemon's own resolver (ADR-0048 resolveInstance) picks the DB, exactly
   // as the live daemon does; a resolver fault ends the verb (no fallback).
   if (args.dbPath) {
-    process.env.RELAY_DB_PATH = args.dbPath;
+    useTypedDbPath(args.dbPath);
   } else {
     const { pinResolvedDbPath } = await import("./_instance-db.js");
     const resolveFault = await pinResolvedDbPath();

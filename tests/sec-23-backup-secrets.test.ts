@@ -404,6 +404,26 @@ describe("SEC-23 R1: the needed-key scan sees every key id, in every column, cou
     }
   });
 
+  // The reader takes base64 leniently, so a value with a line break in it is still ciphertext.
+  const broken = (v: string): string => v.slice(0, -8) + "\n" + v.slice(-8);
+  it("a value the reader still opens, spelled with a line break, is NEEDED: restore refuses its key by name, before any mutation", async () => {
+    await seed();
+    await insertMessageRow(broken(fakeCiphertext("kbroken")));
+    const { keys, archive } = await exportedKeys("broken.tar.gz");
+    expect(keys.filter((k) => k.key_id === "kbroken").map((k) => k.rows)).toEqual([1]);
+    await useKeyring({ k1: newKey() });
+    await expectRefusedBeforeAnyMutation(archive, /key id.*kbroken.*not held/i);
+  });
+  it("a webhook secret spelled so is counted as ENCRYPTED, not as plaintext", async () => {
+    await useKeyring({ k1: newKey() });
+    await seed();
+    const db = await import("../src/db.js");
+    const at = db.getDb().prepare("SELECT id, secret FROM webhook_subscriptions").get() as { id: string; secret: string };
+    db.getDb().prepare("UPDATE webhook_subscriptions SET secret = ? WHERE id = ?").run(broken(at.secret), at.id);
+    const { classifyWebhookSecrets } = await import("../src/backup-secrets.js");
+    expect(classifyWebhookSecrets(db.getDb())).toMatchObject({ plaintext: 0, encrypted: 1, unverifiable: 0 });
+  });
+
   it("two rows under DIFFERENT key ids in a table whose own column is named `id`, sharing that id: both key ids, one row each", async () => {
     await seed();
     const db = await import("../src/db.js");

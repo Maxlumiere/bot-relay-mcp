@@ -43,7 +43,6 @@ import path from "path";
 import os from "os";
 import { spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
-import { getFreePort } from "./_helpers/port.js";
 import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
@@ -58,6 +57,9 @@ const TEST_ROOT = path.join(os.tmpdir(), "bot-relay-s1-verdict-" + process.pid);
 const TEST_DB_PATH = path.join(TEST_ROOT, "relay.db");
 const HOOK_COPY_DIR = path.join(TEST_ROOT, "bot-relay-mcp", "hooks");
 const HOOK = path.join(HOOK_COPY_DIR, "check-relay.sh");
+
+/** Nothing listens here, and no test server asking for a free port is given it: port 1 is outside the ephemeral range. */
+const DEAD_PORT = 1;
 
 process.env.RELAY_DB_PATH = TEST_DB_PATH;
 delete process.env.RELAY_AGENT_TOKEN;
@@ -200,11 +202,11 @@ describe("ADR-0036 S1 (D7 f) — a daemon that cannot be reached never reads HEA
     const { getDb, closeDb } = await import("../src/db.js");
     getDb(); // full schema, no agent row → the hook attempts register
     closeDb();
-    const port = await getFreePort(); // free = nothing listening
 
-    const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port, name: "s1-first" });
+    const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port: DEAD_PORT, name: "s1-first" });
     expect(verdictOf(r.stdout), r.stdout + r.stderr).toBe("DEGRADED");
     expect(r.stdout).toMatch(/daemon unreachable/);
+    expect(r.stdout, "the verdict names the dead port").toMatch(new RegExp(`VERDICT=DEGRADED .*port="${DEAD_PORT}"`));
     expect((r.stdout.match(/VERDICT=/g) ?? []).length, "exactly one verdict").toBe(1);
   }, 20_000);
 
@@ -219,11 +221,11 @@ describe("ADR-0036 S1 (D7 f) — a daemon that cannot be reached never reads HEA
       )
       .run("sess-live", "[111,222]", process.pid, pidStart(process.pid), GUID, new Date().toISOString(), "s1-live");
     closeDb();
-    const port = await getFreePort();
 
-    const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port, name: "s1-live", token: "dummy-token-no-daemon" });
+    const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port: DEAD_PORT, name: "s1-live", token: "dummy-token-no-daemon" });
     expect(verdictOf(r.stdout), r.stdout + r.stderr).toBe("DEGRADED");
     expect(r.stdout).toMatch(/daemon unreachable/);
+    expect(r.stdout, "the verdict names the dead port").toMatch(new RegExp(`VERDICT=DEGRADED .*port="${DEAD_PORT}"`));
     expect(r.stdout, "a live anchor must not false-fire the dead-anchor diagnostic").not.toMatch(/UNWAKEABLE/);
   }, 20_000);
 });
@@ -280,9 +282,8 @@ describe("ADR-0036 S1 (D7) — innocent twins", () => {
     const { getDb, closeDb } = await import("../src/db.js");
     getDb();
     closeDb();
-    const port = await getFreePort();
 
-    const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port, name: "s1-mute" });
+    const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port: DEAD_PORT, name: "s1-mute" });
     expect(verdictOf(r.stdout), r.stdout + r.stderr).toBe("MUTE");
   }, 20_000);
 });

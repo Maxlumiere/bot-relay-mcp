@@ -231,8 +231,7 @@ describe("item 9 row 10: the address family, a decoy that CO-BINDS our port on a
   }, 20_000);
 
   it("a decoy on the wildcard 0.0.0.0:P: whether our child co-binds (BSD) or meets EADDRINUSE (Linux) and retries, the baseUrl reaches OUR child", async () => {
-    const P = await getFreePort();
-    await decoy("0.0.0.0", P);
+    const P = await decoy("0.0.0.0"); // it takes the port itself and keeps it: nothing can take P in between
     const r = await attempt({ args: [FAKE], env: fakeEnv("ok"), pickPort: ports(P).pick, maxAttempts: 3, timeoutMs: 10_000 });
     expect("err" in r ? `threw: ${r.err.message}` : "resolved").toBe("resolved");
     if ("ok" in r) {
@@ -878,30 +877,6 @@ const STAYS = new Map<string, Stays>([
         },
       ],
       why: "a port with NO daemon, on purpose, in every row: the file never starts one. The rows test the SessionStart hook's binding, which is written to this test's own database directly, never through a daemon, and its prompt exit. A listener that took the port cannot write this test's private database, so the binding assertions hold either way; a listener that slows the hook can only make a timed row fail.",
-    },
-  ],
-  [
-    "tests/adr-0036-s1-hook-truthful-verdict.test.ts",
-    {
-      calls: 3,
-      sites: [
-        {
-          test: "first spawn (register attempted), daemon unreachable → DEGRADED, naming it",
-          call: "const port = await getFreePort(); // free = nothing listening",
-          next: "const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port, name: \"s1-first\" });",
-        },
-        {
-          test: "a LIVE row (register skipped) with a live anchor, daemon unreachable → DEGRADED",
-          call: "const port = await getFreePort();",
-          next: "const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port, name: \"s1-live\", token: \"dummy-token-no-daemon\" });",
-        },
-        {
-          test: "a louder verdict is never masked: dead canonical config path + daemon down stays MUTE",
-          call: "const port = await getFreePort();",
-          next: "const r = runHook({ home: TEST_ROOT, dbPath: TEST_DB_PATH, port, name: \"s1-mute\" });",
-        },
-      ],
-      why: "three DEAD ports, on purpose: the rows where no relay daemon may answer (DEGRADED naming \"daemon unreachable\", twice, and MUTE when a louder dead config path is present). Its daemon rows start through spawnDaemonReady. A foreign listener that took a dead port does NOT always make these rows fail. One that accepts and never answers is, to the hook, an unreachable daemon, so the two DEGRADED rows then test the same path. The MUTE row asserts only MUTE, which the dead config path decides whatever answers on the port, so with any listener there it passes without its \"daemon down\" half being exercised: a NAMED LIMIT, not a guarantee. Review R1 (#542) corrected an earlier claim that a listener could only make these rows fail.",
     },
   ],
   [
