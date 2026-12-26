@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Windows Terminal gets the whole start script
+
+- **Fixed (Windows):** spawn_agent through Windows Terminal (`wt`, the first pick when it is installed) passed PowerShell
+  its script as plain text. Windows Terminal starts a new tab at every `;` in its arguments, so PowerShell should have
+  got only the text before the first one, and the rest opened as other tabs, while spawn_agent answered `ok: true`. The
+  script now goes encoded, the same one as through `cmd`, and a `;` in the folder's name is escaped. This was read in
+  Windows Terminal's source; it was not run with a real `wt`.
+- **Changed (Windows):** encoding makes the script about 2.7 times longer. Through Windows Terminal, a
+  `RELAY_SPAWN_KICKSTART` of more than about 11,000 characters now stops the spawn with an error that names the limit.
+
 ### BREAKING (5.0.0): the relay's path settings must be full paths
 
 - **Security (BREAKING):** `RELAY_HOME`, `RELAY_DB_PATH`, `RELAY_CONFIG_PATH` and `RELAY_ENCRYPTION_KEYRING_PATH` are
@@ -126,7 +136,7 @@
 - **Fixed (Windows, `RELAY_TERMINAL_APP=cmd`):** the spawned terminal hands PowerShell its script as `-EncodedCommand`
   and no longer runs `cd /D "<folder>"`, so cmd parses no folder name. The driver enters a folder whose name holds `&`,
   `%` or `^` literally if it is ever given one; spawn_agent's public `cwd` rule still refuses those characters. A command that would pass cmd's 8191-character line limit is refused, with
-  a pointer to `RELAY_TERMINAL_APP=powershell`.
+  a pointer to Windows Terminal.
 
 ### The first `/health` after the listening line is cheap
 

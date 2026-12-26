@@ -71,8 +71,14 @@ TypeScript-native driver. Tries two terminal hosts in order: Windows Terminal, t
 
 | Sub-driver | When | Invocation |
 |---|---|---|
-| `wt.exe` | Windows Terminal (Win10 21H2+, Win11 default) | `<wt.exe> -d <cwd> <powershell.exe> -NoExit -Command "[vault prelude] Set-Location -LiteralPath '<cwd>'; claude"` |
-| `cmd.exe` | Fallback, always present | `<cmd.exe> /K <powershell.exe> -NoExit -EncodedCommand <the same script, base64 UTF-16LE>` |
+| `wt.exe` | Windows Terminal (Win10 21H2+, Win11 default) | `<wt.exe> -d <cwd> <powershell.exe> -NoExit -EncodedCommand <script>` |
+| `cmd.exe` | Fallback, always present | `<cmd.exe> /K <powershell.exe> -NoExit -EncodedCommand <script>` |
+
+`<script>` is the same for both, in base64 of UTF-16LE: `[vault prelude] Set-Location -LiteralPath '<cwd>'; claude ['<kickstart>']`.
+
+**Windows Terminal and `;`:** Windows Terminal starts a new tab at every `;` in its arguments unless a backslash precedes it. The encoded script holds none, and one in the folder's name is passed as `\;`.
+
+**How long a kickstart can be:** encoding makes the script about 2.7 times longer. Through cmd (an 8,191-character line) the whole script may be about 2,800 characters, and through Windows Terminal (32,767) about 11,900. A `RELAY_SPAWN_KICKSTART` that does not fit stops the spawn with an error naming the limit.
 
 **powershell.exe is not launched on its own.** Started detached, as every terminal is, a lone powershell.exe never reached the agent CLI on a Windows Server 2022 runner (MEASURED; not measured on a desktop), while cmd running the same PowerShell inside it did. So `RELAY_TERMINAL_APP=powershell` is still accepted, but it maps to the cmd path (Windows Terminal when `cmd.exe` is missing), and the relay logs one warning per spawn naming the program it picked (at the `warn` level: `RELAY_LOG_LEVEL=error` hides it).
 
