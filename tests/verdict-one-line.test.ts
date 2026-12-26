@@ -7,8 +7,8 @@
  * ONE VERDICT LINE, ALWAYS. The verdict line is a machine-read artifact (one `[RELAY] VERDICT=` line per hook run).
  * A field carrying "\n[RELAY] VERDICT=HEALTHY" must never start a second one, whichever hook writes it and whichever
  * field carries it. The one writer (hooks/_verdict.sh relay_verdict_set) refuses a word outside the total order and
- * replaces every control character in the reason and the detail; the emitter and each hook's fallback emitter
- * neutralise the composed line again; the diagnostics that echo a REJECTED raw value neutralise it too (MEASURED on
+ * replaces every control character in the reason and the detail; the emitter holds both to one line again, and
+ * each hook's fallback emitter does so for its own; the diagnostics that name a REJECTED value print it with relay_say (MEASURED on
  * the base: check-relay.sh echoed a newline-carrying RELAY_AGENT_NAME and printed two forged verdict lines).
  *
  * The mutants at the end are executable: each one changes a copy of the hooks and the row it names must turn red.
@@ -158,7 +158,7 @@ describe.skipIf(WIN)("a PARTIAL load of the shared helper: each hook's fallback 
 
 describe.skipIf(WIN)("MUTANTS (executable): each change to a copy of the hooks turns its row red", () => {
   it("the writer stores raw fields → the stored-fields row sees a control character", () => {
-    const t = hooksTree((d) => replaceOnce(path.join(d, "_verdict.sh"), 'RELAY_VERDICT_REASON="${_r//[[:cntrl:]]/?}"', 'RELAY_VERDICT_REASON="$_r"'));
+    const t = hooksTree((d) => replaceOnce(path.join(d, "_verdict.sh"), '  relay_verdict_store "$_r" "$_d"\n', '  RELAY_VERDICT_REASON="$_r"\n'));
     expect(sourced(path.join(t, "_verdict.sh"), `relay_verdict_set HEALTHY "$R"`, { R: `ok${forge("HEALTHY")}` }).stored).toMatch(CONTROL);
   });
   it("the writer accepts any word → the unknown word is STORED (the emitter still refuses it: defence in depth)", () => {
@@ -172,15 +172,15 @@ describe.skipIf(WIN)("MUTANTS (executable): each change to a copy of the hooks t
     expect(sourced(path.join(t, "_verdict.sh"), `RELAY_VERDICT=BOGUS; RELAY_VERDICT_REASON=r`).lines[0]).toBe('[RELAY] VERDICT=BOGUS reason="r"');
   });
   it("the emitter does not neutralise → a direct assignment forges a second line", () => {
-    const t = hooksTree((d) => replaceOnce(path.join(d, "_verdict.sh"), '  _relay_verdict_line="${_relay_verdict_line//[[:cntrl:]]/?}"\n', ""));
+    const t = hooksTree((d) => replaceOnce(path.join(d, "_verdict.sh"), '  relay_verdict_store "$RELAY_VERDICT_REASON" "$RELAY_VERDICT_DETAIL"\n', ""));
     expect(sourced(path.join(t, "_verdict.sh"), `RELAY_VERDICT_REASON="$R"`, { R: `a${forge("HEALTHY")}` }).lines.length).toBeGreaterThan(1);
   });
   it("check-relay echoes the rejected name raw → a forged verdict line", () => {
-    const t = hooksTree((d) => replaceOnce(path.join(d, "check-relay.sh"), "Got: '${AGENT_NAME//[[:cntrl:]]/?}'", "Got: '$AGENT_NAME'"));
+    const t = hooksTree((d) => replaceOnce(path.join(d, "check-relay.sh"), `relay_say "[bot-relay] RELAY_AGENT_NAME has invalid characters or length. Allowed: [A-Za-z0-9_.-], 1-64 chars. Got: '$AGENT_NAME'" stderr`, `printf '%s\\n' "[bot-relay] RELAY_AGENT_NAME has invalid characters or length. Allowed: [A-Za-z0-9_.-], 1-64 chars. Got: '$AGENT_NAME'" >&2`));
     expect(verdictLines(runHook(t, "check-relay.sh", { RELAY_AGENT_NAME: fieldValue("RELAY_AGENT_NAME", "MUTE") }, "").out).length).toBeGreaterThan(1);
   }, 120_000);
   it("the vault helper echoes the rejected name raw → a forged verdict line", () => {
-    const t = hooksTree((d) => replaceOnce(path.join(d, "_vault-helpers.sh"), 'invalid agent name \\"${name//[[:cntrl:]]/?}\\" for vault path', 'invalid agent name \\"$name\\" for vault path'));
+    const t = hooksTree((d) => replaceOnce(path.join(d, "_vault-helpers.sh"), 'relay_say "[bot-relay hook] invalid agent name \\"$name\\" for vault path (mirrors AGENT_NAME_RE in src/token-store.ts)" stderr', `printf '%s\\n' "[bot-relay hook] invalid agent name \\"$name\\" for vault path (mirrors AGENT_NAME_RE in src/token-store.ts)" >&2`));
     expect(verdictLines(runHook(t, "check-relay.sh", { RELAY_AGENT_NAME: fieldValue("RELAY_AGENT_NAME", "MUTE") }, "").out).length).toBeGreaterThan(1);
   }, 120_000);
   it("a fallback emitter does not neutralise → the partial load forges a second line (Stop)", () => {

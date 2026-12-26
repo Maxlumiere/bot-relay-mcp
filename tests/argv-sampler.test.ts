@@ -14,7 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { startArgvSampler, argvVerdict, sanitizeDiagnostic, witnesses, argvSamplerProbe, killObserverTree, drainSamplers, helperRunner, STOP_BUDGET_MS, STOP_GRACE_MS, type RunHelper, type LiveHelpers } from "./_helpers/argv-sampler.js";
+import { startArgvSampler, argvVerdict, sanitizeDiagnostic, witnesses, argvSamplerProbe, killObserverTree, drainSamplers, helperRunner, lifeOf, recordLife, windowsEndTree, windowsKillTree, windowsTreeGone, CLOCK_SLACK_MS, STOP_BUDGET_MS, STOP_GRACE_MS, type RunHelper, type LiveHelpers } from "./_helpers/argv-sampler.js";
 
 const WIN = process.platform === "win32";
 const W = "the-witness-marker"; // the target's non-secret argv marker
@@ -529,16 +529,17 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
     onKill?: (p: ChildProcess) => void;
     seedObserverPidFile?: string;
   }
-  async function parentOnlyRun(mode: string, waitMs: number, o: RunOpts = {}): Promise<{ failures: string[]; grand: number[] }> {
+  async function parentOnlyRun(mode: string, waitMs: number, o: RunOpts = {}): Promise<{ failures: string[]; grand: number[]; observers: ChildProcess[] }> {
+    const observers = new Set<ChildProcess>();
     const f = fake(mode, o.tag ?? `parent-only-${mode}-${waitMs}`);
     if (o.seedObserverPidFile !== undefined) fs.writeFileSync(f.pidFile, o.seedObserverPidFile);
-    const killer = (p: ChildProcess) => (o.onKill?.(p), parentOnly(p));
+    const killer = (p: ChildProcess) => (observers.add(p), o.onKill?.(p), parentOnly(p));
     const s = startArgvSampler("SECRET", W, { gapMs: 10, sampleTimeoutMs: 20_000, framed: f.framed, killer });
     try {
       for (const end = Date.now() + waitMs; Date.now() < end && pids(`${f.pidFile}.grand`).length === 0; ) await new Promise((r) => setTimeout(r, 20));
       expect(pids(`${f.pidFile}.grand`), "precondition: the observer spawned its grandchild before any kill").toHaveLength(1);
       await within(o.stallFirstStop ? new Promise<void>(() => {}) : s.stop(), o.stopBoundMs ?? 30_000, "the first stop()");
-      return { failures: s.failures, grand: pids(`${f.pidFile}.grand`) };
+      return { failures: [...s.failures], grand: pids(`${f.pidFile}.grand`), observers: [...observers] };
     } catch (err) {
       // Review R1 + R2: a FAILED run leaves no process behind, signals no pid it cannot verify, and hides nothing.
       // 1. The kill switch first (synchronous, it cannot stall): every process of the run exits by itself, a late spawn
@@ -561,11 +562,22 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
   const failedWith = (err: unknown, re: RegExp): boolean => err instanceof Error && !(err instanceof CleanupFailure) && re.test(err.message);
   const shown = (err: unknown): string => (err instanceof Error ? `${err.constructor.name}: ${err.message}` : String(err));
 
+  /** What the sampler judged by, for the text of a failure: each observer's life and, on Windows, when the grandchild was created. */
+  const timesOf = (r: { grand: number[]; observers: ChildProcess[] }): string => {
+    const lives = r.observers.map((p) => ({ observer: p.pid, ...lifeOf(p) }));
+    const born = (pid: number) => {
+      const q = `$p = Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId=${pid}'; if ($null -eq $p) { 'no row' } else { "parent $($p.ParentProcessId), created $(([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds())" }`;
+      return WIN ? (spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", q], { encoding: "utf-8", timeout: 20_000, windowsHide: true }).stdout ?? "").trim() : "not read on this OS";
+    };
+    return `lives ${JSON.stringify(lives)}; grandchildren ${JSON.stringify(r.grand.map((pid) => `${pid}: ${born(pid)}`))}`;
+  };
+
   it.each([["stuck-child"], ["stuck-child-late"]])("a kill that reaps only the PARENT leaves a grandchild: the by-PID check sees it, and stop() reports the possible survivor (fake %s)", async (mode) => {
     const r = await parentOnlyRun(mode, 10_000);
     // Review R1 nit: the grandchild IS alive, checked independently, so a by-PID check that always says "alive" cannot pass.
     expect(r.grand.map((pid) => alive(pid)), "the grandchild is not actually alive").toEqual([true]);
-    expect(r.failures.some((x) => /^possible surviving observer process: \d+$/.test(x)), JSON.stringify(r.failures)).toBe(true);
+    const reported = r.failures.some((x) => /^possible surviving observer process: \d+$/.test(x));
+    expect(reported, reported ? "" : `${JSON.stringify(r.failures)}; ${timesOf(r)}`).toBe(true);
   }, 60_000);
 
   it("(review R1) the precondition TIMES OUT (an observer slower than the wait): the row fails, and NO process of its tree survives it", async () => {
@@ -945,6 +957,198 @@ describe("the FRAMED observer (one long-lived process, one frame per request)", 
       expect(r.error, "the error is reported").toContain("simulated EPERM");
     }, 20_000);
   });
+});
+
+/**
+ * Windows gives an exited process's number to a new one. A kill aimed at an observer that has already exited can then
+ * end a process this file never started, in another test file or its tools (ruling 8e6b5f72).
+ */
+describe("the Windows tree kill never reaches a process it does not own (scripted helpers, every OS)", () => {
+  type Call = { cmd: string; script: string; args: string[] };
+  const scriptOf = (args: string[]) => (args.includes("-EncodedCommand") ? Buffer.from(args[args.indexOf("-EncodedCommand") + 1]!, "base64").toString("utf16le") : "");
+  /** The child LIST query of `pid`, as opposed to a kill. */
+  const isList = (c: Call, pid: number) => c.script.includes(`ParentProcessId=${pid}'`) && !/\.Kill\(\)/.test(c.script);
+  /** Every pid a call asks to have killed. */
+  const killed = (calls: Call[]): number[] => calls.flatMap((c) => (c.cmd === "taskkill" ? [Number(c.args[c.args.indexOf("/PID") + 1])] : /\.Kill\(\)/.test(c.script) ? [Number(/^End-Tree (\d+) /m.exec(c.script)?.[1])] : []));
+  const scripted = (pid: number, children: string[] = []) => {
+    const calls: Call[] = [];
+    const run: RunHelper = async (cmd, args) => {
+      const c = { cmd, args, script: scriptOf(args) };
+      calls.push(c);
+      const ended = killed([c]).map((k) => `END-TREE ${k} ended parent=${pid} wanted=${pid} made=1 from=0 to=2 called=2 now=2`);
+      return { status: cmd === "taskkill" ? 128 : 0, stdout: (isList(c, pid) ? children : ended).join("\r\n"), timedOut: false, survived: false };
+    };
+    return { calls, run };
+  };
+  const node = (code: string) => {
+    const before = Date.now();
+    const p = spawn(process.execPath, ["-e", code], { stdio: "ignore" });
+    recordLife(p, before);
+    return { p, before };
+  };
+  const exitOf = (p: ChildProcess) => (p.exitCode !== null || p.signalCode !== null ? Promise.resolve() : new Promise<void>((r) => p.once("exit", () => r())));
+  const line = (pid: number, at: number) => `${pid} ${new Date(at).toISOString()}`;
+
+  it("an observer that has EXITED: no kill names its pid", async () => {
+    const { p } = node("");
+    await exitOf(p);
+    const h = scripted(p.pid!);
+    await windowsKillTree(p, h.run);
+    expect(h.calls.length, "the children it may have left are still looked for").toBeGreaterThan(0);
+    expect(killed(h.calls)).toEqual([]);
+  });
+
+  it("an observer that is ALIVE is ended through its own handle, and no kill names its pid", async () => {
+    const { p } = node("setTimeout(() => {}, 60000)");
+    try {
+      const h = scripted(p.pid!);
+      expect(await windowsKillTree(p, h.run)).toBe(true);
+      expect(p.exitCode !== null || p.signalCode !== null, "it has exited").toBe(true);
+      expect(killed(h.calls)).toEqual([]);
+    } finally {
+      p.kill("SIGKILL");
+    }
+  });
+
+  it("an observer that has exited and whose pid reads ALIVE as someone else's: reported gone", async () => {
+    const { p } = node("");
+    await exitOf(p);
+    Object.defineProperty(p, "pid", { value: process.pid }); // the number now names this very test process
+    expect(await windowsTreeGone(p, scripted(process.pid).run)).toBe(true);
+  });
+
+  it("CONTROL: an observer that has not exited is never reported gone; nor one with a child left, nor one whose child list failed", async () => {
+    const live = node("setTimeout(() => {}, 60000)");
+    try {
+      expect(await windowsTreeGone(live.p, scripted(live.p.pid!).run)).toBe(false);
+    } finally {
+      live.p.kill("SIGKILL");
+    }
+    const { p, before } = node("");
+    await exitOf(p);
+    expect(await windowsTreeGone(p, scripted(p.pid!, [line(4242, before)]).run)).toBe(false);
+    expect(await windowsTreeGone(p, async () => ({ status: 1, stdout: "", timedOut: false, survived: false }))).toBe(false);
+  });
+
+  it("a process that names the pid as its parent is a child only if it was created during the observer's life", async () => {
+    const { p, before } = node("setTimeout(() => {}, 300)");
+    await exitOf(p);
+    const after = Date.now();
+    await new Promise((r) => setTimeout(r, 300)); // 4444 is then in the PAST: the bound is the exit, not the time of the query
+    const h = scripted(p.pid!, [line(1111, before + 100), line(2222, after + 5_000), line(3333, before - 500), line(4444, after + 100)]);
+    expect(await windowsKillTree(p, h.run)).toBe(true);
+    expect(killed(h.calls), "1111 is its child; 2222 and 4444 came after its exit; 3333 before its spawn").toEqual([1111]);
+  });
+
+  it("the edges of the life: made at its start or up to CLOCK_SLACK_MS after its end is a child; 1 ms earlier or later is not", async () => {
+    const { p } = node("");
+    await exitOf(p);
+    const { from, to } = lifeOf(p);
+    expect(CLOCK_SLACK_MS, "ruled; not raised quietly").toBe(50);
+    const h = scripted(p.pid!, [line(1111, from), line(2222, from - 1), line(3333, to + 50), line(4444, to + 51)]);
+    expect(await windowsKillTree(p, h.run)).toBe(true);
+    expect(killed(h.calls)).toEqual([1111, 3333]);
+  });
+
+  it("End-Tree's answer decides: no line about the process, an exit 1 or a cut is NOT ok; a stranger left alone or one already gone is", async () => {
+    const answer = async (stdout: string, more: object = {}) => {
+      const run: RunHelper = async () => ({ status: 0, stdout, timedOut: false, survived: false, ...more });
+      return windowsEndTree(71, 7, { from: 1, to: 9 }, run);
+    };
+    const said = (pid: number, word: string) => `END-TREE ${pid} ${word} parent=7 wanted=7 made=5 from=1 to=9 called=9 now=9\r\n`;
+    expect((await answer("")).ok, "silence").toBe(false);
+    expect((await answer(said(72, "ended"))).ok, "a line about another process only").toBe(false);
+    expect((await answer(said(71, "no-row"), { status: 1 })).ok, "exit 1").toBe(false);
+    expect((await answer(said(71, "ended"), { status: null, timedOut: true })).ok, "cut").toBe(false);
+    for (const word of ["ended", "gone", "other-parent", "before-window", "after-window"]) expect((await answer(said(71, word))).ok, word).toBe(true);
+    const tree = await answer(said(72, "gone") + said(71, "ended"));
+    expect(tree.lines.map((l) => [l.pid, l.word])).toEqual([[72, "gone"], [71, "ended"]]);
+  });
+
+  /**
+   * The REAL kill on Windows. The child LIST is scripted: it names `target` with a creation time inside the observer's
+   * life, as if its number had been reused between the list and the kill. Each row leaves ONE of the kill's own checks
+   * between the target and its death. `asParent`: the observer's pid reads as this test process's, the target's real parent.
+   */
+  const realKill = async (o: { targetBorn: "before" | "during" | "after"; asParent: boolean; code?: string }) => {
+    const bear = () => spawn(process.execPath, ["-e", o.code ?? "setTimeout(() => {}, 60000)"], { stdio: ["ignore", "pipe", "ignore"] });
+    const early = o.targetBorn === "before" ? bear() : null;
+    if (early) await new Promise((r) => setTimeout(r, 200));
+    const { p, before } = node("setTimeout(() => {}, 2000)");
+    if (o.targetBorn === "after") await exitOf(p);
+    await new Promise((r) => setTimeout(r, 200)); // "after": well past the exit AND the margin
+    const target = early ?? bear();
+    let out = "";
+    target.stdout!.on("data", (d: Buffer) => (out += d));
+    await exitOf(p);
+    if (o.asParent) Object.defineProperty(p, "pid", { value: process.pid });
+    const real = helperRunner(new Map());
+    const kills: { status: number | null; stdout: string }[] = [];
+    const run: RunHelper = async (cmd, args, opts) => {
+      if (isList({ cmd, args, script: scriptOf(args) }, p.pid!)) return { status: 0, stdout: line(target.pid!, before + 100), timedOut: false, survived: false };
+      const r = await real(cmd, args, opts);
+      kills.push(r);
+      return r;
+    };
+    const ok = await windowsKillTree(p, run);
+    await new Promise((r) => setTimeout(r, 500));
+    const said = kills.map((k) => new RegExp(`^END-TREE ${target.pid} (\\S+)`, "m").exec(k.stdout)?.[1] ?? `nothing: ${k.stdout}`);
+    return { ok, kills, said, target, out, ended: target.exitCode !== null || target.signalCode !== null };
+  };
+  const LEAVES_A_CHILD = "const c = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', detached: true }); console.log(c.pid); setTimeout(() => {}, 60000)";
+
+  it.runIf(WIN)("Windows, the REAL kill, KNOWN-GOOD: a true child born during the observer's life is ended, and its own child too", async () => {
+    const r = await realKill({ targetBorn: "during", asParent: true, code: LEAVES_A_CHILD });
+    try {
+      expect({ ok: r.ok, said: r.said, ended: r.ended }, JSON.stringify(r.kills)).toEqual({ ok: true, said: ["ended"], ended: true });
+      expect(r.out.trim(), "the child said its own child's pid").toMatch(/^\d+$/);
+      await expectGoneWithin(Number(r.out), 5_000, "the child's own child");
+    } finally {
+      r.target.kill("SIGKILL");
+    }
+  }, 60_000);
+
+  it.runIf(WIN)("Windows, the REAL End-Tree: a number that no process has is \"gone\", which is ok", async () => {
+    const none = 2_147_483_645; // Windows process numbers are multiples of 4
+    const r = await windowsEndTree(none, process.pid, { from: 0, to: Date.now() });
+    expect({ ok: r.ok, said: r.lines.map((l) => [l.pid, l.word]) }, JSON.stringify(r)).toEqual({ ok: true, said: [[none, "gone"]] });
+  }, 60_000);
+
+  // The end of the window is set from the creation time WINDOWS gives, so these rows do not depend on how far Date.now() lags.
+  // They MAKE a lag: the "lag=30" and "lag=200" they print are not the runner's.
+  it.runIf(WIN).each<[number, string, boolean]>([[30, "ended", true], [200, "after-window", false]])("Windows, the REAL End-Tree: a child dated %i ms after the end of its window is \"%s\"", async (late, word, ends) => {
+    const target = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+    try {
+      const q = `([DateTimeOffset](Get-Process -Id ${target.pid}).StartTime).ToUnixTimeMilliseconds()`;
+      const made = Number(spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", q], { encoding: "utf-8", timeout: 20_000, windowsHide: true }).stdout);
+      expect(made, "precondition: Windows gave the creation time").toBeGreaterThan(0);
+      const r = await windowsEndTree(target.pid!, process.pid, { from: made - 1_000, to: made - late });
+      await new Promise((f) => setTimeout(f, 500));
+      const ended = target.exitCode !== null || target.signalCode !== null;
+      expect({ ok: r.ok, said: r.lines.map((l) => [l.pid, l.word]), ended }, JSON.stringify(r)).toEqual({ ok: true, said: [[target.pid, word]], ended: ends });
+      expect(r.lines[0]!.line, "the lag is printed").toMatch(new RegExp(` lag=${late}$`));
+    } finally {
+      target.kill("SIGKILL");
+    }
+  }, 60_000);
+
+  it.runIf(WIN)("Windows, the REAL kill: a listed pid born in the window but of ANOTHER PARENT is left alive", async () => {
+    const r = await realKill({ targetBorn: "during", asParent: false });
+    try {
+      expect({ ok: r.ok, said: r.said, ended: r.ended }, JSON.stringify(r.kills)).toEqual({ ok: true, said: ["other-parent"], ended: false });
+    } finally {
+      r.target.kill("SIGKILL");
+    }
+  }, 60_000);
+
+  it.runIf(WIN).each<["before" | "after", string]>([["before", "the observer's spawn"], ["after", "the observer's exit"]])("Windows, the REAL kill: a listed pid of the same parent number but born %s %s is left alive", async (targetBorn, _what) => {
+    const r = await realKill({ targetBorn, asParent: true });
+    try {
+      expect({ ok: r.ok, said: r.said, ended: r.ended }, JSON.stringify(r.kills)).toEqual({ ok: true, said: [`${targetBorn}-window`], ended: false });
+    } finally {
+      r.target.kill("SIGKILL");
+    }
+  }, 60_000);
 });
 
 describe.skipIf(!WIN)("the WINDOWS observer (PowerShell, Win32_Process CommandLine), measured on the runner", () => {

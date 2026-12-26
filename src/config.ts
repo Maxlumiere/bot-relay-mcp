@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE for full terms.
 
+import { jsonReadFault } from "./read-fault.js";
 import { canonicalEntrySuggestion, isValidExactOriginEntry } from "./transport/origin-canon.js";
 import fs from "fs";
 import path from "path";
@@ -171,8 +172,7 @@ export function readSqliteDriverAt(configPath: string): { value: unknown; config
   } catch (err) {
     // Review R1 (#555): never the parser's text. Node's JSON.parse messages quote the input (MEASURED: `Unexpected token
     // 's', "{"k": sk-PLANTED"... is not valid JSON`), and a config holds secrets. A read error names its code only.
-    if (err instanceof SyntaxError) return { value: undefined, configPath, unreadable: "not valid JSON" };
-    return { value: undefined, configPath, unreadable: (err as NodeJS.ErrnoException).code ?? "it could not be read" };
+    return { value: undefined, configPath, unreadable: jsonReadFault(err) };
   } finally {
     fs.closeSync(fd);
   }
@@ -223,7 +223,7 @@ export function loadConfig(): RelayConfig {
     } catch (err) {
       // Note: config.ts cannot import logger.ts (circular risk via tests).
       // process.stderr.write is direct and equivalent.
-      process.stderr.write(`[config] Failed to parse ${configPath}: ${String(err)}\n`);
+      process.stderr.write(`[config] Failed to parse ${configPath}: ${jsonReadFault(err)}\n`);
     }
     // v2.1 Phase 4c.4: config.json may contain http_secret, previous-secret
     // rotation values, and references to RELAY_ENCRYPTION_KEY. If the file is
