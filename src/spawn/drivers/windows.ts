@@ -87,10 +87,15 @@ function buildKickstart(
 /**
  * Loads the module that holds the script's own cmdlets (Test-Path, Get-Content, Set-Location) by its full path. Otherwise
  * PowerShell searches every module folder for the first of them, which took 12 to 27 s on a CI runner whose module cache
- * was never saved. Import-Module itself is in PowerShell's core, so nothing is searched for it. If it fails, its error
- * shows in the agent's window and the script goes on: the search is then done as before.
+ * was never saved. Import-Module itself is in PowerShell's core, so nothing is searched for it.
+ *
+ * A failed load never stops the script, also when the user's profile sets $ErrorActionPreference = 'Stop': the catch shows
+ * the reason in the agent's window, and the search is then done as before. The catch is a bare string on purpose:
+ * Write-Host and Write-Warning are in another module (the search again), and constrained mode refuses [Console].
  */
-const LOAD_MANAGEMENT_MODULE = "Microsoft.PowerShell.Core\\Import-Module -Name ($PSHOME + '\\Modules\\Microsoft.PowerShell.Management');";
+const LOAD_MANAGEMENT_MODULE =
+  "try { Microsoft.PowerShell.Core\\Import-Module -Name ($PSHOME + '\\Modules\\Microsoft.PowerShell.Management') -ErrorAction Stop } " +
+  "catch { 'bot-relay: a PowerShell module did not load: ' + $_ };";
 
 /** The ONE script both sub-drivers hand PowerShell: its module, the vault prelude (if any), the folder, the agent CLI. */
 function buildPowerShellScript(prelude: string, cwd: string, kickstart: string | null): string {
