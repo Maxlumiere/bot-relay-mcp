@@ -23,8 +23,25 @@
   can cause, `echo` turned a printable backslash-n in a checked value into a line break.
 - **New lines:** a bind announcement or doorbell line that is too long, or is not one the relay prints, is withheld, and a
   fixed line says so. The team map counts the names it withheld.
-- **Not covered:** the free text inside the verdict line's own reason, the DB path in the WRONG INSTANCE banner, and an
-  agent name in the wake-coverage line.
+
+### A value on the hooks' verdict line cannot end its field or split the line
+
+- **Fixed (security):** a path, a port or another program's text on a `[RELAY] VERDICT=` line could hold a double quote
+  and start a field of its own, or a NEL, U+2028 or U+2029, where some readers split a line. In every hook, each of
+  these characters in such a value now becomes `?`. The wake-coverage line stays on one line the same way.
+- **Changed:** the WRONG INSTANCE banner and the Stop hook's watch re-arm text withhold a DB path that is not one line,
+  and say so.
+- **Fixed (security):** every other status line the hooks print with a value in it, on stdout or stderr, is one line too.
+  It is cut after 2048 bytes and says so. Mail, tasks, the team map and the watch re-arm text keep their own rules. A
+  very long value could use up a hook's whole time.
+- **Changed:** the command shown to release a dead binding puts the path in single quotes, so a shell runs nothing in it.
+- **Fixed:** the Stop hook withheld its re-arm command for a path with a no-break space. It gives it now, and when it
+  withholds one it names the part: the DB path or the relay CLI's.
+- **Fixed:** a doorbell policy line that named very many agents was withheld whole as too long. It names at most five,
+  then "+N more".
+- **Fixed:** when the relay process that owns a wasm database had answered, but the Stop or PostToolUse hook's own step
+  that reads the answer was cut or skipped for want of time, the verdict blamed the answer. It now names the step. That
+  step may take 2 s, not 1 s, where the hook's time budget has them left.
 
 ### The versions an install gets are the versions we test: `@hono/node-server` 2.x, MCP SDK 1.32.3
 

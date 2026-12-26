@@ -117,12 +117,6 @@ relay_finalize_verdict() {
 }
 trap relay_finalize_verdict EXIT
 
-# v2.0 final (#19): self-check for path truncation. When .claude/settings.json
-# references this script with an unquoted path containing spaces, only the
-# first word reaches $0 — the script silently fails to find itself.
-if [[ "$0" != *"/bot-relay-mcp/hooks/"* ]]; then
-  printf '%s\n' "[bot-relay hook WARNING] \$0 does not contain '/bot-relay-mcp/hooks/' — the install path may be truncated. Quote the command string in .claude/settings.json if the path contains spaces. \$0='$0'" >&2
-fi
 
 # --- ADR-0036 S1: capture the hook payload ONCE, with a BOUNDED read ----------
 # This hook has never read its stdin (every prior `session_id` use is SQL against
@@ -152,6 +146,12 @@ fi
 HOOKS_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=./_vault-helpers.sh
 . "$HOOKS_DIR/_vault-helpers.sh"
+# v2.0 final (#19): self-check for path truncation. When .claude/settings.json
+# references this script with an unquoted path containing spaces, only the
+# first word reaches $0 — the script silently fails to find itself.
+if [[ "$0" != *"/bot-relay-mcp/hooks/"* ]]; then
+  relay_say "[bot-relay hook WARNING] \$0 does not contain '/bot-relay-mcp/hooks/' — the install path may be truncated. Quote the command string in .claude/settings.json if the path contains spaces. \$0='$0'" stderr
+fi
 # This hook's INSTALLED timeout in seconds. The source of truth is
 # src/agent-cli-profiles.ts (the Claude profile's hook list); a test holds the two
 # equal. Every blocking call below takes its timeout from what is LEFT of it
@@ -161,14 +161,14 @@ RELAY_HOOK_BUDGET_SECS=10
 # left for STEP" (relay_budget_for calls this by name).
 relay_budget_skipped() {
   command -v relay_verdict_raise >/dev/null 2>&1 || return 0
-  relay_verdict_raise "DEGRADED" "no time budget left for $1 (${SECONDS}s spent)" " agent=\"${AGENT_NAME:-}\"" other
+  relay_verdict_raise "DEGRADED" "no time budget left for $(relay_verdict_value "$1") (${SECONDS}s spent)" " agent=\"${AGENT_NAME:-}\"" other
 }
 # relay_read_cut STEP RC [WHY] — a read the watchdog CUT (124) or that FAILED is a concluded fault, exactly like a step
 # skipped for budget: one named stderr line and DEGRADED. Its caller concludes NOTHING from what it printed.
 relay_read_cut() {
-  printf '%s\n' "[bot-relay] $1 did not finish (exit $2${3:+: $3}): nothing is concluded from it." >&2
+  relay_say "[bot-relay] $1 did not finish (exit $2${3:+: $3}): nothing is concluded from it." stderr
   command -v relay_verdict_raise >/dev/null 2>&1 || return 0
-  relay_verdict_raise "DEGRADED" "$1 did not finish" " agent=\"${AGENT_NAME:-}\"" other
+  relay_verdict_raise "DEGRADED" "$(relay_verdict_value "$1") did not finish" " agent=\"${AGENT_NAME:-}\"" other
 }
 
 RELAY_HOOK_PAYLOAD=""
@@ -244,7 +244,7 @@ if [ -z "${RELAY_DISABLE_MANIFEST_FALLBACK:-}" ] && { [ "$AGENT_NAME" = "default
       if [ "$AGENT_ROLE" = "user" ]; then
         AGENT_ROLE="$M_ROLE"
       fi
-      printf '%s\n' "[bot-relay hook] recovered identity from spawn manifest: name=$AGENT_NAME role=$AGENT_ROLE (RELAY_AGENT_NAME was unset/default — defense-in-depth recovery; the typed-env transport from bin/spawn-agent.sh likely dropped this between spawn and hook)" >&2
+      relay_say "[bot-relay hook] recovered identity from spawn manifest: name=$AGENT_NAME role=$AGENT_ROLE (RELAY_AGENT_NAME was unset/default — defense-in-depth recovery; the typed-env transport from bin/spawn-agent.sh likely dropped this between spawn and hook)" stderr
       # Best-effort cleanup so the manifest can't be re-used by a later
       # unrelated terminal. If delete fails (e.g. permissions), the 60s
       # freshness window still bounds the damage.
@@ -259,7 +259,7 @@ if [ -z "${RELAY_DISABLE_MANIFEST_FALLBACK:-}" ] && { [ "$AGENT_NAME" = "default
     # on a file modified at exactly the boundary.
     FRESH_MANIFEST_COUNT=$(count_fresh_relay_spawn_manifests 60 2>/dev/null || echo 0)
     if [ "${FRESH_MANIFEST_COUNT:-0}" -gt 1 ]; then
-      printf '%s\n' "[bot-relay hook] WARNING: ambiguous spawn manifest — found $FRESH_MANIFEST_COUNT fresh manifests in the per-instance agents/ directory, not guessing identity, falling back to default. This usually means two spawn_agent calls landed within 60s. Either set RELAY_AGENT_NAME explicitly for this terminal, or wait ~60s for the older manifest(s) to age out and re-open the terminal." >&2
+      relay_say "[bot-relay hook] WARNING: ambiguous spawn manifest — found $FRESH_MANIFEST_COUNT fresh manifests in the per-instance agents/ directory, not guessing identity, falling back to default. This usually means two spawn_agent calls landed within 60s. Either set RELAY_AGENT_NAME explicitly for this terminal, or wait ~60s for the older manifest(s) to age out and re-open the terminal." stderr
     fi
   fi
 fi
@@ -288,7 +288,7 @@ if [ "$AGENT_NAME" = "default" ] || [ -z "$AGENT_NAME" ]; then
     CFG_NAME=$(sed -n 's/.*"default_agent_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CFG_PATH" | head -n1)
     if [ -n "$CFG_NAME" ]; then
       AGENT_NAME="$CFG_NAME"
-      printf '%s\n' "[bot-relay hook] using default agent name from config: $AGENT_NAME (no RELAY_AGENT_NAME / spawn manifest — set RELAY_AGENT_NAME to override)" >&2
+      relay_say "[bot-relay hook] using default agent name from config: $AGENT_NAME (no RELAY_AGENT_NAME / spawn manifest — set RELAY_AGENT_NAME to override)" stderr
     fi
   fi
 fi
@@ -326,12 +326,11 @@ fi
 
 # Allowed character set for agent name and role
 if ! [[ "$AGENT_NAME" =~ ^[A-Za-z0-9_.-]{1,64}$ ]]; then
-  # Echoed with control characters neutralised: a newline in the rejected value must not start a (verdict) line.
-  printf '%s\n' "[bot-relay] RELAY_AGENT_NAME has invalid characters or length. Allowed: [A-Za-z0-9_.-], 1-64 chars. Got: '${AGENT_NAME//[[:cntrl:]]/?}'" >&2
+  relay_say "[bot-relay] RELAY_AGENT_NAME has invalid characters or length. Allowed: [A-Za-z0-9_.-], 1-64 chars. Got: '$AGENT_NAME'" stderr
   exit 0
 fi
 if ! [[ "$AGENT_ROLE" =~ ^[A-Za-z0-9_.-]{1,64}$ ]]; then
-  printf '%s\n' "[bot-relay] RELAY_AGENT_ROLE has invalid characters or length. Allowed: [A-Za-z0-9_.-], 1-64 chars. Got: '${AGENT_ROLE//[[:cntrl:]]/?}'" >&2
+  relay_say "[bot-relay] RELAY_AGENT_ROLE has invalid characters or length. Allowed: [A-Za-z0-9_.-], 1-64 chars. Got: '$AGENT_ROLE'" stderr
   exit 0
 fi
 # Capabilities: comma-separated tokens of the same character set.
@@ -366,8 +365,8 @@ if [ -z "$DB_PATH" ]; then
   RELAY_LOCAL_DB_WHY="instance resolution failed: $(printf '%s' "${RELAY_RES_REASON:-unknown}" | tr -cd 'A-Za-z0-9 _./:()=,-' | cut -c1-200)"
   # LOUD, to the agent (stdout is its context): a FIXED text the reason selects, naming the fix (for example
   # `relay use-instance <id>`). The reason itself quotes paths and ids, so its own words go to the operator (stderr) only.
-  printf '%s\n' "[RELAY] instance resolution FAILED: $(relay_res_reason_text "${RELAY_RES_REASON:-}")"
-  printf '%s\n' "[RELAY] instance resolution FAILED: ${RELAY_RES_REASON//[[:cntrl:]]/?}" >&2
+  relay_say "[RELAY] instance resolution FAILED: $(relay_res_reason_text "${RELAY_RES_REASON:-}")"
+  relay_say "[RELAY] instance resolution FAILED: ${RELAY_RES_REASON:-}" stderr
 fi
 
 # --- SELF-DIAGNOSING MUTE DETECTION -----------------------------------------
@@ -397,11 +396,15 @@ fi
 if [ "${RELAY_RES_KIND:-}" = flat ] && [ -n "${RELAY_RES_WARNING:-}" ]; then
   # Set OUTSIDE the `{ ... } | tee` below: a pipeline runs in a SUBSHELL, so an
   # assignment made inside it is discarded when that subshell exits.
-  relay_verdict_set "MUTE" "resolved the legacy DB while instances exist — inbox will read empty" " db=\"$DB_PATH\""
+  relay_verdict_set "MUTE" "resolved the legacy DB while instances exist — inbox will read empty" " db=\"$(relay_verdict_value "$DB_PATH")\""
+  # The banner shows the path only when it is one line of text; a quote is harmless there, a line break is not.
+  relay_one_line "$DB_PATH"
+  RELAY_DB_SHOWN="$DB_PATH"
+  [ "$RELAY_ONE_LINE" = "$DB_PATH" ] || RELAY_DB_SHOWN="(the path is withheld: it holds a line break, or is too long; \`relay where\` shows the resolution)"
   {
     echo "[RELAY] *** WRONG INSTANCE — DO NOT PROCEED AS CONNECTED ***"
     echo "[RELAY] Relay tools may work, but this session resolved the LEGACY database:"
-    printf '%s\n' "[RELAY]     using     : $DB_PATH"
+    relay_say "[RELAY]     using     : $RELAY_DB_SHOWN"
     echo "[RELAY]     resolver  : the flat DB is in use although instances exist (\`relay where\` prints the resolver's own warning)"
     echo "[RELAY] Your real mailbox lives under an instance directory, so your inbox will"
     echo "[RELAY] read EMPTY no matter how much mail is sent to you. This is silent message"
@@ -513,12 +516,12 @@ if command -v node >/dev/null 2>&1 && [ -r "${HOME}/.claude.json" ]; then
     # The detector itself failed to run. Say so — do NOT let this read as "no
     # problems found". This is the exact failure that shipped once.
     {
-      printf '%s\n' "[RELAY] *** MUTE SELF-CHECK FAILED TO RUN (exit $RELAY_DIAG_RC) ***"
+      relay_say "[RELAY] *** MUTE SELF-CHECK FAILED TO RUN (exit $RELAY_DIAG_RC) ***"
       echo "[RELAY] The relay-config diagnostic could not execute, so this session's"
       echo "[RELAY] connectivity is UNVERIFIED — treat its silence as unknown, not as healthy."
       # Every byte that is not printable ASCII becomes a space: no control character, and no line break of any kind.
       RELAY_DIAG_MSG=$(head -c 400 "$RELAY_DIAG_ERR" 2>/dev/null | LC_ALL=C tr -c '\040-\176' ' ')
-      [ -n "${RELAY_DIAG_MSG:-}" ] && printf '%s\n' "[RELAY]   $RELAY_DIAG_MSG"
+      [ -n "${RELAY_DIAG_MSG:-}" ] && relay_say "[RELAY]   $RELAY_DIAG_MSG"
     } | tee /dev/stderr
     # DISCARD the partial stdout of a detector that failed. A process can write
     # a plausible-looking path AND THEN die; trusting that byte stream produced
@@ -542,12 +545,12 @@ if command -v node >/dev/null 2>&1 && [ -r "${HOME}/.claude.json" ]; then
       RELAY_MUTE_SHOWN="(the path is withheld: it is not one line of printable text; read the relay entry in ~/.claude.json)"
       relay_verdict_set "MUTE" "configured relay path does not exist" " path=\"withheld\""
     else
-      relay_verdict_set "MUTE" "configured relay path does not exist" " path=\"$RELAY_MUTE_PATH\""
+      relay_verdict_set "MUTE" "configured relay path does not exist" " path=\"$(relay_verdict_value "$RELAY_MUTE_PATH")\""
     fi
     {
       echo "[RELAY] *** RELAY MUTE — NO RELAY TOOLS THIS SESSION ***"
       echo "[RELAY] The bot-relay MCP entry in ~/.claude.json points at a path that does not exist:"
-      printf '%s\n' "[RELAY]     $RELAY_MUTE_SHOWN"
+      relay_say "[RELAY]     $RELAY_MUTE_SHOWN"
       echo "[RELAY] The MCP server cannot start, so you have NO relay tools — you are unable to"
       echo "[RELAY] send or receive. Silence from you will look identical to having nothing to say."
       echo "[RELAY] FIX: re-add the server (\`claude mcp add\`) with a path that exists, then RESTART."
@@ -564,7 +567,7 @@ if command -v node >/dev/null 2>&1 && [ -r "${HOME}/.claude.json" ]; then
   # Written as an upgrade-only step so no path can reach HEALTHY by default.
   if [ "${RELAY_DIAG_RC:-1}" -eq 0 ] && [ -z "${RELAY_MUTE_PATH:-}" ] \
      && [ -z "${RELAY_PARSE_FAILED:-}" ] && [ "$RELAY_VERDICT" = "CANNOT-JUDGE" ]; then
-    relay_verdict_set "HEALTHY" "relay config resolves and instance is consistent" " db=\"$DB_PATH\""
+    relay_verdict_set "HEALTHY" "relay config resolves and instance is consistent" " db=\"$(relay_verdict_value "$DB_PATH")\""
   fi
 fi
 
@@ -679,7 +682,7 @@ RELAY_PENDING_SHOW=10
 # is changed: the fallback verdict stands.
 relay_mail_verdict() { # WORD REASON [mail|other]
   command -v relay_verdict_raise >/dev/null 2>&1 || return 0
-  relay_verdict_raise "$1" "$2" " agent=\"$AGENT_NAME\"" "${3:-mail}"
+  relay_verdict_raise "$1" "$(relay_verdict_value "$2")" " agent=\"$AGENT_NAME\"" "${3:-mail}"
 }
 # A concluded fault on the mail path: DEGRADED, "<reason>".
 relay_degrade() {
@@ -689,8 +692,8 @@ relay_degrade() {
 relay_mail_unreadable() {
   local why
   why=$(printf '%s' "$1" | tr -cd 'A-Za-z0-9 _./:()=,-' | cut -c1-200)
-  printf '%s\n' "[RELAY] relay unreadable: pending mail for $AGENT_NAME could not be read at session start. Mail may be waiting: call get_messages. (relay pending $AGENT_NAME shows the reason.)"
-  printf '%s\n' "[bot-relay] local mail read failed for $AGENT_NAME: $why. Pending mail NOT delivered to context; no HTTP fallback." >&2
+  relay_say "[RELAY] relay unreadable: pending mail for $AGENT_NAME could not be read at session start. Mail may be waiting: call get_messages. (relay pending $AGENT_NAME shows the reason.)"
+  relay_say "[bot-relay] local mail read failed for $AGENT_NAME: $why. Pending mail NOT delivered to context; no HTTP fallback." stderr
   # Of an agent this hook has just left unregistered, the read can only say "the wrong instance's DB, or an agent that has
   # never registered": as a verdict it sends its reader to the wrong place. The reason is the skipped registration.
   if [ -n "${RELAY_REGISTER_SKIPPED:-}" ]; then
@@ -700,8 +703,8 @@ relay_mail_unreadable() {
 }
 
 relay_remote_failed() {
-  printf '%s\n' "[RELAY] remote relay read failed: pending mail for $AGENT_NAME could not be read at session start. Mail may be waiting: call get_messages."
-  printf '%s\n' "[bot-relay] remote mail read failed for $AGENT_NAME: $1" >&2
+  relay_say "[RELAY] remote relay read failed: pending mail for $AGENT_NAME could not be read at session start. Mail may be waiting: call get_messages."
+  relay_say "[bot-relay] remote mail read failed for $AGENT_NAME: $1" stderr
   RELAY_MAIL_MODE="remote-failed"
   relay_mail_verdict "CANNOT-JUDGE" "remote relay read failed: $1" mail
 }
@@ -735,7 +738,7 @@ relay_deliver_remote_mail() {
   RELAY_MAIL_MODE="remote"
   if [ -n "$block" ]; then
     printf '%s\n\n' "$block"
-    printf '%s\n' "[bot-relay] $AGENT_NAME has pending messages (delivered to context, via remote relay)." >&2
+    relay_say "[bot-relay] $AGENT_NAME has pending messages (delivered to context, via remote relay)." stderr
   fi
 }
 
@@ -840,7 +843,7 @@ relay_deliver_pending_mail() {
         relay_curl_remote
         # Remote mode: SessionStart's one bearer call (with no local DB it exits after the mail). A trusted tunnel's
         # risk is named here, every session (as ruled).
-        relay_remote_declared || printf '%s\n' "[RELAY] bearer to a trusted tunnel on 127.0.0.1:${HTTP_PORT}: if the tunnel drops, another local user could take that port." >&2
+        relay_remote_declared || relay_say "[RELAY] bearer to a trusted tunnel on 127.0.0.1:${HTTP_PORT}: if the tunnel drops, another local user could take that port." stderr
         relay_deliver_remote_mail
         return 0
       elif [ -n "${RELAY_HTTP_HOST:-}" ]; then
@@ -863,7 +866,7 @@ relay_deliver_pending_mail() {
   if [ "$verb" = owner ]; then RELAY_MAIL_MODE="owner"; else RELAY_MAIL_MODE="local"; fi
   if [ -n "$block" ]; then
     printf '%s\n\n' "$block"
-    printf '%s\n' "[bot-relay] $AGENT_NAME has pending messages (delivered to context)." >&2
+    relay_say "[bot-relay] $AGENT_NAME has pending messages (delivered to context)." stderr
   fi
 }
 
@@ -920,10 +923,10 @@ if relay_remote_declared; then
   # #433 R1: -q first, no proxy, pinned to the CHECKED address.
   relay_curl_remote
   RELAY_CURL_GUARD=("${RELAY_CURL_REMOTE[@]}")
-  [ "$_local_db" = 1 ] && printf '%s\n' "[RELAY] using the remote relay ${HTTP_HOST}; the local DB at ${RELAY_RES_DB_PATH:-?} is not used for credentials." >&2
+  [ "$_local_db" = 1 ] && relay_say "[RELAY] using the remote relay ${HTTP_HOST}; the local DB at ${RELAY_RES_DB_PATH:-?} is not used for credentials." stderr
 elif [ "$_local_db" = 1 ]; then
   # An explicit host that did not resolve is never sent anything (fail closed); the local DB's door is used. Named.
-  [ -n "${RELAY_HTTP_HOST:-}" ] && [ "${RELAY_HOST_CLASS:-}" = unresolved ] && printf '%s\n' "[RELAY] $(relay_bearer_refusal) to it; this session's credentials go through the local DB's door." >&2
+  [ -n "${RELAY_HTTP_HOST:-}" ] && [ "${RELAY_HOST_CLASS:-}" = unresolved ] && relay_say "[RELAY] $(relay_bearer_refusal) to it; this session's credentials go through the local DB's door." stderr
   case "${RELAY_RES_HOOK_DB:-}" in
     http|sqlite3)
       if [ -z "${RELAY_RES_OWNER_ENDPOINT:-}" ]; then
@@ -944,7 +947,7 @@ else
   _cred_why="no local relay DB, and no declared remote RELAY_HTTP_HOST (${RELAY_TUNNEL_HINT})"
 fi
 [ "$RELAY_CRED_ROUTE" != none ] && RELAY_CRED_OK=1
-[ -n "$_cred_why" ] && printf '%s\n' "[RELAY] no credential is sent this session start: ${_cred_why}. Register through your MCP connection." >&2
+[ -n "$_cred_why" ] && relay_say "[RELAY] no credential is sent this session start: ${_cred_why}. Register through your MCP connection." stderr
 
 AUTH_ERROR=0
 AUTH_STATE=""
@@ -1028,19 +1031,19 @@ if [ "$AUTH_ERROR" -eq 1 ]; then
       if [ -n "$NEW_TOKEN" ]; then
         if write_relay_token_to_vault "$AGENT_NAME" "$NEW_TOKEN"; then
           export RELAY_AGENT_TOKEN="$NEW_TOKEN"
-          printf '%s\n' "[relay] Recovery completed for \"$AGENT_NAME\". Fresh agent_token written to vault and exported." >&2
+          relay_say "[relay] Recovery completed for \"$AGENT_NAME\". Fresh agent_token written to vault and exported." stderr
           echo "[relay]   You may unset RELAY_RECOVERY_TOKEN now; the new token is persisted at:" >&2
-          if VPATH=$(resolve_relay_token_path "$AGENT_NAME"); then printf '%s\n' "[relay]     $VPATH" >&2; fi
+          if VPATH=$(resolve_relay_token_path "$AGENT_NAME"); then relay_say "[relay]     $VPATH" stderr; fi
         else
           # The fresh token is NOT printed: stderr lands in the session transcript, a durable copy of a live
           # credential. Losing it is recoverable (relay recover); a leaked copy is not.
-          printf '%s\n' "[relay] Recovery completed for \"$AGENT_NAME\" but the vault write failed: the fresh token could not be saved, and is never printed." >&2
-          printf '%s\n' "[relay]   Fix the vault directory, then run \`relay recover $AGENT_NAME\` and restart this terminal." >&2
+          relay_say "[relay] Recovery completed for \"$AGENT_NAME\" but the vault write failed: the fresh token could not be saved, and is never printed." stderr
+          relay_say "[relay]   Fix the vault directory, then run \`relay recover $AGENT_NAME\` and restart this terminal." stderr
         fi
       fi
     else
       # A summary, never the reply: its free text can echo the recovery token (relay_reply_summary).
-      printf '%s\n' "[relay] Recovery attempt failed for \"$AGENT_NAME\": $(printf '%s' "$RECOVERY_BODY" | relay_reply_summary)" >&2
+      relay_say "[relay] Recovery attempt failed for \"$AGENT_NAME\": $(printf '%s' "$RECOVERY_BODY" | relay_reply_summary)" stderr
       # ADR-0036 S1 (D7): the EXIT trap would otherwise print the HEALTHY set above.
       [ "$RELAY_VERDICT" = "HEALTHY" ] && command -v relay_verdict_set >/dev/null 2>&1 \
         && relay_verdict_set "AUTH_FAILED" "recovery with RELAY_RECOVERY_TOKEN failed" " agent=\"$AGENT_NAME\""
@@ -1048,7 +1051,7 @@ if [ "$AUTH_ERROR" -eq 1 ]; then
     fi
   else
     # Stale or revoked token, no recovery credential available.
-    printf '%s\n' "[relay] Agent \"$AGENT_NAME\" has a stale or revoked token (health_check returned auth_error)." >&2
+    relay_say "[relay] Agent \"$AGENT_NAME\" has a stale or revoked token (health_check returned auth_error)." stderr
     echo "[relay] If an admin issued a recovery token for this agent, set RELAY_RECOVERY_TOKEN=<token> and restart this terminal." >&2
     echo "[relay] Otherwise, request a recovery_token via revoke_token(issue_recovery=true) from an admin-capable agent." >&2
     # ADR-0036 S1 (D7): the EXIT trap would otherwise print the HEALTHY set above.
@@ -1198,21 +1201,29 @@ SQL
       # The exact remedy command, path-quoted (the repo path can contain spaces).
       RELAY_BIN_ABS="$(cd "$HOOKS_DIR/.." 2>/dev/null && pwd)/bin/relay"
       if [ -f "$RELAY_BIN_ABS" ]; then
-        RELAY_RELEASE_CMD="node \"$RELAY_BIN_ABS\" release-binding $AGENT_NAME"
+        # Single quotes, so a shell takes the path literally (a $ or a backtick in it runs nothing); its own ' is '\''.
+        RELAY_RELEASE_CMD="node '$(printf '%s' "$RELAY_BIN_ABS" | sed "s/'/'\\\\''/g")' release-binding $AGENT_NAME"
       else
         RELAY_RELEASE_CMD="relay release-binding $AGENT_NAME"
+      fi
+      # A command is given as it is, or withheld: never altered, never cut (relay_say would do both).
+      RELAY_RELEASE_OVERRIDE="$RELAY_RELEASE_CMD --override"
+      relay_one_line "[RELAY]     $RELAY_RELEASE_OVERRIDE"
+      if [ "$RELAY_ONE_LINE" != "[RELAY]     $RELAY_RELEASE_OVERRIDE" ]; then
+        RELAY_RELEASE_CMD="relay release-binding $AGENT_NAME (with this relay's own CLI; its path is withheld: it holds a line break or a control character, or is too long)"
+        RELAY_RELEASE_OVERRIDE="relay release-binding $AGENT_NAME --override${RELAY_RELEASE_CMD#"relay release-binding $AGENT_NAME"}"
       fi
 
       case "$RELAY_ANCHOR_VERDICT" in
         dead)
           {
             echo "[RELAY] ============== UNWAKEABLE: STALE BINDING =============="
-            printf '%s\n' "[RELAY] \"$AGENT_NAME\" reads live (session claimed <120s ago) but its recorded"
-            printf '%s\n' "[RELAY] agent process (pid $RELAY_A_PID) is DEAD on this host. This terminal is"
+            relay_say "[RELAY] \"$AGENT_NAME\" reads live (session claimed <120s ago) but its recorded"
+            relay_say "[RELAY] agent process (pid $RELAY_A_PID) is DEAD on this host. This terminal is"
             echo "[RELAY] bound to a dead session chain: NO wake will reach you and Tether cannot"
             echo "[RELAY] bind a terminal to it. The relay LOOKS healthy and is NOT."
             echo "[RELAY] FIX (non-destructive — preserves your token, name, capabilities):"
-            printf '%s\n' "[RELAY]     $RELAY_RELEASE_CMD"
+            relay_say "[RELAY]     $RELAY_RELEASE_CMD"
             echo "[RELAY] Then relaunch this agent; its next SessionStart re-binds cleanly."
           } | tee /dev/stderr
           relay_verdict_set "UNWAKEABLE" "stale binding: session reads live but agent_pid $RELAY_A_PID is dead on this host" " agent=\"$AGENT_NAME\" remedy=\"release-binding\""
@@ -1220,12 +1231,12 @@ SQL
         unverifiable)
           {
             echo "[RELAY] ============ LIVENESS UNVERIFIABLE (live-skip) ============"
-            printf '%s\n' "[RELAY] \"$AGENT_NAME\" reads live but its binding anchor cannot be verified on"
+            relay_say "[RELAY] \"$AGENT_NAME\" reads live but its binding anchor cannot be verified on"
             echo "[RELAY] this host (no probe-able agent_pid, or a cross-host row). You may be fine,"
             echo "[RELAY] OR an unwakeable resummon — this hook cannot tell them apart, so it will"
             echo "[RELAY] NOT guess and will NOT take over."
             echo "[RELAY] If you are NOT receiving wakes AND have confirmed the prior process is gone:"
-            printf '%s\n' "[RELAY]     $RELAY_RELEASE_CMD --override"
+            relay_say "[RELAY]     $RELAY_RELEASE_OVERRIDE"
           } | tee /dev/stderr
           relay_verdict_set "TAKEOVER_LIVENESS_UNVERIFIABLE" "live-reading binding for \"$AGENT_NAME\" has no verifiable same-host anchor" " agent=\"$AGENT_NAME\""
           ;;
@@ -1293,7 +1304,7 @@ HTTP_STATUS:000"
   else
     # #433 R1 P1-2 (as ruled): a remote is presented ITS OWN registration secret only, never the local one.
     if [ -n "${RELAY_VAULT_SCOPE:-}" ] && ! relay_mint_secret_curl_config >/dev/null 2>&1; then
-      printf '%s\n' "[RELAY] no registration secret for the remote relay: $(relay_remote_mint_hint)." >&2
+      relay_say "[RELAY] no registration secret for the remote relay: $(relay_remote_mint_hint)." stderr
     fi
     # PR-D: the registration secret, and the token, ride curl's config on STDIN (never argv, never env).
     REG_BODY=$({ relay_mint_secret_curl_config || true; relay_curl_token_config "${RELAY_AGENT_TOKEN:-}" || true; } | curl "${RELAY_CURL_GUARD[@]}" -s -m "$RELAY_STEP_SECS" -w "\nHTTP_STATUS:%{http_code}\n" -K - \
@@ -1327,10 +1338,10 @@ HTTP_STATUS:000"
     if write_relay_token_to_vault "$AGENT_NAME" "$REG_TOKEN"; then
       export RELAY_AGENT_TOKEN="$REG_TOKEN"
       if [ -n "${RELAY_HOOK_DEBUG:-}" ]; then
-        printf '%s\n' "[bot-relay hook debug] persisted fresh agent_token to vault for \"$AGENT_NAME\"" >&2
+        relay_say "[bot-relay hook debug] persisted fresh agent_token to vault for \"$AGENT_NAME\"" stderr
       fi
     else
-      printf '%s\n' "[relay] Bootstrap failed for $AGENT_NAME — register_agent succeeded but vault write failed. Run \`relay recover $AGENT_NAME\` and re-spawn." >&2
+      relay_say "[relay] Bootstrap failed for $AGENT_NAME — register_agent succeeded but vault write failed. Run \`relay recover $AGENT_NAME\` and re-spawn." stderr
     fi
   fi
   # Silent-failure class (onboarding launch gate): a FIRST-spawn registration that
@@ -1356,13 +1367,13 @@ HTTP_STATUS:000"
   fi
   if [ -z "${RELAY_AGENT_TOKEN:-}" ] && printf '%s' "$REG_BODY" | grep -qE '"isError":[[:space:]]*true'; then
     echo "[RELAY] *** REGISTRATION FAILED — you can read mail but CANNOT SEND ***" >&2
-    printf '%s\n' "[relay] register_agent issued no token for \"$AGENT_NAME\" (the server returned an error)." >&2
+    relay_say "[relay] register_agent issued no token for \"$AGENT_NAME\" (the server returned an error)." stderr
     echo "[relay] You can READ mail, but every SEND this session will fail with AUTH_FAILED." >&2
     if [ "$RELAY_REG_MINT_REFUSED" -eq 1 ]; then
       echo "[relay] Cause: the relay needs its registration secret to register a NEW name (MINT_SECRET_REQUIRED), and this hook could not present a valid one." >&2
-      printf '%s\n' "[relay] It reads it from $RELAY_MINT_SECRET_FILE: check that file exists and is readable by you (the daemon creates it when it starts; \`relay init\` creates it too), then restart." >&2
+      relay_say "[relay] It reads it from $RELAY_MINT_SECRET_FILE: check that file exists and is readable by you (the daemon creates it when it starts; \`relay init\` creates it too), then restart." stderr
     else
-      printf '%s\n' "[relay] Most likely: the name \"$AGENT_NAME\" is already held by another ACTIVE agent." >&2
+      relay_say "[relay] Most likely: the name \"$AGENT_NAME\" is already held by another ACTIVE agent." stderr
       echo "[relay] Choose a unique RELAY_AGENT_NAME and restart, or set RELAY_HOOK_DEBUG=1 to see the server's reason." >&2
     fi
   fi
@@ -1373,7 +1384,7 @@ HTTP_STATUS:000"
   # sqlite3 write.
   if [ -n "${RELAY_HOOK_DEBUG:-}" ]; then
     # A summary, never the reply: it carries the minted token, and its free text can echo the sent secret.
-    printf '%s\n' "[bot-relay hook debug] register_agent reply: $(printf '%s' "$REG_BODY" | relay_reply_summary)" >&2
+    relay_say "[bot-relay hook debug] register_agent reply: $(printf '%s' "$REG_BODY" | relay_reply_summary)" stderr
   fi
 fi
 
@@ -1423,7 +1434,7 @@ if [ "${RELAY_LIVENESS_CUT:-0}" = 1 ] && command -v relay_verdict_raise >/dev/nu
   if [ "$RELAY_CRED_ROUTE" != door ] && ! command -v curl >/dev/null 2>&1; then
     relay_verdict_raise "DEGRADED" "curl unavailable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\"" other
   elif [ "$DAEMON_REACHABLE" = "0" ]; then
-    relay_verdict_raise "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$HTTP_PORT\"" other
+    relay_verdict_raise "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$(relay_verdict_value "$HTTP_PORT")\"" other
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ]; then
     RELAY_REG_DECODED="undecodable"
     if relay_budget_for "the register reply decode" 2; then
@@ -1437,7 +1448,7 @@ if [ "${RELAY_LIVENESS_CUT:-0}" = 1 ] && command -v relay_verdict_raise >/dev/nu
     case "$RELAY_REG_DECODED" in
       ok | CODE:NAME_COLLISION_ACTIVE) : ;;
       CODE:MINT_SECRET_REQUIRED)
-        relay_verdict_raise "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$RELAY_MINT_SECRET_FILE\"" ;;
+        relay_verdict_raise "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$(relay_verdict_value "$RELAY_MINT_SECRET_FILE")\"" ;;
       CODE:*)
         relay_verdict_raise "REGISTER_FAILED" "register_agent returned an error (error_code $(relay_known_error_code "${RELAY_REG_DECODED#CODE:}"))" " agent=\"$AGENT_NAME\"" ;;
       none)
@@ -1450,9 +1461,9 @@ elif [ "$RELAY_VERDICT" = "HEALTHY" ] && command -v relay_verdict_set >/dev/null
   if [ "$RELAY_CRED_ROUTE" != door ] && ! command -v curl >/dev/null 2>&1; then
     relay_verdict_set "DEGRADED" "curl unavailable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\""
   elif [ "$DAEMON_REACHABLE" = "0" ]; then
-    relay_verdict_set "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$HTTP_PORT\""
+    relay_verdict_set "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$(relay_verdict_value "$HTTP_PORT")\""
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_MINT_REFUSED:-0}" -eq 1 ]; then
-    relay_verdict_set "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$RELAY_MINT_SECRET_FILE\""
+    relay_verdict_set "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$(relay_verdict_value "$RELAY_MINT_SECRET_FILE")\""
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && printf '%s' "${REG_BODY:-}" | grep -qE '"isError":[[:space:]]*true'; then
     relay_verdict_set "REGISTER_FAILED" "register_agent returned an error (for example the name is held by another live agent)" " agent=\"$AGENT_NAME\""
   fi
@@ -1467,7 +1478,7 @@ if [ "$_no_owner_record" = 1 ] && [ "$SKIP_REGISTER" -eq 0 ]; then
     RELAY_REGISTER_SKIPPED="daemon unreachable: register skipped, wake may be unavailable"
   else
     RELAY_REGISTER_SKIPPED="registration skipped: no owner record (the relay daemon has just started, or is too old to write one)"
-    command -v relay_verdict_raise >/dev/null 2>&1 && relay_verdict_raise "DEGRADED" "$RELAY_REGISTER_SKIPPED" " agent=\"$AGENT_NAME\"" other
+    command -v relay_verdict_raise >/dev/null 2>&1 && relay_verdict_raise "DEGRADED" "$(relay_verdict_value "$RELAY_REGISTER_SKIPPED")" " agent=\"$AGENT_NAME\"" other
   fi
 fi
 
@@ -1538,13 +1549,13 @@ if [ -n "$RELAY_HOOK_PAYLOAD" ]; then
     # Printed only when it is EXACTLY the relay's announcement: the conversation id in it is the session payload's, and
     # a "[RELAY] VERDICT=..." line has the right prefix too. The bind itself succeeded, so a withheld line says that.
     if relay_bind_line_ok "$RELAY_BIND_OUT"; then
-      printf '%s\n' "$RELAY_BIND_OUT"
+      relay_say "$RELAY_BIND_OUT"
     else
       printf '%s\n' "[RELAY] bound: this window's binding was recorded; its announcement was withheld (it is not one the relay prints)."
     fi
   else
     # Loud, never silent — the operator sees WHY this window was not recorded.
-    [ -n "$RELAY_BIND_ERR" ] && printf '%s\n' "$RELAY_BIND_ERR" >&2
+    [ -n "$RELAY_BIND_ERR" ] && relay_say "$RELAY_BIND_ERR" stderr
     case "$RELAY_BIND_ERR" in
       *"schema not migrated"*)
         if command -v relay_verdict_set >/dev/null 2>&1; then
@@ -1588,7 +1599,7 @@ else
   RELAY_TASKS_RC=125
 fi
 if [ "$RELAY_TASKS_RC" -eq 124 ] || [ "$RELAY_TASKS_RC" -eq 125 ]; then
-  printf '%s\n' "[RELAY] active tasks for $AGENT_NAME were not read in this hook's time budget. Call get_tasks to see them."
+  relay_say "[RELAY] active tasks for $AGENT_NAME were not read in this hook's time budget. Call get_tasks to see them."
   [ "$RELAY_TASKS_RC" -eq 124 ] && relay_mail_verdict "DEGRADED" "the task read timed out after ${RELAY_STEP_SECS}s" other
   TASKS_HEX=""
 fi
@@ -1611,17 +1622,17 @@ elif [ -n "$TASKS_HEX" ]; then
 fi
 if [ "$RELAY_TASKS_FAILED" = "1" ]; then
   # LOUD: tasks exist that the agent is not being shown.
-  printf '%s\n' "[RELAY] active tasks for $AGENT_NAME could not be rendered safely. Call get_tasks to see them."
-  printf '%s\n' "[bot-relay] task rendering failed for $AGENT_NAME — active tasks NOT delivered to context." >&2
+  relay_say "[RELAY] active tasks for $AGENT_NAME could not be rendered safely. Call get_tasks to see them."
+  relay_say "[bot-relay] task rendering failed for $AGENT_NAME — active tasks NOT delivered to context." stderr
   relay_mail_verdict "DEGRADED" "tasks could not be rendered at session start" other
   TASKS=""
 fi
 
 if [ -n "$TASKS" ]; then
-  printf '%s\n' "[RELAY] Active tasks for $AGENT_NAME:"
+  relay_say "[RELAY] Active tasks for $AGENT_NAME:"
   printf '%s\n' "$TASKS"
   echo ""
-  printf '%s\n' "[bot-relay] $AGENT_NAME has active tasks (delivered to context)." >&2
+  relay_say "[bot-relay] $AGENT_NAME has active tasks (delivered to context)." stderr
 fi
 
 # --- ADR-0026 item 1: wake-coverage briefing line (READ the durable sink) ---
@@ -1649,16 +1660,16 @@ if command -v node >/dev/null 2>&1; then
         const STALE_AFTER_MS = 3 * 60 * 60 * 1000;        // hourly sweep => older than 3h reads UNKNOWN
         const line = mod.formatWakeCoverageStatusLine(status, Date.now(), STALE_AFTER_MS);
         // Single-line guarantee at the hook boundary (codex P2): the formatter already sanitizes
-        // finding data; collapse any residual CR/LF here so a crafted/corrupt record can never
-        // inject an extra stdout line into the verdict-only contract.
-        const oneLine = String(line == null ? "" : line).replace(/[\r\n]+/g, " ").trim();
+        // finding data; collapse every control or format character and line or paragraph separator here, so a
+        // crafted/corrupt record can never inject an extra stdout line into the verdict-only contract.
+        const oneLine = String(line == null ? "" : line).replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, " ").trim();
         if (oneLine) process.stdout.write(oneLine + "\n");
       }).catch(() => {});
     ' 2>/dev/null); then
       # Emit ONLY the first [RELAY] line (codex P2) — node already collapsed CR/LF; taking the
       # first line here enforces the one-line/verdict contract at the hook boundary itself.
       case "$RELAY_WC_LINE" in
-        "[RELAY]"*) printf '%s\n' "${RELAY_WC_LINE%%$'\n'*}" ;;
+        "[RELAY]"*) relay_say "${RELAY_WC_LINE%%$'\n'*}" ;;
       esac
     fi
   fi
@@ -1681,7 +1692,7 @@ RELAY_DOORBELL_MAX_LINES=64
 if ! command -v node >/dev/null 2>&1; then
   relay_verdict_raise "DEGRADED" "doorbell status: node not found" " agent=\"${AGENT_NAME:-}\"" other
 elif [ ! -f "$RELAY_DOORBELL_BIN" ]; then
-  relay_verdict_raise "DEGRADED" "doorbell status: no relay CLI at $RELAY_DOORBELL_BIN" " agent=\"${AGENT_NAME:-}\"" other
+  relay_verdict_raise "DEGRADED" "doorbell status: no relay CLI at $(relay_verdict_value "$RELAY_DOORBELL_BIN")" " agent=\"${AGENT_NAME:-}\"" other
 else
   if relay_budget_for "the doorbell status" 3 margin; then
     # Each temp file is registered for the exit cleanup THE MOMENT it exists, so a second
@@ -1706,7 +1717,7 @@ else
         124) relay_verdict_raise "DEGRADED" "doorbell status timed out after ${RELAY_STEP_SECS}s" " agent=\"${AGENT_NAME:-}\"" other ;;
         *)
           RELAY_DOORBELL_WHY=$(head -c "$RELAY_DOORBELL_MAX_BYTES" "$RELAY_DOORBELL_ERR" 2>/dev/null | grep -m 1 'DOORBELL_STATUS_FAILED' | tr -d '"' | cut -c1-200)
-          relay_verdict_raise "DEGRADED" "doorbell status unreadable: ${RELAY_DOORBELL_WHY:-exit $RELAY_DOORBELL_RC}" " agent=\"${AGENT_NAME:-}\"" other
+          relay_verdict_raise "DEGRADED" "doorbell status unreadable: $(relay_verdict_value "${RELAY_DOORBELL_WHY:-exit $RELAY_DOORBELL_RC}")" " agent=\"${AGENT_NAME:-}\"" other
           ;;
       esac
     else
