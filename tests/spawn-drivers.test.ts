@@ -23,6 +23,7 @@ import { resolveTerminalOverride, buildChildEnv, normalizeCwd, validateBriefPath
 import type { DriverContext } from "../src/spawn/types.js";
 import type { SpawnAgentInput } from "../src/types.js";
 import { SpawnAgentSchema } from "../src/types.js";
+import { zodToJsonSchema } from "zod-to-json-schema";
 
 /**
  * #107: what a Windows sub-driver starts is ctx.resolveProgram's ABSOLUTE path, never the bare name. The mock answers
@@ -480,7 +481,77 @@ describe("normalizeCwd — platform-aware separator handling", () => {
   });
 });
 
-describe("spawn_agent on Windows: a caller's folder and brief file must be on this machine", () => {
+/**
+ * spawn_agent's PUBLIC input. The Windows driver has always taken a drive-letter folder, but the schema in front of it
+ * refused every one, so on Windows no real folder could be named: only "/work" forms, relative to the current drive.
+ */
+describe("spawn_agent input: a Windows drive-letter path, on Windows only", () => {
+  const REAL_PLATFORM = process.platform;
+  const on = (p: NodeJS.Platform) => Object.defineProperty(process, "platform", { value: p, configurable: true });
+  afterEach(() => {
+    on(REAL_PLATFORM);
+    vi.restoreAllMocks();
+  });
+  const parse = (over: Record<string, unknown>) => SpawnAgentSchema.safeParse({ name: "w", role: "r", ...over });
+  const FIELDS = ["cwd", "brief_file_path"] as const;
+  const DRIVE = ["C:\\Users\\me\\my project", "d:\\work", "C:\\a_b-c.d\\e", "C:\\work\\"];
+
+  it.each(FIELDS)("%s: a drive-letter path is accepted on Windows, and normalizeCwd leaves it as given", (field) => {
+    on("win32");
+    for (const v of DRIVE) {
+      const r = parse({ [field]: v });
+      expect(r.success, v).toBe(true);
+      expect(r.data?.[field]).toBe(v);
+      expect(normalizeCwd(v, "win32")).toBe(v);
+    }
+  });
+
+  it("the schema clients see (its JSON Schema pattern) admits the drive-letter form too", () => {
+    const props = (zodToJsonSchema(SpawnAgentSchema) as { properties: Record<string, { pattern?: string }> }).properties;
+    for (const field of FIELDS) {
+      const re = new RegExp(props[field]!.pattern!);
+      for (const v of [...DRIVE, "/work/my project"]) expect(re.test(v), `${field} ${v}`).toBe(true);
+      expect(re.test("C:\\a;b"), field).toBe(false);
+    }
+  });
+
+  it.each(["linux", "darwin"] as const)("on %s a drive-letter path is refused by the schema; a POSIX path is accepted", (p) => {
+    on(p);
+    for (const field of FIELDS) {
+      for (const v of DRIVE) expect(parse({ [field]: v }).success, `${field} ${v}`).toBe(false);
+      expect(parse({ [field]: "/work/my project" }).success, field).toBe(true);
+    }
+  });
+
+  it.each(FIELDS)("%s: every other form is refused on Windows: no path, drive-relative, UNC and device paths, a stream, forbidden characters", (field) => {
+    on("win32");
+    const bad = [
+      "C:", "C:\\", "C:work", "C:/work", "1:\\work", "CC:\\work", " C:\\work", "work\\sub", "\\work",
+      "//host/share", "\\\\host\\share", "\\\\?\\C:\\work", "\\\\.\\pipe\\x", "C:\\file.txt:stream", "C:\\work\n", "C:\\caf\u00e9",
+      ...[..."`;$&|<>\"'*?\n\r\t\0%^!(){}[]~#@,+="].map((c) => `C:\\a${c}b`),
+    ];
+    for (const v of bad) expect(parse({ [field]: v }).success, JSON.stringify(v)).toBe(false);
+    expect(parse({ [field]: "/work/sub" }).success, "the form that worked before still does").toBe(true);
+  });
+
+  it("the brief file's own check takes the drive-letter form on Windows and nowhere else", () => {
+    const v = "C:\\work\\brief.md";
+    vi.spyOn(fs, "statSync").mockImplementation(((f: string) => {
+      expect(f).toBe(v);
+      return { isFile: () => true, size: 10 };
+    }) as unknown as typeof fs.statSync);
+    vi.spyOn(fs, "accessSync").mockImplementation(() => undefined);
+    on("win32");
+    expect(validateBriefPath(v)).toEqual({ path: v });
+    for (const bad of ["C:brief.md", "//host/share/brief.md", "\\\\host\\share\\brief.md", "C:\\a;b.md", "C:/work/brief.md"]) {
+      expect(() => validateBriefPath(bad), bad).toThrow(/absolute|allowlist|two slashes/);
+    }
+    on("linux");
+    expect(() => validateBriefPath(v)).toThrow(/absolute/);
+  });
+});
+
+describe("spawn_agent on Windows: a network path is not accepted as a caller's folder or brief file", () => {
   const REAL_PLATFORM = process.platform;
   const REAL_PROFILE = process.env.USERPROFILE;
   const on = (p: NodeJS.Platform) => Object.defineProperty(process, "platform", { value: p, configurable: true });
@@ -1034,6 +1105,31 @@ describe("the detached-spawn fix: the Windows picker never returns powershell (a
         expect(cmd.exec, `installed ${JSON.stringify(installed)}, override ${override}`).not.toBe(PS);
       }
     }
+  });
+
+  /** The relay's log lines for one build: logger.ts writes them to stderr. */
+  function warnsFor(installed: string[], override: string | null): { driver: string; warns: string[] } {
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const cmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(installed, override));
+      return { driver: cmd.driverName, warns: spy.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("RELAY_TERMINAL_APP=powershell")) };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it.each([
+    ["cmd", ["wt.exe", "powershell.exe", "cmd.exe"]],
+    ["wt", ["wt.exe", "powershell.exe"]],
+  ])("RELAY_TERMINAL_APP=powershell: exactly one warning, and it names the program picked (%s)", (picked, installed) => {
+    const r = warnsFor(installed, "powershell");
+    expect(r.driver).toBe(picked);
+    expect(r.warns).toHaveLength(1);
+    expect(r.warns[0]).toContain(`started through ${picked},`);
+  });
+
+  it("no such warning for any other override", () => {
+    for (const o of [null, "wt", "cmd"]) expect(warnsFor(["wt.exe", "powershell.exe", "cmd.exe"], o).warns, String(o)).toEqual([]);
   });
 
   it("with powershell and cmd installed and no wt, the default pick is cmd (it starts powershell inside)", () => {

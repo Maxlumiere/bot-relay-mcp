@@ -40,6 +40,7 @@ import { randomUUID } from "crypto";
 import { log } from "./logger.js";
 import {
   resolveInstance,
+  relativeSettingFault,
   relayRootFor,
   instancesRootFor,
   instanceIdFault as idFaultUnder,
@@ -59,6 +60,7 @@ import {
 // Tether bundles). Re-exported here so every existing caller is unchanged.
 export {
   resolveInstance,
+  relativeSettingFault,
   serializeResolution,
   RESOLVER_ENV_KEYS,
   RESOLVER_REVISION,
@@ -528,8 +530,8 @@ export function describeInstanceResolution(): InstanceResolution {
   const ambiguous = resolution.kind === "error" && resolution.ambiguous === true;
   return {
     instanceId: resolution.kind === "instance" ? resolution.id : null,
-    // On an error, the path the flat layout WOULD use (for the refusal message).
-    dbPath: resolution.kind === "error" ? path.join(botRelayRoot(), "relay.db") : resolution.dbPath,
+    // On an error, the path the flat layout WOULD use (for the refusal message); none under a refused RELAY_HOME.
+    dbPath: resolution.kind !== "error" ? resolution.dbPath : relativeSettingFault("RELAY_HOME", process.env.RELAY_HOME) ? "" : path.join(botRelayRoot(), "relay.db"),
     multiInstance: isMultiInstanceMode(),
     legacyFallback: ambiguous || (resolution.kind === "flat" && resolution.warning !== undefined),
     explicitDbPathOverride: Boolean(process.env.RELAY_DB_PATH),
@@ -620,13 +622,25 @@ export function assertInstanceResolution(
 }
 
 /**
+ * RELAY_CONFIG_PATH, or undefined when it is unset or empty: the ONE place that hands out its value. A relative one throws (the rule of
+ * relativeSettingFault), with NO errno `code`: sqlite-compat.ts callerDeclaration reads ENOENT or ENOTDIR as "no
+ * declaration", which would allow a native open.
+ */
+export function configPathSetting(): string | undefined {
+  const fault = relativeSettingFault("RELAY_CONFIG_PATH", process.env.RELAY_CONFIG_PATH);
+  if (fault) throw new Error(fault);
+  return process.env.RELAY_CONFIG_PATH || undefined;
+}
+
+/**
  * v2.4.0 Codex HIGH #2 patch — resolve the effective config path for
  * the active instance. Mirrors `resolveInstanceDbPath` exactly so DB
  * + config always live together (no split-brain where DB nests but
  * config stays flat). `RELAY_CONFIG_PATH` wins if set.
  */
 export function resolveInstanceConfigPath(): string {
-  if (process.env.RELAY_CONFIG_PATH) return process.env.RELAY_CONFIG_PATH;
+  const named = configPathSetting();
+  if (named) return named;
   // STRICT since ADR-0048: the same resolution as the DB; a fault throws.
   return configPathFor(resolveInstance({ ignoreDbPathEnv: true }));
 }
@@ -640,7 +654,8 @@ export function resolveInstanceConfigPath(): string {
  * instancePart).
  */
 export function configPathFor(r: ResolvedInstance): string {
-  if (process.env.RELAY_CONFIG_PATH) return process.env.RELAY_CONFIG_PATH;
+  const named = configPathSetting();
+  if (named) return named;
   if (r.kind === "error") {
     if (r.ambiguous && process.env.RELAY_DB_PATH) return flatConfigPath();
     // The resolver's own errno travels with the fault (a typed `code`, absent when the fault is not a syscall's).

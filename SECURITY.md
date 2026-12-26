@@ -33,16 +33,13 @@ Reporters who prefer attribution here can request entries as part of the disclos
 
 ## Known residual behavior (v2.1.7)
 
-### Audit log content preview (`audit_log.params_summary`)
+### What the plaintext audit column holds (`audit_log.params_summary`)
 
-The dispatcher records a 40-char preview of `content` + other string args in the plaintext `params_summary` column (full body is separately in the encrypted `params_json`). The preview persists for the configured audit retention window (default 90 days, env `RELAY_AUDIT_LOG_RETENTION_DAYS`). If the operator's workload routes secrets through message content (tokens, API keys, emails), those appear in previews for up to 90 days.
+`params_summary` is never encrypted. For a tool call it holds the names and ids in the call, an agent's role, a task's title, the event and host of a webhook, and the LENGTH of a message's text (`content_len`), not the text. A value of the wrong type is left out. `params_json`, encrypted when a keyring is set, holds the tool, the caller, the source and the outcome (for a rate-limited call: a copy of `params_summary`); it does not hold the text either.
 
-Mitigation (operator-side):
-- Sanitize sensitive content at the application layer before calling `send_message` / `post_task` (the relay cannot know what is "secret" in your domain).
-- Shorten `RELAY_AUDIT_LOG_RETENTION_DAYS` if your compliance posture demands it (1 day is valid; 0 disables audit purging).
-- For forensic depth, the `params_json` column stays encrypted with your keyring — decrypt out-of-band only when needed.
+Up to and including 4.0.0 the column also held the first 40 characters of a message's text and the first 80 of a webhook's URL. Rows written then keep them until the audit retention removes them (default 90 days, env `RELAY_AUDIT_LOG_RETENTION_DAYS`; with 0 they are never removed), and so does every backup that holds those rows.
 
-Future server-side regex scrubbing of known secret shapes is tracked as a v2.1.8 candidate.
+A task's title and an agent's role are plaintext by design, here and in `tasks.title` and `agents.role`: do not put a secret in them.
 
 ### CSRF is skipped on loopback-dev permissive mode (v2.2.1)
 
