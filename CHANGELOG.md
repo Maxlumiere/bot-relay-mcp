@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### Key rotation covers channel messages, and `--verify-clean` answers only what it has checked
+
+- **Fixed:** `relay re-encrypt` missed channel messages. They are encrypted like the other content, but the command
+  neither moved them to the new key nor counted them, so `--verify-clean` could call a key safe while channel messages
+  still needed it, and removing that key made them unreadable. It now moves and counts them. If you removed a key and
+  reading a channel now fails, put the key back, run `relay re-encrypt --from <old> --to <new>`, and ask again. The
+  relay keeps channel messages for 7 days.
+- **Changed:** `relay re-encrypt --verify-clean KEY_ID` scans every column of every table instead of a fixed list, and
+  names the DB it read. It says SAFE only when the keys loaded, the DB already existed, the keyring holds KEY_ID, KEY_ID
+  is not the current key, and no stored value needs it. A value in the old `enc1:` form that does not decrypt under the
+  legacy id blocks every retirement, because its key is unknown. When a key is not safe to retire, the output says for
+  each kind of blocker how to clear it.
+- **Fixed:** the scan for encrypted values, which `--verify-clean` and `relay backup` share, now sees every value the
+  relay can read. It passed over a value with a space or a line break inside its base64, and every table whose name
+  starts with `sqlite` and any one character. A backup could leave such a value's key out of the keys it lists, so
+  `relay restore` did not ask for it, and could count a webhook secret as stored in plain text when it was encrypted.
+- **Fixed:** `relay re-encrypt --from KEY_ID` moves the rows of exactly that id. With an `_` in the id, or another id that
+  differs only in case, it also took the rows of the other key. The purge SQL in `docs/key-rotation.md` had the same
+  fault, and could wipe readable rows of another key.
+- **Security:** a keyring that cannot be loaded is reported without quoting any of it. The error could show the start of a
+  key, or a whole key written where its id belongs.
+- **Changed:** `relay re-encrypt` exits 2, before it opens the DB, when the keys cannot be loaded or none is configured,
+  and when there is no DB at the path (it used to create one). `--verify-clean` also exits 2 for a KEY_ID that is not in
+  the keyring, so ask before you remove the key.
+
 ### BREAKING (5.0.0): the relay's path settings must be full paths
 
 - **Security (BREAKING):** `RELAY_HOME`, `RELAY_DB_PATH`, `RELAY_CONFIG_PATH` and `RELAY_ENCRYPTION_KEYRING_PATH` are
