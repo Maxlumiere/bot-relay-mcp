@@ -31,7 +31,6 @@ const ALLOWED: { file: string; rule: Rule; line: string; reason: string }[] = [
   { file: "scripts/ci-gitleaks.sh", rule: "swallowed", line: "fake_token() { echo \"ghp_$(head -c 300 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | head -c 36)\"; }", reason: "a test-token generator: nothing gates on its status, and the canary requires every planted token to be caught, so a short or empty token fails closed" },
   { file: "scripts/ci-gitleaks.sh", rule: "early-reader", line: "if [ \"$rc\" -ne 1 ] || ! printf '%s\\n' \"$out\" | grep -qF \" $file:\"; then", reason: AFFIRMATIVE },
   { file: "scripts/pre-publish-check.sh", rule: "early-reader", line: "cur=$(grep -oE '\\*\\*v[0-9]+\\.[0-9]+ \\(current\\)\\*\\*' \"$PROJECT_ROOT/README.md\" | grep -oE '[0-9]+\\.[0-9]+' | head -1)", reason: "an assignment whose status is never read; an empty or wrong value fails the guard (fail=1)" },
-  { file: "scripts/pre-publish-check.sh", rule: "early-reader", line: "if ! printf '%s' \"$pack_out\" | grep -q \"\\\"$f\\\"\"; then", reason: AFFIRMATIVE },
   { file: "scripts/smoke-25-tools.sh", rule: "early-reader", line: "dataline=$(printf '%s\\n' \"$resp\" | sed -n 's/^data: //p' | head -n 1)", reason: "an assignment whose status is never read; the value then goes through the jq assertions" },
   { file: "scripts/smoke-25-tools.sh", rule: "early-reader", line: "if printf '%s' \"$OUT\" | grep -q 'SessionStart' \\", reason: AFFIRMATIVE },
   { file: "scripts/smoke-25-tools.sh", rule: "early-reader", line: "&& printf '%s' \"$OUT\" | grep -q 'PostToolUse' \\", reason: AFFIRMATIVE },
