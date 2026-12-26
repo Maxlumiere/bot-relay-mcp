@@ -150,7 +150,7 @@ const RECHECK = "src/authorization-scope.ts:recheckAuthorization";
 const ASYNC_HANDLERS: Record<string, { writesAfterAwait: string[]; bodySha256: string; why: string }> = {
   "src/tools/webhooks.ts:handleRegisterWebhook": {
     writesAfterAwait: ["src/db.ts:registerWebhook"],
-    bodySha256: "82b50a6897c24f2ba161daa7db2c728c2aa9bd3f63c766e24da81606a968fe2d",
+    bodySha256: "3fd89299592331aeb70105dd0c848ee4f985b81c63e1b5edf56562dc2635d461",
     why: "awaits the URL validation (DNS), then writes the subscription",
   },
   "src/tools/spawn.ts:handleSpawnAgent": {
