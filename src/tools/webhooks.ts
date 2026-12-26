@@ -5,6 +5,7 @@
 
 import { registerWebhook, listWebhooks, deleteWebhook } from "../db.js";
 import { validateWebhookUrl } from "../url-safety.js";
+import { hostOnly } from "../url-host.js";
 import type { RegisterWebhookInput, DeleteWebhookInput } from "../types.js";
 import { ERROR_CODES } from "../error-codes.js";
 import { RELAY_MAIL_NOTICE } from "../relay-mail-notice.js";
@@ -23,7 +24,7 @@ export async function handleRegisterWebhook(input: RegisterWebhookInput) {
               success: false,
               error: `Webhook URL rejected: ${validation.reason}`,
               error_code: ERROR_CODES.SSRF_REFUSED,
-              url: input.url,
+              url_host: hostOnly(input.url),
             },
             null,
             2
@@ -57,7 +58,7 @@ export async function handleRegisterWebhook(input: RegisterWebhookInput) {
           {
             success: true,
             webhook_id: webhook.id,
-            url: webhook.url,
+            url_host: hostOnly(webhook.url),
             event: webhook.event,
             filter: webhook.filter,
             has_secret: !!webhook.secret,
@@ -75,7 +76,7 @@ export async function handleRegisterWebhook(input: RegisterWebhookInput) {
 export function handleListWebhooks() {
   const webhooks = listWebhooks().map((w) => ({
     id: w.id,
-    url: w.url,
+    url_host: hostOnly(w.url),
     event: w.event,
     filter: w.filter,
     has_secret: !!w.secret,
@@ -90,7 +91,7 @@ export function handleListWebhooks() {
           {
             webhooks,
             count: webhooks.length,
-            // Other agents' registered url and filter are free text they chose (src/relay-mail-notice.ts).
+            // Other agents' registered host and filter are text they chose (src/relay-mail-notice.ts).
             relay_mail_notice: RELAY_MAIL_NOTICE,
           },
           null,

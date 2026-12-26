@@ -42,7 +42,7 @@ import { checkContainment, type ContainmentModel } from "./approved-roots.js";
  * they run, and a mismatch is VISIBLE instead of a silent divergence. A test
  * recomputes the hash: change either file and it tells you the new value.
  */
-export const RESOLVER_REVISION = "b0b6565e1475";
+export const RESOLVER_REVISION = "f12aff6257ed";
 
 /** The instance layout, written HERE only (a tripwire test holds that). */
 export const ACTIVE_INSTANCE_MARKER = "active-instance";
@@ -81,6 +81,7 @@ export function homeFor(env: ResolverEnv): string {
 /**
  * Why a path SETTING's value is refused, or null when it is absolute (an empty one counts as unset). Each process has its
  * own working folder, so a relative value would name a different file in each, chosen by whoever wrote that folder.
+ * The value is shown, except for the keyring's path: a keyring written there by mistake would be printed whole.
  */
 export function relativeSettingFault(name: string, value: string | undefined, platform: NodeJS.Platform = process.platform): string | null {
   if (!value) return null;
@@ -90,6 +91,7 @@ export function relativeSettingFault(name: string, value: string | undefined, pl
     if (path.win32.isAbsolute(value) && root !== "\\" && root !== "/") return null;
   } else if (path.posix.isAbsolute(value)) return null;
   const tilde = value.startsWith("~") ? " (a leading ~ is expanded by a shell, not here)" : "";
+  if (name === "RELAY_ENCRYPTION_KEYRING_PATH") return `${name} is not an absolute path: write the full path${tilde}, or unset it`;
   // JSON.stringify leaves DEL, the C1 controls and U+2028/U+2029 as they are; a terminal can act on them.
   const shown = JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
   return `${name} ${shown} is not an absolute path: write the full path${tilde}, or unset it`;

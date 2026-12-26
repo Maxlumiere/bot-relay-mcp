@@ -13,6 +13,7 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import { pathSettingFaults } from "../path-settings.js";
+import { jsonReadFault } from "../read-fault.js";
 import { resolveInstance, configPathFor } from "../instance.js";
 import { withDeadline } from "../http-deadline.js";
 import { RelayClientError as RelayClientErrorClass } from "./relay-client.js";
@@ -45,7 +46,7 @@ async function checkConfig(configPath: { path: string } | { fault: string }): Pr
     const raw = fs.readFileSync(p, "utf-8");
     JSON.parse(raw);
   } catch (err) {
-    return { name: "config.json", status: "FAIL", detail: `unparseable: ${err instanceof Error ? err.message : String(err)}` };
+    return { name: "config.json", status: "FAIL", detail: `${p} is unparseable: ${jsonReadFault(err)}` };
   }
   try {
     const { validateConfigAndEnv, loadConfig } = await import("../config.js");
@@ -86,7 +87,7 @@ export function checkMcpServerPath(claudeJsonPath: string = resolveClaudeJsonPat
   try {
     cfg = JSON.parse(fs.readFileSync(claudeJsonPath, "utf-8"));
   } catch (err) {
-    return { name, status: "WARN", detail: `${claudeJsonPath} is unparseable: ${err instanceof Error ? err.message : String(err)}` };
+    return { name, status: "WARN", detail: `${claudeJsonPath} is unparseable: ${jsonReadFault(err)}` };
   }
   const entry = cfg?.mcpServers?.["bot-relay"] as
     | { type?: string; url?: string; command?: string; args?: unknown[] }
@@ -473,7 +474,7 @@ function checkHooks(): CheckResult {
     }
     return { name: "Claude Code hooks", status: "WARN", detail: `only ${seen.join(", ") || "none"} configured (missing: ${["SessionStart", "PostToolUse", "Stop"].filter((h) => !seen.includes(h)).join(", ")})` };
   } catch (err) {
-    return { name: "Claude Code hooks", status: "WARN", detail: `parse failed: ${err instanceof Error ? err.message : String(err)}` };
+    return { name: "Claude Code hooks", status: "WARN", detail: `${p} is unparseable: ${jsonReadFault(err)}` };
   }
 }
 
