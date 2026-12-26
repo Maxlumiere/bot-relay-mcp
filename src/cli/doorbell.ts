@@ -34,6 +34,9 @@ export const DOORBELL_STATES = ["healthy", "stale", "not-installed", "disabled"]
 export type DoorbellState = (typeof DOORBELL_STATES)[number];
 /** Q6: at most this many escalation lines in the hook's output. */
 export const HOOK_MAX_ESCALATIONS = 5;
+/** Agents named on one policy line; the rest are counted. Unbounded, a long line passed the hook's read bound and was
+ *  withheld whole, so nobody was named. */
+export const HOOK_MAX_HELD = 5;
 
 interface Args {
   json: boolean;
@@ -177,12 +180,14 @@ export interface DoorbellStatus {
  */
 export function policyLines(st: DoorbellStatus): string[] {
   const lines: string[] = [];
+  const firstFew = (named: string[], sep: string): string =>
+    [...named.slice(0, HOOK_MAX_HELD), ...(named.length > HOOK_MAX_HELD ? [`+${named.length - HOOK_MAX_HELD} more`] : [])].join(sep);
   const stuck = Object.entries(st.held).filter(([, h]) => h.reason === "policy_invalid");
   if (st.policy.state === "policy_invalid" && (st.policy.why !== "missing" || stuck.length > 0)) {
-    lines.push(`[RELAY] doorbell policy: policy_invalid (${st.policy.why}): no agent can be woken${stuck.length ? `; live watches that cannot wake: ${stuck.map(([a, h]) => `${a} (${h.count} pending, oldest ${shortAge(h.oldest_age_seconds)})`).join(", ")}` : ""}`);
+    lines.push(`[RELAY] doorbell policy: policy_invalid (${st.policy.why}): no agent can be woken${stuck.length ? `; live watches that cannot wake: ${firstFew(stuck.map(([a, h]) => `${a} (${h.count} pending, oldest ${shortAge(h.oldest_age_seconds)})`), ", ")}` : ""}`);
   }
   const noStanding = Object.entries(st.held).filter(([, h]) => h.reason === "no_standing");
-  if (noStanding.length) lines.push(`[RELAY] doorbell policy: mail held (no standing to wake): ${noStanding.map(([a, h]) => `${a} ${h.count}, oldest ${shortAge(h.oldest_age_seconds)}`).join("; ")}`);
+  if (noStanding.length) lines.push(`[RELAY] doorbell policy: mail held (no standing to wake): ${firstFew(noStanding.map(([a, h]) => `${a} ${h.count}, oldest ${shortAge(h.oldest_age_seconds)}`), "; ")}`);
   return lines;
 }
 
