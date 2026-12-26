@@ -9,6 +9,8 @@
   only the text before the first one and the agent never started, while spawn_agent answered `ok: true` (measured with
   Windows Terminal 1.25). The script now goes encoded, the same one as through `cmd`, and a `;` in the folder's name is
   escaped.
+- **Fixed (Windows):** spawn_agent passes `PATHEXT` on. Without it, PowerShell under Windows Terminal did not find an
+  agent CLI that is a `.cmd` file, such as an npm-installed `claude`.
 - **Changed (Windows):** encoding makes the script about 2.7 times longer. Through Windows Terminal, a
   `RELAY_SPAWN_KICKSTART` of more than about 11,000 characters now stops the spawn with an error that names the limit.
 

@@ -432,6 +432,12 @@ describe("resolveTerminalOverride — platform-aware allowlist gating", () => {
 // --- Env var propagation ---
 
 describe("buildChildEnv — principle of least authority", () => {
+  it("windows passes PATHEXT: without it PowerShell does not find claude.cmd on PATH", () => {
+    const ext = ".COM;.EXE;.BAT;.CMD";
+    expect(buildChildEnv("me", "r", [], "win32", { PATHEXT: ext }).PATHEXT).toBe(ext);
+    expect(buildChildEnv("me", "r", [], "linux", { PATHEXT: ext })).not.toHaveProperty("PATHEXT");
+  });
+
   it("propagates RELAY_* prefix vars from parent env, but NOT RELAY_AGENT_TOKEN (v2.6.1)", () => {
     const parentEnv = {
       PATH: "/usr/bin",

@@ -317,7 +317,9 @@ async function startInstanceDaemon(c: InstCase): Promise<{ child: ChildProcess; 
 // import() or require() whose module is not a literal (it could be anything: a dispatcher, listed); a curl/wget
 // SUBPROCESS (spawn/exec family with that program). A file's language is its extension or, extensionless, its shebang
 // (bin/relay is node). Shell (bin/, tools/) keeps the command-position check for curl/wget.
-type Klass = "door-client" | "relay-client" | "port-probe" | "hooks-family" | "dispatch";
+// "pinned-download": CI only, never shipped: one fixed https URL, no relay and no credential, the bytes refused unless
+// their SHA-256 is the one in the file.
+type Klass = "door-client" | "relay-client" | "port-probe" | "hooks-family" | "dispatch" | "pinned-download";
 const HTTP_REGISTRY: Record<string, Record<string, { n: number; klass: Klass }>> = {
   "src/cli/owner.ts": { net: { n: 1, klass: "door-client" } },
   "src/cli/relay-client.ts": { net: { n: 2, klass: "relay-client" } },
@@ -327,6 +329,7 @@ const HTTP_REGISTRY: Record<string, Record<string, { n: number; klass: Klass }>>
   // the subcommand dispatcher: import(`../dist/cli/${sub}.js`), whose targets are src/cli/*, scanned here themselves
   "bin/relay": { "import(?)": { n: 1, klass: "dispatch" } },
   "bin/codex-relay": { curl: { n: 2, klass: "hooks-family" } },
+  "tools/ci/fetch-windows-terminal.mjs": { fetch: { n: 1, klass: "pinned-download" } },
 };
 const NET_MODULE = /^(?:node:)?(?:https?|http2|net|tls|undici|dgram)$/;
 const SUBPROC = new Set(["spawn", "spawnSync", "execFile", "execFileSync", "exec", "execSync", "fork"]);
@@ -446,7 +449,7 @@ describe("PR 4: every HTTP client call site in src/cli, bin and tools is classif
     }
   });
 
-  it("each site is in the registry with its class; no fetch anywhere; every health probe is a healthGet CALL; port probes write nothing; the credential verbs use relay-client", () => {
+  it("each site is in the registry with its class; no fetch but the pinned CI download; every health probe is a healthGet CALL; port probes write nothing; the credential verbs use relay-client", () => {
     const { sites, health, scanned } = scanTree();
     expect(scanned, "precondition: the scan reads the CLI, bin and tools").toBeGreaterThan(30);
     expect(langOf("bin/relay", fs.readFileSync(path.join(REPO, "bin", "relay"), "utf-8")), "precondition: bin/relay is read as code").toBe("code");

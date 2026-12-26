@@ -123,7 +123,7 @@ If the forced sub-driver's binary is NOT on PATH, the driver treats it as unavai
 
 Spawned agents inherit a DELIBERATELY narrow env map:
 
-- System essentials: `PATH`, `HOME` / `USERPROFILE`, `LANG`, `TERM`, `SHELL` (POSIX-only), Windows-specific (`SYSTEMROOT`, `APPDATA`, etc.)
+- System essentials: `PATH`, `HOME` / `USERPROFILE`, `LANG`, `TERM`, `SHELL` (POSIX-only), Windows-specific (`PATHEXT`, `SYSTEMROOT`, `APPDATA`, etc.)
 - Any env var prefixed with `RELAY_*`
 - Explicitly set: `RELAY_AGENT_NAME`, `RELAY_AGENT_ROLE`, `RELAY_AGENT_CAPABILITIES` from the spawn call
 

@@ -238,10 +238,11 @@ export function buildChildEnv(
 ): Record<string, string> {
   const out: Record<string, string> = {};
 
-  // System essentials — different names on Windows vs POSIX.
+  // System essentials — different names on Windows vs POSIX. PATHEXT: without it PowerShell takes only .CPL as a program's
+  // extension and does not find claude.cmd (cmd sets a default of its own).
   const passThrough: string[] =
     platform === "win32"
-      ? ["PATH", "SYSTEMROOT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "LANG"]
+      ? ["PATH", "PATHEXT", "SYSTEMROOT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "LANG"]
       : ["PATH", "HOME", "LANG", "TERM", "SHELL", "USER"];
 
   for (const key of passThrough) {

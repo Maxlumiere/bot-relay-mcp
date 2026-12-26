@@ -27,7 +27,7 @@ const KICKSTART = "first; then the second; done";
 
 const CHILD_MJS = `import { pathToFileURL } from "node:url";
 const { spawnAgent } = await import(pathToFileURL(process.argv[2]).href);
-const r = spawnAgent({ name: "wt-agent", role: "probe", capabilities: [], cwd: process.argv[3] }, undefined, process.argv[4], "win32");
+const r = spawnAgent({ name: "wt-agent", role: "probe", capabilities: [], cwd: process.argv[3] }, undefined, undefined, "win32", process.argv[4]);
 process.stdout.write("\\nWT_JSON:" + JSON.stringify(r) + "\\n");
 `;
 
@@ -55,10 +55,20 @@ describe.runIf(process.platform === "win32" && WT_DIR !== "")("spawn_agent throu
   });
   beforeEach(() => fs.rmSync(marker, { force: true }));
 
-  /** Ends the processes started from OUR unpacked copy, by their program's folder: never another Windows Terminal. */
+  /**
+   * Ends the processes started from OUR unpacked copy, by their program's folder, and what they started (PowerShell stays
+   * open and holds the test's folder): never another Windows Terminal.
+   */
   afterEach(() => {
     const ps = path.join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const script = `Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${WT_DIR.replace(/'/g, "''")}\\', 'OrdinalIgnoreCase') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+    const script = [
+      "$all = @(Get-CimInstance Win32_Process)",
+      `$ours = @($all | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${WT_DIR.replace(/'/g, "''")}\\', 'OrdinalIgnoreCase') })`,
+      // A parent's id can be used again: a child is never older than its parent.
+      "$kids = @($all | Where-Object { $c = $_; $ours | Where-Object { $_.ProcessId -eq $c.ParentProcessId -and $_.CreationDate -le $c.CreationDate } })",
+      "$ids = @(($kids + $ours) | ForEach-Object { $_.ProcessId } | Sort-Object -Unique)",
+      "if ($ids.Count) { Stop-Process -Id $ids -Force -ErrorAction SilentlyContinue; Wait-Process -Id $ids -Timeout 20 -ErrorAction SilentlyContinue }",
+    ].join("\n");
     spawnSync(ps, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { timeout: 60_000 });
   }, 70_000);
 
@@ -69,11 +79,13 @@ describe.runIf(process.platform === "win32" && WT_DIR !== "")("spawn_agent throu
     return { ...e, RELAY_HOME: home, RELAY_CONFIG_PATH: path.join(home, "config.json"), RELAY_TERMINAL_APP: "wt", RELAY_SPAWN_KICKSTART: KICKSTART, ...extra };
   }
   /** spawn_agent's own result, from the built relay in a child process. */
-  function spawnAgent(extra: Record<string, string> = {}): { ok: boolean; driverName: string; dryRunCommand?: { exec: string; args: string[] } } {
+  function spawnAgent(extra: Record<string, string> = {}): { ok: boolean; driverName: string; error?: string; dryRunCommand?: { exec: string; args: string[] } } {
     const r = spawnSync(process.execPath, [child, path.join(REPO, "dist", "spawn", "dispatcher.js"), work, brief], { env: env(extra), encoding: "utf-8", timeout: 60_000 });
     const line = (r.stdout ?? "").split("\n").find((l) => l.startsWith("WT_JSON:"));
     if (!line) throw new Error(`the child gave no result (status ${r.status}): ${r.stdout} ${r.stderr}`);
-    return JSON.parse(line.slice("WT_JSON:".length));
+    const out = JSON.parse(line.slice("WT_JSON:".length));
+    expect(out, "spawn_agent's own answer").toMatchObject({ ok: true, driverName: "wt" });
+    return out;
   }
   /** Waits for the stand-in; its record, or null when it did not run in `ms`. */
   async function reached(ms: number): Promise<{ record: string[] | null; ms: number }> {
@@ -87,17 +99,17 @@ describe.runIf(process.platform === "win32" && WT_DIR !== "")("spawn_agent throu
     c.unref();
   }
 
-  // The real spawn passes a small env, and PowerShell then needs up to about 23 s to find its own modules on a runner
-  // whose module cache was never saved. 90 s bounds the wait; it is no speed bar.
+  // The only row with the real spawn's small env: without PATHEXT in it PowerShell did not find the stand-in. PowerShell
+  // also needs up to about 23 s there to find its own modules on a runner whose module cache was never saved. 90 s bounds
+  // the wait; it is no speed bar.
   it("REAL WT: the spawned agent CLI is reached, in a folder named with a semicolon, with its whole kickstart and its name", async () => {
-    const r = spawnAgent();
-    expect([r.ok, r.driverName]).toEqual([true, "wt"]);
+    spawnAgent();
     const got = await reached(90_000);
     process.stderr.write(`[wt] the real spawn reached the agent CLI: ${got.record !== null} after ${got.ms} ms\n`);
     expect(got.record).toEqual([`cwd=${work}`, `arg=${KICKSTART}`, "name=wt-agent"]);
   }, 180_000);
 
-  it("REAL WT CONTROL: the same script as a plain -Command never reaches the agent CLI; encoded, with the same env, it does", async () => {
+  it("REAL WT CONTROL: the same script as a plain -Command never reaches the agent CLI; encoded, with the same full env, it does", async () => {
     const { exec, args } = spawnAgent({ RELAY_SPAWN_DRY_RUN: "1" }).dryRunCommand!;
     expect(args[args.length - 2]).toBe("-EncodedCommand");
     start(exec, args);
