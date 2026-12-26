@@ -130,7 +130,7 @@ async function relayDb(): Promise<{ dbm: typeof import("../src/db.js"); file: st
  * own stop was registered, so it runs FIRST (cleanups run in reverse): opening the FIFO for writing releases the
  * blocked call, and only then can the worker's termination, and so its stop, complete.
  */
-function hangFifo(): { releaseAfterStop: () => void } {
+function hangFifo(): { path: string; releaseAfterStop: () => void } {
   const fifo = path.join(tempDir("ckpt-fifo-"), "hang.fifo");
   execFileSync("mkfifo", [fifo]);
   const prev = process.env.CKPT_HANG_FIFO;
@@ -143,7 +143,7 @@ function hangFifo(): { releaseAfterStop: () => void } {
       /* no reader: nothing blocked */
     }
   };
-  return { releaseAfterStop: () => void cleanups.push(release) };
+  return { path: fifo, releaseAfterStop: () => void cleanups.push(release) };
 }
 /**
  * A conversion of a temp DB whose config write lands in the DB's OWN temp dir. Since #555 a DB outside every instance
@@ -1068,6 +1068,27 @@ describe("REVIEW R2 (ruling 11e9fcb4): a hung worker's health is its CONFIRMED p
       setProcessCheckpointWorker(null);
       p.off();
     }
+  });
+
+  it.runIf(process.platform !== "win32")("a native-hang row whose wait FAILS at 1 ms on purpose still ends: the body opens the FIFO only after the row's cleanup has begun, and the worker's stop still returns with the thread gone", async () => {
+    const fifo = hangFifo();
+    // A net for this row only: if the thread is still blocked in its open when the row ends, release it here, so that a
+    // failure of this row never leaves a thread behind for the rest of the file.
+    cleanups.push(() => {
+      try {
+        fs.closeSync(fs.openSync(fifo.path, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
+      } catch {
+        /* ENXIO: no reader left */
+      }
+    });
+    const { db, file } = daemonDb();
+    const w = started(db, { workerUrl: path.join(FIX, "thread-hang-native.mjs"), hangMs: HANG_MS, backoffMs: 60_000 });
+    fifo.releaseAfterStop();
+    await expect(until(() => w.state() === "running", 1, "the hanging body reported open (1 ms, on purpose)")).rejects.toThrow(/timed out after 1 ms/);
+    expect(w.state(), "the wait failed before the body reported open, so its FIFO open comes after the cleanup began").not.toBe("running");
+    // The row's own cleanup, run here so that its end is checked: the FIFO's release, then the worker's stop.
+    for (const c of cleanups.splice(-2).reverse()) await c();
+    expect(nativeHandleCount(file), "the stop returned with the thread gone (its reservation is released only at its exit)").toBe(1);
   });
 });
 
