@@ -194,24 +194,33 @@ export const AbandonRegistrationSchema = z.object({
 // allowlist. This makes unicode-normalization attacks structurally impossible.
 const SPAWN_IDENT_PATTERN = /^[A-Za-z0-9_.-]+$/;
 const SPAWN_CAPABILITY_PATTERN = /^[A-Za-z0-9_.-]+$/;
-const SPAWN_CWD_PATTERN = /^\/[A-Za-z0-9_./ -]+$/;
+// Two forms: an absolute POSIX path, and a Windows drive-letter path with backslashes. The second is taken on Windows
+// only (isSpawnPath): bin/spawn-agent.sh, which macOS runs, has the first alone. No UNC or device path and no stream
+// matches the second (one colon, right after the drive letter).
+const SPAWN_POSIX_PATH = /^\/[A-Za-z0-9_./ -]+$/;
+const SPAWN_CWD_PATTERN = /^(?:\/[A-Za-z0-9_./ -]+|[A-Za-z]:\\[A-Za-z0-9_.\\ -]+)$/;
 // Disallow any of these anywhere in cwd — even if the base pattern lets them through
 const SPAWN_CWD_FORBIDDEN = /[`;$&|<>"'*?\n\r\t\0]/;
 
 // v2.1.4 (I10): brief_file_path allowlist mirrors SPAWN_CWD_PATTERN. Absolute
-// POSIX path, no shell metacharacters, no control chars. Zod boundary is the
+// path, no shell metacharacters, no control chars. Zod boundary is the
 // primary defense; the shell script + handler also validate existence / size.
-const SPAWN_BRIEF_PATH_PATTERN = /^\/[A-Za-z0-9_./ -]+$/;
+const SPAWN_BRIEF_PATH_PATTERN = SPAWN_CWD_PATTERN;
 const SPAWN_BRIEF_PATH_FORBIDDEN = SPAWN_CWD_FORBIDDEN;
 
+/** An absolute path spawn_agent takes on this platform: the POSIX form, or on Windows also the drive-letter form. */
+export function isSpawnPath(v: string, platform: NodeJS.Platform = process.platform): boolean {
+  return (platform === "win32" ? SPAWN_CWD_PATTERN : SPAWN_POSIX_PATH).test(v);
+}
+
 /**
- * On Windows a path that starts with two slashes, of either kind, does not name a folder on this machine. A caller's
- * folder and brief file must, so it is refused there. Elsewhere two leading slashes mean the same as one.
+ * On Windows a path that starts with two slashes, of either kind, is a network or device path. It is not accepted
+ * there as a caller's folder or brief file. Elsewhere two leading slashes mean the same as one.
  */
 export function startsWithTwoSlashesOnWindows(v: string, platform: NodeJS.Platform = process.platform): boolean {
   return platform === "win32" && /^[\\/]{2}/.test(v);
 }
-export const TWO_SLASHES_REFUSAL = "must not start with two slashes on Windows: it must be on this machine";
+export const TWO_SLASHES_REFUSAL = "must not start with two slashes on Windows: a network path is not accepted";
 
 export const SpawnAgentSchema = z.object({
   name: z.string()
@@ -229,19 +238,21 @@ export const SpawnAgentSchema = z.object({
   ).default([]).describe("Capabilities of the new agent"),
   cwd: z.string()
     .max(1024)
-    .regex(SPAWN_CWD_PATTERN, "cwd must be an absolute path (starts with /) containing only [A-Za-z0-9_./ -]")
+    .regex(SPAWN_CWD_PATTERN, "cwd must be an absolute path: /folder/sub, or on Windows also C:\\folder\\sub; names may hold letters, digits, _ . - and space")
+    .refine((v) => isSpawnPath(v), "cwd is a Windows drive-letter path, which is taken on Windows only")
     .refine((v) => !SPAWN_CWD_FORBIDDEN.test(v), "cwd contains a forbidden character (shell metachar or control char)")
     .refine((v) => !startsWithTwoSlashesOnWindows(v), `cwd ${TWO_SLASHES_REFUSAL}`)
     .optional()
-    .describe("Absolute path working directory for the new terminal. Defaults to user's home."),
+    .describe("Absolute path working directory for the new terminal (on Windows, C:\\... with backslashes). Defaults to user's home."),
   initial_message: z.string().max(10000).optional().describe("Optional message to queue for the new agent before it spawns. It will see this on session start."),
   brief_file_path: z.string()
     .max(1024)
-    .regex(SPAWN_BRIEF_PATH_PATTERN, "brief_file_path must be an absolute POSIX path matching [A-Za-z0-9_./ -] (no shell metachars)")
+    .regex(SPAWN_BRIEF_PATH_PATTERN, "brief_file_path must be an absolute path: /folder/sub, or on Windows also C:\\folder\\sub; names may hold letters, digits, _ . - and space")
+    .refine((v) => isSpawnPath(v), "brief_file_path is a Windows drive-letter path, which is taken on Windows only")
     .refine((v) => !SPAWN_BRIEF_PATH_FORBIDDEN.test(v), "brief_file_path contains a forbidden character (shell metachar or control char)")
     .refine((v) => !startsWithTwoSlashesOnWindows(v), `brief_file_path ${TWO_SLASHES_REFUSAL}`)
     .optional()
-    .describe("v2.1.4 (I10): absolute path to a task-brief file the spawned agent should read FIRST. The relay validates that the file exists at spawn time, is readable, and is <=10KB. When set, the default KICKSTART prompt appends a sentence telling the agent to read this file as the canonical source for its task scope — trust-anchored fix for respawned-agent context loss (inbox messages are not durable). macOS only for v2.1.4; Linux/Windows drivers ignore (no KICKSTART on those platforms yet)."),
+    .describe("v2.1.4 (I10): absolute path to a task-brief file the spawned agent should read FIRST. The relay validates that the file exists at spawn time, is readable, and is <=10KB. When set, the default KICKSTART prompt appends a sentence telling the agent to read this file as the canonical source for its task scope — trust-anchored fix for respawned-agent context loss (inbox messages are not durable). Works on macOS, Linux and Windows."),
   // v2.17.0 (P2 — LLM-agnostic spawn): which agent CLI to launch. A registered
   // agent-CLI profile id (see src/agent-cli-profiles.ts / `relay cli-profiles`).
   // Default "claude" keeps every existing spawn_agent call byte-identical. The

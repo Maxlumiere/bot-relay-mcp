@@ -212,7 +212,9 @@ export async function windowsKillTree(p: ChildProcess, run: RunHelper, budget: (
   }
   let ok = true;
   const life = lifeOf(p);
-  for (const child of (await windowsChildren(p.pid, life, run, budget)) ?? []) {
+  const children = await windowsChildren(p.pid, life, run, budget);
+  if (children === null) return false; // not known: it may have left some
+  for (const child of children) {
     if (capped(10_000, budget) <= 0) return false;
     ok = (await windowsEndTree(child, p.pid, life, run, capped(10_000, budget))).ok && ok;
   }
@@ -270,32 +272,44 @@ const END_TREE = [
   "    foreach ($k in $kids) { End-Tree $k.ProcessId $id $made $end $called }",
   "  } catch { $word = 'failed'; $why = ' why=' + ($_.Exception.Message -replace '\\s+', ' ')",
   "  } finally {",
-  "    if ($word -eq 'failed' -or $word -eq 'no-row') { $script:bad = $true }",
-  "    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()",
-  "    [Console]::Out.WriteLine(\"END-TREE $id $word parent=$was wanted=$parent made=$made from=$from to=$to called=$called now=$now$lag$why\")",
-  "    if ($null -ne $h) { $h.Dispose() }",
+  "    try {",
+  "      if ($word -eq 'failed' -or $word -eq 'no-row') { $script:bad = $true }",
+  "      $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()",
+  "      [Console]::Out.WriteLine(\"END-TREE $id $word parent=$was wanted=$parent made=$made from=$from to=$to called=$called now=$now$lag$why\")",
+  "    } finally { if ($null -ne $h) { $h.Dispose() } }",
   "  }",
   "}",
 ].join("\n");
 
 /** What End-Tree did with one process: its id, the word, and its whole line. */
 export interface EndLine { pid: number; word: string; line: string }
-/** `ok`: false when a process that is ours could not be judged or ended, or End-Tree said nothing about `pid`. A stranger left alone is ok. */
+/** `ok`: false when a process that is ours could not be judged or ended, or the answer is not whole (windowsEndTree). A stranger left alone is ok. */
 export interface EndTree { ok: boolean; lines: EndLine[] }
+
+/** One whole line of End-Tree's, with its seven words. */
+const END_LINE = /^END-TREE (\d+) (ended|gone|other-parent|before-window|after-window|no-row|failed) parent=(?:\d+|-) wanted=\d+ made=(?:\d+|-) from=-?\d+ to=-?\d+ called=\d+ now=\d+(?: lag=\d+)?(?: why=.*)?$/;
 
 /**
  * Windows: ends process `pid` and its descendants, only if it is a child of `parent` created during `life` (END_TREE).
- * A line with a lag is printed, so that the lag can be followed (CLOCK_SLACK_MS).
+ * Ok only on a WHOLE answer: exit 0, a newline at its end, every line that begins with END-TREE readable, none of them
+ * "failed" or "no-row", and exactly one about `pid`. Any other text is passed over. A line with a lag is printed, so that
+ * the lag can be followed (CLOCK_SLACK_MS).
  */
 export async function windowsEndTree(pid: number, parent: number, life: { from: number; to: number }, run: RunHelper = untrackedRun, timeoutMs = 15_000): Promise<EndTree> {
   const k = await run("powershell.exe", psArgs(`${END_TREE}\nEnd-Tree ${pid} ${parent} ${life.from} ${life.to} ${Date.now()}\nif ($script:bad) { exit 1 }`), { timeoutMs });
-  const lines = k.stdout
-    .split("\n")
-    .map((l) => /^END-TREE (\d+) (\S+) /.exec(l.trim()))
-    .filter((m): m is RegExpExecArray => m !== null)
-    .map((m) => ({ pid: Number(m[1]), word: m[2]!, line: sanitizeDiagnostic(m.input, 400) }));
+  const lines: EndLine[] = [];
+  let whole = k.stdout.endsWith("\n");
+  for (const l of k.stdout.split("\n").map((x) => x.trim()).filter((x) => x.startsWith("END-TREE"))) {
+    const m = END_LINE.exec(l);
+    if (m) lines.push({ pid: Number(m[1]), word: m[2]!, line: sanitizeDiagnostic(l, 400) });
+    else {
+      whole = false;
+      process.stderr.write(`[end-tree] not a whole line: ${sanitizeDiagnostic(l, 400)}\n`);
+    }
+  }
   for (const l of lines) if (/ lag=\d/.test(l.line)) process.stderr.write(`[end-tree] ${l.line}\n`);
-  return { ok: !k.error && !k.timedOut && k.status === 0 && lines.some((l) => l.pid === pid), lines };
+  const failed = lines.some((l) => l.word === "failed" || l.word === "no-row");
+  return { ok: !k.error && !k.timedOut && k.status === 0 && whole && !failed && lines.filter((l) => l.pid === pid).length === 1, lines };
 }
 
 /** The Windows half of treeGone: "gone" is the observer's own HANDLE having exited, never its number. Exported for the sampler's own tests. */
@@ -313,18 +327,24 @@ export function lifeOf(p: ChildProcess): { from: number; to: number } {
 }
 
 /** Windows: the pids naming `pid` as their parent and created during `life`, or up to CLOCK_SLACK_MS after
- * it (one created earlier or later only shares the number); null when the query fails, times out, or the budget is spent
- * (never a confirmation). */
+ * it (one created earlier or later only shares the number); null when the query fails, times out, answers with a line that
+ * cannot be read, or the budget is spent (never a confirmation). */
 async function windowsChildren(pid: number, life: { from: number; to: number }, run: RunHelper, budget: () => number): Promise<number[] | null> {
   if (capped(20_000, budget) <= 0) return null;
-  const q = `Get-CimInstance -ClassName Win32_Process -Filter 'ParentProcessId=${pid}' | ForEach-Object { [string]$_.ProcessId + ' ' + $_.CreationDate.ToUniversalTime().ToString('o') }`;
+  const q = `$ErrorActionPreference = 'Stop'\nGet-CimInstance -ClassName Win32_Process -Filter 'ParentProcessId=${pid}' | ForEach-Object { [string]$_.ProcessId + ' ' + $_.CreationDate.ToUniversalTime().ToString('o') }`;
   const r = await run("powershell.exe", psArgs(q), { timeoutMs: capped(20_000, budget) });
   if (r.error || r.timedOut || r.status !== 0) return null;
-  return r.stdout
-    .split("\n")
-    .map((l) => /^(\d+) (\S+)/.exec(l.trim()))
-    .filter((m): m is RegExpExecArray => m !== null && Date.parse(m[2]!) >= life.from && Date.parse(m[2]!) <= life.to + CLOCK_SLACK_MS)
-    .map((m) => Number(m[1]));
+  const found: number[] = [];
+  for (const l of r.stdout.split("\n").map((x) => x.trim()).filter((x) => x !== "")) {
+    const m = /^(\d+) (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z)$/.exec(l);
+    const made = m ? Date.parse(m[2]!) : NaN;
+    if (!m || Number.isNaN(made)) {
+      process.stderr.write(`[end-tree] the children of ${pid}: a line that cannot be read: ${sanitizeDiagnostic(l)}\n`);
+      return null;
+    }
+    if (made >= life.from && made <= life.to + CLOCK_SLACK_MS) found.push(Number(m[1]));
+  }
+  return found;
 }
 
 /**

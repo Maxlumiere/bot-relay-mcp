@@ -155,7 +155,7 @@ const ASYNC_HANDLERS: Record<string, { writesAfterAwait: string[]; bodySha256: s
   },
   "src/tools/spawn.ts:handleSpawnAgent": {
     writesAfterAwait: ["src/spawn/dispatcher.ts:spawnAgent"],
-    bodySha256: "38a3be05aa27b47b7337cffd77152d6d2374fc15274be280927190b3858f0091",
+    bodySha256: "b8956abc6afd79b32bf0ff4680c49e3ec80ee1ddb8956799c31e6b5e2cf28430",
     why: "awaits the token-vault write, then launches the child (its row was written before any await)",
   },
   "src/tools/status.ts:handleHealthCheck": {

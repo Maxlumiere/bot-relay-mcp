@@ -16,9 +16,8 @@
  * It prints each shard's files/tests and the totals. The static list cannot give the suite's TEST count (it
  * counts a title once even when a loop makes many tests: MEASURED 4064 static entries against 5309 tests run),
  * so the summed count is reported, not compared; the same commit's unsharded sweep (main and nightly) gives
- * that number. `vitest list` itself ignores --shard (MEASURED, vitest
- * 5.0.3: `list --filesOnly --shard=1/4` printed all 373 files), so the evidence is what the shards report they
- * ran, not what a list would predict.
+ * that number. The evidence is what the shards report they ran, not what a list would predict: `vitest list` ignored
+ * --shard in 5.0.3 and applies it in 5.1.2 (both MEASURED). The list read here is always the whole suite's, without --shard.
  *
  * usage: node scripts/ci-shard-parity.mjs <N> [reportDir] [--suite-list <file.json>]
  * Exit 0 = parity holds; 1 = it does not (the reason is printed).

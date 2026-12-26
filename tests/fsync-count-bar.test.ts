@@ -250,14 +250,24 @@ describe("THE PARTIAL CHECKPOINT (ruling b23e8ac3; pure; always runs)", () => {
     expect([c.fsyncs.partialCheckpoint, c.fsyncs.nonCheckpoint]).toEqual([0, 2]);
   });
   it("THE CADENCE RULES, EACH ON ITS OWN (ruling c6883a9c): the bound (3 partials vs 1 complete) and consistency (2 checkpoints for 103 frames) each fire, each has a known-good, and each is named by cadenceReasons", () => {
-    const base3: Baseline = { workloads: { w: { commits: 0, frames: { min: 0, max: 2000 } } } };
+    const base3: Baseline = { workloads: { w: { commits: 0, frames: { min: 0, max: 2000 } }, v: { commits: 0, frames: { min: 0, max: 2000 } } } };
     const c = (o: { partial?: number; checkpoints?: number; frames?: number }): Counts => ({ ...emptyCounts(), checkpoints: o.checkpoints ?? 0, frames: o.frames ?? 0, fsyncs: { ...emptyCounts().fsyncs, partialCheckpoint: o.partial ?? 0 } });
-    const rules = (counts: Counts) => cadenceReasons(countVerdict({ w: counts }, base3)).map((x) => x.rule);
+    const rules = (counts: Counts, second?: Counts) => cadenceReasons(countVerdict(second ? { w: counts, v: second } : { w: counts }, base3)).map((x) => x.rule);
     expect(rules(c({ partial: 3, checkpoints: 1, frames: 1000 })), "the bound fires alone").toEqual(["the partial-checkpoint bound"]);
     expect(rules(c({ partial: 2, checkpoints: 1, frames: 1000 })), "the bound's known-good").toEqual([]);
-    expect(rules(c({ checkpoints: 2, frames: 103 })), "consistency fires alone").toEqual(["checkpoint consistency"]);
+    expect(rules(c({ checkpoints: 2, frames: 103 }), c({ frames: 1000 })), "consistency fires alone: the second window keeps the total right").toEqual(["checkpoint consistency"]);
     expect(rules(c({ checkpoints: 0, frames: 103 })), "consistency's known-good").toEqual([]);
     expect(cadenceReasons(["control x20 serial: 20 commits, the baseline is exactly 21 (FEWER)"]), "a commits reason is no cadence rule").toEqual([]);
+  });
+  it("THE WHOLE RUN: one checkpoint too many in EACH window is red by the total only; a total within 1 of frames/1000 passes", () => {
+    const frames = [67, 67, 67, 67, 1000]; // 1268 in all: 1 or 2 checkpoints are right
+    const five: Baseline = { workloads: Object.fromEntries(frames.map((f, i) => [`w${i}`, { commits: 0, frames: { min: f, max: f } }])) };
+    const verdict = (completes: number[]) => countVerdict(Object.fromEntries(frames.map((f, i) => [`w${i}`, { ...emptyCounts(), frames: f, checkpoints: completes[i] }])), five);
+    const bad = verdict([1, 1, 1, 1, 2]);
+    expect(bad, bad.join("\n")).toHaveLength(1);
+    expect(cadenceReasons(bad).map((x) => x.rule)).toEqual(["the whole run's checkpoint total"]);
+    expect(verdict([0, 0, 0, 0, 1]), "a total of 1").toEqual([]);
+    expect(verdict([1, 0, 0, 0, 1]), "a total of 2").toEqual([]);
   });
   it("THE BOUND: partials <= completes + 1 per window; one more is red", () => {
     const base2: Baseline = { workloads: { w: { commits: 0, frames: { min: 0, max: 10 } } } };
@@ -492,7 +502,7 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     const all = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid)];
     const cadence = cadenceReasons(all);
     console.log(`FSYNC-COUNT period-50 caught by:\n${all.join("\n") || "(nothing)"}\nFSYNC-COUNT period-50 cadence rule(s): ${cadence.map((c) => c.rule).join(", ") || "(none)"}`);
-    // Ruling 11e9fcb4 (amended d54b3dad): at least ONE of the two cadence rules, never only a commits/frames reason.
+    // Ruling 11e9fcb4 (amended d54b3dad): at least ONE of the cadence rules, never only a commits/frames reason.
     expect(cadence, `a period trigger must be caught by a CADENCE rule; the verdict was:\n${all.join("\n")}`).not.toEqual([]);
   }, LIVE_TIMEOUT);
 
