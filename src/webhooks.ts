@@ -19,6 +19,7 @@ import { log } from "./logger.js";
 import type { WebhookEvent } from "./types.js";
 import { VERSION } from "./version.js";
 import { validateWebhookUrl } from "./url-safety.js";
+import { hostOnly } from "./url-host.js";
 import { broadcastDashboardEvent, type DashboardEvent } from "./transport/websocket.js";
 import { deliverPinnedPost } from "./webhook-delivery.js";
 
@@ -66,6 +67,14 @@ export interface WebhookPayload {
   capability?: string;
   routed_to?: string[];
   message_count?: number;
+}
+
+/**
+ * How a log line names a webhook: its id and its host, never the whole URL (src/url-host.ts). The full address is in the
+ * database and in the authenticated dashboard, under the same id.
+ */
+function named(webhookId: string, url: string): string {
+  return `webhook=${webhookId} host=${hostOnly(url)}`;
 }
 
 function hmac(payload: string, secret: string): string {
@@ -207,7 +216,7 @@ export function fireWebhooks(
   const payloadStr = JSON.stringify(payload);
 
   for (const hook of webhooks) {
-    log.debug(`[webhook] fire event=${event} → ${hook.url} delivery_id=${deliveryId}`);
+    log.debug(`[webhook] fire event=${event} → ${named(hook.id, hook.url)} delivery_id=${deliveryId}`);
     deliverWebhook(hook.id, hook.url, hook.secret, event, payloadStr, deliveryId, config.webhook_timeout_ms).catch((err: unknown) =>
       warnWebhookFailure(`delivery delivery_id=${deliveryId} webhook=${hook.id}`, err),
     );
@@ -263,7 +272,7 @@ async function deliverWebhook(
   }
   if (!safety.ok) {
     const reason = `DNS rebinding refusal at fire time: ${safety.reason}`;
-    log.warn(`[webhook] ${reason} url=${url}`); // stderr keeps the full detail
+    log.warn(`[webhook] ${reason} ${named(webhookId, url)}`); // the row gets the reason redacted
     // Terminal — no retry, attacker controls DNS so retrying feeds them.
     terminateWebhookRetry(row.id, reason, row.claim);
     return;
@@ -273,7 +282,7 @@ async function deliverWebhook(
     // Shouldn't happen — validateWebhookUrl returns ok only if it resolved
     // at least one IP. Defensive belt-and-suspenders.
     const reason = "no validated IP to pin for delivery (internal error)";
-    log.warn(`[webhook] ${reason} url=${url}`);
+    log.warn(`[webhook] ${reason} ${named(webhookId, url)}`);
     terminateWebhookRetry(row.id, reason, row.claim);
     return;
   }
@@ -303,7 +312,7 @@ async function deliverWebhook(
     deadlineAt,
   });
   if (res.error) {
-    log.warn(`[webhook] delivery error url=${url} pinned=${pinnedIp}: ${res.error}`);
+    log.warn(`[webhook] delivery error ${named(webhookId, url)} pinned=${pinnedIp}: ${res.error}`);
     recordFirstWebhookAttempt(row.id, row.claim, false, null, res.error);
     return;
   }
@@ -383,14 +392,14 @@ async function retryOne(
   }
   if (!safety.ok) {
     const reason = `DNS rebinding refusal on retry: ${safety.reason}`;
-    log.warn(`[webhook-retry] ${reason} url=${url}`); // stderr keeps the full detail
+    log.warn(`[webhook-retry] ${reason} ${named(webhookId, url)}`); // the row gets the reason redacted
     terminateWebhookRetry(logId, reason, claim);
     return;
   }
   const retryValidatedIps = safety.resolvedIps ?? [];
   if (retryValidatedIps.length === 0) {
     const reason = "no validated IP to pin for retry (internal error)";
-    log.warn(`[webhook-retry] ${reason} url=${url}`);
+    log.warn(`[webhook-retry] ${reason} ${named(webhookId, url)}`);
     terminateWebhookRetry(logId, reason, claim);
     return;
   }
@@ -429,11 +438,11 @@ async function retryOne(
   });
   if (res.error) {
     recordWebhookRetryOutcome(logId, false, null, res.error, claim);
-    log.debug(`[webhook-retry] log=${logId} url=${url} pinned=${pinnedIp} → error: ${res.error}`);
+    log.debug(`[webhook-retry] log=${logId} ${named(webhookId, url)} pinned=${pinnedIp} → error: ${res.error}`);
     return;
   }
   const status = res.statusCode ?? 0;
   const ok = status >= 200 && status < 300;
   recordWebhookRetryOutcome(logId, ok, status, ok ? null : `HTTP ${status}`, claim);
-  log.debug(`[webhook-retry] log=${logId} url=${url} pinned=${pinnedIp} → ${status} ${ok ? "(delivered)" : "(will retry or terminal)"}`);
+  log.debug(`[webhook-retry] log=${logId} ${named(webhookId, url)} pinned=${pinnedIp} → ${status} ${ok ? "(delivered)" : "(will retry or terminal)"}`);
 }

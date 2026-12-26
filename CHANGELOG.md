@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### BREAKING: the webhook tools name a webhook by its host
+
+- **Changed (BREAKING):** `register_webhook` (when it succeeds and when it refuses) and `list_webhooks` return `url_host`,
+  the host of the address, in place of `url`. It is null when the address does not parse. Nothing else in the answers
+  changes. For many services the full address is itself the credential, so no tool returns it: keep it yourself, or read
+  it in the dashboard, signed in. To tell apart two webhooks on one host, use their ids. Registering, delivering and
+  deleting work as before.
+- **Changed:** the relay's log lines about a webhook name it by its id and host, and the error of a refused redirect
+  names the hop and the host. A connection error may also show the IP and port it could not reach.
+- **Changed:** a call recorded with `RELAY_RECORD_TRAFFIC` (off by default) holds a webhook's address as scheme and host.
+  Replaying a recording from an older build shows a difference on the two tools above.
+- **Fixed (docs):** the descriptions of `list_webhooks` and `delete_webhook` now say who may call them: an agent with the
+  `webhooks` capability, for any webhook. The rule itself is unchanged. `register_webhook` names the error code it
+  returns for a refused address, `SSRF_REFUSED`.
+- **Security:** the audit log's plaintext column (`audit_log.params_summary`) no longer takes the first 40 characters of a
+  message's text, only its length. It names a webhook by its host, and leaves out a value of the wrong type. Rows already
+  written are not changed: they, and the backups that hold them, keep the start of a message's text and up to 80
+  characters of a webhook's address. The audit retention removes the rows (90 days by default; with
+  `RELAY_AUDIT_LOG_RETENTION_DAYS=0`, never). SECURITY.md said that `params_json` holds the full text; it does not, and
+  the section is corrected.
+
 ### Key rotation covers channel messages, and `--verify-clean` answers only what it has checked
 
 - **Fixed:** `relay re-encrypt` missed channel messages. They are encrypted like the other content, but the command
@@ -35,13 +56,23 @@
   too: only a shell expands it. So is a Windows path with no drive (`\folder`). **If you set one of these to a relative
   path, write the full path.**
 - **Where:** the server does not start (exit 2), the doorbell job does not start (exit 1), and every `relay` command
-  stops before it reads or changes anything (exit 78, used for nothing else). Each refused setting is named. Three
+  stops before it reads or changes anything (exit 78, used for nothing else). Each refused setting is named. Four
   things still run: a command's help (`relay help`, `relay <command> --help`), `relay where`, which answers with the
-  error, and `relay doctor`, which lists the settings to fix.
+  error, `relay doctor`, which lists the settings to fix, and `relay deploy-gate`, which judges the daemon's job and not
+  your shell.
 - **A typed path does not excuse the environment:** with a relative `RELAY_DB_PATH` set, a command stops even when it is
   given `--db-path`; the same goes for `--config`. With no relative setting in the environment, a relative path typed on
   the command line works as before.
 - **An empty typed `--config` is refused** (`--config=` or `--config ""`; exit 2). It is not taken for a path.
+- **Before you upgrade a daemon:** `relay deploy-gate`, run from the new build, checks `RELAY_CONFIG_PATH` and
+  `RELAY_ENCRYPTION_KEYRING_PATH` in the daemon's job too. It says FAIL when one is set to a path that is not full, or
+  differs from the plist. It prints these two by name, never their value.
+- **The gate also checks what the job starts** (macOS): the full path of `node`, then of a build's `dist/index.js`, then
+  flags the new build takes. A shell or a wrapper is CANNOT-VERIFY, because it can change a setting where the gate cannot
+  see it; before, such a job could get PASS. Flags the new build would refuse are a FAIL. A doorbell job is not covered:
+  check the path settings in its plist by hand.
+- **On Linux the gate could not read the daemon's open files** and answered FAIL for a daemon on the right DB. It reads
+  them now; a list that cannot be read is CANNOT-VERIFY.
 - **Changed:** the error for a config file or a keyring that cannot be read names the file or the setting and the reason,
   and quotes nothing of the content. The same holds for `relay doctor`.
 
@@ -95,6 +126,14 @@
   whose list has many bad entries now gets an error that names at most 10 of them.
 - **Security:** the two accepted `serveStatic` advisories are retired: GHSA-frvp-7c67-39w9 (fixed in 2.0.5) and
   GHSA-rmxm-3fg6-px4f (fixed in 2.1.3).
+
+### On Windows, spawn_agent accepts a drive-letter folder
+
+- **Fixed (Windows):** spawn_agent refused every `cwd` and `brief_file_path` that named a drive, because its input rule
+  took only paths that start with `/`. On Windows it now also takes `C:\folder\sub`: a drive letter, a colon, then names
+  with the same allowed characters as before, separated by backslashes. `C:/folder`, `C:folder`, a network path
+  (`\\host\share`) and a drive alone are refused. On macOS and Linux a drive-letter path is refused as before. A drive
+  letter that the user has mapped to a network share is accepted: the relay does not check what is behind a drive letter.
 
 ### Stricter folder check on Windows
 
