@@ -100,7 +100,7 @@ describe.runIf(process.platform === "win32" && WT_DIR !== "")("spawn_agent throu
   }
 
   // The only row with the real spawn's small env: without PATHEXT in it PowerShell did not find the stand-in. PowerShell
-  // also needs up to about 23 s there to find its own modules on a runner whose module cache was never saved. 90 s bounds
+  // also needs up to about 27 s there to find its own modules on a runner whose module cache was never saved. 90 s bounds
   // the wait; it is no speed bar.
   it("REAL WT: the spawned agent CLI is reached, in a folder named with a semicolon, with its whole kickstart and its name", async () => {
     spawnAgent();
