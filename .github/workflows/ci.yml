@@ -648,6 +648,18 @@ jobs:
         if: ${{ !cancelled() }}
         run: node tools/ci/require-rows-passed.mjs sec107-win.json "a bare cmd.exe started from the planted folder runs the PLANT" "auto (no RELAY_TERMINAL_APP), started from the PLANTED folder" "RELAY_TERMINAL_APP=powershell, started from the PLANTED folder" "RELAY_TERMINAL_APP=cmd, started from the PLANTED folder" "RELAY_TERMINAL_APP=cmd, into an agent folder holding plants" "RELAY_TERMINAL_APP=powershell, into an agent folder holding plants" "RELAY_TERMINAL_APP=cmd, into a folder named with" "RELAY_TERMINAL_APP=powershell, into a folder named with" "the spawn probe (is wt.exe installed?)" "the fleet view's node on PATH" "the dashboard focus action" "relay open's program" "a batch wt.cmd FIRST on PATH is never run" "the resolver answers ABSOLUTE system paths" "relay open with a URL holding &whoami" "a PATH entry EQUAL to the working folder" "a PATH entry UNDER the working folder" "a JUNCTION into the working folder" "a normal PATH entry is accepted, and the candidate" "reads the SAME version when PATH reaches this node" "a PATH candidate that is a FILE LINK to a program directly in the working folder" "RELAY_TERMINAL_APP=powershell maps to the cmd path"
 
+      # spawn_agent through a REAL Windows Terminal (it cut a plain script at the first ";", so the agent never started).
+      # The runner has none: a pinned portable release, checked by its SHA-256, is unpacked into the temp folder.
+      - name: "Windows Terminal, portable (pinned, checksummed)"
+        if: ${{ !cancelled() }}
+        run: node tools/ci/fetch-windows-terminal.mjs "${{ runner.temp }}/wt"
+      - name: "spawn_agent through a real Windows Terminal (Windows)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/spawn-windows-terminal.test.ts --reporter=verbose --reporter=json --outputFile.json=wt-win.json
+      - name: "spawn_agent through a real Windows Terminal: the rows PASSED (not skipped, not filtered away)"
+        if: ${{ !cancelled() }}
+        run: node tools/ci/require-rows-passed.mjs wt-win.json "the spawned agent CLI is reached, in a folder named with a semicolon" "the same script as a plain -Command never reaches the agent CLI"
+
   # REQUIRED CHECK. macOS launchd side-effect guard. The Ubuntu jobs structurally CANNOT catch a test that shells
   # to real `launchctl` — init.ts's daemon bootstrap is darwin-gated, so a `runInit` test that forgets
   # RELAY_SKIP_DAEMON silently installs a real launchd KeepAlive service + a :3777 daemon on a contributor's Mac

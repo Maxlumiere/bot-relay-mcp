@@ -5,10 +5,10 @@
 ### Windows Terminal gets the whole start script
 
 - **Fixed (Windows):** spawn_agent through Windows Terminal (`wt`, the first pick when it is installed) passed PowerShell
-  its script as plain text. Windows Terminal starts a new tab at every `;` in its arguments, so PowerShell should have
-  got only the text before the first one, and the rest opened as other tabs, while spawn_agent answered `ok: true`. The
-  script now goes encoded, the same one as through `cmd`, and a `;` in the folder's name is escaped. This was read in
-  Windows Terminal's source; it was not run with a real `wt`.
+  its script as plain text. Windows Terminal starts a new tab at every `;` in its arguments, so PowerShell got
+  only the text before the first one and the agent never started, while spawn_agent answered `ok: true` (measured with
+  Windows Terminal 1.25). The script now goes encoded, the same one as through `cmd`, and a `;` in the folder's name is
+  escaped.
 - **Changed (Windows):** encoding makes the script about 2.7 times longer. Through Windows Terminal, a
   `RELAY_SPAWN_KICKSTART` of more than about 11,000 characters now stops the spawn with an error that names the limit.
 

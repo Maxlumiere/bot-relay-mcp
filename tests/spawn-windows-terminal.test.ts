@@ -1,0 +1,112 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * spawn_agent through a REAL Windows Terminal. It starts a new tab at every unescaped ";" in its arguments, so a script
+ * passed as plain text is cut at its first one: the agent CLI was never reached (MEASURED on windows-2022 with Windows
+ * Terminal 1.25), while the spawn answered ok.
+ *
+ * Runs only where RELAY_TEST_WT_DIR names a folder with a portable Windows Terminal (CI's Windows job, through
+ * tools/ci/fetch-windows-terminal.mjs). The command's shape is asserted on every OS in tests/spawn-drivers.test.ts.
+ *
+ * The agent CLI is a stand-in claude.cmd that records its folder, its first argument and its agent name. The built
+ * relay (dist/) runs in a child process, as in tests/sec-107-windows-cwd-plant.test.ts.
+ */
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { spawn, spawnSync } from "child_process";
+import { fileURLToPath } from "url";
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const WT_DIR = process.env.RELAY_TEST_WT_DIR ?? "";
+const KICKSTART = "first; then the second; done";
+
+const CHILD_MJS = `import { pathToFileURL } from "node:url";
+const { spawnAgent } = await import(pathToFileURL(process.argv[2]).href);
+const r = spawnAgent({ name: "wt-agent", role: "probe", capabilities: [], cwd: process.argv[3] }, undefined, process.argv[4], "win32");
+process.stdout.write("\\nWT_JSON:" + JSON.stringify(r) + "\\n");
+`;
+
+describe.runIf(process.platform === "win32" && WT_DIR !== "")("spawn_agent through a real Windows Terminal", () => {
+  let bin: string;
+  let work: string;
+  let home: string;
+  let child: string;
+  let brief: string;
+  let marker: string;
+
+  beforeAll(() => {
+    // realpath: the runner's temp folder is a short (8.3) name, and the stand-in records the long one.
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "wt-real-")));
+    bin = path.join(root, "bin");
+    work = path.join(root, "semi;colon");
+    home = path.join(root, "home");
+    for (const d of [bin, work, home]) fs.mkdirSync(d);
+    marker = path.join(root, "claude.ran");
+    child = path.join(root, "child.mjs");
+    brief = path.join(root, "brief.md");
+    fs.writeFileSync(child, CHILD_MJS);
+    fs.writeFileSync(brief, "scope\n");
+    fs.writeFileSync(path.join(bin, "claude.cmd"), `@echo off\r\n(echo cwd=%CD%& echo arg=%~1& echo name=%RELAY_AGENT_NAME%) > "${marker}.tmp"\r\nmove /y "${marker}.tmp" "${marker}" > nul\r\n`);
+  });
+  beforeEach(() => fs.rmSync(marker, { force: true }));
+
+  /** Ends the processes started from OUR unpacked copy, by their program's folder: never another Windows Terminal. */
+  afterEach(() => {
+    const ps = path.join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const script = `Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${WT_DIR.replace(/'/g, "''")}\\', 'OrdinalIgnoreCase') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+    spawnSync(ps, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { timeout: 60_000 });
+  }, 70_000);
+
+  function env(extra: Record<string, string> = {}): Record<string, string> {
+    const e: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !/^path$/i.test(k) && !/^RELAY_/.test(k)) e[k] = v;
+    e.Path = `${bin};${WT_DIR};${process.env.Path ?? process.env.PATH ?? ""}`;
+    return { ...e, RELAY_HOME: home, RELAY_CONFIG_PATH: path.join(home, "config.json"), RELAY_TERMINAL_APP: "wt", RELAY_SPAWN_KICKSTART: KICKSTART, ...extra };
+  }
+  /** spawn_agent's own result, from the built relay in a child process. */
+  function spawnAgent(extra: Record<string, string> = {}): { ok: boolean; driverName: string; dryRunCommand?: { exec: string; args: string[] } } {
+    const r = spawnSync(process.execPath, [child, path.join(REPO, "dist", "spawn", "dispatcher.js"), work, brief], { env: env(extra), encoding: "utf-8", timeout: 60_000 });
+    const line = (r.stdout ?? "").split("\n").find((l) => l.startsWith("WT_JSON:"));
+    if (!line) throw new Error(`the child gave no result (status ${r.status}): ${r.stdout} ${r.stderr}`);
+    return JSON.parse(line.slice("WT_JSON:".length));
+  }
+  /** Waits for the stand-in; its record, or null when it did not run in `ms`. */
+  async function reached(ms: number): Promise<{ record: string[] | null; ms: number }> {
+    const t0 = Date.now();
+    while (!fs.existsSync(marker) && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 200));
+    return { record: fs.existsSync(marker) ? fs.readFileSync(marker, "utf-8").split(/\r?\n/).filter(Boolean).map((l) => l.trimEnd()) : null, ms: Date.now() - t0 };
+  }
+  function start(exec: string, args: string[]): void {
+    const c = spawn(exec, args, { env: env(), detached: true, stdio: "ignore" });
+    c.on("error", (err) => process.stderr.write(`[wt] ${err}\n`));
+    c.unref();
+  }
+
+  // The real spawn passes a small env, and PowerShell then needs up to about 23 s to find its own modules on a runner
+  // whose module cache was never saved. 90 s bounds the wait; it is no speed bar.
+  it("REAL WT: the spawned agent CLI is reached, in a folder named with a semicolon, with its whole kickstart and its name", async () => {
+    const r = spawnAgent();
+    expect([r.ok, r.driverName]).toEqual([true, "wt"]);
+    const got = await reached(90_000);
+    process.stderr.write(`[wt] the real spawn reached the agent CLI: ${got.record !== null} after ${got.ms} ms\n`);
+    expect(got.record).toEqual([`cwd=${work}`, `arg=${KICKSTART}`, "name=wt-agent"]);
+  }, 180_000);
+
+  it("REAL WT CONTROL: the same script as a plain -Command never reaches the agent CLI; encoded, with the same env, it does", async () => {
+    const { exec, args } = spawnAgent({ RELAY_SPAWN_DRY_RUN: "1" }).dryRunCommand!;
+    expect(args[args.length - 2]).toBe("-EncodedCommand");
+    start(exec, args);
+    const encoded = await reached(60_000);
+    expect(encoded.record, "encoded: reached").not.toBeNull();
+    fs.rmSync(marker, { force: true });
+    start(exec, [...args.slice(0, -2), "-Command", Buffer.from(args[args.length - 1], "base64").toString("utf16le")]);
+    const wait = Math.max(15_000, encoded.ms * 5);
+    process.stderr.write(`[wt] encoded: ${encoded.ms} ms; the plain script gets ${wait} ms\n`);
+    expect((await reached(wait)).record, "plain: Windows Terminal cut it").toBeNull();
+  }, 480_000);
+});
