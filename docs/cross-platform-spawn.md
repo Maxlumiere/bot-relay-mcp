@@ -74,13 +74,13 @@ TypeScript-native driver. Tries two terminal hosts in order: Windows Terminal, t
 | `wt.exe` | Windows Terminal (Win10 21H2+, Win11 default) | `<wt.exe> -d <cwd> <powershell.exe> -NoExit -Command "[vault prelude] Set-Location -LiteralPath '<cwd>'; claude"` |
 | `cmd.exe` | Fallback, always present | `<cmd.exe> /K <powershell.exe> -NoExit -EncodedCommand <the same script, base64 UTF-16LE>` |
 
-**powershell.exe is not launched on its own.** Started detached, as every terminal is, a lone powershell.exe never reached the agent CLI on a Windows Server 2022 runner (MEASURED; not measured on a desktop), while cmd running the same PowerShell inside it did. So `RELAY_TERMINAL_APP=powershell` is still accepted, but it maps to the cmd path, and the relay logs one warning per spawn saying so (at the `warn` level: `RELAY_LOG_LEVEL=error` hides it).
+**powershell.exe is not launched on its own.** Started detached, as every terminal is, a lone powershell.exe never reached the agent CLI on a Windows Server 2022 runner (MEASURED; not measured on a desktop), while cmd running the same PowerShell inside it did. So `RELAY_TERMINAL_APP=powershell` is still accepted, but it maps to the cmd path (Windows Terminal when `cmd.exe` is missing), and the relay logs one warning per spawn naming the program it picked (at the `warn` level: `RELAY_LOG_LEVEL=error` hides it).
 
 **Programs by absolute path (#107):** each `<program>` above is an absolute path, never a bare name, because Windows looks for a bare name in the working folder before PATH. `powershell.exe` and `cmd.exe` come from `%SystemRoot%\System32`. `wt.exe` comes from PATH, walking only drive-rooted entries: the working folder, relative and UNC entries are skipped, and only the exact `wt.exe` is taken (never a `wt.cmd` or `wt.bat`). The cmd sub-driver passes the script encoded, so cmd parses no folder name: a folder named with `&`, `%` or `^` is entered literally.
 
 `-NoExit` / `/K` keep the terminal window open after `claude` finishes — matches the other-platform convention where the emulator stays around as a workbench window.
 
-**Forward-slash CWD normalization:** paths like `C:/work/project` are converted to `C:\work\project` before invocation. The zod-level allowlist still applies.
+**Folder names:** `cwd` and `brief_file_path` take `C:\work\project`, with backslashes, or a path that starts with `/`, which is read on the current drive (`/work/project` becomes `\work\project`). `C:/work/project` is refused by the input rule, and so is any character outside letters, digits, `_`, `.`, `-`, space and the separator, apart from the colon after the drive letter. A drive letter that the user has mapped to a network share is accepted: the relay does not check what is behind a drive letter.
 
 **Defense-in-depth quote escape (v1.9.1):** the PowerShell script's `Set-Location -LiteralPath '<cwd>'` embedding doubles any `'` in cwd using PowerShell's own escape rule (`''`). Today zod rejects `'` in cwd outright; this escape is a defense-in-depth measure for any future schema relaxation.
 
@@ -104,7 +104,7 @@ Force a specific sub-driver (useful for testing or mixed environments):
 ```bash
 RELAY_TERMINAL_APP=xterm claude         # Linux: force xterm even if GNOME is present
 RELAY_TERMINAL_APP=tmux claude          # Linux: force headless-style session
-RELAY_TERMINAL_APP=powershell claude    # Windows: skip wt.exe, use PowerShell
+RELAY_TERMINAL_APP=powershell claude    # Windows: skip wt.exe, use PowerShell inside cmd
 ```
 
 Override values are allowlist-checked (no arbitrary shell injection via env var). Unknown values fall through to auto-detect with a stderr warning.

@@ -918,6 +918,22 @@ describe("INV-DB-01 slice 4, Codex #401 R1 P1-3 (ruled): native openers during a
     expect(readOther(dbPath).rows, "the foreign commit is still in the file (never overwritten)").toEqual(["a", "foreign"]);
   }, 60_000);
 
+  // Called directly: a changed row also changes a byte, and the byte check speaks first.
+  it("the converter's row counts cover a table whose name only looks like one of SQLite's own (`_` is a wildcard in LIKE)", async () => {
+    makeDb(dbPath, 0, ["a"], "DELETE");
+    const own = new Database(dbPath);
+    own.exec("CREATE TABLE sqliteXcontent (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)"); // and SQLite's own sqlite_sequence
+    own.exec("INSERT INTO sqliteXcontent (v) VALUES ('b'), ('c')");
+    own.close();
+    const SQL = await (await import("sql.js")).default();
+    const img = new SQL.Database(fs.readFileSync(dbPath));
+    try {
+      expect((await convertMod()).inventory(img)).toEqual({ integrity: "ok", counts: { kept: 1, sqliteXcontent: 2 } });
+    } finally {
+      img.close();
+    }
+  }, 60_000);
+
   it("Codex #401 R2 P1 (ruled), the byte check alone: a foreign UPDATE (the row counts unchanged) landing before the first header write is a FAILURE too, the updated value still in the file (mutation r2a survived the INSERT row: its counts check also refuses)", async () => {
     makeDb(dbPath, 0, ["a", "b"], "DELETE");
     writeCfg({});

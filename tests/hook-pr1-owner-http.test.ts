@@ -31,6 +31,7 @@ import { sandboxEnv } from "./_helpers/sandbox-env.js";
 import { runHookRealBudgetAsync, REAL_BUDGET_OPTIN } from "./_helpers/hook-real-budget.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
+import { lanPortAnswer } from "./_helpers/lan-port-check.js";
 import * as guard from "./_setup/live-relay-guard.mjs";
 import { settleBetweenSaves, snapshotBetweenSaves } from "./_helpers/guard-through-save.js";
 
@@ -825,8 +826,9 @@ describe("hook PR 1 (Q9): a main listener 127.0.0.1 cannot reach → the loopbac
     expect(r.sealedOk, "its answer is sealed with the record's key").toBe(true);
     expect(r.text).toContain("pr1 peek-listener mail");
     if (host === LAN_V4) {
-      const off = await fetch(`http://${LAN_V4}:${rec.port}${PEEK}`, { method: "POST", body: "{}" }).then((x) => x.status, () => "refused");
-      expect(off, "the peek listener is bound to 127.0.0.1 only").toBe("refused");
+      const off = await lanPortAnswer({ lan: LAN_V4!, peekPort: rec.port, mainPort: d.port });
+      console.log(`[lan-port] ${off.line}`);
+      expect(off.ok, `the peek listener is bound to 127.0.0.1 only: ${off.line}`).toBe(true);
     }
     await stopDaemon(d.child);
   }
