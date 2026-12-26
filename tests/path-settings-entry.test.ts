@@ -208,7 +208,7 @@ describe("relay: what is exempt", () => {
       const r = await run(RELAY_BIN, ["where", "--json", ...typed], ALL);
       const { kind, reason } = JSON.parse(r.out).resolution as { kind: string; reason: string };
       expect(kind).toBe("error");
-      expect(NAMES.filter((n) => reason.includes(`${n} "`))).toEqual(NAMES);
+      expect(reason.split("; ").map((part) => part.split(" ")[0])).toEqual(NAMES);
       expect(reason).not.toMatch(/[\r\n]/);
       expect(r.status).toBe(1);
     }
