@@ -40,12 +40,16 @@ export function escapeSingleQuotesPosix(raw: string): string {
  * single-quoted PowerShell string literal. PowerShell's own rule:
  *   'it''s'  →  it's
  *
+ * PowerShell reads U+2018, U+2019, U+201A and U+201B as a single quote too, and
+ * of two in a row it keeps the first. So each of the five is doubled with
+ * ITSELF, and the text comes back unchanged. The one copy: focus uses it too.
+ *
  * Today the zod schema forbids `'` in cwd so this is also a no-op on
  * legitimate input. v1.9.1 defense-in-depth for the Windows powershell
  * driver's `Set-Location -LiteralPath '<cwd>'` path.
  */
 export function escapeSingleQuotesPowershell(raw: string): string {
-  return raw.replace(/'/g, `''`);
+  return raw.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&");
 }
 
 /**
@@ -239,10 +243,11 @@ export function buildChildEnv(
 ): Record<string, string> {
   const out: Record<string, string> = {};
 
-  // System essentials — different names on Windows vs POSIX.
+  // System essentials — different names on Windows vs POSIX. PATHEXT: without it PowerShell takes only .CPL as a program's
+  // extension and does not find claude.cmd (cmd sets a default of its own).
   const passThrough: string[] =
     platform === "win32"
-      ? ["PATH", "SYSTEMROOT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "LANG"]
+      ? ["PATH", "PATHEXT", "SYSTEMROOT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "LANG"]
       : ["PATH", "HOME", "LANG", "TERM", "SHELL", "USER"];
 
   for (const key of passThrough) {
