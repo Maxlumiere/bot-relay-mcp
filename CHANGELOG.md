@@ -27,6 +27,78 @@
   and when there is no DB at the path (it used to create one). `--verify-clean` also exits 2 for a KEY_ID that is not in
   the keyring, so ask before you remove the key.
 
+### BREAKING (5.0.0): the relay's path settings must be full paths
+
+- **Security (BREAKING):** `RELAY_HOME`, `RELAY_DB_PATH`, `RELAY_CONFIG_PATH` and `RELAY_ENCRYPTION_KEYRING_PATH` are
+  refused when they are relative. Each process has its own working folder, so a relative value named a different
+  mailbox, config or key file in each one, and whoever wrote that folder chose it. A `~` in a config file is relative
+  too: only a shell expands it. So is a Windows path with no drive (`\folder`). **If you set one of these to a relative
+  path, write the full path.**
+- **Where:** the server does not start (exit 2), the doorbell job does not start (exit 1), and every `relay` command
+  stops before it reads or changes anything (exit 78, used for nothing else). Each refused setting is named. Three
+  things still run: a command's help (`relay help`, `relay <command> --help`), `relay where`, which answers with the
+  error, and `relay doctor`, which lists the settings to fix.
+- **A typed path does not excuse the environment:** with a relative `RELAY_DB_PATH` set, a command stops even when it is
+  given `--db-path`; the same goes for `--config`. With no relative setting in the environment, a relative path typed on
+  the command line works as before.
+- **An empty typed `--config` is refused** (`--config=` or `--config ""`; exit 2). It is not taken for a path.
+
+### The release gate no longer reads a present tarball file as missing
+
+- **Fixed (gate):** the "npm pack contents" step checks for each required file with no pipe. It piped the pack
+  listing into `grep -q` under `set -o pipefail`. Once the listing outgrew a pipe's buffer, the early match killed the
+  writer, and pipefail reported the file as missing. That could fail the gate at random.
+
+### An answer's text never starts a line of its own at session start
+
+- **Fixed (security):** the SessionStart hook (`hooks/check-relay.sh`) prints into the agent's context. Eight places
+  printed text from an answer there with no check, or with only a partial one, so that text could pass as the hook's own
+  verdict line: the resolver's fault reason and its flat-DB warning, the window's bind announcement, the doorbell lines,
+  the opt-in team map, the register reply's `error_code`, the configured relay path in the RELAY MUTE banner, and the
+  error text of the relay-config self-check. Each is now a value from a closed list, an integer, a name held to the relay's agent-name pattern, one line of printable text, or a fixed text.
+- **Changed:** a resolver fault shows a fixed text that names the fix, then points at `relay where`; the resolver's own
+  words go to stderr. An `error_code` the relay does not have reads `unknown-error`.
+- **Fixed:** the hook showed at most 7 doorbell lines and dropped the rest in silence, but the relay can print 9. It shows
+  9, and says so when it drops any.
+- **Fixed (security):** the hook prints a value with `printf`, never `echo`. With bash's `xpg_echo` on, which the environment
+  can cause, `echo` turned a printable backslash-n in a checked value into a line break.
+- **New lines:** a bind announcement or doorbell line that is too long, or is not one the relay prints, is withheld, and a
+  fixed line says so. The team map counts the names it withheld.
+
+### A value on the hooks' verdict line cannot end its field or split the line
+
+- **Fixed (security):** a path, a port or another program's text on a `[RELAY] VERDICT=` line could hold a double quote
+  and start a field of its own, or a NEL, U+2028 or U+2029, where some readers split a line. In every hook, each of
+  these characters in such a value now becomes `?`. The wake-coverage line stays on one line the same way.
+- **Changed:** the WRONG INSTANCE banner and the Stop hook's watch re-arm text withhold a DB path that is not one line,
+  and say so.
+- **Fixed (security):** every other status line the hooks print with a value in it, on stdout or stderr, is one line too.
+  It is cut after 2048 bytes and says so. Mail, tasks, the team map and the watch re-arm text keep their own rules. A
+  very long value could use up a hook's whole time.
+- **Changed:** the command shown to release a dead binding puts the path in single quotes, so a shell runs nothing in it.
+- **Fixed:** the Stop hook withheld its re-arm command for a path with a no-break space. It gives it now, and when it
+  withholds one it names the part: the DB path or the relay CLI's.
+- **Fixed:** a doorbell policy line that named very many agents was withheld whole as too long. It names at most five,
+  then "+N more".
+- **Fixed:** when the relay process that owns a wasm database had answered, but the Stop or PostToolUse hook's own step
+  that reads the answer was cut or skipped for want of time, the verdict blamed the answer. It now names the step. That
+  step may take 2 s, not 1 s, where the hook's time budget has them left.
+
+### The versions an install gets are the versions we test: `@hono/node-server` 2.x, MCP SDK 1.32.3
+
+- **Changed:** the `@hono/node-server` override is gone from both manifests, and both lockfiles have 2.1.13. An override
+  applies only in this repository, so the relay was tested on 1.x while an install already resolved 2.x. For an install
+  nothing changes. 2.x needs node 20 or later; the relay requires 22.
+- **Changed:** the `@modelcontextprotocol/sdk` floor is `~1.32.3`, the version an install already resolved. A request
+  whose list has many bad entries now gets an error that names at most 10 of them.
+- **Security:** the two accepted `serveStatic` advisories are retired: GHSA-frvp-7c67-39w9 (fixed in 2.0.5) and
+  GHSA-rmxm-3fg6-px4f (fixed in 2.1.3).
+
+### Stricter folder check on Windows
+
+- **Security (Windows):** spawn_agent checks `cwd` and `brief_file_path` more strictly, before anything is registered or
+  read. With no `cwd`, your own profile folder is used as before. macOS and Linux are unchanged.
+
 ### Relay mail reaches a session inside a frame, under the relay's notice
 
 - **Security:** the SessionStart hook prints pending mail inside a frame another agent cannot forge. The block opens
@@ -46,8 +118,9 @@
   Server 2022 runner, while `cmd` running the same PowerShell did. PowerShell was the automatic pick whenever Windows
   Terminal was absent, so on such a host spawn_agent could start nothing. Whether a desktop session behaves the same
   was not measured.
-- **Changed:** `RELAY_TERMINAL_APP=powershell` is still accepted. It now uses the `cmd` path, and the relay logs one
-  warning per spawn saying so (at the `warn` level, so `RELAY_LOG_LEVEL=error` hides it).
+- **Changed:** `RELAY_TERMINAL_APP=powershell` is still accepted. It now uses the `cmd` path, or
+  `wt` when `cmd.exe` is missing, and the relay logs one warning per spawn naming the program it picked (at the `warn`
+  level, so `RELAY_LOG_LEVEL=error` hides it).
 - **Changed:** a long kickstart now needs Windows Terminal. Without `wt`, a `RELAY_SPAWN_KICKSTART` that would push
   cmd's command line past its 8191 characters stops the spawn with an error that names Windows Terminal. Before, such
   a host got the PowerShell path, which cmd's line limit does not bind.
@@ -110,7 +183,7 @@
   `parse5` comes in through `@vscode/vsce`, the packaging tool, whose own range (`^8.0.1`) admits the fix: no override.
   Development only: neither package is in the extension's bundle or in the npm package.
 
-### `@hono/node-server` 1.19.20
+### `@hono/node-server` 1.19.20 (then 2.x, above)
 
 - **Security:** the `@hono/node-server` override floor rises to `^1.19.20` in both manifests. 1.19.20 fixes six advisories.
   Four are in the request listener that serves the legacy `/mcp` door: GHSA-fc93-c74h-77mv (when writing a response

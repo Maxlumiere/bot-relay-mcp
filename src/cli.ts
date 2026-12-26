@@ -21,6 +21,7 @@
  * This module is a PURE function — no I/O, no process.exit, no side effects.
  * The caller (src/index.ts) decides whether to log, exit, or mutate env.
  */
+import path from "path";
 import { VERSION } from "./version.js";
 
 export interface CliFlags {
@@ -139,6 +140,8 @@ export function parseCliFlags(argv: readonly string[]): CliParseResult {
       case "--config": {
         const r = take(argv, i);
         if (!r) return errorResult("Missing value for --config. Expected a file path.");
+        // Resolved, "" is the working folder: the server would pass over its config file and start on defaults.
+        if (r.value.length === 0) return errorResult("Invalid value for --config: empty string.");
         flags.config = r.value;
         i += r.skip;
         break;
@@ -240,7 +243,7 @@ export function applyCliToEnv(
   if (flags.host !== undefined) env.RELAY_HTTP_HOST = flags.host;
   sources.http_host = classify("http_host", "RELAY_HTTP_HOST", flags.host, "http_host");
 
-  if (flags.config !== undefined) env.RELAY_CONFIG_PATH = flags.config;
+  if (flags.config !== undefined) env.RELAY_CONFIG_PATH = path.resolve(flags.config); // typed, so it names the folder the operator is in
   sources.config_path = classify(
     "config_path",
     "RELAY_CONFIG_PATH",

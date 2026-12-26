@@ -30,6 +30,7 @@ import { randomUUID } from "crypto";
 import { KEY_ID_SEPARATOR } from "../token-lookup.js";
 import { storedCiphertexts } from "../backup-secrets.js";
 import { classifyStored } from "../encryption.js";
+import { useTypedDbPath } from "./_instance-db.js";
 
 /**
  * The encrypted columns the migration MOVES; table_name values map to this list. --verify-clean does not count from
@@ -144,7 +145,7 @@ export async function run(argv: string[]): Promise<number> {
     return 0;
   }
 
-  if (args.dbPath) process.env.RELAY_DB_PATH = args.dbPath;
+  if (args.dbPath) useTypedDbPath(args.dbPath);
 
   let db: any;
   let dbPath: string;
