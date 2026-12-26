@@ -9349,8 +9349,8 @@ export function getWebhooksForEvent(event: string, fromAgent: string, toAgent: s
  *   5. bcrypt hash prefix → <bcrypt>
  *   6. Long alnum/_=.- tokens (20–128 chars) → <token>
  * Token pattern is broad; it runs LAST so earlier patterns got a chance
- * to replace their substrings first. log.warn (stderr) always keeps the
- * full original so operators can still diagnose.
+ * to replace their substrings first. log.warn (stderr) keeps the reason
+ * unredacted, and names the webhook by its id and host (src/webhooks.ts).
  */
 export function redactErrorMessage(raw: string | null): string | null {
   if (raw === null) return null;

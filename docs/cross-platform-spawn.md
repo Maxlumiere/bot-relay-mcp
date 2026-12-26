@@ -80,7 +80,7 @@ TypeScript-native driver. Tries two terminal hosts in order: Windows Terminal, t
 
 **Windows Terminal and `;`:** Windows Terminal starts a new tab at every `;` in its arguments unless a backslash precedes it. The encoded script holds none, and one in the folder's name is passed as `\;`.
 
-**How long a kickstart can be:** encoding makes the script about 2.7 times longer. Through cmd (an 8,191-character line) the whole script may be about 2,800 characters, and through Windows Terminal (32,767) about 11,900. A `RELAY_SPAWN_KICKSTART` that does not fit stops the spawn with an error naming the limit.
+**How long a kickstart can be:** encoding makes the script about 2.7 times longer. Through cmd (an 8,191-character line) the whole script may be about 2,800 characters, and through Windows Terminal (32,767) about 11,900. When a brief enables the kickstart, a `RELAY_SPAWN_KICKSTART` that does not fit stops the spawn with an error naming the limit.
 
 **powershell.exe is not launched on its own.** Started detached, as every terminal is, a lone powershell.exe never reached the agent CLI on a Windows Server 2022 runner (MEASURED; not measured on a desktop), while cmd running the same PowerShell inside it did. So `RELAY_TERMINAL_APP=powershell` is still accepted, but it maps to the cmd path (Windows Terminal when `cmd.exe` is missing), and the relay logs one warning per spawn naming the program it picked (at the `warn` level: `RELAY_LOG_LEVEL=error` hides it).
 
@@ -90,7 +90,7 @@ TypeScript-native driver. Tries two terminal hosts in order: Windows Terminal, t
 
 **Forward-slash CWD normalization:** paths like `C:/work/project` are converted to `C:\work\project` before invocation. The zod-level allowlist still applies.
 
-**Defense-in-depth quote escape (v1.9.1):** the PowerShell script's `Set-Location -LiteralPath '<cwd>'` embedding doubles any `'` in cwd using PowerShell's own escape rule (`''`). Today zod rejects `'` in cwd outright; this escape is a defense-in-depth measure for any future schema relaxation.
+**Defense-in-depth quote escape (v1.9.1):** the PowerShell script's `Set-Location -LiteralPath '<cwd>'` embedding doubles any single quote in cwd, straight or curly, with itself: PowerShell's own escape rule (`''`). Today zod rejects `'` in cwd outright; this escape is a defense-in-depth measure for any future schema relaxation.
 
 **Install check (manual):**
 

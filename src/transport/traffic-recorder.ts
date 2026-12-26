@@ -18,6 +18,7 @@
  *   - Sensitive fields (tokens, passwords, secrets) redacted at capture
  *     time via `redactArgs` + `redactResponse` helpers. Reuses the
  *     token-field allowlist from existing params_summary redaction.
+ *     A webhook's address is recorded as scheme + host (`withoutAddress`).
  *   - Log file is append-only. Operator is responsible for rotation.
  *     Defensive cap: recorder ABORTS cleanly when the log file exceeds
  *     1 GB (guards against runaway disk fill).
@@ -32,6 +33,7 @@
 import fs from "fs";
 import path from "path";
 import { log, redactSecrets } from "../logger.js";
+import { hostOnly } from "../url-host.js";
 
 const MAX_LOG_BYTES = 1024 * 1024 * 1024; // 1 GB
 
@@ -113,6 +115,16 @@ function redact(value: unknown): unknown {
 }
 
 /**
+ * register_webhook's `url` may itself be the credential (src/url-host.ts): record its scheme and host only. That still
+ * passes the tool's schema, so the call can be replayed. Only this tool: a `url` elsewhere is not a webhook's address.
+ */
+function withoutAddress(tool: string, args: unknown): unknown {
+  if (tool !== "register_webhook" || args === null || typeof args !== "object" || !("url" in args)) return args;
+  const host = hostOnly(args.url);
+  return { ...args, url: host === null ? "<REDACTED>" : `${new URL(String(args.url)).protocol}//${host}/` };
+}
+
+/**
  * Record one MCP call. No-op when disabled. Never throws.
  */
 export function recordCall(entry: {
@@ -142,7 +154,7 @@ export function recordCall(entry: {
     const line = JSON.stringify({
       ts: new Date().toISOString(),
       tool: entry.tool,
-      args: redact(entry.args),
+      args: redact(withoutAddress(entry.tool, entry.args)),
       response: redact(entry.response),
       transport: entry.transport,
       source_ip: entry.source_ip ?? null,
