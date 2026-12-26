@@ -180,9 +180,9 @@ foreach ($c in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Lan
     expect(got).toEqual({ errors: 0, args: [QUOTES] });
   }, 180_000);
 
-  // The only row with the real spawn's small env: without PATHEXT in it PowerShell did not find the stand-in. PowerShell
-  // also needs up to about 27 s there to find its own modules on a runner whose module cache was never saved. 90 s bounds
-  // the wait; it is no speed bar.
+  // The only row with the real spawn's small env: without PATHEXT in it PowerShell did not find the stand-in. Before
+  // the script loaded its module by full path, PowerShell also searched for it there, up to about 27 s on a runner whose
+  // module cache was never saved. 90 s bounds the wait; it is no speed bar, so the row prints its time.
   it("REAL WT: the spawned agent CLI is reached, in a folder named with a semicolon, with its whole kickstart and its name", async () => {
     spawnAgent();
     const got = await reached(90_000);
