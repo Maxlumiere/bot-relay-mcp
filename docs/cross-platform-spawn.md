@@ -86,7 +86,7 @@ TypeScript-native driver. Tries two terminal hosts in order: Windows Terminal, t
 
 `-NoExit` / `/K` keep the terminal window open after `claude` finishes — matches the other-platform convention where the emulator stays around as a workbench window.
 
-**Forward-slash CWD normalization:** paths like `C:/work/project` are converted to `C:\work\project` before invocation. The zod-level allowlist still applies.
+**Folder names:** `cwd` and `brief_file_path` take `C:\work\project`, with backslashes, or a path that starts with `/`, which is read on the current drive (`/work/project` becomes `\work\project`). `C:/work/project` is refused by the input rule, and so is any character outside letters, digits, `_`, `.`, `-`, space and the separator, apart from the colon after the drive letter. A drive letter that the user has mapped to a network share is accepted: the relay does not check what is behind a drive letter.
 
 **Defense-in-depth quote escape (v1.9.1):** the PowerShell script's `Set-Location -LiteralPath '<cwd>'` embedding doubles any single quote in cwd, straight or curly, with itself: PowerShell's own escape rule (`''`). Today zod rejects `'` in cwd outright; this escape is a defense-in-depth measure for any future schema relaxation.
 

@@ -70,6 +70,14 @@ function started(db: CompatDatabase, opts = {}): CheckpointWorker {
   return w;
 }
 /**
+ * The hung-worker rows' limit. The heartbeat clock starts at LAUNCH, so the limit also covers the thread's own start: at
+ * 300 ms a slow runner's worker was ended before it reported open. The watchdog looks every HANG_MS / 4.
+ */
+const HANG_MS = 3_000;
+/** Waits for the hanging body to report open; when it does not, the failure names the worker's state, reason and age. */
+const reportedOpen = (w: CheckpointWorker) =>
+  until(() => w.state() === "running", 10_000, () => `the hanging body reported open (state ${w.state()}, why ${w.why()}, ${Date.now() - w.launches()[0]} ms since the first launch)`);
+/**
  * The daemon connection behind a proxy that can REFUSE chosen pragma statements (a planted failure), and that records
  * every pragma statement it was given, in order.
  */
@@ -486,10 +494,10 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
 
   it("A2 A HUNG worker (no heartbeat for hangMs) is terminated, and the daemon checkpoints on its own again", async () => {
     const { db, file } = daemonDb();
-    const w = started(db, { workerUrl: path.join(FIX, "thread-hang.mjs"), hangMs: 300, backoffMs: 60_000 });
-    await until(() => w.state() === "running", 10_000, "the hanging body reported open");
+    const w = started(db, { workerUrl: path.join(FIX, "thread-hang.mjs"), hangMs: HANG_MS, backoffMs: 60_000 });
+    await reportedOpen(w);
     expect([autockpt(db), nativeHandleCount(file)]).toEqual([0, 2]);
-    await until(() => w.state() === "restarting", 5_000, "the hang detected");
+    await until(() => w.state() === "restarting", 10_000, "the hang detected");
     expect(autockpt(db)).toBe(1000);
     await until(() => nativeHandleCount(file) === 1, 5_000, "the hung thread gone, its reservation released");
   });
@@ -1028,9 +1036,9 @@ describe("REVIEW R2 (ruling 11e9fcb4): a hung worker's health is its CONFIRMED p
     const fifo = hangFifo();
     const { db, file } = daemonDb();
     const warns = spyLog("warn");
-    const w = started(db, { workerUrl: path.join(FIX, "thread-hang-native.mjs"), hangMs: 300, backoffMs: 60_000 });
+    const w = started(db, { workerUrl: path.join(FIX, "thread-hang-native.mjs"), hangMs: HANG_MS, backoffMs: 60_000 });
     fifo.releaseAfterStop();
-    await until(() => w.state() === "running", 10_000, "the hanging body reported open");
+    await reportedOpen(w);
     await until(() => warns.lines().some((l) => /no heartbeat/.test(l)), 10_000, "the hang detected");
     await sleep(100); // the thread is blocked in the kernel: it cannot have exited
     expect(nativeHandleCount(file), "the thread has not exited (its reservation stands)").toBe(2);
@@ -1048,9 +1056,9 @@ describe("REVIEW R2 (ruling 11e9fcb4): a hung worker's health is its CONFIRMED p
     const { db: raw } = daemonDb();
     const p = plantPragma(raw, /wal_autocheckpoint = 1000/);
     const warns = spyLog("warn");
-    const w = started(p.db, { workerUrl: path.join(FIX, "thread-hang-native.mjs"), hangMs: 300, backoffMs: 60_000 });
+    const w = started(p.db, { workerUrl: path.join(FIX, "thread-hang-native.mjs"), hangMs: HANG_MS, backoffMs: 60_000 });
     fifo.releaseAfterStop();
-    await until(() => w.state() === "running", 10_000, "the hanging body reported open");
+    await reportedOpen(w);
     p.on();
     await until(() => warns.lines().some((l) => /no heartbeat/.test(l)), 10_000, "the hang detected");
     setProcessCheckpointWorker(w);
