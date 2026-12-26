@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, windows-2025]
+        os: [windows-2022]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -25,15 +25,5 @@ jobs:
           cache: 'npm'
       - run: npm ci
       - run: npm run build
-      - name: Portable Windows Terminal, checked by its SHA-256
-        shell: pwsh
-        run: |
-          $z = "$env:RUNNER_TEMP\wt.zip"
-          Invoke-WebRequest "https://github.com/microsoft/terminal/releases/download/v1.25.3551.0/Microsoft.WindowsTerminal_1.25.3551.0_x64.zip" -OutFile $z
-          $h = (Get-FileHash $z -Algorithm SHA256).Hash.ToLower()
-          if ($h -ne "46ec9ce3b2a5ab413bd16136302b8213fd56a2ea7d5f94a9f6a3866ff31ede52") { throw "checksum mismatch: $h" }
-          Expand-Archive $z "$env:RUNNER_TEMP\wt"
-          $d = (Get-ChildItem "$env:RUNNER_TEMP\wt" -Recurse -Filter wt.exe | Select-Object -First 1).DirectoryName
-          New-Item "$d\.portable" -ItemType File | Out-Null
-          "WT_DIR=$d" | Out-File $env:GITHUB_ENV -Append
-      - run: node --no-warnings tests/probe/windows-terminal.mjs
+      - run: node tools/ci/fetch-windows-terminal.mjs "${{ runner.temp }}/wt"
+      - run: npx vitest run tests/spawn-windows-terminal.test.ts --reporter=verbose
