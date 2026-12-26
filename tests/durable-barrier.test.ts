@@ -1124,7 +1124,8 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
 
   it("RETURN TO SERVICE (ruling fd2f1ff6 (2)): after a REFUSED close (no forExit) the barrier serves again: once the hung sync settles, a NEW durable() resolves and its gated effect fires", { timeout: 15_000 }, async () => {
     const db = dbm.getDb() as any;
-    const h = await hungBarrier(db);
+    // Every sync pauses, so the new durable() waits for the rest of the first pause plus a whole second one, inside the 5 s deadline.
+    const h = await hungBarrier(db, { pauseMs: 1_500 });
     expect(() => dbm.closeDb()).toThrow(/DB_CLOSE_REFUSED.*durability barrier/);
     expect(await h.waiter, "the waiter on the hung sync: rejected (as ruled)").toBe("rejected");
     db.prepare("CREATE TABLE after_refusal (x)").run();
