@@ -1049,6 +1049,11 @@ describe("v2.1.5 brief_file_path KICKSTART wiring (I10 cross-platform completion
       expect(wtScript(cmd.args)).toContain(`claude 'one ${q}${q} two'`);
     });
 
+    it("quoting: a single quote in the brief's path is doubled exactly once in the script", () => {
+      const cmd = windowsDriver.buildCommand(baseInput({ cwd: "C:\\work" }), makeCtx(["wt.exe", "powershell.exe"]), "C:\\it's\\brief.md");
+      expect(wtScript(cmd.args)).toContain("claude 'Your full brief lives at `C:\\it''s\\brief.md`.");
+    });
+
     it("(#107) cmd kickstart with embedded `\"` and `%` reaches PowerShell unchanged (the script is -EncodedCommand: cmd never parses it)", () => {
       process.env.RELAY_SPAWN_KICKSTART = 'say "hi" 100%';
       // v2.6.2 R1: cmd requires powershell — use override to force cmd path.
