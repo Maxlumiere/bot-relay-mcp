@@ -394,7 +394,7 @@ export function checkpointsVerdict(cp: unknown): { status: Status; note: string 
   if (cp === "starved") return { status: "WARN", note: ": its checkpoint worker is STARVED (a reader keeps the WAL from being backfilled; see the daemon's log)" };
   if (cp === "main-thread") return { status: "WARN", note: ": checkpoints run on the daemon's main thread (its checkpoint worker is not running; see the daemon's log)" };
   if (cp === "none") return { status: "FAIL", note: ": NOTHING checkpoints the daemon's database (its checkpoint worker is not running and its own autocheckpoint could not be restored), so the WAL grows without bound; see the daemon's log, then restart the daemon" };
-  return { status: "WARN", note: `: an unknown checkpoints value (${JSON.stringify(cp)}); this doctor may be older than the daemon` };
+  return { status: "WARN", note: `: an unknown checkpoints value (${safeToken(cp)}); this doctor may be older than the daemon` };
 }
 
 /**
@@ -408,7 +408,8 @@ export function durabilityVerdict(v: unknown): { status: Status; note: string } 
   if (v === "unavailable") return { status: "FAIL", note: "unavailable: every WAL sync slot is past its deadline (a hung or very slow disk); see the daemon's log" };
   if (v === "closed") return { status: "FAIL", note: "closed: the daemon's durability barrier is closed (a shutdown in progress?)" };
   if (v === "missing") return { status: "FAIL", note: "missing: the daemon runs with no durability barrier; see its log" };
-  return { status: "WARN", note: `an unknown durability value (${JSON.stringify(v)}); this doctor may be older than the daemon` };
+  // A foreign value (a remote hub's): printed only through safeToken.
+  return { status: "WARN", note: `an unknown durability value (${safeToken(v)}); this doctor may be older than the daemon` };
 }
 
 /**
@@ -571,6 +572,8 @@ async function remoteDoctor(hubUrlRaw: string): Promise<number> {
     version?: string;
     protocol_version?: string;
     auth_required?: boolean;
+    checkpoints?: unknown;
+    durability?: unknown;
   }
   let health: HealthBody | null = null;
   try {
@@ -595,6 +598,12 @@ async function remoteDoctor(hubUrlRaw: string): Promise<number> {
         status: "PASS",
         detail: `responding (version=${safeToken(health?.version)}, protocol_version=${safeToken(health?.protocol_version)})`,
       });
+      // The hub's own checkpoints and durability, judged as for a local daemon (a hub saying "failed" is not healthy).
+      // Its values are foreign: every one printed goes through safeToken (the verdicts do).
+      const cp = checkpointsVerdict(health?.checkpoints);
+      results.push({ name: "hub checkpoints", status: cp.status, detail: `${health?.checkpoints === undefined ? "not reported" : safeToken(health.checkpoints)}${cp.note}` });
+      const dv = durabilityVerdict(health?.durability);
+      results.push({ name: "hub durability", status: dv.status, detail: dv.note });
     }
   } catch (err) {
     results.push({

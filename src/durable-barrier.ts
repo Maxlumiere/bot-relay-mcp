@@ -409,12 +409,20 @@ export class DurabilityBarrier {
     this.failed = err;
     if (this.catchUpTimer) clearTimeout(this.catchUpTimer);
     this.catchUpTimer = null;
-    log.error(`[durable] durability FAILED (${err.code}): ${err.message}. No later commit is reported durable until the daemon restarts`);
+    // The waiters are told and onLatch runs BEFORE any log line: a logger that throws must not leave a waiter untold or
+    // the marker unwritten, and the latch's own lines never escape it.
     for (const w of [...this.waiters]) this.drop(w, err);
+    let followUp: unknown = null;
     try {
       this.opts.onLatch?.(err);
     } catch (e) {
-      log.warn(`[durable] the latch's follow-up step threw: ${e instanceof Error ? e.message : String(e)}`);
+      followUp = e;
+    }
+    try {
+      log.error(`[durable] durability FAILED (${err.code}): ${err.message}. No later commit is reported durable until the daemon restarts`);
+      if (followUp !== null) log.warn(`[durable] the latch's follow-up step threw: ${followUp instanceof Error ? followUp.message : String(followUp)}`);
+    } catch {
+      /* the latch stands whether or not it could be logged */
     }
   }
 

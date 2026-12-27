@@ -107,7 +107,7 @@ To recover, confirm that the process whose pid is in its name is not running (fo
 
 ## Files beside the database: the durability marker
 
-A server process (an HTTP daemon or a stdio server, native driver) syncs its WAL off the event loop. When that sync fails in a way no retry can repair (the fsync itself failed, the `-wal` was replaced under the running relay, or the sync thread died inside a sync), the process reports no later commit as durable until it restarts, logs one error line, and writes `<database file name>.durability-failed.json` beside the database (for the default database, `relay.db.durability-failed.json`). It holds the time, the code and the message; the newest failure replaces an older one.
+A server process (an HTTP daemon or a stdio server, native driver) syncs its WAL off the event loop. When that sync fails in a way no retry can repair (the fsync itself failed, the `-wal` was replaced under the running relay, or the sync thread died inside a sync), the process reports no later commit as durable until it restarts, logs one error line, and writes `<database file name>.durability-failed.json` beside the database (for the default database, `relay.db.durability-failed.json`). It holds the time, the code and a fixed message for that code; a later write replaces an earlier marker.
 
 A restart does not clear it. Every server process reads it when it starts:
 
@@ -117,4 +117,12 @@ A restart does not clear it. Every server process reads it when it starts:
 
 What to do, by code: `fsync-failed`, check the disk (its health, free space, the system log); `wal-replaced`, find what replaced the `-wal` while the relay ran (a restore, a copy or a cleanup); `sync-lost`, read that run's log. Commits that run had not yet synced may be lost. Then **remove the file**: only an operator does; no relay process removes it. A marker that cannot be read (malformed, a link, a directory) counts as present: remove it the same way.
 
-**Named limit:** `/health` answers for the HTTP daemon. A stdio server process whose barrier fails shows it only through the marker: its own log, the next start's warning, and `relay doctor`.
+A marker that is not a regular file (a link, a FIFO, a directory) is never opened: it counts as present and unreadable. The file's text (time, code, message) is printed without control characters and shortened.
+
+**Named limits:**
+
+- `/health` answers for the HTTP daemon. A stdio server process whose barrier fails shows it only through the marker: its own log, the next start's warning, and `relay doctor`.
+- The write is best effort and runs in the background: a process that exits (or loses its disk) before the file is renamed into place leaves the older marker, or none, and possibly a `<name>.durability-failed.json.<pid>.<id>.tmp` file. Such a temp is not read; remove it with the marker.
+- With two processes failing at about the same time, the last rename wins, which is not always the newest failure. Removing the marker while a process is writing a new one can race it: check again after removing it.
+- On Windows the read cannot refuse a link at the moment it opens the file: a link put in place between its check and its open would be followed (the file's identity check then refuses it where Windows reports one).
+- The marker's name follows the database path as configured. Two spellings of one database (say, through a symlinked directory) give two marker names, and a process looks only at its own.

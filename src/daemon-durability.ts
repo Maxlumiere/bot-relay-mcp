@@ -25,14 +25,8 @@ import { getDbPath, registerBeforeCloseDb } from "./db.js";
 import { driverOf, type CompatDatabase } from "./sqlite-compat.js";
 import { installCommitAccounting, type CommitAccounting } from "./commit-accounting.js";
 import { DurabilityBarrier, getProcessBarrier, setProcessBarrier, walSyncPrimitive, type WalPrimitiveOptions } from "./durable-barrier.js";
-import { readDurabilityMarkerAtBoot, writeDurabilityMarker } from "./durability-marker.js";
+import { latchMessage, readDurabilityMarkerAtBoot, writeDurabilityMarker } from "./durability-marker.js";
 import { log } from "./logger.js";
-
-/**
- * The marker's message: the error's first clause. What follows a ": " is detail from elsewhere (a sync thread's own
- * error text), which may name a path, and the marker holds none (ruling aaddeb4d 2 b).
- */
-const markerMessage = (message: string): string => message.split(": ")[0]!;
 
 export interface DaemonDurability {
   barrier: DurabilityBarrier;
@@ -81,7 +75,8 @@ export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean
     inTransaction: () => native.inTransaction,
     primitive: walSyncPrimitive(dbPath, opts.primitive),
     // Ruling aaddeb4d 2 a: ASYNC, and nothing waits for it (a write or fsync to a dying disk must not freeze the loop).
-    onLatch: (err) => void writeDurabilityMarker(dbPath, { code: err.code, message: markerMessage(err.message) }),
+    // Its last .catch: the write never rejects by design; this sink keeps any surprise from becoming unhandled.
+    onLatch: (err) => void writeDurabilityMarker(dbPath, { code: err.code, message: latchMessage(err.code) }).catch(() => undefined),
   });
   const offAdvance = accounting.onAdvance(() => barrier.noteCommit());
   barrier.noteCommit(); // the inherited state (seq 1) is not known durable yet
