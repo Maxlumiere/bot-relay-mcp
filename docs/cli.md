@@ -26,7 +26,7 @@ $ relay doctor
 Result: healthy
 ```
 
-Checks: config.json shape + validation; `schema_info.version` matches `CURRENT_SCHEMA_VERSION`; start tokens (legacy form), see `docs/deployment.md`; DB + parent dir perms; disk space >100MB; optional `/health` probe; SessionStart/PostToolUse/Stop hooks in `~/.claude/settings.json`.
+Checks: config.json shape + validation; `schema_info.version` matches `CURRENT_SCHEMA_VERSION`; start tokens (legacy form), see `docs/deployment.md`; DB + parent dir perms; disk space >100MB; the durability marker beside the DB (a WARN with what to do, read from the file, so also with the daemon down; see `docs/deployment.md`); optional `/health` probe, and from it the daemon's `durability` on its own row (`ok`, `not-applicable` or absent PASS; `failed`, `unavailable`, `closed`, `missing` FAIL; any other value WARNs); SessionStart/PostToolUse/Stop hooks in `~/.claude/settings.json`.
 
 ## `relay init`
 

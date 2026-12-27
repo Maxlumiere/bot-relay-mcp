@@ -21,6 +21,19 @@
 - **Fixed:** a listener of the in-process inbox events that throws no longer fails the write that fired the event, and
   no longer keeps the listeners after it from running; it is logged.
 
+### A failed WAL sync is known after a restart
+
+- **Added:** when a server process's WAL sync fails in a way no retry can repair (the fsync itself failed, the `-wal` was
+  replaced under it, or its sync thread died inside a sync), it writes `<database file name>.durability-failed.json`
+  beside the database, in the background. Every later start reads it: the relay starts anyway and logs a warning with
+  what to do. Only an operator removes the file. See `docs/deployment.md`.
+- **Added:** `/health` carries `durability`, the process's durability state (`ok`, `unavailable`, `failed`, `closed`,
+  `not-applicable` or `missing`), and `durability_earlier_failure`, whether that file was there at its start. `status`
+  stays `ok` and the HTTP code 200 whatever they say.
+- **Added:** `relay doctor` judges `durability` on its own row (`failed`, `unavailable`, `closed` and `missing` FAIL) and
+  shows a WARN row, with advice for its code, when the file is there, also with the daemon down.
+- **Fixed:** a WAL sync that the relay's own shutdown ended no longer logs a warning that it "will be retried".
+
 ### BREAKING: the webhook tools name a webhook by its host
 
 - **Changed (BREAKING):** `register_webhook` (when it succeeds and when it refuses) and `list_webhooks` return `url_host`,

@@ -104,3 +104,17 @@ To recover, confirm that the process whose pid is in its name is not running (fo
 - the database's directory made unwritable while a relay runs AND restored before the guard's verdict, by a same-user process: a false CLEAN is possible. The relay's stderr records it ("auth-rejection audit: marker NOT written (...)"). A directory that is not writable at the run's start or at its verdict reads NOT_EVALUATED, and a relay whose directory is not writable at startup warns loudly. Root bypasses this check, but then the writes succeed too. Recovery: keep the stderr as evidence of lost refusals, restore the directory's permissions and re-run; do not certify the earlier run from CLEAN alone.
 - a relay whose stderr is unavailable at exit (its file descriptor closed, or the pipe refusing writes) loses that exit line; the relay does not crash. Recovery: restore a working stderr destination and keep the supervisor's logs before re-running; a directory that is still not writable keeps the guard NOT_EVALUATED.
 - the startup probe can create its temp file and then fail to close or remove it: an empty file named like a marker's temp stays beside the database, and the probe's warning reads as if the directory were not writable. The guard does not read such files, and the reconcile removes a temp left by a process that is no longer running. Recovery: restore access to the filesystem; the reconcile removes the dead process's temp.
+
+## Files beside the database: the durability marker
+
+A server process (an HTTP daemon or a stdio server, native driver) syncs its WAL off the event loop. When that sync fails in a way no retry can repair (the fsync itself failed, the `-wal` was replaced under the running relay, or the sync thread died inside a sync), the process reports no later commit as durable until it restarts, logs one error line, and writes `<database file name>.durability-failed.json` beside the database (for the default database, `relay.db.durability-failed.json`). It holds the time, the code and the message; the newest failure replaces an older one.
+
+A restart does not clear it. Every server process reads it when it starts:
+
+- it starts anyway, and logs a warning with the time, the code and what to do;
+- `/health` says `durability_earlier_failure: true` (a boolean only; `durability` is the running process's own state);
+- `relay doctor` shows a WARN row with the advice for its code, read from the file itself, so it works with the daemon down.
+
+What to do, by code: `fsync-failed`, check the disk (its health, free space, the system log); `wal-replaced`, find what replaced the `-wal` while the relay ran (a restore, a copy or a cleanup); `sync-lost`, read that run's log. Commits that run had not yet synced may be lost. Then **remove the file**: only an operator does; no relay process removes it. A marker that cannot be read (malformed, a link, a directory) counts as present: remove it the same way.
+
+**Named limit:** `/health` answers for the HTTP daemon. A stdio server process whose barrier fails shows it only through the marker: its own log, the next start's warning, and `relay doctor`.
