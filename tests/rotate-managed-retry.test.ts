@@ -12,13 +12,19 @@
  *     and a retry is a first attempt (never a swap whose new token exists nowhere);
  *   - a retry during the grace says when the grace ends and where the new token is;
  *   - the grace is long enough to retry and drain: 0 (a hard cut, asked for) or at least 60 s. A shorter value from the
- *     environment is raised to 60 with a warning.
+ *     environment is raised to 60 with a warning;
+ *   - a failed rotation registers nothing for redaction (four of them must not push the live token out of it);
+ *   - the push's inbox event fires after the commit, and a listener that throws starves neither the rotate nor the
+ *     next listener;
+ *   - after the grace's end, the admin recovery (grace_seconds 0) works at once, not only after the periodic sweep.
+ * The wasm driver's refused write-back after the commit: tests/rotate-managed-wasm-writeback.test.ts.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
 import type { Server as HttpServer } from "http";
+import Database from "better-sqlite3";
 import { mintHeaders } from "./_helpers/mint.js";
 
 const TEST_DB_DIR = path.join(os.tmpdir(), "bot-relay-rotate-retry-" + process.pid);
@@ -30,6 +36,9 @@ const { startHttpServer } = await import("../src/transport/http.js");
 const { closeDb, getDb, getAgentAuthData } = await import("../src/db.js");
 const { ERROR_CODES } = await import("../src/error-codes.js");
 const { log } = await import("../src/logger.js");
+const { onInboxChanged } = await import("../src/inbox-events.js");
+const { redactRegisteredValues } = await import("../src/secret-registry.js");
+const { _resetPiggybackCounterForTests } = await import("../src/server.js");
 
 let server: HttpServer;
 let baseUrl: string;
@@ -126,6 +135,7 @@ describe("rotate_token, managed, with a grace window (mutator table row 5)", () 
     expect(retry.error_code).toBe(ERROR_CODES.INVALID_STATE);
     expect(retry.error, "the grace's end, as stored").toContain(rot.grace_expires_at);
     expect(retry.error).toMatch(/inbox/i);
+    expect(retry.error, "a push already read does not show under pending").toMatch(/status "all"/);
   });
 
   it("the caller recovers the lost token by draining its own inbox WITH THE OLD TOKEN during the grace", async () => {
@@ -137,6 +147,52 @@ describe("rotate_token, managed, with a grace window (mutator table row 5)", () 
     expect(mail.messages[0].content).toContain(rot.new_token);
     const withNew = await rpc("discover_agents", {}, rot.new_token);
     expect(withNew.success === false, JSON.stringify(withNew)).toBe(false);
+  });
+
+  it("four rotations whose push cannot be stored leave the live token redacted (a failed rotation registers nothing)", async () => {
+    const oldTok = await register("g5-red", [], true);
+    const line = `authorization: Bearer ${oldTok} trailing`;
+    expect(redactRegisteredValues(line), "precondition: the live token is redacted").not.toContain(oldTok);
+    failPushTo("g5-red");
+    for (let i = 0; i < 4; i++) {
+      const rot = await rpc("rotate_token", { agent_name: "g5-red", grace_seconds: 120 }, oldTok);
+      expect(rot.success, JSON.stringify(rot)).toBe(false);
+    }
+    expect(redactRegisteredValues(line)).not.toContain(oldTok);
+    expect(redactRegisteredValues(line)).toContain("***");
+  });
+
+  it("a listener that throws does not fail the rotate or starve the next listener; the swap and the push were committed before the event", async () => {
+    const oldTok = await register("g5-l", [], true);
+    const seen: Array<{ state: string; pushes: number }> = [];
+    let secondCalled = 0;
+    const stopA = onInboxChanged((e) => {
+      if (e.agent_name !== "g5-l" || e.reason !== "message_received") return;
+      // A second connection sees only what was committed.
+      const ro = new Database(TEST_DB_PATH, { readonly: true });
+      try {
+        const st = ro.prepare("SELECT auth_state FROM agents WHERE name = 'g5-l'").get() as { auth_state: string };
+        const n = ro.prepare("SELECT COUNT(*) AS n FROM messages WHERE to_agent = 'g5-l'").get() as { n: number };
+        seen.push({ state: st.auth_state, pushes: n.n });
+      } finally {
+        ro.close();
+      }
+      throw new Error("planted: a listener that throws");
+    });
+    const stopB = onInboxChanged((e) => {
+      if (e.agent_name === "g5-l" && e.reason === "message_received") secondCalled++;
+    });
+    try {
+      const rot = await rpc("rotate_token", { agent_name: "g5-l", grace_seconds: 120 }, oldTok);
+      expect(rot.success, JSON.stringify(rot)).toBe(true);
+      expect(rot.push_sent).toBe(true);
+    } finally {
+      stopA();
+      stopB();
+    }
+    expect(seen, "the throwing listener ran once").toHaveLength(1);
+    expect(seen[0], "committed before the event").toEqual({ state: "rotation_grace", pushes: 1 });
+    expect(secondCalled, "the next listener still ran").toBe(1);
   });
 
   it.each([1, 30, 59])("grace_seconds %i is refused with VALIDATION naming the minimum (60), and nothing is rotated", async (g) => {
@@ -202,6 +258,33 @@ describe("rotate_token_admin, managed target, with a grace window (mutator table
     expect(retry.error_code).toBe(ERROR_CODES.INVALID_STATE);
     expect(retry.error).toContain(rot.grace_expires_at);
     expect(retry.error).toMatch(/inbox/i);
+  });
+
+  it("after the grace's end (the sweep has not run yet), the FIRST rotate_token_admin with grace_seconds 0 succeeds and its new token works", async () => {
+    const adminTok = await register("g7-admin4", ["rotate_others"]);
+    await register("g7-d", [], true);
+    const rot = await rpc("rotate_token_admin", { target_agent_name: "g7-d", rotator_name: "g7-admin4", grace_seconds: 120 }, adminTok);
+    expect(rot.success, JSON.stringify(rot)).toBe(true);
+    getDb()
+      .prepare("UPDATE agents SET rotation_grace_expires_at = ? WHERE name = 'g7-d'")
+      .run(new Date(Date.now() - 1000).toISOString());
+    _resetPiggybackCounterForTests(); // the piggyback sweep cannot be the one that ends the grace
+    const cut = await rpc("rotate_token_admin", { target_agent_name: "g7-d", rotator_name: "g7-admin4", grace_seconds: 0 }, adminTok);
+    expect(cut.success, JSON.stringify(cut)).toBe(true);
+    expect(cut.new_token).toBeTruthy();
+    const withNew = await rpc("discover_agents", {}, cut.new_token);
+    expect(withNew.success === false, JSON.stringify(withNew)).toBe(false);
+  });
+
+  it("CONTROL: with the target's grace still open, rotate_token_admin with grace_seconds 0 is refused with INVALID_STATE", async () => {
+    const adminTok = await register("g7-admin5", ["rotate_others"]);
+    await register("g7-e", [], true);
+    const rot = await rpc("rotate_token_admin", { target_agent_name: "g7-e", rotator_name: "g7-admin5", grace_seconds: 120 }, adminTok);
+    expect(rot.success, JSON.stringify(rot)).toBe(true);
+    _resetPiggybackCounterForTests();
+    const cut = await rpc("rotate_token_admin", { target_agent_name: "g7-e", rotator_name: "g7-admin5", grace_seconds: 0 }, adminTok);
+    expect(cut.success).toBe(false);
+    expect(cut.error_code).toBe(ERROR_CODES.INVALID_STATE);
   });
 
   it("grace_seconds 30 is refused with VALIDATION, and the target is not rotated", async () => {
