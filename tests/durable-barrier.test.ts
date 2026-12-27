@@ -24,7 +24,7 @@ delete process.env.RELAY_AGENT_TOKEN;
 delete process.env.RELAY_AGENT_NAME;
 
 const dbm = await import("../src/db.js");
-const { DurabilityBarrier, DurabilityError, DEFAULT_DEADLINE_MS, DEFAULT_CATCH_UP_MS, gateRequest } = await import("../src/durable-barrier.js");
+const { DurabilityBarrier, DurabilityError, DEFAULT_DEADLINE_MS, DEFAULT_CATCH_UP_MS, gateRequest, getProcessBarrier } = await import("../src/durable-barrier.js");
 const { installCommitAccounting } = await import("../src/commit-accounting.js");
 const { startDaemonDurability } = await import("../src/daemon-durability.js");
 const { requestContext } = await import("../src/request-context.js");
@@ -1184,6 +1184,72 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     };
     dbm.closeDb();
     expect(order).toEqual(["barrier closed", "connection closed"]);
+  });
+
+  /** A started daemon barrier on the real primitive, one sync done (its thread exists), and that thread's control buffer. */
+  async function syncedBarrier(db: any): Promise<{ d: ReturnType<typeof startDaemonDurability>; ctl: Int32Array }> {
+    const threads: { ctl: Int32Array }[] = [];
+    const d = startDaemonDurability(db, { primitive: { _onThreadForTests: (_w: unknown, ctl: Int32Array) => threads.push({ ctl }) } } as never);
+    db.prepare(`CREATE TABLE synced_${Math.random().toString(36).slice(2, 8)} (x)`).run();
+    await d.barrier.durable(d.accounting!.commitSeq());
+    expect(threads.length, "precondition: the sync thread exists").toBe(1);
+    return { d, ctl: threads[0]!.ctl };
+  }
+  /** BUSY stuck at 1, as a thread terminate() killed between raising BUSY and its finally leaves it; back to 0 after. */
+  function plantStuckBusy(ctl: Int32Array): void {
+    Atomics.store(ctl, 0, 1);
+    cleanups.push(() => void Atomics.store(ctl, 0, 0));
+  }
+
+  it("A COMPLETED CLOSE STAYS COMPLETED: after closeDb() completed, a BUSY stuck at 1 does not matter: closeSync() is true at once and stop() returns at once", { timeout: 15_000 }, async () => {
+    const db = dbm.getDb() as any;
+    const { d, ctl } = await syncedBarrier(db);
+    dbm.closeDb();
+    expect(dbm.peekDb(), "precondition: the close completed").toBeNull();
+    plantStuckBusy(ctl);
+    let t0 = performance.now();
+    expect(d.barrier.closeSync(), "idempotent once it returned true").toBe(true);
+    expect(performance.now() - t0, "at once, not the 2 s close bound").toBeLessThan(500);
+    t0 = performance.now();
+    await d.stop(2_000);
+    expect(performance.now() - t0, "stop() does not spend its budget on the dead BUSY").toBeLessThan(500);
+  });
+
+  it("A COMPLETED CLOSE UNREGISTERS ITS STEP: a later closeDb() does not call that barrier's closeSync", { timeout: 15_000 }, async () => {
+    const db = dbm.getDb() as any;
+    const { d } = await syncedBarrier(db);
+    dbm.closeDb();
+    expect(dbm.peekDb(), "precondition: the close completed").toBeNull();
+    const spy = vi.spyOn(d.barrier, "closeSync");
+    cleanups.push(() => spy.mockRestore());
+    dbm.getDb();
+    dbm.closeDb();
+    expect(spy.mock.calls.length, "the finished barrier's before-close step is gone").toBe(0);
+  });
+
+  it("A NEWER BARRIER IS NOT CLEARED BY AN OLDER ONE: the first barrier's stop() after its closeDb() leaves the second as the process barrier; the second serves durable() and closes", { timeout: 15_000 }, async () => {
+    const first = await syncedBarrier(dbm.getDb() as any);
+    dbm.closeDb();
+    expect(dbm.peekDb(), "precondition: the first close completed").toBeNull();
+    const db2 = dbm.getDb() as any;
+    const second = startDaemonDurability(db2);
+    cleanups.push(() => second.stop(2_000));
+    expect(getProcessBarrier(), "precondition: the second is the process barrier").toBe(second.barrier);
+    await first.d.stop(2_000);
+    expect(getProcessBarrier(), "the first one's stop() leaves the second").toBe(second.barrier);
+    db2.prepare("CREATE TABLE second_barrier (x)").run();
+    const r = await settled(second.barrier.durable(second.accounting!.commitSeq()));
+    expect(r.ok, String((r as { e?: Error }).e)).toBe(true);
+    expect(() => dbm.closeDb()).not.toThrow();
+    expect(second.barrier.state()).toBe("closed");
+  });
+
+  it("KNOWN-GOOD: a close that did not complete is not completed: with a sync hung, closeSync(0, true) is false, and closeSync(0) is STILL false while it runs", { timeout: 15_000 }, async () => {
+    const db = dbm.getDb() as any;
+    const h = await hungBarrier(db, { pauseMs: 1_500 });
+    expect(h.d.barrier.closeSync(0, true), "the exit's close over a hung sync").toBe(false);
+    expect(h.d.barrier.closeSync(0), "the sync still runs: nothing was closed").toBe(false);
+    expect(await h.waiter).toBe("rejected");
   });
 });
 
