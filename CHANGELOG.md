@@ -10,9 +10,16 @@
   warning; a value that is not a number still gives 900. The tools' input schema descriptions say so.
 - **Changed:** the push message that carries a managed agent's new token is stored in the same transaction as the token
   swap. If it cannot be stored, nothing is rotated and the call errors, so a retry is a first attempt. Before, the
-  rotation went through with `push_sent: false`, and a lost reply left a new token that existed nowhere.
+  rotation went through with `push_sent: false`, and a lost reply left a new token that existed nowhere. With the wasm
+  driver, a rotation whose write to the database file fails after the commit has taken effect in the running relay
+  (the new token works and is in the inbox); the call errors and says so, and a stop before the next successful write
+  undoes it.
 - **Changed:** a rotate refused because a grace window is already open names when that window ends, and says the new
   token is in the agent's own inbox (for `rotate_token_admin`, the target's).
+- **Fixed:** after a grace window ends, `rotate_token_admin` no longer refuses the target until the periodic grace
+  sweep has run: it ends the grace itself first.
+- **Fixed:** a listener of the in-process inbox events that throws no longer fails the write that fired the event, and
+  no longer keeps the listeners after it from running; it is logged.
 
 ### BREAKING: the webhook tools name a webhook by its host
 

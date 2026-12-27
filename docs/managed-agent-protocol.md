@@ -134,6 +134,8 @@ Operators in high-security environments SHOULD configure `RELAY_ENCRYPTION_KEYRI
 
 The push message is stored in the **same transaction** as the token swap. If it cannot be stored (for example a DB write error or a full disk), nothing is rotated: the tool call returns an error, the old token stays the only token, and a retry is a first attempt. So a rotation that took effect always has its push message in the agent's inbox, and `push_sent` is `true` on every rotation with a grace window.
 
+With the wasm driver (`RELAY_SQLITE_DRIVER=wasm`), the transaction commits in memory and is then written to the database file. If that write fails, the rotation has taken effect in the running relay: the new token works and is in the inbox, but the tool call returns an error that says so. If the relay stops before its next successful write to the database file, the rotation is undone and the old token stays valid.
+
 If the rotate's reply is lost, the caller recovers with what it still holds:
 
 - A retry of the rotate during the grace window is refused with `INVALID_STATE`. Its error names the end of the grace window and says the new token is in the agent's own inbox.

@@ -18,9 +18,12 @@
  *   - Synchronous emit semantics — listeners see the event during the same
  *     tick the writer fired it. Notification dispatch (over the MCP transport)
  *     is async, but the event-bus hop is not.
- *   - Listeners MUST not throw — uncaught throws would propagate up to the
- *     write path that fired the event. The MCP subscription handler swallows
- *     and logs.
+ *   - A listener that throws is contained HERE, per listener: onInboxChanged
+ *     wraps each handler, logs a WARN (agent and reason, never content) and
+ *     goes on. A throw never reaches the write path that fired the event (it
+ *     has already committed: a rotation's caller would read its error as "not
+ *     rotated") and never starves the listeners after it. A test that asserts
+ *     INSIDE a listener therefore asserts nothing: record there, assert after.
  *   - No back-pressure / queueing — high-volume writes fire one event each.
  *     A future Phase 2 batch-coalescer can subscribe here and re-emit at a
  *     throttled rate without changing producers.
@@ -68,10 +71,21 @@ export function emitInboxChanged(event: InboxChangedEvent): void {
 }
 
 export function onInboxChanged(handler: (event: InboxChangedEvent) => void): () => void {
-  bus.on("inbox.changed", handler);
+  const contained = (event: InboxChangedEvent): void => {
+    try {
+      handler(event);
+    } catch (err) {
+      log.warn(
+        `[inbox-events] a listener threw on an inbox event (agent=${event.agent_name} reason=${event.reason}): ` +
+          `${err instanceof Error ? err.message : String(err)}; the event's other listeners still run`
+      );
+    }
+  };
+  bus.on("inbox.changed", contained);
   // Return an unbinder so callers (per-server subscription registries) can
-  // detach cleanly when their owning Server tears down.
-  return () => bus.off("inbox.changed", handler);
+  // detach cleanly when their owning Server tears down. It removes the WRAPPED
+  // handler: the one the bus holds.
+  return () => bus.off("inbox.changed", contained);
 }
 
 /**

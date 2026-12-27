@@ -5724,31 +5724,74 @@ function callerGraceSeconds(v: number): number {
 export type RotationPush = (o: { newPlaintextToken: string; graceExpiresAt: string }) => { from: string; content: string };
 
 /**
+ * A managed rotation that took effect in the running relay but could not be written to the database file (the wasm
+ * driver: its transaction commits in memory, then a write-back that can be refused, e.g. by a full disk). Its text
+ * never holds the DB path; the cause is logged.
+ */
+export class RotationNotPersistedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RotationNotPersistedError";
+  }
+}
+
+/** Does the row carry the NEW hash? Contained: a handle that died answers no. */
+function rotationTookEffect(name: string, newHash: string): boolean {
+  try {
+    const r = getDb().prepare("SELECT token_hash FROM agents WHERE name = ?").get(name) as { token_hash: string | null } | undefined;
+    return r?.token_hash === newHash;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The managed swap into rotation_grace and its push message, in ONE transaction; after the commit, the secret registry
  * and the push's inbox event (src/inbox-events.ts), as sendMessage does after its own commit.
+ *
+ * A throw from the transaction call rolled it back, except on wasm, whose write-back runs AFTER the commit: a refused
+ * write-back throws with the rotation in effect in memory. So the row is asked. Old hash: nothing is registered (a
+ * failed rotation must never plant a token in the secret registry: src/secret-registry.ts), and the throw goes on.
+ * New hash: the after-commit steps run all the same (the token works, so it is redacted; on wasm the in-process event
+ * is what wakes the outbox tail), then a RotationNotPersistedError.
  */
 function swapIntoGraceWithPush(
   name: string,
   swap: () => void,
   push: RotationPush,
-  o: { newPlaintextToken: string; graceExpiresAt: string },
+  o: { newPlaintextToken: string; newHash: string; graceExpiresAt: string; inbox: "self" | "target" },
 ): void {
   const db = getDb();
   const msg = push(o);
   let stored: { outboxId: number; priority: string } | null = null;
-  db.transaction(() => {
-    swap(); // the CAS-guarded UPDATE and its generation bump (ADR-0003), inside this transaction
-    try {
-      stored = insertPushMessageRows(msg.from, name, msg.content, "high");
-    } catch (err) {
-      throw new Error(`the rotation was rolled back: its push message could not be stored (${(err as Error).message})`);
-    }
-  })();
-  registerPersistedSecret(name, o.newPlaintextToken); // PR C v2 — persisted, post-commit
+  let notWritten: Error | null = null;
+  try {
+    db.transaction(() => {
+      swap(); // the CAS-guarded UPDATE and its generation bump (ADR-0003), inside this transaction
+      try {
+        stored = insertPushMessageRows(msg.from, name, msg.content, "high");
+      } catch (err) {
+        throw new Error(`the rotation was rolled back: its push message could not be stored (${(err as Error).message})`);
+      }
+    })();
+  } catch (err) {
+    if (!rotationTookEffect(name, o.newHash)) throw err;
+    notWritten = err as Error;
+  }
+  registerPersistedSecret(name, o.newPlaintextToken); // PR C v2 — persisted (committed), post-commit
   const s = stored as { outboxId: number; priority: string } | null;
   if (s !== null) {
     emitInboxChanged({ agent_name: name, reason: "message_received", id: s.outboxId });
     markRecipientDispatched(name, s.priority);
+  }
+  if (notWritten !== null) {
+    log.error(`[auth] the rotation of "${name}" took effect in memory, but writing it to the database file failed: ${notWritten.message}`);
+    const where = o.inbox === "self" ? "your own inbox" : "the target's own inbox";
+    throw new RotationNotPersistedError(
+      `The rotation took effect in the running relay but could not be written to the database file. The new token is in ` +
+        `${where} (read it with get_messages; status "all" also shows it once read). If the relay stops before its next ` +
+        `successful write to the database file, the rotation is undone and the old token stays valid.`
+    );
   }
 }
 
@@ -5823,7 +5866,7 @@ export function rotateAgentToken(
       bumpAuthGeneration(); // ADR-0003: token rotated (grace)
     };
     if (options.push) {
-      swapIntoGraceWithPush(name, swap, options.push, { newPlaintextToken, graceExpiresAt });
+      swapIntoGraceWithPush(name, swap, options.push, { newPlaintextToken, newHash, graceExpiresAt, inbox: "self" });
     } else {
       swap();
       registerPersistedSecret(name, newPlaintextToken); // PR C v2 — persisted, post-commit
@@ -5917,7 +5960,7 @@ export function rotateAgentTokenAdmin(
       bumpAuthGeneration(); // ADR-0003: admin token rotated (grace)
     };
     if (options.push) {
-      swapIntoGraceWithPush(targetName, swap, options.push, { newPlaintextToken, graceExpiresAt });
+      swapIntoGraceWithPush(targetName, swap, options.push, { newPlaintextToken, newHash, graceExpiresAt, inbox: "target" });
     } else {
       swap();
       registerPersistedSecret(targetName, newPlaintextToken); // PR C v2 — persisted, post-commit

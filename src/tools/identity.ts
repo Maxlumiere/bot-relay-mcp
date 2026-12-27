@@ -12,6 +12,7 @@ import {
   abandonVerifiedRegistration,
   rotateAgentToken,
   rotateAgentTokenAdmin,
+  sweepExpiredRotationGrace,
   revokeAgentToken,
   getAgentAuthData,
   logAudit,
@@ -675,12 +676,6 @@ export function handleAbandonRegistration(input: AbandonRegistrationInput) {
 }
 
 /**
- * v2.1 Phase 4b.1 — rotate the caller's own token. Dispatcher auth already
- * verified `agent_token` matches `agent_name`'s current bcrypt hash; so we
- * can safely read the hash, CAS-swap it, and return the fresh plaintext.
- * CAS protects against concurrent rotate / revoke races.
- */
-/**
  * The push message that carries a managed agent's new token (docs/managed-agent-protocol.md, version=1 envelope, frozen).
  * `headline` is the sentence before "Old token valid until ...".
  */
@@ -705,6 +700,12 @@ function rotationPushBody(
   return `[RELAY SECURITY] ${headline} Old token valid until ${o.graceExpiresAt}.\n` + "```json\n" + JSON.stringify(payload, null, 2) + "\n```\n";
 }
 
+/**
+ * v2.1 Phase 4b.1 — rotate the caller's own token. Dispatcher auth already
+ * verified `agent_token` matches `agent_name`'s current bcrypt hash; so we
+ * can safely read the hash, CAS-swap it, and return the fresh plaintext.
+ * CAS protects against concurrent rotate / revoke races.
+ */
 export function handleRotateToken(input: RotateTokenInput) {
   const existing = getAgentAuthData(input.agent_name);
   if (!existing) {
@@ -744,7 +745,7 @@ export function handleRotateToken(input: RotateTokenInput) {
         : rotateState === "recovery_pending"
         ? "Target is in recovery; use register_agent with the admin-issued recovery_token instead of rotating."
         : rotateState === "rotation_grace"
-        ? `A rotation already took effect: its grace window ends at ${existing.rotation_grace_expires_at ?? "(unknown)"}. Its new token was sent to your own inbox: read it with get_messages, using the token you hold, before then. Rotate again only after that.`
+        ? `A rotation already took effect: its grace window ends at ${existing.rotation_grace_expires_at ?? "(unknown)"}. Its new token was sent to your own inbox: read it with get_messages (status "all" also shows it if it was already read), using the token you hold, before then. Rotate again only after that.`
         : "Token_hash missing on an active row — data integrity error.";
     return {
       content: [
@@ -891,7 +892,18 @@ export function handleRotateTokenAdmin(input: RotateTokenAdminInput) {
     };
   }
 
-  const target = getAgentAuthData(input.target_agent_name);
+  let target = getAgentAuthData(input.target_agent_name);
+  // A grace that has ENDED but not yet been swept (the sweep piggybacks on every 5th authenticated call, server.ts) is
+  // swept now, so the admin recovery (docs/managed-agent-protocol.md: grace_seconds 0) is not refused until then. Here
+  // only: the self handler must not let a call authenticated with the old token just before the end rotate on.
+  if (
+    target?.auth_state === "rotation_grace" &&
+    target.rotation_grace_expires_at &&
+    new Date(target.rotation_grace_expires_at).getTime() <= Date.now()
+  ) {
+    sweepExpiredRotationGrace();
+    target = getAgentAuthData(input.target_agent_name);
+  }
   if (!target) {
     return {
       content: [
