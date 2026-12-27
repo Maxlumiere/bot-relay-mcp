@@ -220,13 +220,27 @@ describe("the barrier core (§2.2) and its failure policy (§2.7, row 13)", () =
     const errors = vi.spyOn(log, "error").mockImplementation(() => undefined);
     cleanups.push(() => errors.mockRestore());
     let seq = 1;
-    const { b, st } = barrierWith({ seq: () => seq, deadlineMs: 200 });
+    // The waiter's deadline timer and the in-flight sync's overdue timer have the same length and start a moment apart:
+    // the second sync starts only once the in-flight one is overdue. The FIRST seq read (start(), before it makes its
+    // timer) holds 10 ms, so the two timers are always 10 ms apart, and the row waits for the second sync.
+    let held = false;
+    const seqFn = () => {
+      if (!held) {
+        held = true;
+        const end = Date.now() + 10;
+        while (Date.now() < end) {
+          /* hold the window open */
+        }
+      }
+      return seq;
+    };
+    const { b, st } = barrierWith({ seq: seqFn, deadlineMs: 500 });
     void settled(b.durable(1));
     await until(() => b.stats().deadlineFailures === 1, 2_000, "the first sync overdue");
     await tick();
     seq = 2;
     const second = settled(b.durable(2));
-    expect(st.calls.length).toBe(2);
+    await until(() => st.calls.length === 2, 2_000, "the second sync, once the first is overdue");
     st.calls[0].reject(fsyncFailed());
     await tick();
     st.calls[1].resolve();
