@@ -31,6 +31,7 @@ const { requestContext } = await import("../src/request-context.js");
 const { openReadOnly, openNativeDb } = await import("../src/sqlite-compat.js");
 const { readDriverHeader } = await import("../src/db-header.js");
 const { log } = await import("../src/logger.js");
+const { publicHealthFields } = await import("../src/public-health.js");
 const Database = createRequire(import.meta.url)("better-sqlite3");
 
 const cleanups: (() => void | Promise<void>)[] = [];
@@ -311,6 +312,35 @@ describe("the barrier core (§2.2) and its failure policy (§2.7, row 13)", () =
     st.calls[st.calls.length - 1].resolve();
     await ok;
     expect([...lines(warns).slice(2), ...lines(infos)].length, "one line when it works again").toBe(1);
+  });
+
+  it("A SYNC OUR OWN CLOSE ENDED ('closed', PR-G follow-up b) is no failure to retry: no 'it will be retried' WARN, and its waiter still ends by name", async () => {
+    const warns = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+    cleanups.push(() => warns.mockRestore());
+    const { b, st } = barrierWith({ seq: () => 2 });
+    const p = settled(b.durable(2));
+    expect(st.calls.length, "precondition: its sync runs").toBe(1);
+    expect(b.closeSync()).toBe(true);
+    st.calls[0].reject(new DurabilityError("closed", "the WAL handle is closed"));
+    const r = (await p) as { ok: boolean; e: { code: string } };
+    expect(r.ok).toBe(false);
+    expect(r.e.code).toBe("closed");
+    await tick();
+    await tick();
+    const lines = warns.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith("[durable]"));
+    expect(lines, "no WARN for a sync our own close ended").toEqual([]);
+  });
+
+  it("CONTROL for follow-up b: a 'closed' answer while the barrier is OPEN (not our close) still WARNs once, as a retried failure", async () => {
+    const warns = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+    cleanups.push(() => warns.mockRestore());
+    const { b, st } = barrierWith({ seq: () => 2 });
+    const p = settled(b.durable(2));
+    st.calls[0].reject(new DurabilityError("closed", "the WAL handle is closed"));
+    expect(((await p) as { ok: boolean }).ok).toBe(false);
+    const lines = warns.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith("[durable]"));
+    expect(lines.length).toBe(1);
+    expect(lines[0]).toMatch(/\(closed\), it will be retried/);
   });
 
   it("A COMPLETED CLOSE IS FINAL (A2): reopen() after it refuses, touches the primitive not at all, and the barrier stays closed", async () => {
@@ -1382,7 +1412,170 @@ describe("row 4: coalescing under 50 concurrent keyed sends (counted and printed
   });
 });
 
+describe("THE LATCH LEAVES A MARKER (PR-G follow-up d, ruling aaddeb4d 2 a-c): beside the DB, written async, the newest replaces the older, read at the next boot", () => {
+  const marker = () => `${process.env.RELAY_DB_PATH}.durability-failed.json`;
+  const MARKER_SYNC_FS = ["openSync", "writeSync", "writeFileSync", "fsyncSync", "fdatasyncSync", "renameSync", "copyFileSync", "appendFileSync"] as const;
+  const durableLines = (...spies: { mock: { calls: unknown[][] } }[]) => spies.flatMap((s) => s.mock.calls.map((c) => String(c[0]))).filter((l) => l.startsWith("[durable]"));
+  const quiet = () => {
+    const spies = { warn: vi.spyOn(log, "warn").mockImplementation(() => undefined), error: vi.spyOn(log, "error").mockImplementation(() => undefined), info: vi.spyOn(log, "info").mockImplementation(() => undefined) };
+    cleanups.push(() => (spies.warn.mockRestore(), spies.error.mockRestore(), spies.info.mockRestore()));
+    return spies;
+  };
+  /** A daemon barrier whose first fsync fails (EIO): it latches on the first durable(). */
+  async function latch(db: any, beforeTheAnswer: () => void = () => undefined): Promise<ReturnType<typeof startDaemonDurability>> {
+    const d = startDaemonDurability(db, { primitive: { _failFsyncsForTests: 1 } } as never);
+    cleanups.push(() => d.stop(0));
+    db.prepare(`CREATE TABLE latched_${Math.random().toString(36).slice(2, 8)} (x)`).run();
+    const waiter = settled(d.barrier.durable(d.accounting!.commitSeq())); // opens the -wal handle, synchronously
+    beforeTheAnswer(); // the failed fsync's answer (and so the latch) comes after this
+    const r = (await waiter) as { ok: boolean; e: { code: string } };
+    expect(r.ok, "precondition: the planted fsync error").toBe(false);
+    expect(r.e.code).toBe("fsync-failed");
+    expect(d.barrier.state()).toBe("failed");
+    return d;
+  }
+  const plant = (body: string) => fs.writeFileSync(marker(), body, { mode: 0o600 });
+  const oldRecord = JSON.stringify({ at: "2026-01-01T00:00:00.000Z", code: "wal-replaced", message: "the -wal file is no longer the one this handle syncs" });
+
+  it("a latch writes ONE marker beside the DB: a regular 0600 file with exactly the time, the code and the message (no path), and NO synchronous fs call touches its name", { timeout: 15_000 }, async () => {
+    quiet();
+    const db = dbm.getDb() as any;
+    const syncCalls: string[] = [];
+    // Spied only once the -wal handle is open: the fs guard admits that open only from the barrier's own frame.
+    await latch(db, () => {
+      for (const m of MARKER_SYNC_FS) {
+        const real = (fs as any)[m].bind(fs);
+        const spy = vi.spyOn(fs as any, m).mockImplementation((...a: unknown[]) => {
+          if (a.some((x) => typeof x === "string" && x.includes("durability-failed"))) syncCalls.push(`${m}(${String(a[0])})`);
+          return real(...a);
+        });
+        cleanups.push(() => spy.mockRestore());
+      }
+    });
+    await until(() => fs.existsSync(marker()), 5_000, "the marker beside the DB");
+    expect(syncCalls, "the write is async: nothing on the loop waits for it").toEqual([]);
+    const st = fs.lstatSync(marker());
+    expect(st.isFile()).toBe(true);
+    if (process.platform !== "win32") expect(st.mode & 0o777).toBe(0o600);
+    const text = fs.readFileSync(marker(), "utf8");
+    const rec = JSON.parse(text);
+    expect(Object.keys(rec).sort()).toEqual(["at", "code", "message"]);
+    expect(rec.code).toBe("fsync-failed");
+    expect(new Date(rec.at).toISOString()).toBe(rec.at);
+    expect(Math.abs(Date.now() - Date.parse(rec.at))).toBeLessThan(60_000);
+    expect(rec.message).toMatch(/fsync failed/);
+    expect(text, "no path").not.toContain(DIR);
+    expect(text, "no path").not.toMatch(/relay\.db/);
+    expect(fs.readdirSync(DIR).filter((n) => n.includes("durability-failed")), "no temp file left").toEqual([path.basename(marker())]);
+  });
+
+  it("the NEWEST failure replaces the older marker", { timeout: 15_000 }, async () => {
+    quiet();
+    plant(oldRecord);
+    await latch(dbm.getDb() as any);
+    await until(() => fs.readFileSync(marker(), "utf8").includes("fsync-failed"), 5_000, "the new marker in place");
+    expect(JSON.parse(fs.readFileSync(marker(), "utf8")).code).toBe("fsync-failed");
+    expect(fs.readdirSync(DIR).filter((n) => n.includes("durability-failed"))).toEqual([path.basename(marker())]);
+  });
+
+  it.skipIf(process.platform === "win32")("a SYMLINK at the marker's name is replaced, never written through: its target stays as it was", { timeout: 15_000 }, async () => {
+    quiet();
+    const victim = path.join(DIR, "victim.txt");
+    fs.writeFileSync(victim, "keep");
+    fs.symlinkSync(victim, marker());
+    await latch(dbm.getDb() as any);
+    await until(() => fs.lstatSync(marker()).isFile(), 5_000, "a regular marker in place of the link");
+    expect(fs.readFileSync(victim, "utf8")).toBe("keep");
+  });
+
+  it("A FAILED WRITE is ONE log line and nothing else: the daemon goes on, no temp file is left", { timeout: 15_000 }, async () => {
+    const spies = quiet();
+    fs.mkdirSync(marker());
+    fs.writeFileSync(path.join(marker(), "occupied"), "x"); // a non-empty directory: no rename can replace it
+    const d = await latch(dbm.getDb() as any);
+    const failed = () => durableLines(spies.warn, spies.error).filter((l) => /marker/i.test(l) && /could not be written/i.test(l));
+    await until(() => failed().length > 0, 5_000, "the failed write's line");
+    await sleep(200);
+    expect(failed().length).toBe(1);
+    expect(fs.readdirSync(DIR).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+    expect(d.barrier.state()).toBe("failed");
+  });
+
+  it("a boot READS the marker: one WARN naming the file and the advice for its code; /health's durability_earlier_failure is true; the boot never removes it", async () => {
+    const spies = quiet();
+    plant(oldRecord);
+    const d = startDaemonDurability(dbm.getDb() as any);
+    cleanups.push(() => d.stop(0));
+    const lines = durableLines(spies.warn).filter((l) => l.includes(path.basename(marker())));
+    expect(lines.length, durableLines(spies.warn, spies.error).join("\n")).toBe(1);
+    expect(lines[0]).toMatch(/replaced the -wal under a running relay/);
+    expect(lines[0]).toMatch(/remove/i);
+    expect(publicHealthFields({ transport: "http", authRequired: true }).durability_earlier_failure).toBe(true);
+    expect(fs.readFileSync(marker(), "utf8")).toBe(oldRecord);
+    expect(d.barrier.state(), "the daemon starts and serves").toBe("ok");
+  });
+
+  it.each([
+    ["malformed", () => plant("{not json")],
+    ["a directory", () => fs.mkdirSync(marker())],
+    ...(process.platform === "win32"
+      ? []
+      : ([["a symlink (never followed)", () => {
+          const victim = path.join(DIR, "victim.json");
+          fs.writeFileSync(victim, JSON.stringify({ at: "2026-01-01T00:00:00.000Z", code: "sync-lost", message: "planted" }));
+          fs.symlinkSync(victim, marker());
+        }]] as const)),
+  ] as const)("only ENOENT is 'none': a marker that is %s counts as PRESENT at the boot", (_kind, make) => {
+    const spies = quiet();
+    make();
+    const d = startDaemonDurability(dbm.getDb() as any);
+    cleanups.push(() => d.stop(0));
+    expect(publicHealthFields({ transport: "http", authRequired: true }).durability_earlier_failure).toBe(true);
+    const lines = durableLines(spies.warn).filter((l) => l.includes(path.basename(marker())));
+    expect(lines.length).toBe(1);
+    expect(lines[0], "a link's target is never read").not.toMatch(/sync thread died/);
+  });
+
+  it("CONTROL: no marker → durability_earlier_failure false, and the boot says nothing about one", () => {
+    const spies = quiet();
+    const d = startDaemonDurability(dbm.getDb() as any);
+    cleanups.push(() => d.stop(0));
+    expect(publicHealthFields({ transport: "http", authRequired: true }).durability_earlier_failure).toBe(false);
+    expect(durableLines(spies.warn).filter((l) => l.includes("durability-failed"))).toEqual([]);
+  });
+});
+
 describe("EXECUTED WIRING: a spawned daemon", () => {
+  it("BOOTS over a marker a previous run left: it serves, /health answers 200 with status ok, durability ok and durability_earlier_failure true (no time, code or path), and its log names the file", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "durable-marker-daemon-"));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dbPath = path.join(dir, "relay.db");
+    fs.writeFileSync(`${dbPath}.durability-failed.json`, JSON.stringify({ at: "2026-01-01T00:00:00.000Z", code: "fsync-failed", message: "the WAL fsync failed (EIO)" }), { mode: 0o600 });
+    const d = await spawnDaemonReady({
+      args: [path.join(REPO, "dist", "index.js")],
+      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HOME: dir, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: path.join(dir, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
+    });
+    const exited = new Promise((r) => d.child.once("exit", r));
+    cleanups.push(async () => {
+      if (d.child.exitCode === null) {
+        d.child.kill("SIGKILL");
+        await exited;
+      }
+    });
+    const res = await fetch(`http://127.0.0.1:${d.port}/health`);
+    const text = await res.text();
+    expect(res.status).toBe(200);
+    const body = JSON.parse(text);
+    expect(body.status).toBe("ok");
+    expect(body.durability).toBe("ok");
+    expect(body.durability_earlier_failure).toBe(true);
+    expect(text).not.toMatch(/fsync-failed|2026-01-01|EIO/);
+    expect(text).not.toContain(dir);
+    expect(d.stderr()).toContain("relay.db.durability-failed.json");
+    expect(fs.existsSync(`${dbPath}.durability-failed.json`), "the boot never removes it").toBe(true);
+  });
+
+
   it("logs its daemon connection's read-back pragmas, and its shutdown stops the barrier before the database closes", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "durable-daemon-"));
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
