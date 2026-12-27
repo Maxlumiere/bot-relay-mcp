@@ -177,9 +177,9 @@ describe("§4.1 managed agent grace flow", () => {
 
   it("(M.7) grace expiry cleanup swept by piggyback — row transitions back to active", async () => {
     const oldTok = await register("m-7", [], true);
-    // grace_seconds=0 already transitions to active directly; use a small
+    // grace_seconds=0 already transitions to active directly; use the minimum
     // value then manually expire via DB manipulation + direct sweep call.
-    const rot = await rpc("rotate_token", { agent_name: "m-7", grace_seconds: 5 }, oldTok);
+    const rot = await rpc("rotate_token", { agent_name: "m-7", grace_seconds: 60 }, oldTok);
     expect(getAgentAuthData("m-7")?.auth_state).toBe("rotation_grace");
     // Expire the grace window by backdating the expiry timestamp.
     const past = new Date(Date.now() - 1000).toISOString();
@@ -476,7 +476,7 @@ describe("§4.4 race + edge matrix", () => {
 
   it("(R.6) piggyback sweep cleans expired grace row on any subsequent tool call", async () => {
     const oldTok = await register("r-6", [], true);
-    const rot = await rpc("rotate_token", { agent_name: "r-6", grace_seconds: 5 }, oldTok);
+    const rot = await rpc("rotate_token", { agent_name: "r-6", grace_seconds: 60 }, oldTok);
     expect(getAgentAuthData("r-6")?.auth_state).toBe("rotation_grace");
     // Backdate expiry manually.
     const past = new Date(Date.now() - 1000).toISOString();

@@ -40,7 +40,7 @@ import type {
   WebhookRecord,
   WebhookDeliveryRecord,
 } from "./types.js";
-import { VALID_TRANSITIONS, ACTION_TO_STATUS, AGENT_NAME_PATTERN } from "./types.js";
+import { VALID_TRANSITIONS, ACTION_TO_STATUS, AGENT_NAME_PATTERN, ROTATION_GRACE_MIN_SECONDS, ROTATION_GRACE_MAX_SECONDS, rotationGraceRefusal } from "./types.js";
 import { generateToken, hashToken } from "./auth.js";
 import { registerPersistedSecret } from "./secret-registry.js";
 import type { AuthStateInput } from "./auth.js";
@@ -5700,13 +5700,62 @@ export interface RotationOutcome {
 function getDefaultGraceSeconds(): number {
   const raw = parseInt(process.env.RELAY_ROTATION_GRACE_SECONDS || "900", 10);
   if (!Number.isFinite(raw) || raw < 0) return 900;
-  return Math.max(0, Math.min(3600, raw));
+  if (raw > 0 && raw < ROTATION_GRACE_MIN_SECONDS) {
+    // A short value shows the operator wants the old token short-lived; the nearest grace that still leaves time to
+    // retry and drain the new token is the minimum (ADR-0056 §2.8), never the 900 s default.
+    log.warn(`[auth] RELAY_ROTATION_GRACE_SECONDS=${raw} is below the minimum grace of ${ROTATION_GRACE_MIN_SECONDS} s: ${ROTATION_GRACE_MIN_SECONDS} is used`);
+    return ROTATION_GRACE_MIN_SECONDS;
+  }
+  return Math.min(ROTATION_GRACE_MAX_SECONDS, raw);
+}
+
+/** A grace asked for by the caller: refused unless it is 0 or in the minimum..maximum range (the schemas' own check). */
+function callerGraceSeconds(v: number): number {
+  const refusal = rotationGraceRefusal(v);
+  if (refusal !== null) throw new Error(refusal);
+  return v;
+}
+
+/**
+ * The push message of a managed rotation with a grace window: its sender and text, built from the new token and the
+ * grace's end. It is stored in the SAME transaction as the token swap (ADR-0056 §2.8, mutator table rows 5 and 7):
+ * a push that cannot be stored rolls the swap back, so no committed rotation has a new token that exists nowhere.
+ */
+export type RotationPush = (o: { newPlaintextToken: string; graceExpiresAt: string }) => { from: string; content: string };
+
+/**
+ * The managed swap into rotation_grace and its push message, in ONE transaction; after the commit, the secret registry
+ * and the push's inbox event (src/inbox-events.ts), as sendMessage does after its own commit.
+ */
+function swapIntoGraceWithPush(
+  name: string,
+  swap: () => void,
+  push: RotationPush,
+  o: { newPlaintextToken: string; graceExpiresAt: string },
+): void {
+  const db = getDb();
+  const msg = push(o);
+  let stored: { outboxId: number; priority: string } | null = null;
+  db.transaction(() => {
+    swap(); // the CAS-guarded UPDATE and its generation bump (ADR-0003), inside this transaction
+    try {
+      stored = insertPushMessageRows(msg.from, name, msg.content, "high");
+    } catch (err) {
+      throw new Error(`the rotation was rolled back: its push message could not be stored (${(err as Error).message})`);
+    }
+  })();
+  registerPersistedSecret(name, o.newPlaintextToken); // PR C v2 — persisted, post-commit
+  const s = stored as { outboxId: number; priority: string } | null;
+  if (s !== null) {
+    emitInboxChanged({ agent_name: name, reason: "message_received", id: s.outboxId });
+    markRecipientDispatched(name, s.priority);
+  }
 }
 
 export function rotateAgentToken(
   name: string,
   expectedOldHash: string,
-  options: { graceSeconds?: number } = {}
+  options: { graceSeconds?: number; push?: RotationPush } = {}
 ): RotationOutcome {
   const db = getDb();
   const newPlaintextToken = generateToken();
@@ -5726,9 +5775,7 @@ export function rotateAgentToken(
   if (isManaged) {
     // Managed path — swap hashes + enter rotation_grace. Old hash preserved
     // in previous_token_hash; both valid until rotation_grace_expires_at.
-    const graceSec = options.graceSeconds !== undefined
-      ? Math.max(0, Math.min(3600, options.graceSeconds))
-      : getDefaultGraceSeconds();
+    const graceSec = options.graceSeconds !== undefined ? callerGraceSeconds(options.graceSeconds) : getDefaultGraceSeconds();
     const graceExpiresAt = new Date(Date.now() + graceSec * 1000).toISOString();
 
     if (graceSec === 0) {
@@ -5752,28 +5799,35 @@ export function rotateAgentToken(
     // ADR-0003: mirror previous_token_hash = token_hash with
     // previous_token_lookup = token_lookup so the OLD token stays O(1)-findable
     // during the grace window.
-    const r = db
-      .prepare(
-        `UPDATE agents SET
-           token_hash = ?,
-           token_lookup = ?,
-           previous_token_hash = token_hash,
-           previous_token_lookup = token_lookup,
-           auth_state = 'rotation_grace',
-           rotation_grace_expires_at = ?
-         WHERE name = ?
-           AND auth_state = 'active'
-           AND token_hash = ?
-           AND managed = 1`
-      )
-      .run(newHash, computeTokenLookup(newPlaintextToken), graceExpiresAt, name, expectedOldHash);
-    if (r.changes !== 1) {
-      throw new ConcurrentUpdateError(
-        `rotate_token failed for "${name}": state or hash changed mid-flight (concurrent rotate / revoke / unregister). Re-auth and retry.`
-      );
+    const swap = () => {
+      const r = db
+        .prepare(
+          `UPDATE agents SET
+             token_hash = ?,
+             token_lookup = ?,
+             previous_token_hash = token_hash,
+             previous_token_lookup = token_lookup,
+             auth_state = 'rotation_grace',
+             rotation_grace_expires_at = ?
+           WHERE name = ?
+             AND auth_state = 'active'
+             AND token_hash = ?
+             AND managed = 1`
+        )
+        .run(newHash, computeTokenLookup(newPlaintextToken), graceExpiresAt, name, expectedOldHash);
+      if (r.changes !== 1) {
+        throw new ConcurrentUpdateError(
+          `rotate_token failed for "${name}": state or hash changed mid-flight (concurrent rotate / revoke / unregister). Re-auth and retry.`
+        );
+      }
+      bumpAuthGeneration(); // ADR-0003: token rotated (grace)
+    };
+    if (options.push) {
+      swapIntoGraceWithPush(name, swap, options.push, { newPlaintextToken, graceExpiresAt });
+    } else {
+      swap();
+      registerPersistedSecret(name, newPlaintextToken); // PR C v2 — persisted, post-commit
     }
-    bumpAuthGeneration(); // ADR-0003: token rotated (grace)
-    registerPersistedSecret(name, newPlaintextToken); // PR C v2 — persisted, post-commit
     return { newPlaintextToken, newHash, agentClass: "managed", graceExpiresAt };
   }
 
@@ -5803,7 +5857,7 @@ export function rotateAgentToken(
  */
 export function rotateAgentTokenAdmin(
   targetName: string,
-  options: { graceSeconds?: number } = {}
+  options: { graceSeconds?: number; push?: RotationPush } = {}
 ): RotationOutcome {
   const db = getDb();
   const row = db
@@ -5820,9 +5874,7 @@ export function rotateAgentTokenAdmin(
   const isManaged = row.managed === 1;
 
   if (isManaged) {
-    const graceSec = options.graceSeconds !== undefined
-      ? Math.max(0, Math.min(3600, options.graceSeconds))
-      : getDefaultGraceSeconds();
+    const graceSec = options.graceSeconds !== undefined ? callerGraceSeconds(options.graceSeconds) : getDefaultGraceSeconds();
     const graceExpiresAt = new Date(Date.now() + graceSec * 1000).toISOString();
 
     if (graceSec === 0) {
@@ -5842,27 +5894,34 @@ export function rotateAgentTokenAdmin(
       return { newPlaintextToken, newHash, agentClass: "managed", graceExpiresAt: null };
     }
 
-    const r = db
-      .prepare(
-        `UPDATE agents SET
-           token_hash = ?,
-           token_lookup = ?,
-           previous_token_hash = token_hash,
-           previous_token_lookup = token_lookup,
-           auth_state = 'rotation_grace',
-           rotation_grace_expires_at = ?
-         WHERE name = ?
-           AND auth_state = 'active'
-           AND managed = 1`
-      )
-      .run(newHash, computeTokenLookup(newPlaintextToken), graceExpiresAt, targetName);
-    if (r.changes !== 1) {
-      throw new ConcurrentUpdateError(
-        `rotate_token_admin failed for "${targetName}": target state changed mid-flight.`
-      );
+    const swap = () => {
+      const r = db
+        .prepare(
+          `UPDATE agents SET
+             token_hash = ?,
+             token_lookup = ?,
+             previous_token_hash = token_hash,
+             previous_token_lookup = token_lookup,
+             auth_state = 'rotation_grace',
+             rotation_grace_expires_at = ?
+           WHERE name = ?
+             AND auth_state = 'active'
+             AND managed = 1`
+        )
+        .run(newHash, computeTokenLookup(newPlaintextToken), graceExpiresAt, targetName);
+      if (r.changes !== 1) {
+        throw new ConcurrentUpdateError(
+          `rotate_token_admin failed for "${targetName}": target state changed mid-flight.`
+        );
+      }
+      bumpAuthGeneration(); // ADR-0003: admin token rotated (grace)
+    };
+    if (options.push) {
+      swapIntoGraceWithPush(targetName, swap, options.push, { newPlaintextToken, graceExpiresAt });
+    } else {
+      swap();
+      registerPersistedSecret(targetName, newPlaintextToken); // PR C v2 — persisted, post-commit
     }
-    bumpAuthGeneration(); // ADR-0003: admin token rotated (grace)
-    registerPersistedSecret(targetName, newPlaintextToken); // PR C v2 — persisted, post-commit
     return { newPlaintextToken, newHash, agentClass: "managed", graceExpiresAt };
   }
 
@@ -7059,6 +7118,42 @@ export function sendMessageIdempotent(
   };
 }
 
+/**
+ * A message's two rows: the message (its content encrypted at rest) and its outbox event. No transaction of its own:
+ * the caller's transaction holds them, so the outbox tail sees the event iff the message commits. Returns the event's
+ * rowid, which the caller passes to emitInboxChanged AFTER its commit.
+ */
+function insertMessageRows(
+  id: string,
+  from: string,
+  to: string,
+  content: string,
+  priority: string,
+  timestamp: string,
+  disposition: string,
+  deadline: string | null,
+): number {
+  const db = getDb();
+  db.prepare(
+    "INSERT INTO messages (id, from_agent, to_agent, content, priority, status, created_at, disposition, deadline) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)"
+  ).run(id, from, to, encryptContent(content), priority, timestamp, disposition, deadline); // v1.7: encrypt at rest if RELAY_ENCRYPTION_KEY set
+  const r = db.prepare(
+    "INSERT INTO inbox_events (agent_name, reason, created_at, source_pid) VALUES (?, ?, ?, ?)"
+  ).run(to, "message_received", timestamp, process.pid);
+  return Number(r.lastInsertRowid);
+}
+
+/**
+ * A rotation's push message, inside the rotation's transaction (swapIntoGraceWithPush): the same checks and rows as a
+ * sendMessage from a registered sender. The inbox event and the dispatch stamp are the caller's, after its commit.
+ */
+function insertPushMessageRows(from: string, to: string, content: string, priority: string): { outboxId: number; priority: string } {
+  const senderExists = getDb().prepare("SELECT 1 FROM agents WHERE name = ?").get(from) as { 1: number } | undefined;
+  if (!senderExists) throw new SenderNotRegisteredError(from);
+  touchAgent(from);
+  return { outboxId: insertMessageRows(uuidv4(), from, to, content, priority, now(), "log", null), priority };
+}
+
 export function sendMessage(
   from: string,
   to: string,
@@ -7095,7 +7190,6 @@ export function sendMessage(
   if (from === "system") {
     const id = uuidv4();
     const timestamp = now();
-    const encContent = encryptContent(content);
     // v2.7 / Tether Phase 3 — atomic message + outbox event in one tx so
     // the cross-process tail (src/outbox-tail.ts in the HTTP daemon) sees
     // a row iff the message commits, and never sees a row whose message
@@ -7104,13 +7198,7 @@ export function sendMessage(
     // against the daemon-side tail dispatch.
     let outboxId = 0;
     const tx = db.transaction(() => {
-      db.prepare(
-        "INSERT INTO messages (id, from_agent, to_agent, content, priority, status, created_at, disposition, deadline) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)"
-      ).run(id, from, to, encContent, priority, timestamp, disposition, deadline);
-      const r = db.prepare(
-        "INSERT INTO inbox_events (agent_name, reason, created_at, source_pid) VALUES (?, ?, ?, ?)"
-      ).run(to, "message_received", timestamp, process.pid);
-      outboxId = Number(r.lastInsertRowid);
+      outboxId = insertMessageRows(id, from, to, content, priority, timestamp, disposition, deadline);
     });
     tx();
     // v2.5.0 Tether Phase 1 — Part S — fan out an inbox-changed event so
@@ -7137,19 +7225,12 @@ export function sendMessage(
 
   const id = uuidv4();
   const timestamp = now();
-  const encContent = encryptContent(content); // v1.7: encrypt at rest if RELAY_ENCRYPTION_KEY set
 
   // v2.7 / Tether Phase 3 — atomic message + outbox event. See system
   // sender path above for rationale.
   let outboxId = 0;
   const tx = db.transaction(() => {
-    db.prepare(
-      "INSERT INTO messages (id, from_agent, to_agent, content, priority, status, created_at, disposition, deadline) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)"
-    ).run(id, from, to, encContent, priority, timestamp, disposition, deadline);
-    const r = db.prepare(
-      "INSERT INTO inbox_events (agent_name, reason, created_at, source_pid) VALUES (?, ?, ?, ?)"
-    ).run(to, "message_received", timestamp, process.pid);
-    outboxId = Number(r.lastInsertRowid);
+    outboxId = insertMessageRows(id, from, to, content, priority, timestamp, disposition, deadline);
   });
   tx();
 

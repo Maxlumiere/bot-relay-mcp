@@ -1060,7 +1060,7 @@
         "type": "integer",
         "minimum": 0,
         "maximum": 3600,
-        "description": "v2.1 Phase 4b.2: override the grace window length for managed agents. Clamped to [0, 3600]. 0 forces hard-cut (immediate invalidation) even for managed agents. Unmanaged agents ignore this field (no grace applicable). Default: RELAY_ROTATION_GRACE_SECONDS env var (fallback 900)."
+        "description": "The grace window for a managed agent: 0 (a hard cut: the old token is invalid at once, even for a managed agent) or 60 to 3600 seconds; 1 to 59 is refused. Unmanaged agents ignore it (no grace). Default: RELAY_ROTATION_GRACE_SECONDS (900 when unset or not a number; a value from 1 to 59 is raised to 60)."
       }
     },
     "required": [
@@ -1086,7 +1086,7 @@
         "type": "integer",
         "minimum": 0,
         "maximum": 3600,
-        "description": "v2.1 Phase 4b.2: override the grace window length for managed targets. Clamped to [0, 3600]. 0 forces hard-cut. Unmanaged targets ignore this field. Default: RELAY_ROTATION_GRACE_SECONDS env var (fallback 900)."
+        "description": "The grace window for a managed target: 0 (a hard cut: the old token is invalid at once, even for a managed agent) or 60 to 3600 seconds; 1 to 59 is refused. Unmanaged agents ignore it (no grace). Default: RELAY_ROTATION_GRACE_SECONDS (900 when unset or not a number; a value from 1 to 59 is raised to 60)."
       },
       "agent_token": {
         "type": "string",

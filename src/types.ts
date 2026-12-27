@@ -753,16 +753,40 @@ export const GetTaskSchema = z.object({
 // (matches the rest of the tool suite); the dispatcher resolves it from
 // args / X-Agent-Token header / RELAY_AGENT_TOKEN env and authenticates
 // before the handler runs.
+/**
+ * A rotation's grace window: 0 (a hard cut, asked for) or ROTATION_GRACE_MIN_SECONDS to ROTATION_GRACE_MAX_SECONDS.
+ * A shorter grace leaves no time to retry after a lost reply and drain the new token from the inbox (ADR-0056 §2.8).
+ */
+export const ROTATION_GRACE_MIN_SECONDS = 60;
+export const ROTATION_GRACE_MAX_SECONDS = 3600;
+/** The one check of a grace value; null when it is taken. Used by the tool schemas and by the db functions. */
+export function rotationGraceRefusal(v: number): string | null {
+  if (!Number.isInteger(v) || v < 0 || v > ROTATION_GRACE_MAX_SECONDS) return `grace_seconds must be an integer from 0 to ${ROTATION_GRACE_MAX_SECONDS}`;
+  if (v > 0 && v < ROTATION_GRACE_MIN_SECONDS) return `grace_seconds must be 0 (a hard cut) or at least ${ROTATION_GRACE_MIN_SECONDS}: a shorter grace leaves no time to retry and read the new token from the inbox`;
+  return null;
+}
+const graceSecondsField = (whose: string) =>
+  z
+    .number()
+    .int()
+    .min(0)
+    .max(ROTATION_GRACE_MAX_SECONDS)
+    .refine((v) => rotationGraceRefusal(v) === null, (v) => ({ message: rotationGraceRefusal(v) ?? "" }))
+    .optional()
+    .describe(
+      `The grace window for ${whose}: 0 (a hard cut: the old token is invalid at once, even for a managed agent) or ${ROTATION_GRACE_MIN_SECONDS} to ${ROTATION_GRACE_MAX_SECONDS} seconds; 1 to ${ROTATION_GRACE_MIN_SECONDS - 1} is refused. Unmanaged agents ignore it (no grace). Default: RELAY_ROTATION_GRACE_SECONDS (900 when unset or not a number; a value from 1 to ${ROTATION_GRACE_MIN_SECONDS - 1} is raised to ${ROTATION_GRACE_MIN_SECONDS}).`,
+    );
+
 export const RotateTokenSchema = z.object({
   agent_name: z.string().min(1).describe("Agent name — must match the token's owner"),
   agent_token: AgentTokenField,
-  grace_seconds: z.number().int().min(0).max(3600).optional().describe("v2.1 Phase 4b.2: override the grace window length for managed agents. Clamped to [0, 3600]. 0 forces hard-cut (immediate invalidation) even for managed agents. Unmanaged agents ignore this field (no grace applicable). Default: RELAY_ROTATION_GRACE_SECONDS env var (fallback 900)."),
+  grace_seconds: graceSecondsField("a managed agent"),
 });
 
 export const RotateTokenAdminSchema = z.object({
   target_agent_name: z.string().min(1).describe("Name of the agent whose token to rotate. Must differ from rotator_name — self-rotation uses rotate_token."),
   rotator_name: z.string().min(1).describe("Name of the admin-capable agent performing the rotation. Must hold 'rotate_others' capability."),
-  grace_seconds: z.number().int().min(0).max(3600).optional().describe("v2.1 Phase 4b.2: override the grace window length for managed targets. Clamped to [0, 3600]. 0 forces hard-cut. Unmanaged targets ignore this field. Default: RELAY_ROTATION_GRACE_SECONDS env var (fallback 900)."),
+  grace_seconds: graceSecondsField("a managed target"),
   agent_token: AgentTokenField,
 });
 

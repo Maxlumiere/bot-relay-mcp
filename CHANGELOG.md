@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### BREAKING: a managed rotation's grace window is 0 or at least 60 s, and its push message commits with it
+
+- **Changed (BREAKING):** `rotate_token` and `rotate_token_admin` refuse a `grace_seconds` from 1 to 59 with
+  `VALIDATION`. A grace is now `0` (a hard cut) or 60 to 3600 seconds: a shorter one leaves no time to retry after a lost
+  reply and read the new token from the inbox. `RELAY_ROTATION_GRACE_SECONDS` from 1 to 59 is raised to 60, with a
+  warning; a value that is not a number still gives 900. The tools' input schema descriptions say so.
+- **Changed:** the push message that carries a managed agent's new token is stored in the same transaction as the token
+  swap. If it cannot be stored, nothing is rotated and the call errors, so a retry is a first attempt. Before, the
+  rotation went through with `push_sent: false`, and a lost reply left a new token that existed nowhere.
+- **Changed:** a rotate refused because a grace window is already open names when that window ends, and says the new
+  token is in the agent's own inbox (for `rotate_token_admin`, the target's).
+
 ### BREAKING: the webhook tools name a webhook by its host
 
 - **Changed (BREAKING):** `register_webhook` (when it succeeds and when it refuses) and `list_webhooks` return `url_host`,
