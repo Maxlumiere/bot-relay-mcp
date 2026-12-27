@@ -343,6 +343,31 @@ describe("the barrier core (§2.2) and its failure policy (§2.7, row 13)", () =
     expect(lines[0]).toMatch(/\(closed\), it will be retried/);
   });
 
+  it("A THROWING LOGGER AT THE LATCH: its waiter still rejects by name, onLatch still runs once, and nothing escapes as an unhandled rejection", async () => {
+    vi.spyOn(log, "error").mockImplementation(() => {
+      throw new Error("stderr is gone");
+    });
+    cleanups.push(() => vi.mocked(log.error).mockRestore());
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    cleanups.push(() => void process.off("unhandledRejection", onUnhandled));
+    const latched: string[] = [];
+    const c = controlled();
+    const b = new DurabilityBarrier({ commitSeq: () => 2, inTransaction: () => false, primitive: c.primitive, catchUpMs: 60_000, onLatch: (e) => void latched.push(e.code) } as never);
+    cleanups.push(() => b.closeSync());
+    const p = settled(b.durable(2));
+    c.st.calls[0].reject(new DurabilityError("fsync-failed", "the WAL fsync failed (EIO)"));
+    const r = (await Promise.race([p, sleep(2_000).then(() => "timed out" as const)])) as { ok: boolean; e: { code: string } } | "timed out";
+    expect(r, "the waiter was never told").not.toBe("timed out");
+    expect((r as { ok: boolean }).ok).toBe(false);
+    expect((r as { e: { code: string } }).e.code).toBe("fsync-failed");
+    expect(latched).toEqual(["fsync-failed"]);
+    expect(b.state()).toBe("failed");
+    await sleep(50);
+    expect(unhandled).toEqual([]);
+  });
+
   it("A COMPLETED CLOSE IS FINAL (A2): reopen() after it refuses, touches the primitive not at all, and the barrier stays closed", async () => {
     let reopens = 0;
     const b = new DurabilityBarrier({
@@ -1463,7 +1488,7 @@ describe("THE LATCH LEAVES A MARKER (PR-G follow-up d, ruling aaddeb4d 2 a-c): b
     expect(rec.code).toBe("fsync-failed");
     expect(new Date(rec.at).toISOString()).toBe(rec.at);
     expect(Math.abs(Date.now() - Date.parse(rec.at))).toBeLessThan(60_000);
-    expect(rec.message).toMatch(/fsync failed/);
+    expect(rec.message, "one FIXED message per code (no detail from elsewhere: it may name a path)").toBe("the WAL fsync failed");
     expect(text, "no path").not.toContain(DIR);
     expect(text, "no path").not.toMatch(/relay\.db/);
     expect(fs.readdirSync(DIR).filter((n) => n.includes("durability-failed")), "no temp file left").toEqual([path.basename(marker())]);
