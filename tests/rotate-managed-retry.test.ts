@@ -1,0 +1,216 @@
+// bot-relay-mcp
+// Copyright (c) 2026 Lumiere Ventures
+// SPDX-License-Identifier: MIT
+// See LICENSE for full terms.
+
+/**
+ * A managed rotation with a grace window, when its reply is lost (ADR-0056 §2.8, rows 5 and 7 of the mutator table).
+ *
+ * The caller of a managed rotate may never see the reply that carries the new token. It then recovers with what it
+ * still holds: the old token, valid until the grace ends, and the push message in the agent's own inbox. That holds only if:
+ *   - the push message and the token swap commit TOGETHER: a push that fails rolls the swap back, so the rotate errors
+ *     and a retry is a first attempt (never a swap whose new token exists nowhere);
+ *   - a retry during the grace says when the grace ends and where the new token is;
+ *   - the grace is long enough to retry and drain: 0 (a hard cut, asked for) or at least 60 s. A shorter value from the
+ *     environment is raised to 60 with a warning.
+ */
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import fs from "fs";
+import path from "path";
+import os from "os";
+import type { Server as HttpServer } from "http";
+import { mintHeaders } from "./_helpers/mint.js";
+
+const TEST_DB_DIR = path.join(os.tmpdir(), "bot-relay-rotate-retry-" + process.pid);
+const TEST_DB_PATH = path.join(TEST_DB_DIR, "relay.db");
+process.env.RELAY_DB_PATH = TEST_DB_PATH;
+delete process.env.RELAY_ALLOW_LEGACY;
+
+const { startHttpServer } = await import("../src/transport/http.js");
+const { closeDb, getDb, getAgentAuthData } = await import("../src/db.js");
+const { ERROR_CODES } = await import("../src/error-codes.js");
+const { log } = await import("../src/logger.js");
+
+let server: HttpServer;
+let baseUrl: string;
+
+async function rpc(tool: string, args: any, token?: string): Promise<any> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+  };
+  if (token) headers["X-Agent-Token"] = token;
+  if (tool === "register_agent") Object.assign(headers, mintHeaders());
+  const res = await fetch(`${baseUrl}/mcp`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: args } }),
+  });
+  const text = await res.text();
+  const dataLine = text.split("\n").find((l) => l.startsWith("data:"));
+  const rpcResp = dataLine ? JSON.parse(dataLine.slice(5).trim()) : JSON.parse(text);
+  return JSON.parse(rpcResp.result.content[0].text);
+}
+
+async function register(name: string, caps: string[] = [], managed = false): Promise<string> {
+  const r = await rpc("register_agent", { name, role: "r", capabilities: caps, managed });
+  return r.agent_token;
+}
+
+/** A planted failure: every message INSERT addressed to `to` aborts (the push, and nothing else). */
+function failPushTo(to: string): void {
+  getDb().exec(
+    `CREATE TRIGGER planted_push_fails BEFORE INSERT ON messages WHEN NEW.to_agent = '${to}' ` +
+      `BEGIN SELECT RAISE(ABORT, 'planted: the push message cannot be stored'); END`,
+  );
+}
+
+const prevGrace = process.env.RELAY_ROTATION_GRACE_SECONDS;
+function cleanup() {
+  try {
+    server?.close();
+  } catch {
+    /* ignore */
+  }
+  closeDb();
+  if (fs.existsSync(TEST_DB_DIR)) fs.rmSync(TEST_DB_DIR, { recursive: true, force: true });
+  if (prevGrace === undefined) delete process.env.RELAY_ROTATION_GRACE_SECONDS;
+  else process.env.RELAY_ROTATION_GRACE_SECONDS = prevGrace;
+  vi.restoreAllMocks();
+}
+
+beforeEach(async () => {
+  cleanup();
+  fs.mkdirSync(TEST_DB_DIR, { recursive: true });
+  delete process.env.RELAY_AGENT_TOKEN;
+  delete process.env.RELAY_ROTATION_GRACE_SECONDS;
+  server = startHttpServer(0, "127.0.0.1");
+  await new Promise((r) => setTimeout(r, 80));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  baseUrl = `http://127.0.0.1:${port}`;
+});
+afterEach(cleanup);
+
+describe("rotate_token, managed, with a grace window (mutator table row 5)", () => {
+  it("a push that cannot be stored rolls the swap back: the rotate errors, the row is still active, and the old token still works", async () => {
+    const oldTok = await register("g5-a", [], true);
+    const before = getAgentAuthData("g5-a")!;
+    failPushTo("g5-a");
+    const rot = await rpc("rotate_token", { agent_name: "g5-a", grace_seconds: 120 }, oldTok);
+    expect(rot.success, JSON.stringify(rot)).toBe(false);
+    const after = getAgentAuthData("g5-a")!;
+    expect(after.auth_state, "the swap rolled back with the push").toBe("active");
+    expect(after.token_hash).toBe(before.token_hash);
+    expect(after.previous_token_hash ?? null).toBeNull();
+    const still = await rpc("discover_agents", {}, oldTok);
+    expect(still.success === false, JSON.stringify(still)).toBe(false);
+  });
+
+  it("CONTROL: with the push stored, the same rotate succeeds, push_sent is true, and the swap and the push are both there", async () => {
+    const oldTok = await register("g5-b", [], true);
+    const rot = await rpc("rotate_token", { agent_name: "g5-b", grace_seconds: 120 }, oldTok);
+    expect(rot.success, JSON.stringify(rot)).toBe(true);
+    expect(rot.push_sent).toBe(true);
+    expect(getAgentAuthData("g5-b")!.auth_state).toBe("rotation_grace");
+    const pushes = getDb().prepare("SELECT COUNT(*) AS n FROM messages WHERE to_agent = 'g5-b'").get() as { n: number };
+    expect(pushes.n).toBe(1);
+  });
+
+  it("a retry during the grace (the reply was lost) is refused with INVALID_STATE that names the grace's end and the caller's own inbox", async () => {
+    const oldTok = await register("g5-c", [], true);
+    const rot = await rpc("rotate_token", { agent_name: "g5-c", grace_seconds: 120 }, oldTok);
+    expect(rot.success).toBe(true);
+    const retry = await rpc("rotate_token", { agent_name: "g5-c", grace_seconds: 120 }, oldTok);
+    expect(retry.success).toBe(false);
+    expect(retry.error_code).toBe(ERROR_CODES.INVALID_STATE);
+    expect(retry.error, "the grace's end, as stored").toContain(rot.grace_expires_at);
+    expect(retry.error).toMatch(/inbox/i);
+  });
+
+  it("the caller recovers the lost token by draining its own inbox WITH THE OLD TOKEN during the grace", async () => {
+    const oldTok = await register("g5-d", [], true);
+    const rot = await rpc("rotate_token", { agent_name: "g5-d", grace_seconds: 120 }, oldTok);
+    expect(rot.success).toBe(true);
+    const mail = await rpc("get_messages", { agent_name: "g5-d", status: "pending" }, oldTok);
+    expect(mail.messages?.length, JSON.stringify(mail)).toBe(1);
+    expect(mail.messages[0].content).toContain(rot.new_token);
+    const withNew = await rpc("discover_agents", {}, rot.new_token);
+    expect(withNew.success === false, JSON.stringify(withNew)).toBe(false);
+  });
+
+  it.each([1, 30, 59])("grace_seconds %i is refused with VALIDATION naming the minimum (60), and nothing is rotated", async (g) => {
+    const oldTok = await register(`g5-v${g}`, [], true);
+    const before = getAgentAuthData(`g5-v${g}`)!;
+    const rot = await rpc("rotate_token", { agent_name: `g5-v${g}`, grace_seconds: g }, oldTok);
+    expect(rot.success).toBe(false);
+    expect(rot.error_code).toBe(ERROR_CODES.VALIDATION);
+    expect(JSON.stringify(rot)).toMatch(/60/);
+    expect(getAgentAuthData(`g5-v${g}`)!.token_hash).toBe(before.token_hash);
+  });
+
+  it.each([0, 60, 3600])("CONTROL: grace_seconds %i is accepted", async (g) => {
+    const oldTok = await register(`g5-ok${g}`, [], true);
+    const rot = await rpc("rotate_token", { agent_name: `g5-ok${g}`, grace_seconds: g }, oldTok);
+    expect(rot.success, JSON.stringify(rot)).toBe(true);
+  });
+
+  it("RELAY_ROTATION_GRACE_SECONDS=30 is raised to 60, with a warning naming the variable", async () => {
+    process.env.RELAY_ROTATION_GRACE_SECONDS = "30";
+    const warn = vi.spyOn(log, "warn");
+    const oldTok = await register("g5-env", [], true);
+    const rot = await rpc("rotate_token", { agent_name: "g5-env" }, oldTok);
+    expect(rot.success, JSON.stringify(rot)).toBe(true);
+    const graceMs = new Date(rot.grace_expires_at).getTime() - new Date(rot.rotated_at).getTime();
+    expect(graceMs, "about 60 s").toBeGreaterThan(55_000);
+    expect(graceMs).toBeLessThan(65_000);
+    expect(warn.mock.calls.map((c) => c.join(" ")).some((l) => /RELAY_ROTATION_GRACE_SECONDS/.test(l) && /60/.test(l))).toBe(true);
+  });
+
+  it("CONTROL: RELAY_ROTATION_GRACE_SECONDS that is not a number keeps the default 900 s", async () => {
+    process.env.RELAY_ROTATION_GRACE_SECONDS = "abc";
+    const oldTok = await register("g5-nan", [], true);
+    const rot = await rpc("rotate_token", { agent_name: "g5-nan" }, oldTok);
+    const graceMs = new Date(rot.grace_expires_at).getTime() - new Date(rot.rotated_at).getTime();
+    expect(graceMs).toBeGreaterThan(895_000);
+    expect(graceMs).toBeLessThan(905_000);
+  });
+});
+
+describe("rotate_token_admin, managed target, with a grace window (mutator table row 7)", () => {
+  it("a push that cannot be stored rolls the target's swap back: the admin rotate errors, and the target is still active", async () => {
+    const adminTok = await register("g7-admin", ["rotate_others"]);
+    const targetTok = await register("g7-a", [], true);
+    const before = getAgentAuthData("g7-a")!;
+    failPushTo("g7-a");
+    const rot = await rpc("rotate_token_admin", { target_agent_name: "g7-a", rotator_name: "g7-admin", grace_seconds: 120 }, adminTok);
+    expect(rot.success, JSON.stringify(rot)).toBe(false);
+    const after = getAgentAuthData("g7-a")!;
+    expect(after.auth_state).toBe("active");
+    expect(after.token_hash).toBe(before.token_hash);
+    const still = await rpc("discover_agents", {}, targetTok);
+    expect(still.success === false, JSON.stringify(still)).toBe(false);
+  });
+
+  it("a retry during the target's grace is refused with INVALID_STATE that names the grace's end and the target's own inbox", async () => {
+    const adminTok = await register("g7-admin2", ["rotate_others"]);
+    await register("g7-b", [], true);
+    const rot = await rpc("rotate_token_admin", { target_agent_name: "g7-b", rotator_name: "g7-admin2", grace_seconds: 120 }, adminTok);
+    expect(rot.success, JSON.stringify(rot)).toBe(true);
+    const retry = await rpc("rotate_token_admin", { target_agent_name: "g7-b", rotator_name: "g7-admin2", grace_seconds: 120 }, adminTok);
+    expect(retry.success).toBe(false);
+    expect(retry.error_code).toBe(ERROR_CODES.INVALID_STATE);
+    expect(retry.error).toContain(rot.grace_expires_at);
+    expect(retry.error).toMatch(/inbox/i);
+  });
+
+  it("grace_seconds 30 is refused with VALIDATION, and the target is not rotated", async () => {
+    const adminTok = await register("g7-admin3", ["rotate_others"]);
+    await register("g7-c", [], true);
+    const before = getAgentAuthData("g7-c")!;
+    const rot = await rpc("rotate_token_admin", { target_agent_name: "g7-c", rotator_name: "g7-admin3", grace_seconds: 30 }, adminTok);
+    expect(rot.success).toBe(false);
+    expect(rot.error_code).toBe(ERROR_CODES.VALIDATION);
+    expect(getAgentAuthData("g7-c")!.token_hash).toBe(before.token_hash);
+  });
+});
