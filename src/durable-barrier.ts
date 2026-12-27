@@ -521,10 +521,20 @@ export function walSyncPrimitive(dbPath: string, opts: WalPrimitiveOptions = {})
   let completed = false;
   let nextId = 0;
   const pending = new Map<number, { x: Handle; resolve: () => void; reject: (e: Error) => void }>();
+  // The number is given up FIRST, then closed ONCE. A failed close is logged and never retried, never thrown: after a
+  // close the OS may hand the same number to the next open (MEASURED), so a second close could close another file,
+  // in this process possibly one of SQLite's. Not thrown: a caller (the close, the thread's message handler) must go
+  // on to its own end (terminate the thread; reject the waiter).
   const closeFd = (x: Handle) => {
     if (x.fd < 0) return;
-    fs.closeSync(x.fd);
+    const fd = x.fd;
     x.fd = -1;
+    try {
+      fs.closeSync(fd);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code ?? "unknown";
+      log.warn(`[durable] closing the -wal handle failed (${code}); it is not closed again: its number may already name another file`);
+    }
   };
   const release = (x: Handle) => {
     if (x.retired && x.outstanding === 0) {
