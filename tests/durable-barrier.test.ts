@@ -1244,6 +1244,23 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     expect(second.barrier.state()).toBe("closed");
   });
 
+  it("A NEWER BARRIER IS NOT CLEARED BY AN OLDER ONE (wasm): the first wasm barrier's stop() leaves the second as the process barrier", async () => {
+    const file = path.join(DIR, "plain-two.db");
+    const n = openNativeDb(file, {}, readDriverHeader(file));
+    n.exec("CREATE TABLE t (x)");
+    n.close();
+    const wasm = await openReadOnly(file, "wasm");
+    cleanups.push(() => wasm.close());
+    const first = startDaemonDurability(wasm);
+    const second = startDaemonDurability(wasm);
+    cleanups.push(() => second.stop(0));
+    expect(getProcessBarrier(), "precondition: the second is the process barrier").toBe(second.barrier);
+    await first.stop(0);
+    expect(getProcessBarrier(), "the first one's stop() leaves the second").toBe(second.barrier);
+    await second.stop(0);
+    expect(getProcessBarrier(), "the second one's own stop() clears it").toBeNull();
+  });
+
   it("KNOWN-GOOD: a close that did not complete is not completed: with a sync hung, closeSync(0, true) is false, and closeSync(0) is STILL false while it runs", { timeout: 15_000 }, async () => {
     const db = dbm.getDb() as any;
     const h = await hungBarrier(db, { pauseMs: 1_500 });
