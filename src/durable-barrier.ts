@@ -44,7 +44,8 @@
  *   (a) the fsync itself failed, (b) the -wal was replaced, or (c) the sync thread died inside a sync (its answer is lost).
  *   Then every waiter and every new durable() above durableSeq rejects by name, durableSeq never moves again (not even by
  *   a second sync already queued), no sync starts, and ONE error line is logged. close() works as before.
- *   LIMIT: a restart starts afresh and does not know about the failure (health, doctor and the boot: PR-G).
+ *   The daemon's boot step passes onLatch, which leaves a marker beside the DB that every later boot reads, so a restart
+ *   knows about the failure (src/durability-marker.ts; /health, `relay doctor`). This module still writes nothing.
  * - Any other sync error (an absent -wal at the first open; an error of the open, the stat or the realpath; a thread that
  *   died between syncs) fails the waiters it covered; the next demand (or catch-up) retries. Its WARN: the first of a kind
  *   at once, then at most one a minute with the count, and one line when it works again.
@@ -105,6 +106,11 @@ export interface BarrierOptions {
   deadlineMs?: number;
   maxInFlight?: number;
   catchUpMs?: number;
+  /**
+   * Called ONCE, at the latch, after its error line (PR-G follow-up d: the daemon writes its marker, async). It must not
+   * block: the latch runs on the event loop. A throw is logged and ignored.
+   */
+  onLatch?: (err: DurabilityError) => void;
 }
 
 export interface BarrierStats {
@@ -382,7 +388,8 @@ export class DurabilityBarrier {
       const named = err instanceof DurabilityError ? err : new DurabilityError("sync-failed", "the WAL sync failed");
       if (LATCHING.has(named.code)) this.latch(named);
       else {
-        this.warnRetried(named.code, err.message);
+        // PR-G follow-up b: a sync our own close ended is no failure to retry (its waiters were already told "closed").
+        if (!(named.code === "closed" && this.closed)) this.warnRetried(named.code, err.message);
         for (const w of [...this.waiters]) if (w.seq <= f.startSeq) this.drop(w, named);
       }
     } else if (!this.failed) {
@@ -402,8 +409,21 @@ export class DurabilityBarrier {
     this.failed = err;
     if (this.catchUpTimer) clearTimeout(this.catchUpTimer);
     this.catchUpTimer = null;
-    log.error(`[durable] durability FAILED (${err.code}): ${err.message}. No later commit is reported durable until the daemon restarts`);
+    // The waiters are told and onLatch runs BEFORE any log line: a logger that throws must not leave a waiter untold or
+    // the marker unwritten, and the latch's own lines never escape it.
     for (const w of [...this.waiters]) this.drop(w, err);
+    let followUp: unknown = null;
+    try {
+      this.opts.onLatch?.(err);
+    } catch (e) {
+      followUp = e;
+    }
+    try {
+      log.error(`[durable] durability FAILED (${err.code}): ${err.message}. No later commit is reported durable until the daemon restarts`);
+      if (followUp !== null) log.warn(`[durable] the latch's follow-up step threw: ${followUp instanceof Error ? followUp.message : String(followUp)}`);
+    } catch {
+      /* the latch stands whether or not it could be logged */
+    }
   }
 
   private warnRetried(code: DurabilityErrorCode, detail: string): void {

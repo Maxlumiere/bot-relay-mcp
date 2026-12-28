@@ -16,6 +16,8 @@ import { PROTOCOL_VERSION } from "./protocol.js";
 import { RESOLVER_REVISION } from "./resolve-instance.js";
 import { VERSION } from "./version.js";
 import { checkpointHealth } from "./checkpoint-worker.js";
+import { getProcessBarrier } from "./durable-barrier.js";
+import { durabilityEarlierFailure } from "./durability-marker.js";
 
 export function publicHealthFields(opts: { transport: "http" | "stdio"; authRequired: boolean }) {
   return {
@@ -45,5 +47,13 @@ export function publicHealthFields(opts: { transport: "http" | "stdio"; authRequ
     // worker ran, but a reader kept the WAL from being backfilled within the last 10 minutes), "main-thread" (no worker:
     // SQLite's own autocheckpoint, on the loop; wasm, a refused start, or a restart in progress). `relay doctor` reads it.
     checkpoints: checkpointHealth(),
+    // ADR-0056 §2.7, PR-G follow-up d (ruling aaddeb4d 2 d): the durability barrier's state, an enum: "ok",
+    // "unavailable" (every sync slot overdue; it can recover), "failed" (latched until a restart), "closed",
+    // "not-applicable" (wasm), or "missing" (a server process with no barrier). `status` stays "ok" and the code 200
+    // whatever it says, so no supervisor restarts the daemon in a loop; `relay doctor` judges it.
+    durability: getProcessBarrier()?.state() ?? "missing",
+    // Whether a previous run left the durability marker beside the DB, as read at this process's boot. A boolean only:
+    // the time, the code and the file are for `relay doctor` and the boot's log.
+    durability_earlier_failure: durabilityEarlierFailure(),
   };
 }

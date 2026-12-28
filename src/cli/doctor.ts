@@ -16,6 +16,7 @@ import { pathSettingFaults } from "../path-settings.js";
 import { jsonReadFault } from "../read-fault.js";
 import { resolveInstance, configPathFor } from "../instance.js";
 import { withDeadline } from "../http-deadline.js";
+import { durabilityAdvice, durabilityMarkerPath, readDurabilityMarker } from "../durability-marker.js";
 import { RelayClientError as RelayClientErrorClass } from "./relay-client.js";
 
 type Status = "PASS" | "WARN" | "FAIL";
@@ -393,10 +394,41 @@ export function checkpointsVerdict(cp: unknown): { status: Status; note: string 
   if (cp === "starved") return { status: "WARN", note: ": its checkpoint worker is STARVED (a reader keeps the WAL from being backfilled; see the daemon's log)" };
   if (cp === "main-thread") return { status: "WARN", note: ": checkpoints run on the daemon's main thread (its checkpoint worker is not running; see the daemon's log)" };
   if (cp === "none") return { status: "FAIL", note: ": NOTHING checkpoints the daemon's database (its checkpoint worker is not running and its own autocheckpoint could not be restored), so the WAL grows without bound; see the daemon's log, then restart the daemon" };
-  return { status: "WARN", note: `: an unknown checkpoints value (${JSON.stringify(cp)}); this doctor may be older than the daemon` };
+  return { status: "WARN", note: `: an unknown checkpoints value (${safeToken(cp)}); this doctor may be older than the daemon` };
 }
 
-async function checkDaemon(): Promise<CheckResult> {
+/**
+ * PR-G follow-up d (ruling aaddeb4d 2 e): the daemon's /health `durability`, judged on its own row. "ok",
+ * "not-applicable" (wasm) or no field (an older daemon) PASS; "failed" (latched until a restart), "unavailable" (every
+ * sync slot overdue), "closed" and "missing" (a server process with no barrier) FAIL; any other value WARNs.
+ */
+export function durabilityVerdict(v: unknown): { status: Status; note: string } {
+  if (v === undefined || v === "ok" || v === "not-applicable") return { status: "PASS", note: v === undefined ? "not reported (a daemon older than this check)" : String(v) };
+  if (v === "failed") return { status: "FAIL", note: "failed: the daemon's durability barrier LATCHED (a WAL fsync failed, the -wal was replaced, or the sync thread died inside a sync); no later commit is reported durable until it restarts. See its log, and the durability marker row" };
+  if (v === "unavailable") return { status: "FAIL", note: "unavailable: every WAL sync slot is past its deadline (a hung or very slow disk); see the daemon's log" };
+  if (v === "closed") return { status: "FAIL", note: "closed: the daemon's durability barrier is closed (a shutdown in progress?)" };
+  if (v === "missing") return { status: "FAIL", note: "missing: the daemon runs with no durability barrier; see its log" };
+  // A foreign value (a remote hub's): printed only through safeToken.
+  return { status: "WARN", note: `an unknown durability value (${safeToken(v)}); this doctor may be older than the daemon` };
+}
+
+/**
+ * PR-G follow-up d (ruling aaddeb4d 2 e, f): the durability marker beside the DB, read from the FILE (never through a
+ * link), so this works with the daemon down. Absent: PASS. Present: WARN, with advice by its code and the file to
+ * remove; a malformed or unreadable marker is present too.
+ */
+export function checkDurabilityMarker(dbPath: string): CheckResult {
+  const name = "durability marker";
+  const file = durabilityMarkerPath(dbPath);
+  const m = readDurabilityMarker(dbPath);
+  if (!m.present) return { name, status: "PASS", detail: "no earlier durability failure recorded beside the DB" };
+  const what = m.record
+    ? `a server process's durability barrier FAILED at ${m.record.at} (${m.record.code}: ${m.record.message}); commits it had not yet synced may be lost`
+    : `the marker is present but cannot be read (${m.fault}); an earlier durability failure may be recorded there`;
+  return { name, status: "WARN", detail: `${what}. ${durabilityAdvice(m.record?.code ?? null, file)}` };
+}
+
+async function checkDaemon(): Promise<{ result: CheckResult; durability?: CheckResult }> {
   const port = parseInt(process.env.RELAY_HTTP_PORT || "3777", 10);
   const host = process.env.RELAY_HTTP_HOST || "127.0.0.1";
   try {
@@ -406,23 +438,28 @@ async function checkDaemon(): Promise<CheckResult> {
       const res = await healthGetHost(host, port, 1000, signal);
       if (res.status < 200 || res.status >= 300) return { ok: false as const, status: res.status };
       // Body read inside the bound.
-      return { ok: true as const, data: JSON.parse(res.text) as { version?: string; protocol_version?: string; checkpoints?: string } };
+      return { ok: true as const, data: JSON.parse(res.text) as { version?: string; protocol_version?: string; checkpoints?: string; durability?: unknown } };
     });
     if (probe.ok) {
       const cp = probe.data.checkpoints;
       const verdict = checkpointsVerdict(cp);
+      const dv = durabilityVerdict(probe.data.durability);
       return {
-        name: "daemon /health",
-        status: verdict.status,
-        detail:
-          `responding on http://${host}:${port} (version=${probe.data.version ?? "?"}, protocol_version=${probe.data.protocol_version ?? "?"}` +
-          `${cp === undefined ? "" : `, checkpoints=${cp}`})` +
-          verdict.note,
+        result: {
+          name: "daemon /health",
+          status: verdict.status,
+          detail:
+            `responding on http://${host}:${port} (version=${probe.data.version ?? "?"}, protocol_version=${probe.data.protocol_version ?? "?"}` +
+            `${cp === undefined ? "" : `, checkpoints=${cp}`})` +
+            verdict.note,
+        },
+        // Its own row: the checks that need a responding daemon still run when only durability is wrong.
+        durability: { name: "daemon durability", status: dv.status, detail: dv.note },
       };
     }
-    return { name: "daemon /health", status: "WARN", detail: `http://${host}:${port}/health returned ${probe.status}` };
+    return { result: { name: "daemon /health", status: "WARN", detail: `http://${host}:${port}/health returned ${probe.status}` } };
   } catch {
-    return { name: "daemon /health", status: "WARN", detail: `not running on http://${host}:${port} (that may be intentional)` };
+    return { result: { name: "daemon /health", status: "WARN", detail: `not running on http://${host}:${port} (that may be intentional)` } };
   }
 }
 
@@ -535,6 +572,8 @@ async function remoteDoctor(hubUrlRaw: string): Promise<number> {
     version?: string;
     protocol_version?: string;
     auth_required?: boolean;
+    checkpoints?: unknown;
+    durability?: unknown;
   }
   let health: HealthBody | null = null;
   try {
@@ -559,6 +598,12 @@ async function remoteDoctor(hubUrlRaw: string): Promise<number> {
         status: "PASS",
         detail: `responding (version=${safeToken(health?.version)}, protocol_version=${safeToken(health?.protocol_version)})`,
       });
+      // The hub's own checkpoints and durability, judged as for a local daemon (a hub saying "failed" is not healthy).
+      // Its values are foreign: every one printed goes through safeToken (the verdicts do).
+      const cp = checkpointsVerdict(health?.checkpoints);
+      results.push({ name: "hub checkpoints", status: cp.status, detail: `${health?.checkpoints === undefined ? "not reported" : safeToken(health.checkpoints)}${cp.note}` });
+      const dv = durabilityVerdict(health?.durability);
+      results.push({ name: "hub durability", status: dv.status, detail: dv.note });
     }
   } catch (err) {
     results.push({
@@ -795,6 +840,7 @@ export async function run(argv: string[]): Promise<number> {
       results.push(await checkDashboardSecret(configPath));
       results.push(await checkBlindWatches(resolution.dbPath));
       results.push(await checkDiskSpace(resolution.dbPath));
+      results.push(checkDurabilityMarker(resolution.dbPath));
     } finally {
       if (pinned.db === undefined) delete process.env.RELAY_DB_PATH;
       else process.env.RELAY_DB_PATH = pinned.db;
@@ -803,8 +849,9 @@ export async function run(argv: string[]): Promise<number> {
     }
   }
   const daemon = await checkDaemon();
-  results.push(daemon);
-  results.push(await checkWebhookPrelogFailures(daemon.status === "PASS"));
+  results.push(daemon.result);
+  if (daemon.durability) results.push(daemon.durability);
+  results.push(await checkWebhookPrelogFailures(daemon.result.status === "PASS"));
   results.push(checkHooks());
   results.push(checkMcpServerPath());
 

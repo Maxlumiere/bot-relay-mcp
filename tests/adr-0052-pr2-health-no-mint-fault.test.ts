@@ -43,6 +43,10 @@ const HEALTH_KEYS = [
   "auth_required",
   "build",
   "checkpoints",
+  // PR-G follow-up d (ruling aaddeb4d 2 d): the durability barrier's state (an enum, "missing" without one) and whether
+  // a previous run left the durability marker (a boolean, as read at the boot). Neither carries a time, a code or a path.
+  "durability",
+  "durability_earlier_failure",
   "filesystem_markers",
   "mint",
   "protocol_version",

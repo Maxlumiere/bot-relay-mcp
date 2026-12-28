@@ -16,12 +16,16 @@
  *   (src/durable-barrier.ts), closed before the connection closes on every close path.
  * NO effect site waits on the barrier yet (PR-G): this is inert on the wire; its catch-up syncs the WAL off the loop.
  *
+ * Every server process runs this step (an HTTP daemon and a stdio server alike), so any of them leaves the durability
+ * marker when its barrier latches, and every boot reads it first (src/durability-marker.ts).
+ *
  * wasm: nothing here applies (its write-back is its own durability, rev 3 §2.1): the process barrier resolves at once.
  */
 import { getDbPath, registerBeforeCloseDb } from "./db.js";
 import { driverOf, type CompatDatabase } from "./sqlite-compat.js";
 import { installCommitAccounting, type CommitAccounting } from "./commit-accounting.js";
 import { DurabilityBarrier, getProcessBarrier, setProcessBarrier, walSyncPrimitive, type WalPrimitiveOptions } from "./durable-barrier.js";
+import { latchMessage, readDurabilityMarkerAtBoot, writeDurabilityMarker } from "./durability-marker.js";
 import { log } from "./logger.js";
 
 export interface DaemonDurability {
@@ -40,6 +44,10 @@ const readPragma = (db: CompatDatabase, name: "synchronous" | "fullfsync" | "che
   Number((db as unknown as { prepare(s: string): { pluck(): { get(): unknown } } }).prepare(`PRAGMA ${name}`).pluck().get());
 
 export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean; primitive?: WalPrimitiveOptions } = {}): DaemonDurability {
+  // PR-G follow-up d: a latch a previous run (of any server process on this DB) left is read once, here; the daemon
+  // starts anyway, and only the operator removes the marker.
+  const dbPath = getDbPath();
+  readDurabilityMarkerAtBoot(dbPath);
   if (driverOf(db) !== "native") {
     const barrier = new DurabilityBarrier({ commitSeq: () => 0, inTransaction: () => false, primitive: null });
     setProcessBarrier(barrier);
@@ -65,7 +73,10 @@ export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean
     commitSeq: accounting.commitSeq,
     refresh: accounting.checkForeign,
     inTransaction: () => native.inTransaction,
-    primitive: walSyncPrimitive(getDbPath(), opts.primitive),
+    primitive: walSyncPrimitive(dbPath, opts.primitive),
+    // Ruling aaddeb4d 2 a: ASYNC, and nothing waits for it (a write or fsync to a dying disk must not freeze the loop).
+    // Its last .catch: the write never rejects by design; this sink keeps any surprise from becoming unhandled.
+    onLatch: (err) => void writeDurabilityMarker(dbPath, { code: err.code, message: latchMessage(err.code) }).catch(() => undefined),
   });
   const offAdvance = accounting.onAdvance(() => barrier.noteCommit());
   barrier.noteCommit(); // the inherited state (seq 1) is not known durable yet
