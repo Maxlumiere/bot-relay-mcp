@@ -227,7 +227,10 @@ HTTP_STATUS:000"
   if [ -z "$token" ] && command -v write_relay_token_to_vault >/dev/null 2>&1; then
     local minted
     minted=$(echo "$reg_body" | grep -oE '\\"agent_token\\":[[:space:]]*\\"[A-Za-z0-9_=.-]{8,128}\\"' | head -1 | sed -E 's/.*\\"([A-Za-z0-9_=.-]{8,128})\\"$/\1/')
-    [ -n "$minted" ] && write_relay_token_to_vault "$AGENT_NAME" "$minted" >/dev/null 2>&1 || true
+    # A token minted but not stored is TOLD (as ruled), never silent; the vault's own reason stays on stderr.
+    if [ -n "$minted" ] && ! write_relay_token_to_vault "$AGENT_NAME" "$minted" >/dev/null; then
+      echo "[relay] Bootstrap failed for $AGENT_NAME — register_agent succeeded but vault write failed. Run \`relay recover $AGENT_NAME\` and re-spawn." >&2
+    fi
   fi
 
   # Capture the registered session_id (nested agent.session_id, SSE-escaped) as

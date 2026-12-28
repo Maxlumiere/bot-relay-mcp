@@ -452,8 +452,13 @@ HTTP_STATUS:000"
   fi
   if [ "$CODEX_REG_DECIDED" -eq 1 ] && command -v write_relay_token_to_vault >/dev/null 2>&1; then
     REG_TOKEN=$(printf '%s\n' "$REG_BODY" | grep -oE '\\"agent_token\\":[[:space:]]*\\"[A-Za-z0-9_=.-]{8,128}\\"' | head -1 | sed -E 's/.*\\"([A-Za-z0-9_=.-]{8,128})\\"$/\1/')
-    if [ -n "$REG_TOKEN" ]; then
-      write_relay_token_to_vault "$AGENT_NAME" "$REG_TOKEN" >/dev/null 2>&1 || true
+    # A token minted but not stored is TOLD (as ruled), never silent: without it this agent cannot send. The vault's
+    # own reason stays on stderr.
+    if [ -n "$REG_TOKEN" ] && ! write_relay_token_to_vault "$AGENT_NAME" "$REG_TOKEN" >/dev/null; then
+      relay_say "[relay] Bootstrap failed for $AGENT_NAME — register_agent succeeded but vault write failed. Run \`relay recover $AGENT_NAME\` and re-spawn." stderr
+      command -v relay_verdict_set >/dev/null 2>&1 \
+        && relay_verdict_set "REGISTER_FAILED" "register_agent succeeded but vault write failed (relay recover)" " agent=\"$AGENT_NAME\""
+      RELAY_CTX_WARNING="REGISTRATION NOT STORED: you can read mail but CANNOT SEND. The relay issued a token for \"${AGENT_NAME}\" but the vault write failed: tell the operator to run relay recover ${AGENT_NAME}. "
     fi
   fi
 fi
