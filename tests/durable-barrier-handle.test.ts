@@ -13,7 +13,7 @@
  * - The guard's exception is exact (condition 4), with its known-bads; the module issues no write (condition 1).
  * - Windows (condition 2): the handle never blocks SQLite's WAL delete at its last close (share mode includes delete).
  */
-import { describe, it, expect, afterEach, afterAll } from "vitest";
+import { describe, it, expect, afterEach, afterAll, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -31,6 +31,7 @@ delete process.env.RELAY_AGENT_NAME;
 
 const dbm = await import("../src/db.js");
 const { DurabilityBarrier, walSyncPrimitive } = await import("../src/durable-barrier.js");
+const { log } = await import("../src/logger.js");
 
 const cleanups: (() => void)[] = [];
 afterAll(() => fs.rmSync(DIR, { recursive: true, force: true })); // review R1 NIT: no top-level temp dir left behind
@@ -127,6 +128,61 @@ describe("identity (condition 3)", () => {
     const fresh = walSyncPrimitive(DB);
     cleanups.push(() => fresh.close());
     await fresh.sync();
+  });
+
+  it.skipIf(!UNIX)("a REPLACED -wal whose old descriptor's close FAILS (EIO, once): the waiter still rejects 'wal-replaced', the barrier latches, nothing is thrown out of the thread's message handler", { timeout: 15_000 }, async () => {
+    const warns = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+    cleanups.push(() => warns.mockRestore());
+    held();
+    let seq = 2;
+    const b = new DurabilityBarrier({ commitSeq: () => seq, inTransaction: () => false, primitive: walSyncPrimitive(DB), catchUpMs: 60_000, deadlineMs: 3_000 });
+    cleanups.push(() => b.closeSync());
+    await b.durable(2); // the handle is open on the -wal's inode
+    const old = fs.statSync(`${DB}-wal`);
+    // One-shot: the first close of a descriptor on the OLD inode throws EIO without closing; a cleanup closes it.
+    const realClose = fs.closeSync.bind(fs);
+    let failedFd = -1;
+    let callsForFd = 0;
+    const spy = vi.spyOn(fs, "closeSync").mockImplementation(((fd: number) => {
+      if (failedFd === -1) {
+        let isOld = false;
+        try {
+          const st = fs.fstatSync(fd);
+          isOld = st.ino === old.ino && st.dev === old.dev;
+        } catch {
+          /* not an open descriptor */
+        }
+        if (isOld) {
+          failedFd = fd;
+          callsForFd++;
+          throw Object.assign(new Error("EIO: i/o error, close (planted)"), { code: "EIO" });
+        }
+      } else if (fd === failedFd) {
+        callsForFd++;
+      }
+      realClose(fd);
+    }) as typeof fs.closeSync);
+    cleanups.push(() => {
+      spy.mockRestore();
+      if (failedFd !== -1) {
+        try {
+          realClose(failedFd);
+        } catch {
+          /* already closed */
+        }
+      }
+    });
+    const r = spawnSync(process.execPath, [path.join(FIX, "replace-wal.cjs"), DB], { encoding: "utf8" });
+    expect(r.stdout, r.stderr).toContain("REPLACED");
+    seq = 3;
+    const failed = await b.durable(3).then(() => null, (e) => e);
+    expect(failedFd, "precondition: the planted failure fired").not.toBe(-1);
+    expect(failed?.code, "rejected by name, not at the deadline").toBe("wal-replaced");
+    expect(b.state()).toBe("failed");
+    expect(callsForFd, "that number closed once, never retried").toBe(1);
+    const lines = warns.mock.calls.map((c) => c.map(String).join(" "));
+    expect(lines.filter((l) => /EIO/.test(l)), "one WARN naming the code").toHaveLength(1);
+    expect(lines.join("\n"), "no path").not.toContain(DIR);
   });
 
   it("THE FSYNC ITSELF FAILS in the sync thread (planted EIO, once): reported apart ('fsync-failed'), the barrier latches, and the retry that WOULD succeed never runs", async () => {
