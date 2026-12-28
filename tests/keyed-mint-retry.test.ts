@@ -10,7 +10,8 @@
  * with the same key: while the row was never established, is still `active`, its handle is stored and not expired, and
  * it is less than 10 minutes old, the retry re-issues the token (the first one dies) instead of failing on the name.
  *
- * Every bound is one row here, each with the others held, so a bound that is dropped turns its row red. The operator's
+ * Every bound is one row here, each with the others held, so a bound that is dropped turns its row red. The dispatcher
+ * checks each bound first, so the re-issue UPDATE's own predicates get rows of their own at the DB layer. The operator's
  * token tools (mint-token --force, the admin rotate, revoke) END the key, so a retry can never replace their token.
  */
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
@@ -115,12 +116,20 @@ async function keyedMint(name: string, extra: Record<string, unknown> = {}) {
   return { key, token: r.body.agent_token as string, reply: r };
 }
 
-/** A retry is refused: no token in the reply, the row's token unchanged, the key not echoed. */
-function expectRefused(r: Reply, name: string, hashBefore: string, key: string): void {
+/**
+ * A retry is refused: no token in the reply, the row's token unchanged, the key not echoed, and (when given) the code.
+ * The helper reads the token hash ITSELF, BEFORE it runs the call: a hash read after an awaited call is compared with
+ * itself, and a refusal that replaced the token would pass.
+ */
+async function expectRefused(name: string, key: string, run: () => Promise<Reply>, code?: string): Promise<Reply> {
+  const hashBefore: string | null = row(name).token_hash; // NULL after a revoke: still compared
+  const r = await run();
   expect(r.isError, `refused: ${r.text.slice(0, 300)}`).toBe(true);
   expect(r.body.agent_token).toBeUndefined();
   expect(r.text).not.toContain(key);
   expect(row(name).token_hash).toBe(hashBefore);
+  if (code !== undefined) expect(r.body.error_code, r.text.slice(0, 300)).toBe(code);
+  return r;
 }
 
 describe("the first mint with a client key", () => {
@@ -225,16 +234,40 @@ describe("the keyed retry re-issues the token", () => {
     expect(await live(a, ka.token)).toBe(true);
   });
 
-  it("two retries at once: exactly one re-issues, and only its token is live", async () => {
+  it("two retries at once: exactly one re-issues, only its token is live, and the other is CONCURRENT_UPDATE", async () => {
     const name = uniq("km-race");
     const { key, token: first } = await keyedMint(name);
     const [c1, c2] = [await stdioClient(), await stdioClient()];
     const [r1, r2] = await Promise.all([register(name, { registration_recovery: key }, c1), register(name, { registration_recovery: key }, c2)]);
     const issued = [r1, r2].filter((r) => !r.isError && typeof r.body.agent_token === "string").map((r) => r.body.agent_token as string);
     expect(issued, `${r1.text.slice(0, 200)} || ${r2.text.slice(0, 200)}`).toHaveLength(1);
+    const loser = r1.isError ? r1 : r2;
+    expect(loser.isError).toBe(true);
+    expect(loser.body.error_code, loser.text.slice(0, 300)).toBe("CONCURRENT_UPDATE");
+    expect(loser.body.agent_token).toBeUndefined();
+    expect(loser.text).not.toContain(key);
     expect(await live(name, first)).toBe(false);
     expect(await live(name, issued[0]!)).toBe(true);
   });
+
+  // Faithful repeats: the retry is the same request, so it must SUCCEED where the stored form differs from the sent one.
+  for (const [label, first, retry] of [
+    ["class and managed omitted both times", { role: "worker", capabilities: ["tasks"] }, { role: "worker", capabilities: ["tasks"] }],
+    ["managed omitted first, false on the retry", { role: "worker", capabilities: ["tasks"] }, { role: "worker", capabilities: ["tasks"], managed: false }],
+    ["capabilities with a duplicate", { ...BASE, capabilities: ["tasks", "tasks"] }, { ...BASE, capabilities: ["tasks", "tasks"] }],
+  ] as const) {
+    it(`a faithful repeat re-issues: ${label}`, async () => {
+      const name = uniq("km-faithful");
+      const key = newKey();
+      const r0 = await call("register_agent", { name, ...first, registration_recovery: key });
+      expect(r0.isError, `precondition: ${r0.text.slice(0, 300)}`).toBe(false);
+      const r = await call("register_agent", { name, ...retry, registration_recovery: key });
+      expect(r.isError, r.text.slice(0, 300)).toBe(false);
+      expect(typeof r.body.agent_token).toBe("string");
+      expect(await live(name, r0.body.agent_token)).toBe(false);
+      expect(await live(name, r.body.agent_token)).toBe(true);
+    });
+  }
 });
 
 describe("the keyed retry's bounds: each one alone refuses", () => {
@@ -242,8 +275,7 @@ describe("the keyed retry's bounds: each one alone refuses", () => {
     const name = uniq("km-otherkey");
     const { token } = await keyedMint(name);
     const other = newKey();
-    const hash = row(name).token_hash;
-    expectRefused(await register(name, { registration_recovery: other }), name, hash, other);
+    await expectRefused(name, other, () => register(name, { registration_recovery: other }));
     expect(await live(name, token)).toBe(true);
   });
 
@@ -251,7 +283,7 @@ describe("the keyed retry's bounds: each one alone refuses", () => {
     const name = uniq("km-used");
     const { key, token } = await keyedMint(name);
     expect(await live(name, token)).toBe(true);
-    expectRefused(await register(name, { registration_recovery: key }), name, row(name).token_hash, key);
+    await expectRefused(name, key, () => register(name, { registration_recovery: key }));
   });
 
   it("established_at set while the handle is still stored: refused", async () => {
@@ -259,7 +291,7 @@ describe("the keyed retry's bounds: each one alone refuses", () => {
     const { key } = await keyedMint(name);
     db.getDb().prepare("UPDATE agents SET established_at = ? WHERE name = ?").run(new Date().toISOString(), name);
     expect(row(name).registration_recovery_hash).not.toBeNull();
-    expectRefused(await register(name, { registration_recovery: key }), name, row(name).token_hash, key);
+    await expectRefused(name, key, () => register(name, { registration_recovery: key }));
   });
 
   it("auth_state rotation_grace (not exactly active): refused", async () => {
@@ -268,14 +300,14 @@ describe("the keyed retry's bounds: each one alone refuses", () => {
     db.getDb()
       .prepare("UPDATE agents SET auth_state = 'rotation_grace', rotation_grace_expires_at = ? WHERE name = ?")
       .run(new Date(Date.now() + 60_000).toISOString(), name);
-    expectRefused(await register(name, { registration_recovery: key }), name, row(name).token_hash, key);
+    await expectRefused(name, key, () => register(name, { registration_recovery: key }));
   });
 
   it("no handle stored: refused", async () => {
     const name = uniq("km-nohandle");
     const { key } = await keyedMint(name);
     db.getDb().prepare("UPDATE agents SET registration_recovery_hash = NULL WHERE name = ?").run(name);
-    expectRefused(await register(name, { registration_recovery: key }), name, row(name).token_hash, key);
+    await expectRefused(name, key, () => register(name, { registration_recovery: key }));
   });
 
   it("10 minutes or more since created_at (the handle not expired): refused", async () => {
@@ -283,7 +315,7 @@ describe("the keyed retry's bounds: each one alone refuses", () => {
     const { key } = await keyedMint(name);
     db.getDb().prepare("UPDATE agents SET created_at = ? WHERE name = ?").run(new Date(Date.now() - 11 * 60_000).toISOString(), name);
     expect(new Date(row(name).registration_recovery_expires_at).getTime()).toBeGreaterThan(Date.now());
-    expectRefused(await register(name, { registration_recovery: key }), name, row(name).token_hash, key);
+    await expectRefused(name, key, () => register(name, { registration_recovery: key }));
   });
 
   it("the handle expired by a short orphan TTL: refused", async () => {
@@ -292,7 +324,7 @@ describe("the keyed retry's bounds: each one alone refuses", () => {
     const { key } = await keyedMint(name);
     await new Promise((r) => setTimeout(r, 400));
     expect(new Date(row(name).registration_recovery_expires_at).getTime()).toBeLessThan(Date.now());
-    expectRefused(await register(name, { registration_recovery: key }), name, row(name).token_hash, key);
+    await expectRefused(name, key, () => register(name, { registration_recovery: key }));
   });
 
   for (const [label, change] of [
@@ -301,10 +333,11 @@ describe("the keyed retry's bounds: each one alone refuses", () => {
     ["class", { class: "auditor" }],
     ["managed", { managed: true }],
   ] as const) {
-    it(`a different ${label} is refused`, async () => {
+    it(`a different ${label} is VALIDATION, and the token is kept`, async () => {
       const name = uniq(`km-diff-${label}`);
-      const { key } = await keyedMint(name);
-      expectRefused(await register(name, { registration_recovery: key, ...change }), name, row(name).token_hash, key);
+      const { key, token } = await keyedMint(name);
+      await expectRefused(name, key, () => register(name, { registration_recovery: key, ...change }), "VALIDATION");
+      expect(await live(name, token)).toBe(true);
     });
   }
 
@@ -312,20 +345,64 @@ describe("the keyed retry's bounds: each one alone refuses", () => {
     const name = uniq("km-force-retry");
     const { key, token } = await keyedMint(name);
     const sid = row(name).session_id;
-    const r = await register(name, { registration_recovery: key, force: true, expected_session_id: sid });
-    expectRefused(r, name, row(name).token_hash, key);
-    expect(r.body.error_code).toBe("VALIDATION");
+    await expectRefused(name, key, () => register(name, { registration_recovery: key, force: true, expected_session_id: sid }), "VALIDATION");
     expect(await live(name, token)).toBe(true);
   });
 
   it('key + on_name_collision "suffix" on a retry is VALIDATION: no other identity is made', async () => {
     const name = uniq("km-suffix-retry");
     const { key } = await keyedMint(name);
-    const r = await register(name, { registration_recovery: key, on_name_collision: "suffix" });
-    expectRefused(r, name, row(name).token_hash, key);
-    expect(r.body.error_code).toBe("VALIDATION");
+    await expectRefused(name, key, () => register(name, { registration_recovery: key, on_name_collision: "suffix" }), "VALIDATION");
     expect(row(`${name}-2`)).toBeUndefined();
   });
+});
+
+describe("the re-issue UPDATE's own predicates (db.registerAgent with evidence that WAS true)", () => {
+  // The dispatcher's checks stop the sequential rows above before the UPDATE runs, so these rows call the DB layer
+  // directly: the evidence the dispatcher would have verified, then ONE condition changed, as if it changed during the
+  // awaited compare. The UPDATE alone must then refuse (ConcurrentUpdateError) and keep the token.
+  const evidence = (name: string, key: string) => {
+    const r = row(name);
+    return { handleHash: r.registration_recovery_hash as string, tokenHash: r.token_hash as string | null, key };
+  };
+  const reissue = (name: string, key: string, ev: { handleHash: string; tokenHash: string | null; key: string }) =>
+    db.registerAgent(name, BASE.role, [...BASE.capabilities], { class: BASE.class, managed: BASE.managed, registrationKey: key, keyedRetry: ev });
+
+  it("KNOWN-GOOD: nothing changed, the same call re-issues (a new token, the first one dead)", async () => {
+    const name = uniq("km-db-good");
+    const { key, token } = await keyedMint(name);
+    const before = row(name).token_hash;
+    const out = reissue(name, key, evidence(name, key));
+    expect(typeof out.plaintext_token).toBe("string");
+    expect(row(name).token_hash).not.toBe(before);
+    expect(await live(name, token)).toBe(false);
+    expect(await live(name, out.plaintext_token!)).toBe(true);
+  });
+
+  const past = () => new Date(Date.now() - 1000).toISOString();
+  const cases: Array<[string, (name: string) => void, (ev: { handleHash: string; tokenHash: string | null; key: string }) => typeof ev]> = [
+    ["the row established", (n) => db.getDb().prepare("UPDATE agents SET established_at = ? WHERE name = ?").run(new Date().toISOString(), n), (ev) => ev],
+    ["another handle hash in the evidence", () => {}, (ev) => ({ ...ev, handleHash: ev.handleHash + "-another" })],
+    ["another token hash in the evidence", () => {}, (ev) => ({ ...ev, tokenHash: (ev.tokenHash ?? "") + "-another" })],
+    ["the handle expired", (n) => db.getDb().prepare("UPDATE agents SET registration_recovery_expires_at = ? WHERE name = ?").run(past(), n), (ev) => ev],
+    ["created 11 minutes ago", (n) => db.getDb().prepare("UPDATE agents SET created_at = ? WHERE name = ?").run(new Date(Date.now() - 11 * 60_000).toISOString(), n), (ev) => ev],
+    [
+      "auth_state rotation_grace",
+      (n) => db.getDb().prepare("UPDATE agents SET auth_state = 'rotation_grace', rotation_grace_expires_at = ? WHERE name = ?").run(new Date(Date.now() + 60_000).toISOString(), n),
+      (ev) => ev,
+    ],
+  ];
+  for (const [label, change, alter] of cases) {
+    it(`${label}: the UPDATE refuses (ConcurrentUpdateError) and the token hash is unchanged`, async () => {
+      const name = uniq("km-db");
+      const { key } = await keyedMint(name);
+      const ev = alter(evidence(name, key));
+      change(name);
+      const before = row(name).token_hash;
+      expect(() => reissue(name, key, ev)).toThrow(db.ConcurrentUpdateError);
+      expect(row(name).token_hash).toBe(before);
+    });
+  }
 });
 
 describe("the operator's token tools end the key", () => {
@@ -347,8 +424,7 @@ describe("the operator's token tools end the key", () => {
       const { key } = await keyedMint(name, extra);
       op(name);
       ended(name);
-      const hash = row(name).token_hash;
-      expectRefused(await register(name, { registration_recovery: key, ...extra }), name, hash, key);
+      await expectRefused(name, key, () => register(name, { registration_recovery: key, ...extra }));
       db.getDb().prepare("UPDATE agents SET session_id = NULL WHERE name = ?").run(name);
       expect((await db.abandonRegistration(name, key)).abandoned).toBe(false);
       expect(row(name)).toBeDefined();
@@ -390,10 +466,7 @@ describe("the other surfaces", () => {
       const secret = { "X-Relay-Secret": readMintSecret(ROOT)! };
       const first = await post({ name, ...BASE, registration_recovery: key }, secret);
       expect(first.isError, first.text.slice(0, 300)).toBe(false);
-      const hash = row(name).token_hash;
-      const without = await post({ name, ...BASE, registration_recovery: key }, {});
-      expectRefused(without, name, hash, key);
-      expect(without.body.error_code).toBe("MINT_SECRET_REQUIRED");
+      await expectRefused(name, key, () => post({ name, ...BASE, registration_recovery: key }, {}), "MINT_SECRET_REQUIRED");
       const withSecret = await post({ name, ...BASE, registration_recovery: key }, secret);
       expect(withSecret.isError, withSecret.text.slice(0, 300)).toBe(false);
       expect(typeof withSecret.body.agent_token).toBe("string");
