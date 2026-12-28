@@ -71,6 +71,19 @@ at entry** and re-exports it only after its own successful register, so a stale 
 leaked marker can never cause the hook to skip against a row this launch didn't
 register.
 
+**A lost reply on a first launch.** A launch with no token sends a registration key
+(`registration_recovery`: 43 random base64url characters, kept in the launcher's
+memory only, never on its command line). If its register gets no decision (no
+answer, an HTTP 5xx, `CONCURRENT_UPDATE`), the relay may still have made the row.
+The launcher does not retry: it exports its key to its own Codex as
+`RELAY_LAUNCH_REGISTRATION`, and the Codex hook, holding no token, sends that key
+in place of a new one, so its register re-issues the token the lost reply minted
+instead of failing on the name. Like the session marker, an inherited
+`RELAY_LAUNCH_REGISTRATION` is dropped at entry. The launcher prepares the role and
+capabilities exactly as the hook does (a capability list over 256 characters, or
+holding any other character than letters, digits, `_`, `.`, `-` and commas, is
+dropped), because a retry whose role or capabilities differ is refused.
+
 > **Trust boundary (local-trust).** The marker is the row's `session_id`, which
 > unauthenticated `discover_agents` exposes. A *hostile same-user process* could
 > read it and forge a skip. This is accepted under the relay's existing
