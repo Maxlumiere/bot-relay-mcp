@@ -794,13 +794,24 @@ relay_register_no_decision() {
   status=$(printf '%s\n' "$reply" | grep -E '^HTTP_STATUS:[0-9]{3}$' | tail -n 1)
   status="${status#HTTP_STATUS:}"
   case "$status" in
-    '' | 000 | 5??) return 0 ;;
+    000 | 5??) return 0 ;;
     4??) return 1 ;;
   esac
   printf '%s\n' "$reply" | grep -qE '\\"agent_token\\":[[:space:]]*\\"[A-Za-z0-9_=.-]{8,128}\\"' && return 1
   printf '%s' "$reply" | grep -qE 'error_code\\?"[[:space:]]*:[[:space:]]*\\?"CONCURRENT_UPDATE\\?"' && return 0
   printf '%s' "$reply" | grep -qE '"isError":[[:space:]]*true|\\?"success\\?":[[:space:]]*(true|false)' && return 1
   return 0
+}
+
+# relay_register_no_answer REPLY — 0 when the register got NO ANSWER at all (HTTP 000: a timeout, a cut; or nothing
+# came back), as opposed to an answer that decided nothing (a 5xx, CONCURRENT_UPDATE, an undecodable body).
+relay_register_no_answer() {
+  local status
+  status=$(printf '%s\n' "$1" | grep -E '^HTTP_STATUS:[0-9]{3}$' | tail -n 1)
+  case "${status#HTTP_STATUS:}" in 000) return 0 ;; esac
+  # No status line at all: no answer only when nothing came back.
+  [ -z "$status" ] && [ -z "$(printf '%s' "$1" | tr -d '[:space:]')" ] && return 0
+  return 1
 }
 
 # relay_register_error_code REPLY — the reply's error_code, allowlisted (relay_known_error_code), or "unknown-error".

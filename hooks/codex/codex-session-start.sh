@@ -333,31 +333,56 @@ if [ "$SKIP_REGISTER_HANDOFF" -eq 0 ]; then
   fi
   CODEX_REG_NOT_SENT=0
   CODEX_REG_REFUSED_CONN=0
-  # One register request: REG_BODY = the reply and its HTTP_STATUS line ("" when no request could be made).
+  # One register request under its OWN budget step STEP (the margin: this hook reads no mail): REG_BODY = the reply and
+  # its HTTP_STATUS line. Non-zero when nothing was sent: no budget (CODEX_REG_NO_BUDGET=1, named by relay_budget_for)
+  # or a body the config line refused (CODEX_REG_NOT_SENT=1, said loudly).
   codex_register_send() {
-    local secs="$1" reg_args reg_data rc
+    local step="$1" reg_args reg_data rc
     CODEX_REG_REFUSED_CONN=0
+    CODEX_REG_NO_BUDGET=0
     if [ "$CODEX_ROUTE" = curl ]; then
       # PR-D + the keyed mint: the registration secret, the token AND the body (it holds the key) ride curl's config
       # on STDIN, never argv. A body the config line refuses is NOT sent: said loudly.
       reg_args="$CODEX_REG_ARGS"
       [ -n "$CODEX_REG_KEY" ] && reg_args="${CODEX_REG_ARGS%?},\"registration_recovery\":\"${CODEX_REG_KEY}\"}"
-      if ! command -v relay_curl_config_line >/dev/null 2>&1 || ! reg_data=$(relay_curl_config_line data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":${reg_args}}}"); then
+      reg_data="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":${reg_args}}}"
+      if command -v relay_curl_config_line >/dev/null 2>&1; then
+        reg_data=$(relay_curl_config_line data "$reg_data") || reg_data=""
+      else
+        # Without the helper files (and so with no key): the same quoting as relay_curl_config_line, inline.
+        case "$reg_data" in *$'\n'* | *$'\r'*) reg_data="" ;; *) reg_data="${reg_data//\\/\\\\}"; reg_data="data = \"${reg_data//\"/\\\"}\"" ;; esac
+      fi
+      if [ -z "$reg_data" ]; then
         CODEX_REG_NOT_SENT=1
         REG_BODY=""
         relay_say "[RELAY] the registration request could not be put in curl's config (it never goes on the command line): no request was sent." stderr
         RELAY_CTX_WARNING="NOT REGISTERED: the registration request could not be put in curl's config, so none was sent. You can read mail; register through your MCP connection. "
         return 1
       fi
-      REG_BODY=$({ command -v relay_mint_secret_curl_config >/dev/null 2>&1 && relay_mint_secret_curl_config || true; relay_token_config || true; printf '%s\n' "$reg_data"; } | curl ${RELAY_CURL_REMOTE[@]+"${RELAY_CURL_REMOTE[@]}"} -s -m "$secs" -w "\nHTTP_STATUS:%{http_code}\n" -K - -X POST "http://${HTTP_HOST}:${HTTP_PORT}/mcp" \
-        "${REG_HEADERS[@]}" \
-        2>/dev/null)
+      if ! command -v relay_budget_for >/dev/null 2>&1; then
+        # Without the helper files there is no budget arithmetic (and no key, no secret, no token): the one bounded
+        # call this hook always made there.
+        REG_BODY=$({ relay_token_config || true; printf '%s\n' "$reg_data"; } | curl ${RELAY_CURL_REMOTE[@]+"${RELAY_CURL_REMOTE[@]}"} -s -m 4 -w "\nHTTP_STATUS:%{http_code}\n" -K - -X POST "http://${HTTP_HOST}:${HTTP_PORT}/mcp" \
+          "${REG_HEADERS[@]}" \
+          2>/dev/null)
+      elif ! relay_budget_for "$step" 4 margin; then
+        CODEX_REG_NO_BUDGET=1
+        return 1
+      else
+        REG_BODY=$({ command -v relay_mint_secret_curl_config >/dev/null 2>&1 && relay_mint_secret_curl_config || true; relay_token_config || true; printf '%s\n' "$reg_data"; } | curl ${RELAY_CURL_REMOTE[@]+"${RELAY_CURL_REMOTE[@]}"} -s -m "$RELAY_STEP_SECS" -w "\nHTTP_STATUS:%{http_code}\n" -K - -X POST "http://${HTTP_HOST}:${HTTP_PORT}/mcp" \
+          "${REG_HEADERS[@]}" \
+          2>/dev/null)
+      fi
       rc=$?
       [ "$rc" -eq 7 ] && CODEX_REG_REFUSED_CONN=1
     else
       # A sealed exchange through the owner door (the token and the key from the environment of that ONE call, never
       # argv). A failed exchange reads as "not reached" (000).
-      REG_BODY=$(RELAY_AGENT_TOKEN="${RELAY_AGENT_TOKEN:-}" RELAY_REGISTRATION_KEY="$CODEX_REG_KEY" relay_owner_tool "$CODEX_CLI" "$secs" register_agent "$CODEX_REG_ARGS" 2>/dev/null) \
+      if ! relay_budget_for "$step" 4 margin; then
+        CODEX_REG_NO_BUDGET=1
+        return 1
+      fi
+      REG_BODY=$(RELAY_AGENT_TOKEN="${RELAY_AGENT_TOKEN:-}" RELAY_REGISTRATION_KEY="$CODEX_REG_KEY" relay_owner_tool "$CODEX_CLI" "$RELAY_STEP_SECS" register_agent "$CODEX_REG_ARGS" 2>/dev/null) \
         || REG_BODY="${REG_BODY}
 HTTP_STATUS:000"
     fi
@@ -370,7 +395,7 @@ HTTP_STATUS:000"
       relay_say "[RELAY] no registration secret for the remote relay: $(relay_remote_mint_hint)." stderr
     fi
     CODEX_REG_RAN=1
-    codex_register_send 4
+    codex_register_send "registration" || { [ "$CODEX_REG_NO_BUDGET" -eq 1 ] && CODEX_REG_RAN=0; }
   else
     # Hook PR 3 (as ruled): the door route's handoff check asks the door for THIS agent's own session_id
     # (/owner/v1/session: one name, its own token, no enumeration). A launch-bound session is not re-registered.
@@ -380,9 +405,9 @@ HTTP_STATUS:000"
     fi
     if [ -n "$CODEX_DOOR_SID" ] && [ "$CODEX_DOOR_SID" = "${RELAY_LAUNCH_SESSION:-}" ]; then
       SKIP_REGISTER_HANDOFF=1
-    elif relay_budget_for "registration" 4 margin; then
+    else
       CODEX_REG_RAN=1
-      codex_register_send "$RELAY_STEP_SECS"
+      codex_register_send "registration" || { [ "$CODEX_REG_NO_BUDGET" -eq 1 ] && CODEX_REG_RAN=0; }
     fi
   fi
 
@@ -396,13 +421,13 @@ HTTP_STATUS:000"
     while [ -n "$CODEX_REG_KEY" ] && [ "$CODEX_REG_NOT_SENT" -eq 0 ] && relay_register_no_decision "$REG_BODY"; do
       [ "$CODEX_REG_REFUSED_CONN" -eq 1 ] || CODEX_REG_SENT_NO_ANSWER=1
       [ "$CODEX_REG_RETRIES" -lt 2 ] || break
-      relay_budget_for "the registration retry" 4 margin || break
       CODEX_REG_RETRIES=$((CODEX_REG_RETRIES + 1))
-      codex_register_send "$RELAY_STEP_SECS"
+      codex_register_send "the registration retry" || break
     done
     if [ "$CODEX_REG_NOT_SENT" -eq 0 ] && relay_register_no_decision "$REG_BODY"; then
       [ "$CODEX_REG_REFUSED_CONN" -eq 1 ] || CODEX_REG_SENT_NO_ANSWER=1
-      [ "$CODEX_REG_SENT_NO_ANSWER" -eq 1 ] && CODEX_REG_FINAL_NO_ANSWER=1
+      # "No answer" only for a keyed first mint whose reply never came (000), never for an answer that decided nothing.
+      [ -n "$CODEX_REG_KEY" ] && [ "$CODEX_REG_REFUSED_CONN" -eq 0 ] && relay_register_no_answer "$REG_BODY" && CODEX_REG_FINAL_NO_ANSWER=1
     else
       CODEX_REG_DECIDED=1
       if [ "$CODEX_REG_SENT_NO_ANSWER" -eq 1 ] && printf '%s' "$REG_BODY" | grep -qE '"isError":[[:space:]]*true'; then
@@ -432,7 +457,7 @@ HTTP_STATUS:000"
   elif [ "$CODEX_REG_DECIDED" -eq 1 ] && printf '%s' "$REG_BODY" | grep -qE '"isError":[[:space:]]*true'; then
     if [ -n "$CODEX_REG_RETRY_REFUSED" ]; then
       command -v relay_verdict_set >/dev/null 2>&1 \
-        && relay_verdict_set "REGISTER_FAILED" "the first registration got no answer and the retry was refused ($CODEX_REG_RETRY_REFUSED)" " agent=\"$AGENT_NAME\""
+        && relay_verdict_set "REGISTER_FAILED" "the first registration got no answer and the retry was refused ($(relay_verdict_value "$CODEX_REG_RETRY_REFUSED"))" " agent=\"$AGENT_NAME\""
       relay_say "[relay] the first registration got no answer and the retry was refused ($CODEX_REG_RETRY_REFUSED). If no other window runs as $AGENT_NAME: relay recover $AGENT_NAME" stderr
       RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. The first registration of \"${AGENT_NAME}\" got no answer and the retry was refused (${CODEX_REG_RETRY_REFUSED}). If no other window runs as ${AGENT_NAME}, the operator runs: relay recover ${AGENT_NAME}. "
     elif printf '%s' "$REG_BODY" | grep -qE 'error_code\\?"[[:space:]]*:[[:space:]]*\\?"MINT_SECRET_REQUIRED\\?"'; then

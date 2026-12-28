@@ -1309,12 +1309,15 @@ if [ "$SKIP_REGISTER" -eq 0 ] && [ "$RELAY_CRED_OK" = 1 ] && { [ "$RELAY_CRED_RO
   RELAY_REG_LATE=0
   # What the register finally got (the texts state these facts, as ruled): no answer at all (and no retry left), or a
   # refusal after a lost reply. With a retry still to come after the mail read, neither is final yet.
+  # Only a keyed first mint has these facts: without a key there is no retry, and the texts stay today's.
   relay_register_settle_facts() {
     RELAY_REG_FINAL_NO_ANSWER=0
     RELAY_REG_RETRY_REFUSED=""
-    if [ "$RELAY_REG_NOT_SENT" -eq 0 ] && relay_register_no_decision "$REG_BODY"; then
+    [ -n "$RELAY_REG_KEY" ] && [ "$RELAY_REG_NOT_SENT" -eq 0 ] || return 0
+    if relay_register_no_decision "$REG_BODY"; then
       [ "$RELAY_REG_REFUSED_CONN" -eq 1 ] || RELAY_REG_SENT_NO_ANSWER=1
-      [ "$RELAY_REG_SENT_NO_ANSWER" -eq 1 ] && [ "$RELAY_REG_LATE" -eq 0 ] && RELAY_REG_FINAL_NO_ANSWER=1
+      # "No answer" only for a reply that never came (000), never for an answer that decided nothing (its own texts).
+      [ "$RELAY_REG_LATE" -eq 0 ] && [ "$RELAY_REG_REFUSED_CONN" -eq 0 ] && relay_register_no_answer "$REG_BODY" && RELAY_REG_FINAL_NO_ANSWER=1
     elif [ "$RELAY_REG_SENT_NO_ANSWER" -eq 1 ] && printf '%s' "$REG_BODY" | grep -qE '"isError":[[:space:]]*true'; then
       RELAY_REG_RETRY_REFUSED=$(relay_register_error_code "$REG_BODY")
     fi
@@ -1437,7 +1440,7 @@ HTTP_STATUS:000"
     elif [ -n "$RELAY_REG_RETRY_REFUSED" ]; then
       # The first reply was lost and the retry refused: the holder may be this window's own lost registration, or a
       # live window. Facts only (as ruled), and the condition kept.
-      echo "[relay] The first registration got no answer and the retry was refused ($RELAY_REG_RETRY_REFUSED)." >&2
+      relay_say "[relay] the first registration got no answer and the retry was refused ($RELAY_REG_RETRY_REFUSED)." stderr
       relay_say "[relay] if no other window runs as $AGENT_NAME: relay recover $AGENT_NAME" stderr
     else
       relay_say "[relay] Most likely: the name \"$AGENT_NAME\" is already held by another ACTIVE agent." stderr
@@ -1511,11 +1514,11 @@ if [ "${RELAY_LIVENESS_CUT:-0}" = 1 ] && command -v relay_verdict_raise >/dev/nu
   if [ "$RELAY_CRED_ROUTE" != door ] && ! command -v curl >/dev/null 2>&1; then
     relay_verdict_raise "DEGRADED" "curl unavailable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\"" other
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_LATE:-0}" -eq 1 ]; then
-    relay_verdict_raise "DEGRADED" "the relay did not answer the registration in ${RELAY_REG_LAST_SECS}s; it may have been made; one retry follows the mail read" " agent=\"$AGENT_NAME\"" other
+    relay_verdict_raise "DEGRADED" "the relay did not answer the registration in $(relay_verdict_value "$RELAY_REG_LAST_SECS")s; it may have been made; one retry follows the mail read" " agent=\"$AGENT_NAME\"" other
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_FINAL_NO_ANSWER:-0}" -eq 1 ]; then
     relay_verdict_raise "REGISTER_FAILED" "the registration got no answer; it may have been made (if no other window runs as $(relay_verdict_value "$AGENT_NAME"): relay recover)" " agent=\"$AGENT_NAME\""
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ -n "${RELAY_REG_RETRY_REFUSED:-}" ]; then
-    relay_verdict_raise "REGISTER_FAILED" "the first registration got no answer and the retry was refused ($RELAY_REG_RETRY_REFUSED)" " agent=\"$AGENT_NAME\""
+    relay_verdict_raise "REGISTER_FAILED" "the first registration got no answer and the retry was refused ($(relay_verdict_value "$RELAY_REG_RETRY_REFUSED"))" " agent=\"$AGENT_NAME\""
   elif [ "$DAEMON_REACHABLE" = "0" ]; then
     relay_verdict_raise "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$(relay_verdict_value "$HTTP_PORT")\"" other
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ]; then
@@ -1544,11 +1547,11 @@ elif [ "$RELAY_VERDICT" = "HEALTHY" ] && command -v relay_verdict_set >/dev/null
   if [ "$RELAY_CRED_ROUTE" != door ] && ! command -v curl >/dev/null 2>&1; then
     relay_verdict_set "DEGRADED" "curl unavailable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\""
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_LATE:-0}" -eq 1 ]; then
-    relay_verdict_set "DEGRADED" "the relay did not answer the registration in ${RELAY_REG_LAST_SECS}s; it may have been made; one retry follows the mail read" " agent=\"$AGENT_NAME\""
+    relay_verdict_set "DEGRADED" "the relay did not answer the registration in $(relay_verdict_value "$RELAY_REG_LAST_SECS")s; it may have been made; one retry follows the mail read" " agent=\"$AGENT_NAME\""
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_FINAL_NO_ANSWER:-0}" -eq 1 ]; then
     relay_verdict_set "REGISTER_FAILED" "the registration got no answer; it may have been made (if no other window runs as $(relay_verdict_value "$AGENT_NAME"): relay recover)" " agent=\"$AGENT_NAME\""
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ -n "${RELAY_REG_RETRY_REFUSED:-}" ]; then
-    relay_verdict_set "REGISTER_FAILED" "the first registration got no answer and the retry was refused ($RELAY_REG_RETRY_REFUSED)" " agent=\"$AGENT_NAME\""
+    relay_verdict_set "REGISTER_FAILED" "the first registration got no answer and the retry was refused ($(relay_verdict_value "$RELAY_REG_RETRY_REFUSED"))" " agent=\"$AGENT_NAME\""
   elif [ "$DAEMON_REACHABLE" = "0" ]; then
     relay_verdict_set "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$(relay_verdict_value "$HTTP_PORT")\""
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_MINT_REFUSED:-0}" -eq 1 ]; then
@@ -1677,7 +1680,7 @@ if [ "${RELAY_REG_LATE:-0}" -eq 1 ]; then
   relay_register_settle_facts
   relay_register_take_reply
   if [ -n "$RELAY_REG_RETRY_REFUSED" ]; then
-    command -v relay_verdict_raise >/dev/null 2>&1 && relay_verdict_raise "REGISTER_FAILED" "the first registration got no answer and the retry was refused ($RELAY_REG_RETRY_REFUSED)" " agent=\"$AGENT_NAME\""
+    command -v relay_verdict_raise >/dev/null 2>&1 && relay_verdict_raise "REGISTER_FAILED" "the first registration got no answer and the retry was refused ($(relay_verdict_value "$RELAY_REG_RETRY_REFUSED"))" " agent=\"$AGENT_NAME\""
   elif [ "$RELAY_REG_FINAL_NO_ANSWER" -eq 1 ]; then
     command -v relay_verdict_raise >/dev/null 2>&1 && relay_verdict_raise "REGISTER_FAILED" "the registration got no answer; it may have been made (if no other window runs as $(relay_verdict_value "$AGENT_NAME"): relay recover)" " agent=\"$AGENT_NAME\""
   elif [ -n "${RELAY_AGENT_TOKEN:-}" ]; then
