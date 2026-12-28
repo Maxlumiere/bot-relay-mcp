@@ -16,7 +16,7 @@
  */
 import { randomBytes } from "crypto";
 import fs from "fs";
-import { isSpawnPath, startsWithTwoSlashesOnWindows, TWO_SLASHES_REFUSAL } from "../types.js";
+import { isSpawnPath, SPAWN_PATH_MAX_CHARS, startsWithTwoSlashesOnWindows, TWO_SLASHES_REFUSAL } from "../types.js";
 import type { SupportedPlatform } from "./types.js";
 
 /**
@@ -190,12 +190,14 @@ export function isValidTokenShape(raw: string | undefined | null): raw is string
 export const BRIEF_FILE_MAX_BYTES = 10240;
 
 /**
- * The schema's cwd rule (SpawnAgentSchema.cwd) for a caller that reaches handleSpawnAgent without the schema: an
- * absolute path this platform takes (isSpawnPath), and on Windows never two leading slashes (a network path). Throws
- * with the reason; the handler refuses with VALIDATION before anything is registered, written or launched.
+ * The schema's cwd rule (SpawnAgentSchema.cwd) for a caller that reaches handleSpawnAgent without the schema: at most
+ * SPAWN_PATH_MAX_CHARS characters, an absolute path this platform takes (isSpawnPath), and on Windows never two leading
+ * slashes (a network path). Throws with the reason; the handler refuses with VALIDATION before anything is registered,
+ * written or launched. The length is checked first, so a reason that quotes the value never quotes more than the limit.
  */
 export function validateSpawnCwd(raw: unknown, platform: NodeJS.Platform = process.platform): void {
   if (typeof raw !== "string" || raw.length === 0) throw new Error("cwd must be a non-empty string");
+  if (raw.length > SPAWN_PATH_MAX_CHARS) throw new Error(`cwd is longer than ${SPAWN_PATH_MAX_CHARS} characters (${raw.length})`);
   if (startsWithTwoSlashesOnWindows(raw, platform)) throw new Error(`cwd ${TWO_SLASHES_REFUSAL}`);
   if (!isSpawnPath(raw, platform)) {
     throw new Error(
