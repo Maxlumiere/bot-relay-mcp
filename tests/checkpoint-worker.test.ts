@@ -558,6 +558,47 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     expect.soft([w.state(), autockpt(raw)]).toEqual(["restarting", 1000]);
   });
 
+  it("A2 a STOP with the worker's 'open' still queued ends 'stopped' with 1000: the late 'open' sets no 0 and no 'running', on a daemon connection that stays open", async () => {
+    const { db: raw } = daemonDb();
+    const p = plantPragma(raw, /^$/); // records every pragma statement, refuses none
+    const dir = tempDir("ckpt-stop-late-");
+    const prev = process.env.CKPT_LATE_DIR;
+    process.env.CKPT_LATE_DIR = dir;
+    cleanups.push(() => {
+      if (prev === undefined) delete process.env.CKPT_LATE_DIR;
+      else process.env.CKPT_LATE_DIR = prev;
+    });
+    const seen: string[] = [];
+    const si = vi.spyOn(log, "info").mockImplementation((...a: unknown[]) => void seen.push(a.map(String).join(" ")));
+    const sw = vi.spyOn(log, "warn").mockImplementation((...a: unknown[]) => void seen.push(a.map(String).join(" ")));
+    cleanups.push(() => {
+      si.mockRestore();
+      sw.mockRestore();
+    });
+    const w = started(p.db, { workerUrl: path.join(FIX, "thread-open-at-stop.mjs"), hangMs: 60_000, backoffMs: 60_000, syncStopMs: 5_000 });
+    await until(() => fs.existsSync(path.join(dir, "waiting")), 10_000, () => `FIXTURE_FAULT: the body never got "go" (state ${w.state()}, why ${w.why()})`);
+    expect(w.state(), "FIXTURE_FAULT: the launch is not starting").toBe("starting");
+    // ONE synchronous block: the body posts its "open", and stopSync() ends the launch before this thread can read it.
+    fs.writeFileSync(path.join(dir, "post"), "");
+    const t = Date.now();
+    while (!fs.existsSync(path.join(dir, "posted")) && Date.now() - t < 10_000) {
+      /* held: the body posts */
+    }
+    const posted = fs.existsSync(path.join(dir, "posted"));
+    const closedByFlag = w.stopSync();
+    const atStop = [w.state(), autockpt(raw)];
+    expect(posted, "FIXTURE_FAULT: the body never posted its open").toBe(true);
+    expect(closedByFlag, "FIXTURE_FAULT: the body did not set its closed flag within syncStopMs").toBe(true);
+    expect(atStop, `the stop itself: ${JSON.stringify(seen)}`).toEqual(["stopped", 1000]);
+    // Now the queued "open" is read (and the thread's exit after it).
+    await sleep(500);
+    expect.soft(seen.filter((l) => l.includes("[checkpoint-worker] running:")), `a late 'open' after the stop set no 'running'; the lines: ${JSON.stringify(seen)}`).toEqual([]);
+    expect.soft(p.calls.filter((s) => /wal_autocheckpoint = 0/.test(s)), "a late 'open' after the stop set no wal_autocheckpoint 0").toEqual([]);
+    expect.soft(w.workerPragmas(), "a late 'open' after the stop left no pragmas").toBeNull();
+    expect.soft([w.state(), autockpt(raw)], "the end: stopped, and the daemon connection checkpoints on its own").toEqual(["stopped", 1000]);
+    expect.soft((raw as unknown as { open: boolean }).open, "the daemon connection stays open").toBe(true);
+  });
+
   it("A2 A FAILED RESTORE is not hidden: the state is 'unprotected' and the health field says none", async () => {
     const { db } = daemonDb();
     let refuseRestore = false;
