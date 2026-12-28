@@ -28,6 +28,8 @@ import path from "path";
  *   RELAY_TEST_STARVE_AFTER=<n>       with RELAY_TEST_STARVE_COUNT=<file>: the matching steps run normally for their
  *                                     first n calls (counted in that file: the calls run in subshells), then starve. A
  *                                     walk is cut MID-WAY by the budget at an exact call, whatever the runner's speed.
+ *   relay_budget_left STEP            (the side-effect-free read of the same arithmetic) takes ELAPSED_AT and STARVE
+ *                                     by its STEP name too; a read is never counted for STARVE_AFTER.
  *
  * Drift guard: the clock seam rewrites the ONE `${SECONDS:-0}` read inside each of those two functions, and REFUSES
  * (throws) when a function is missing or holds another count, or when any hook line reads SECONDS in a way not
@@ -157,6 +159,10 @@ export function budgetTree(dir: string, hooksDir: string, binDir: string, opts: 
           // row prints what the budget arithmetic read at a step, e.g. the owner door). Inert when unset. Written as
           // "$SECONDS", not the budget read form: the copy keeps exactly one (seamed) budget read per function.
           'relay_budget_for() { if [ -n "${RELAY_TEST_BUDGET_LOG:-}" ]; then printf \'%s|%s\\n\' "$1" "$SECONDS" >> "$RELAY_TEST_BUDGET_LOG"; fi; case "$1" in ${RELAY_TEST_ELAPSED_AT:-}) local RELAY_TEST_CLOCK="${RELAY_TEST_ELAPSED:?RELAY_TEST_ELAPSED_AT needs RELAY_TEST_ELAPSED}"; relay_budget_for_real "$@"; return ;; esac; case "$1" in ${RELAY_TEST_STARVE:-}) relay_test_starve_now && { relay_budget_for_real "$1" 0 "${3:-}"; return; }; relay_budget_for_real "$1" "${RELAY_TEST_OWN_CAP:-$2}" "${3:-}" ;; *) relay_budget_for_real "$1" "${RELAY_TEST_OWN_CAP:-$2}" "${3:-}" ;; esac; }',
+          // relay_budget_left (the side-effect-free read of the same arithmetic) takes the same step seams: ELAPSED_AT
+          // sets its clock, STARVE (without STARVE_AFTER: a read never counts as a call) reads 0.
+          `eval "$(declare -f relay_budget_left | sed '1s/^relay_budget_left/relay_budget_left_real/')"`,
+          'relay_budget_left() { case "$1" in ${RELAY_TEST_ELAPSED_AT:-}) local RELAY_TEST_CLOCK="${RELAY_TEST_ELAPSED:?RELAY_TEST_ELAPSED_AT needs RELAY_TEST_ELAPSED}"; relay_budget_left_real "$@"; return ;; esac; if [ -z "${RELAY_TEST_STARVE_AFTER:-}" ]; then case "$1" in ${RELAY_TEST_STARVE:-}) printf 0; return ;; esac; fi; relay_budget_left_real "$@"; }',
           'relay_test_starve_now() { [ -n "${RELAY_TEST_STARVE_AFTER:-}" ] && [ -n "${RELAY_TEST_STARVE_COUNT:-}" ] || return 0; local n; n=$(cat "$RELAY_TEST_STARVE_COUNT" 2>/dev/null); n=$(( ${n:-0} + 1 )); printf \'%s\' "$n" > "$RELAY_TEST_STARVE_COUNT"; [ "$n" -gt "$RELAY_TEST_STARVE_AFTER" ]; }',
           "",
         ].join("\n"),

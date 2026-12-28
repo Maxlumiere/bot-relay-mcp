@@ -414,7 +414,7 @@ async function live(name: string, token: string): Promise<boolean> {
 /** No process the run started held `secret` in its argv; and the run did start a credential-carrying process. */
 function expectNoArgvHolds(secret: string): void {
   const procs = loggedProcs();
-  expect(procs.some((p) => p[0] === "curl" || (p[0] === "node" && p.includes("owner"))), "precondition: a credential-carrying process ran").toBe(true);
+  expect(procs.some((p) => p[0] === "curl" || (p[0] === "node" && (p.includes("owner") || p.includes("pair")))), "precondition: a credential-carrying process ran").toBe(true);
   expect(procs.filter((p) => p.some((a) => a.includes(secret))).map((p) => p.join(" ")), "argv held the key").toEqual([]);
 }
 /** The key a register sent (the plaintext the door carried). */
@@ -447,7 +447,7 @@ const trees = new Map<string, string>();
  * reaches the proxy ONLY through the pin (--resolve). Its root holds hooks/, bin/codex-relay (a copy: its hooks are
  * these), bin/relay and dist (links: node follows bin/relay to the real dist). `extra` is appended to the helpers.
  */
-function remoteTree(tag: string, extra = ""): string {
+function remoteTree(tag: string, extra = "", editCheckRelay?: (src: string) => string): string {
   const hit = trees.get(tag);
   if (hit) return hit;
   // Under a bot-relay-mcp/ directory, as installed (check-relay.sh warns about any other install path).
@@ -469,6 +469,10 @@ function remoteTree(tag: string, extra = ""): string {
       `relay_host_classify() { case "\${RELAY_HTTP_HOST:-}" in ${REMOTE_NAME}) RELAY_HOST_CLASS=remote; RELAY_HOST_PIN=127.0.0.1; RELAY_HOST_WHY="" ;; *) relay_host_classify_real ;; esac; }\n` +
       extra,
   );
+  if (editCheckRelay) {
+    const cr = path.join(root, "hooks", "check-relay.sh");
+    fs.writeFileSync(cr, editCheckRelay(fs.readFileSync(cr, "utf-8")));
+  }
   trees.set(tag, root);
   return root;
 }
@@ -484,13 +488,16 @@ function expectNoCurlArgvBody(): void {
 }
 /** The run's process sequence: "name arg1 arg2 arg3 arg4", one line per started process, in start order. */
 const readSeq = (): string[] => (fs.existsSync(SEQ_FILE) ? fs.readFileSync(SEQ_FILE, "utf-8").split("\n").filter((l) => l.length > 0) : []);
-/** Every regular file below `dir` (links not followed) whose bytes hold `needle`. */
+/** Every regular file below `dir` (links not followed) whose bytes hold `needle`. The relay DB's own files are left out:
+ * this process holds that DB open, and an fs open of it here would drop SQLite's locks (the INV-DB-01 guard refuses
+ * it); what the DB keeps of the key (its hash, never the key) is tests/keyed-mint-retry.test.ts's. */
 function filesHolding(dir: string, needle: string): string[] {
   const hits: string[] = [];
   const walk = (d: string) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
       const p = path.join(d, e.name);
       if (e.isSymbolicLink()) continue;
+      if (/\.db(-wal|-shm|-journal)?$/.test(e.name)) continue;
       if (e.isDirectory()) walk(p);
       else if (e.isFile() && fs.readFileSync(p).includes(needle)) hits.push(p);
     }
@@ -738,7 +745,7 @@ describe("relay owner tool: the key comes from RELAY_REGISTRATION_KEY, never fro
 const RETRY_STEPS = "the registration retry*";
 
 describe("check-relay.sh: the retry's budget, a slow daemon, a second window, and no trace of the key", SLOW, () => {
-  it("a real daemon that answers after 5 s: the first attempt keeps its 4 s; with no pre-mail time left the hook delivers the mail, THEN retries with the same key, and the token is stored", async () => {
+  it("a real daemon that answers after 5 s: the first attempt keeps its 4 s; with no pre-mail time left the hook delivers the mail, THEN retries with the same key, the token is stored, and the verdict stays DEGRADED", async () => {
     const name = "kc-cr-slow";
     dbRegister("kc-mail-sender", "tester", []);
     sendMessage("kc-mail-sender", name, "kc-slow-daemon-mail-marker", "normal");
@@ -762,6 +769,37 @@ describe("check-relay.sh: the retry's budget, a slow daemon, a second window, an
     expect(issued, "the retry re-issued").not.toBeNull();
     expect(vaulted(name)).toBe(issued);
     expect(await live(name, issued!)).toBe(true);
+    const out = r.stdout + r.stderr;
+    expect(out).toContain("registered after the mail read; the token is saved");
+    // True: the relay needed more than the register's 4 s (as ruled: a late success keeps the DEGRADED).
+    expect(out).toMatch(/VERDICT=DEGRADED reason="the relay did not answer the registration in 4s; it may have been made; one retry follows the mail read/);
+  });
+
+  it("a mail read that CANNOT judge, then a REFUSED retry after it: the verdict ends REGISTER_FAILED (the refusal is raised, no mail verdict hides it)", async () => {
+    const name = "kc-cr-late-refused";
+    // A hooks copy whose mail read only sets its CANNOT-JUDGE (a mail path that judges nothing, e.g. a remote read
+    // that failed; with a register in the same run no real one is reachable here): the verdict ORDER is the point.
+    const root = remoteTree("mail-cannot-judge", "", (src) => {
+      const call = /^relay_deliver_pending_mail$/m;
+      expect(src, "precondition: the mail read is ONE call").toMatch(call);
+      return src.replace(call, 'relay_mail_verdict "CANNOT-JUDGE" "the mail read could not judge (a test seam)" mail');
+    });
+    policy = (n) => (n === 0 ? { delay: 5000 } : { force: forcedError("NAME_COLLISION_ACTIVE") });
+    const r = await run([path.join(root, "hooks", "check-relay.sh")], localEnv(name, home("cr-late-refused"), { RELAY_TEST_ELAPSED_AT: RETRY_STEPS, RELAY_TEST_ELAPSED: "5" }));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `one retry after the mail read. out: ${out.slice(-1500)}`).toBe(2);
+    expect(keyOf(regs[1])).toBe(keyOf(regs[0]));
+    expect(out).toMatch(/VERDICT=REGISTER_FAILED reason="the first registration got no answer and the retry was refused \(NAME_COLLISION_ACTIVE\)"/);
+  });
+
+  it("KNOWN-GOOD: a fast answer: ONE request, no retry and none of its texts, HEALTHY", async () => {
+    const name = "kc-cr-fast";
+    const r = await run([CHECK_RELAY], localEnv(name, home("cr-fast")));
+    expect(regs.length, `stderr: ${r.stderr}`).toBe(1);
+    const out = r.stdout + r.stderr;
+    expect(out).not.toMatch(/registration retry|got no answer|after the mail read|curl's config/);
+    expect(out).toMatch(/VERDICT=HEALTHY/);
+    expect(vaulted(name)).toBe(mintedIn(regs[0].real));
   });
 
   it("no budget for a retry: no retry, the skip named, and the fact told (\"the registration got no answer; it may have been made\" + relay recover)", async () => {
