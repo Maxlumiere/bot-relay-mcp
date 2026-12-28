@@ -33,6 +33,7 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import http from "http";
+import net from "net";
 import cp from "child_process";
 import { fileURLToPath } from "url";
 import type { Server as HttpServer } from "http";
@@ -68,6 +69,8 @@ const ARGV_DIR = path.join(TEST_DIR, "argv");
 /** Every shimmed process's name and first four arguments (each cut at its first newline), ONE line each, in start
  * order: one run's process sequence. */
 const SEQ_FILE = path.join(ARGV_DIR, "seq.txt");
+/** The name of every shimmed process whose environment holds RELAY_LAUNCH_REGISTRATION, one line each. */
+const ENV_SEEN = path.join(ARGV_DIR, "env-seen.txt");
 
 // ---------------------------------------------------------------- the harness (as tests/hook-token-argv.test.ts)
 
@@ -116,7 +119,7 @@ function buildShims(searchPath = process.env.PATH ?? ""): number {
     const front = next !== undefined && startsWithShebang(real);
     fs.writeFileSync(
       path.join(SHIM_DIR, name),
-      `#!/bin/sh\nprintf '%s\\037' "${name}" "$@" >> '${ARGV_DIR}/'$$\nprintf '\\036' >> '${ARGV_DIR}/'$$\nnl='\n'\nprintf '%s %s %s %s %s\\n' "${name}" "\${1%%"$nl"*}" "\${2%%"$nl"*}" "\${3%%"$nl"*}" "\${4%%"$nl"*}" >> '${SEQ_FILE}'\n${front ? `PATH=${shQuote(searchPath)}\nexport PATH\n` : ""}exec '${real}' "$@"\n`,
+      `#!/bin/sh\nprintf '%s\\037' "${name}" "$@" >> '${ARGV_DIR}/'$$\nprintf '\\036' >> '${ARGV_DIR}/'$$\nnl='\n'\nprintf '%s %s %s %s %s\\n' "${name}" "\${1%%"$nl"*}" "\${2%%"$nl"*}" "\${3%%"$nl"*}" "\${4%%"$nl"*}" >> '${SEQ_FILE}'\n[ -n "\${RELAY_LAUNCH_REGISTRATION+x}" ] && printf '%s\\n' "${name}" >> '${ENV_SEEN}'\n${front ? `PATH=${shQuote(searchPath)}\nexport PATH\n` : ""}exec '${real}' "$@"\n`,
       { mode: 0o755 },
     );
   }
@@ -126,7 +129,7 @@ function buildShims(searchPath = process.env.PATH ?? ""): number {
 function loggedProcs(): string[][] {
   const out: string[][] = [];
   for (const f of fs.readdirSync(ARGV_DIR)) {
-    if (path.join(ARGV_DIR, f) === SEQ_FILE) continue;
+    if (path.join(ARGV_DIR, f) === SEQ_FILE || path.join(ARGV_DIR, f) === ENV_SEEN) continue;
     const text = fs.readFileSync(path.join(ARGV_DIR, f), "utf-8");
     for (const r of text.split("\x1f\x1e")) if (r.length > 0) out.push(r.split("\x1f"));
   }
@@ -158,6 +161,8 @@ interface Reg {
   route: "door" | "mcp";
   /** ms from the request's arrival to the client closing its connection, when it closed before any reply byte. */
   gaveUpAfter?: number;
+  /** For a body cut in the middle ("cutBody"): the part of the relay's reply the client got before the cut. */
+  part?: string;
 }
 const regs: Reg[] = [];
 /**
@@ -165,12 +170,17 @@ const regs: Reg[] = [];
  * (the relay runs the register, the client's connection is destroyed before any reply byte), FORCE a reply (the relay
  * still runs the call), DELAY the relay's real reply by `delay` ms (a slow daemon: the relay has answered, the client
  * may be gone), or HOLD the request until `hold` settles before forwarding it (a client that gave up meanwhile is
- * never forwarded: "abandoned").
+ * never forwarded: "abandoned"). `cutBody` (a plain POST /mcp only) sends the relay's status, headers and its reply up
+ * to just after its WHOLE token ("afterToken": the token's closing quote; our reply puts agent_token before success) or
+ * into the middle of it ("inToken"), then destroys the connection: a reply cut in the middle of its body. A forced
+ * reply may carry its own HTTP `status` (a plain POST /mcp only; the door's is always 200).
  */
-type Act = "pass" | "cut" | { force: string } | { delay: number } | { hold: Promise<unknown> };
+type Act = "pass" | "cut" | { cutBody: "afterToken" | "inToken" } | { force: string; status?: number } | { delay: number } | { hold: Promise<unknown> };
 let policy: (n: number, args: Record<string, unknown>) => Act = () => "pass";
 /** Called once a register's reply (passed, forced or delayed) was written to the client. */
 let onReplied: (r: Reg) => void = () => {};
+/** Called with the path of every owner-door call that is NOT a register (a peek, a session read), before it is forwarded. */
+let onDoorCall: (url: string) => void = () => {};
 
 let relay: HttpServer;
 let relayPort = 0;
@@ -244,10 +254,18 @@ async function applyAct(
     res.socket?.destroy();
     return;
   }
+  if (typeof act === "object" && "cutBody" in act) {
+    reg.outcome = "cut";
+    const m = /\\"agent_token\\":\s*\\"[A-Za-z0-9_=.-]{8,128}\\"/.exec(up.raw);
+    reg.part = !m ? "" : act.cutBody === "afterToken" ? up.raw.slice(0, m.index + m[0].length) : up.raw.slice(0, m.index + m[0].length - 12);
+    res.writeHead(up.status, up.headers);
+    res.write(reg.part, () => res.socket?.destroy());
+    return;
+  }
   if (typeof act === "object" && "force" in act) {
     reg.outcome = "forced";
     const f = forced(act.force);
-    res.writeHead(200, f.headers);
+    res.writeHead(act.status ?? 200, f.headers);
     res.end(f.body);
     onReplied(reg);
     return;
@@ -281,6 +299,7 @@ async function doorExchange(req: http.IncomingMessage, res: http.ServerResponse,
   const headers = { "content-type": "text/plain" };
   const run = () => forward(url, req.method, headers, body);
   if (!isRegister) {
+    onDoorCall(url);
     const gone = watchClient(res, null, since);
     const up = await run();
     if (gone()) return;
@@ -506,6 +525,47 @@ function filesHolding(dir: string, needle: string): string[] {
   return hits;
 }
 
+// ---------------------------------------------------------------- a stopped or restarting daemon
+/** A loopback port nothing listens on (bound, then released): a connection to it is REFUSED. */
+async function deadPort(): Promise<number> {
+  const s = net.createServer();
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
+  const a = s.address();
+  await new Promise<void>((r) => s.close(() => r()));
+  return typeof a === "object" && a ? a.port : 0;
+}
+/** A front door before the proxy (a TCP pass-through on its own port). `close()` stops it accepting: from then on a
+ * connection to its port is REFUSED (a daemon stopped or restarting), while one already open goes on. */
+async function frontDoor(): Promise<{ port: number; close: () => void }> {
+  const srv = net.createServer((c) => {
+    const u = net.connect(proxyPort, "127.0.0.1");
+    c.pipe(u);
+    u.pipe(c);
+    const end = () => {
+      c.destroy();
+      u.destroy();
+    };
+    c.on("error", end);
+    u.on("error", end);
+    c.on("close", end);
+    u.on("close", end);
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  const a = srv.address();
+  return { port: typeof a === "object" && a ? a.port : 0, close: () => void srv.close() };
+}
+/** Run `fn` with the owner record naming `port` (its key and binding unchanged: a record a stopped daemon left). */
+async function withRecordAt<T>(port: number, fn: () => Promise<T>): Promise<T> {
+  retargetRecordToProxy(port);
+  try {
+    return await fn();
+  } finally {
+    retargetRecordToProxy(proxyPort);
+  }
+}
+/** The last VERDICT line a run printed. */
+const lastVerdict = (out: string): string => out.split("\n").filter((l) => l.includes("VERDICT=")).pop() ?? "";
+
 beforeAll(async () => {
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true, force: true });
   fs.mkdirSync(TEST_TMP, { recursive: true });
@@ -537,6 +597,7 @@ afterAll(async () => {
 beforeEach(() => {
   policy = () => "pass";
   onReplied = () => {};
+  onDoorCall = () => {};
 });
 
 // ---------------------------------------------------------------- the Claude SessionStart hook
@@ -735,6 +796,63 @@ describe("relay owner tool: the key comes from RELAY_REGISTRATION_KEY, never fro
     expect(regs.length, `precondition: the register was sent. stderr: ${r.stderr}`).toBe(1);
     expect(keyOf(regs[0])).toBeUndefined();
     expect(regs[0].args.recovery_token).toBe("recovery-ticket-xyz");
+  });
+
+  // After the review round (V1): a register says by its EXIT CODE whether anything was sent, as curl does: 7 = nothing
+  // was sent; 1 = as before (sent, the outcome unknown, or refused).
+  it("a register to a STOPPED daemon (its record left, nothing listening on its port) exits 7: nothing was sent", async () => {
+    const name = "kc-ot-stopped";
+    const h = home("ot-stopped");
+    const dead = await deadPort();
+    const r = await withRecordAt(dead, () => ownerTool(h, { name, role: "tester", capabilities: [] }, localEnv(name, h, { RELAY_REGISTRATION_KEY: KEY })));
+    expect(regs.length, "precondition: nothing reached the relay").toBe(0);
+    expect(r.code, `stderr: ${r.stderr}`).toBe(7);
+  });
+
+  it("a register refused before sending (a malformed RELAY_REGISTRATION_KEY) exits 7: nothing was sent", async () => {
+    const name = "kc-ot-bad7";
+    const h = home("ot-bad7");
+    const r = await ownerTool(h, { name, role: "tester", capabilities: [] }, localEnv(name, h, { RELAY_REGISTRATION_KEY: "short+key=" }));
+    expect(regs.length, "precondition: nothing reached the relay").toBe(0);
+    expect(r.code, `stderr: ${r.stderr}`).toBe(7);
+  });
+
+  it("KNOWN-GOOD: a register SENT and then cut exits 1 (sent, the outcome unknown), never 7", async () => {
+    const name = "kc-ot-cut1";
+    const h = home("ot-cut1");
+    policy = () => "cut";
+    const r = await ownerTool(h, { name, role: "tester", capabilities: [] }, localEnv(name, h, { RELAY_REGISTRATION_KEY: KEY }));
+    expect(regs.length, `precondition: the register was sent. stderr: ${r.stderr}`).toBe(1);
+    expect(r.code).toBe(1);
+  });
+
+  it("with RELAY_AGENT_TOKEN the key is NOT sent (only a first mint, with no token, carries it)", async () => {
+    const name = "kc-ot-tokkey";
+    const h = home("ot-tokkey");
+    const token = dbRegister(name, "tester", []).plaintext_token as string;
+    getDb().prepare("UPDATE agents SET session_id = NULL WHERE name = ?").run(name);
+    const r = await ownerTool(h, { name, role: "tester", capabilities: [] }, localEnv(name, h, { RELAY_AGENT_TOKEN: token, RELAY_REGISTRATION_KEY: KEY }));
+    expect(regs.length, `precondition: the register was sent. stderr: ${r.stderr}`).toBe(1);
+    expect(keyOf(regs[0])).toBeUndefined();
+  });
+
+  it("relay owner DELETES RELAY_REGISTRATION_KEY from its own environment once read (no later child inherits it)", async () => {
+    const { run: ownerRun } = await import("../src/cli/owner.js");
+    const { setSystemSpawnDeadline } = await import("../src/fs-perms.js");
+    const name = "kc-ot-envdel";
+    resetRun();
+    process.env.RELAY_REGISTRATION_KEY = KEY;
+    let left: string | undefined;
+    try {
+      await ownerRun(["tool", "register_agent", "--args-json", JSON.stringify({ name, role: "tester", capabilities: [] })]);
+      left = process.env.RELAY_REGISTRATION_KEY;
+    } finally {
+      delete process.env.RELAY_REGISTRATION_KEY;
+      setSystemSpawnDeadline(null); // the in-process run set its own: no later spawn in this process may inherit it
+    }
+    expect(regs.length, "precondition: the register was sent").toBe(1);
+    expect(keyOf(regs[0]), "precondition: the key was read and sent").toBe(KEY);
+    expect(left, "the key is gone from the environment").toBeUndefined();
   });
 });
 
@@ -1044,6 +1162,42 @@ describe("relay pair: a register with no answer is retried once, in process, wit
     expect(r.code).toBe(2);
     expect(fs.existsSync(out)).toBe(false);
   });
+
+  // After the review round (S2, S3).
+  it("a retry REFUSED after a lost reply names both facts and relay recover on the hub (not only \"failed\")", async () => {
+    const name = "kc-pair-lostref";
+    const h = home("pair-lostref");
+    const out = path.join(h, "pair-config.json");
+    policy = (n) => (n === 0 ? "cut" : { force: forcedError("NAME_COLLISION_ACTIVE") });
+    const r = await pair(h, name, out);
+    expect(regs.length, `stderr: ${r.stderr}`).toBe(2);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain("the first registration got no answer and the retry was refused (NAME_COLLISION_ACTIVE)");
+    expect(r.stderr).toContain(`'relay recover ${name}' on the hub`);
+  });
+
+  it("every reply cut, no retry left: \"the registration got no answer; it may have been made\" and relay recover on the hub", async () => {
+    const name = "kc-pair-allcut";
+    const h = home("pair-allcut");
+    const out = path.join(h, "pair-config.json");
+    policy = () => "cut";
+    const r = await pair(h, name, out);
+    expect(regs.length, `stderr: ${r.stderr}`).toBe(3);
+    expect(r.code).not.toBe(0);
+    expect(r.stderr).toContain("the registration got no answer; it may have been made");
+    expect(r.stderr).toContain(`'relay recover ${name}' on the hub`);
+  });
+
+  it("an HTTP 4xx with no known field is a DECISION (as in the shell clients): ONE register, no retry", async () => {
+    const name = "kc-pair-403";
+    const h = home("pair-403");
+    const out = path.join(h, "pair-config.json");
+    policy = () => ({ force: "{}", status: 403 });
+    const r = await pair(h, name, out);
+    expect(regs.length, `stderr: ${r.stderr}`).toBe(1);
+    expect(r.code).not.toBe(0);
+    expect(fs.existsSync(out)).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------- (d) a failed vault write is told
@@ -1079,5 +1233,300 @@ describe("a token minted but not stored is TOLD (the Codex hook and the launcher
     expect(vaulted(name), "precondition: nothing was stored").toBeNull();
     expect(r.stderr).toContain("vault write failed");
     expect(r.stderr).toContain(`relay recover ${name}`);
+  });
+});
+
+
+// ---------------------------------------------------------------- after the review round: a relay down, restarting, or cut
+
+/** The register calls a run's hook started (door route): one line each in the process sequence. */
+const doorRegisters = (): number => readSeq().filter((l) => / owner tool register_agent$/.test(l)).length;
+
+describe("a stopped daemon: nothing was sent, so nothing \"may have been made\" (V1)", SLOW, () => {
+  it("codex-session-start.sh, door route, the daemon stopped with its record left: today's CANNOT-JUDGE, no \"may have been made\", no relay recover", async () => {
+    const name = "kc-v1-cx";
+    const dead = await deadPort();
+    const r = await withRecordAt(dead, () => run([CODEX_HOOK], { ...localEnv(name, home("v1-cx")), RELAY_AGENT_ROLE: "auditor", RELAY_HTTP_PORT: String(dead) }, CODEX_STDIN));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, "precondition: nothing reached the relay").toBe(0);
+    expect(doorRegisters(), `precondition: the hook tried the door. ${out.slice(-1500)}`).toBeGreaterThan(0);
+    expect(out).not.toContain("may have been made");
+    expect(out).not.toContain(`relay recover ${name}`);
+    expect(lastVerdict(out)).toMatch(/VERDICT=CANNOT-JUDGE/);
+  });
+
+  // The Claude hook reads its door (a peek) BEFORE it registers: with the daemon already down it registers nothing
+  // (and says so). Here the daemon stops right after that read, so the register meets the refused connection.
+  it("check-relay.sh, door route, the daemon stops after the hook's first door read: the register is refused; today's text, no \"may have been made\", no relay recover", async () => {
+    const name = "kc-v1-cr";
+    const f = await frontDoor();
+    onDoorCall = (url) => {
+      if (url === "/owner/v1/peek") f.close();
+    };
+    let r: RunResult;
+    try {
+      r = await withRecordAt(f.port, () => run([CHECK_RELAY], localEnv(name, home("v1-cr"), { RELAY_HTTP_PORT: String(f.port) })));
+    } finally {
+      f.close();
+    }
+    const out = r.stdout + r.stderr;
+    expect(regs.length, "precondition: nothing reached the relay").toBe(0);
+    expect(doorRegisters(), `precondition: the hook tried the door. ${out.slice(-1500)}`).toBeGreaterThan(0);
+    expect(out).toContain("daemon unreachable: register skipped");
+    expect(out).not.toContain("may have been made");
+    expect(out).not.toContain(`relay recover ${name}`);
+  });
+});
+
+describe("a cut reply, then a refused connection (the daemon restarting): the first one's fact stands (V2)", SLOW, () => {
+  it.each([
+    { tag: "cr", entry: CHECK_RELAY, extra: {} as Record<string, string>, stdin: "" },
+    { tag: "cx", entry: CODEX_HOOK, extra: { RELAY_AGENT_ROLE: "auditor" } as Record<string, string>, stdin: CODEX_STDIN },
+  ])("$tag: cut, then refused, then refused: \"the registration got no answer; it may have been made\" + relay recover, never \"register skipped\"", async ({ tag, entry, extra, stdin }) => {
+    const name = `kc-v2-${tag}`;
+    const f = await frontDoor();
+    policy = (n) => {
+      if (n === 0) f.close(); // the daemon goes down right after it took the first register
+      return n === 0 ? "cut" : "pass";
+    };
+    let r: RunResult;
+    try {
+      r = await withRecordAt(f.port, () => run([entry], { ...localEnv(name, home(`v2-${tag}`), { RELAY_HTTP_PORT: String(f.port) }), ...extra }, stdin));
+    } finally {
+      f.close();
+    }
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: only the first register reached the relay. ${out.slice(-1500)}`).toBe(1);
+    expect(mintedIn(regs[0].real), "precondition: it made the row").not.toBeNull();
+    expect(doorRegisters(), "precondition: two retries met the refused connection").toBe(3);
+    expect(out).toContain("the registration got no answer; it may have been made");
+    expect(out).toMatch(new RegExp(`if no other window runs as ${name}: relay recover ${name}`, "i"));
+    expect(out).not.toContain("daemon unreachable: register skipped");
+  });
+
+  it("check-relay.sh: the retry AFTER the mail read meets a refused connection: the fact stays \"no answer; it may have been made\", and the verdict keeps no promise of a retry", async () => {
+    const name = "kc-v2-late";
+    const f = await frontDoor();
+    policy = (n) => {
+      if (n === 0) f.close();
+      return n === 0 ? { delay: 5000 } : "pass";
+    };
+    let r: RunResult;
+    try {
+      r = await withRecordAt(f.port, () => run([CHECK_RELAY], localEnv(name, home("v2-late"), { RELAY_HTTP_PORT: String(f.port), RELAY_TEST_ELAPSED_AT: RETRY_STEPS, RELAY_TEST_ELAPSED: "5" })));
+    } finally {
+      f.close();
+    }
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: only the first register reached the relay. ${out.slice(-1500)}`).toBe(1);
+    expect(regs[0].gaveUpAfter, "precondition: the first gave up at its 4 s").toBeGreaterThanOrEqual(3500);
+    expect(doorRegisters(), "precondition: the late retry was tried").toBe(2);
+    expect(out).toContain(`relay recover ${name}`);
+    expect(lastVerdict(out)).toMatch(/VERDICT=REGISTER_FAILED reason="the registration got no answer; it may have been made/);
+  });
+});
+
+describe("no pre-mail time left: the text says what came back (V3), and promises only a retry that is tried (S8)", SLOW, () => {
+  it("a REFUSED connection with no pre-mail time: today's text; no \"may have been made\", no retry announced or sent", async () => {
+    const name = "kc-v3-refused";
+    const f = await frontDoor();
+    onDoorCall = (url) => {
+      if (url === "/owner/v1/peek") f.close(); // the daemon stops after the hook's first door read (see V1)
+    };
+    let r: RunResult;
+    try {
+      r = await withRecordAt(f.port, () => run([CHECK_RELAY], localEnv(name, home("v3-refused"), { RELAY_HTTP_PORT: String(f.port), RELAY_TEST_ELAPSED_AT: RETRY_STEPS, RELAY_TEST_ELAPSED: "5" })));
+    } finally {
+      f.close();
+    }
+    const out = r.stdout + r.stderr;
+    expect(regs.length, "precondition: nothing reached the relay").toBe(0);
+    expect(out).toContain("daemon unreachable: register skipped");
+    expect(out).not.toContain("may have been made");
+    expect(out).not.toContain("one retry follows the mail read");
+    expect(doorRegisters(), "no retry after the mail read: nothing ever reached the relay").toBe(1);
+  });
+
+  it("CONCURRENT_UPDATE with no pre-mail time, then a success after the mail read: no \"REGISTRATION FAILED\" before it; the verdict says what came back", async () => {
+    const name = "kc-v3-cu";
+    policy = (n) => (n === 0 ? { force: forcedError("CONCURRENT_UPDATE") } : "pass");
+    const r = await run([CHECK_RELAY], localEnv(name, home("v3-cu"), { RELAY_TEST_ELAPSED_AT: RETRY_STEPS, RELAY_TEST_ELAPSED: "5" }));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one retry after the mail read. ${out.slice(-1500)}`).toBe(2);
+    expect(keyOf(regs[1])).toBe(keyOf(regs[0]));
+    expect(vaulted(name)).toBe(mintedIn(regs[1].real));
+    expect(out).not.toContain("REGISTRATION FAILED");
+    expect(out).toContain("registered after the mail read; the token is saved");
+    expect(lastVerdict(out)).toMatch(/VERDICT=DEGRADED reason="the relay did not decide the registration \(CONCURRENT_UPDATE\); one retry follows the mail read"/);
+  });
+
+  it("CONCURRENT_UPDATE with no pre-mail time, and NO time for the retry after the mail read: the skip is named, and no verdict promises that retry", async () => {
+    const name = "kc-s8-starved";
+    policy = () => ({ force: forcedError("CONCURRENT_UPDATE") });
+    const r = await run([CHECK_RELAY], localEnv(name, home("s8-starved"), { RELAY_TEST_ELAPSED_AT: "the registration retry", RELAY_TEST_ELAPSED: "5", RELAY_TEST_STARVE: "the registration retry after the mail read" }));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: no retry was sent. ${out.slice(-1500)}`).toBe(1);
+    expect(out).toContain("no time budget left for the registration retry after the mail read");
+    expect(lastVerdict(out)).not.toContain("one retry follows");
+    expect(lastVerdict(out)).toMatch(/VERDICT=REGISTER_FAILED/);
+  });
+});
+
+describe("a first answer that decided nothing, then a refused retry, is said as such (S1)", SLOW, () => {
+  it.each([
+    { tag: "cr", entry: CHECK_RELAY, extra: {} as Record<string, string>, stdin: "" },
+    { tag: "cx", entry: CODEX_HOOK, extra: { RELAY_AGENT_ROLE: "auditor" } as Record<string, string>, stdin: CODEX_STDIN },
+  ])("$tag: CONCURRENT_UPDATE, then NAME_COLLISION_ACTIVE: \"the first registration got no decision and the retry was refused\", never \"got no answer\"", async ({ tag, entry, extra, stdin }) => {
+    const name = `kc-s1-${tag}`;
+    policy = (n) => ({ force: forcedError(n === 0 ? "CONCURRENT_UPDATE" : "NAME_COLLISION_ACTIVE") });
+    const r = await run([entry], { ...localEnv(name, home(`s1-${tag}`)), ...extra }, stdin);
+    const out = r.stdout + r.stderr;
+    expect(regs.length, out.slice(-1500)).toBe(2);
+    expect(out).toContain("the first registration got no decision and the retry was refused (NAME_COLLISION_ACTIVE)");
+    expect(out).not.toContain("got no answer");
+  });
+});
+
+describe("a reply cut in the MIDDLE of its body: a whole token is a decision; without one, curl's failure is no answer (V4)", SLOW, () => {
+  const WHOLE_TOKEN = /\\"agent_token\\":\s*\\"[A-Za-z0-9_=.-]{8,128}\\"/;
+  const HOOKS = [
+    { tag: "cr", entry: "hooks/check-relay.sh", extra: {} as Record<string, string>, stdin: "" },
+    { tag: "cx", entry: "hooks/codex/codex-session-start.sh", extra: { RELAY_AGENT_ROLE: "auditor" } as Record<string, string>, stdin: CODEX_STDIN },
+  ];
+
+  it.each(HOOKS)("KNOWN-GOOD $entry: HTTP 200, the body cut right AFTER the whole token (curl exit 18): ONE request, and that token is stored", async ({ tag, entry, extra, stdin }) => {
+    const name = `kc-v4a-${tag}`;
+    const root = remoteTree("pinned");
+    policy = () => ({ cutBody: "afterToken" });
+    const r = await run([path.join(root, entry)], { ...remoteEnv(name, home(`v4a-${tag}`)), ...extra }, stdin);
+    expect(regs[0]?.part, `precondition: the client got the whole token, then the cut. stderr: ${r.stderr}`).toMatch(WHOLE_TOKEN);
+    expect(regs[0].part).not.toMatch(/\\"success\\"/);
+    expect(regs.length, `no retry. stderr: ${r.stderr}`).toBe(1);
+    const token = mintedIn(regs[0].real);
+    expect(vaultedRemote(name)).toBe(token);
+    expect(await live(name, token!)).toBe(true);
+  });
+
+  it.each(HOOKS)("$entry: HTTP 200, the body cut INSIDE the token: no decision, retried with the SAME key; the re-issued token is stored", async ({ tag, entry, extra, stdin }) => {
+    const name = `kc-v4i-${tag}`;
+    const root = remoteTree("pinned");
+    policy = (n) => (n === 0 ? { cutBody: "inToken" } : "pass");
+    const r = await run([path.join(root, entry)], { ...remoteEnv(name, home(`v4i-${tag}`)), ...extra }, stdin);
+    expect(regs[0]?.part, `precondition: the client got part of the token. stderr: ${r.stderr}`).toMatch(/agent_token/);
+    expect(regs[0].part).not.toMatch(WHOLE_TOKEN);
+    expect(regs.length, `retried. stderr: ${r.stderr}`).toBe(2);
+    expect(keyOf(regs[1])).toBe(keyOf(regs[0]));
+    const second = mintedIn(regs[1].real);
+    expect(second, "the retry re-issued").not.toBeNull();
+    expect(vaultedRemote(name)).toBe(second);
+  });
+
+  it("bin/codex-relay: the body cut right AFTER the whole token: that token is STORED (never thrown away), and no key is handed on", async () => {
+    const name = "kc-v4a-lx";
+    const root = remoteTree("pinned");
+    const h = home("v4a-lx");
+    const { stub, envFile } = stubCodex(h);
+    policy = () => ({ cutBody: "afterToken" });
+    const r = await run([path.join(root, "bin", "codex-relay"), name], { ...launcherEnv(name, h, stub), RELAY_HTTP_HOST: REMOTE_NAME });
+    expect(regs[0]?.part, `precondition: the client got the whole token, then the cut. stderr: ${r.stderr}`).toMatch(WHOLE_TOKEN);
+    expect(regs.length).toBe(1);
+    const token = mintedIn(regs[0].real);
+    expect(vaultedRemote(name), "the launcher stored the whole token it got").toBe(token);
+    expect(envVar(envFile, "RELAY_LAUNCH_REGISTRATION")).toBeUndefined();
+  });
+
+  it("KNOWN-GOOD bin/codex-relay: the body cut INSIDE the token: no decision, its key goes to Codex as RELAY_LAUNCH_REGISTRATION", async () => {
+    const name = "kc-v4i-lx";
+    const root = remoteTree("pinned");
+    const h = home("v4i-lx");
+    const { stub, envFile } = stubCodex(h);
+    policy = () => ({ cutBody: "inToken" });
+    const r = await run([path.join(root, "bin", "codex-relay"), name], { ...launcherEnv(name, h, stub), RELAY_HTTP_HOST: REMOTE_NAME });
+    expect(regs[0]?.part, `precondition: the client got part of the token. stderr: ${r.stderr}`).toMatch(/agent_token/);
+    expect(regs[0].part).not.toMatch(WHOLE_TOKEN);
+    expect(regs.length).toBe(1);
+    expect(envVar(envFile, "RELAY_LAUNCH_REGISTRATION")).toBe(keyOf(regs[0]));
+  });
+});
+
+describe("the hook's REAL limit (V5)", SLOW, () => {
+  it("THE REAL CLOCK: a daemon that takes 5 s for EVERY register; the hook, killed from outside at its installed 10 s, ends by itself and its output holds the mail", async () => {
+    expect(fs.readFileSync(path.join(REPO_ROOT, "src", "cli", "init.ts"), "utf-8"), "precondition: the installed SessionStart limit is 10 s").toMatch(/matcher: "startup\|resume",\s*command: canonical,\s*timeout: 10,/);
+    const name = "kc-v5-real";
+    dbRegister("kc-v5-sender", "tester", []);
+    sendMessage("kc-v5-sender", name, "kc-real-clock-mail-marker", "normal");
+    policy = () => ({ delay: 5000 });
+    resetRun();
+    const t0 = Date.now();
+    // RELAY_TEST_CLOCK empty: every budget step reads the hook's own SECONDS (the seams are inert).
+    const env = { PATH: SHIM_DIR, TMPDIR: TEST_TMP, ...localEnv(name, home("v5-real")), RELAY_TEST_CLOCK: "" };
+    const r = await new Promise<RunResult & { killed: boolean; ms: number }>((resolve, reject) => {
+      const child = cp.spawn(BASH, [seamed(CHECK_RELAY)], { env, stdio: "pipe" });
+      let stdout = "";
+      let stderr = "";
+      let killed = false;
+      const limit = setTimeout(() => {
+        killed = true;
+        child.kill("SIGKILL");
+      }, 10_000);
+      child.stdout.on("data", (d) => (stdout += d.toString()));
+      child.stderr.on("data", (d) => (stderr += d.toString()));
+      child.on("close", (code) => {
+        clearTimeout(limit);
+        resolve({ code, stdout, stderr, killed, ms: Date.now() - t0 });
+      });
+      child.on("error", reject);
+      child.stdin.on("error", () => {});
+      child.stdin.end("");
+    });
+    expect(regs.length, `precondition: the register reached the slow daemon. stderr: ${r.stderr.slice(-1500)}`).toBeGreaterThan(0);
+    expect(r.killed, `the hook ended by itself (${r.ms} ms). stderr: ${r.stderr.slice(-1500)}`).toBe(false);
+    expect(r.stdout, "the mail is in its output").toContain("kc-real-clock-mail-marker");
+  }, 30_000);
+});
+
+describe("the Codex hook's small points (S4, S6, S7)", SLOW, () => {
+  it.each([{ tag: "token" }, { tag: "first" }])("S4 ($tag): RELAY_LAUNCH_REGISTRATION reaches NO process the Codex hook starts", async ({ tag }) => {
+    const name = `kc-s4-${tag}`;
+    const key = "L".repeat(43);
+    const extra: Record<string, string> = { RELAY_AGENT_ROLE: "auditor", RELAY_LAUNCH_REGISTRATION: key };
+    if (tag === "token") {
+      extra.RELAY_AGENT_TOKEN = dbRegister(name, "auditor", []).plaintext_token as string;
+      getDb().prepare("UPDATE agents SET session_id = NULL WHERE name = ?").run(name);
+    }
+    const r = await run([CODEX_HOOK], { ...localEnv(name, home(`s4-${tag}`)), ...extra }, CODEX_STDIN);
+    expect(regs.length, `precondition: the hook registered. stderr: ${r.stderr}`).toBeGreaterThan(0);
+    expect(readSeq().length, "precondition: the hook's processes were logged").toBeGreaterThan(3);
+    if (tag === "first") expect(keyOf(regs[0]), "the launcher's key still reaches the register").toBe(key);
+    const seen = fs.existsSync(ENV_SEEN) ? fs.readFileSync(ENV_SEEN, "utf-8").split("\n").filter((l) => l.length > 0) : [];
+    expect(seen, "processes whose environment held RELAY_LAUNCH_REGISTRATION").toEqual([]);
+  });
+
+  it("S6: an HTTP 4xx (no isError) is a decision but NOT health: today's CANNOT-JUDGE, never HEALTHY", async () => {
+    const name = "kc-s6-cx";
+    const root = remoteTree("pinned");
+    policy = () => ({ force: "{}", status: 403 });
+    const r = await run([path.join(root, "hooks", "codex", "codex-session-start.sh")], { ...remoteEnv(name, home("s6-cx")), RELAY_AGENT_ROLE: "auditor" }, CODEX_STDIN);
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `a decision: no retry. ${out.slice(-1500)}`).toBe(1);
+    expect(lastVerdict(out)).toMatch(/VERDICT=CANNOT-JUDGE/);
+  });
+
+  it.each([{ tag: "lx" }, { tag: "cx" }])("S7 ($tag): a capability list holding a space is dropped, and stderr says so: the variable and the rule, never the value", async ({ tag }) => {
+    const name = `kc-s7-${tag}`;
+    const h = home(`s7-${tag}`);
+    const caps = "alpha, beta";
+    let r: RunResult;
+    if (tag === "lx") {
+      const { stub } = stubCodex(h);
+      r = await run([CODEX_RELAY, name], launcherEnv(name, h, stub, { RELAY_AGENT_CAPABILITIES: caps }));
+    } else {
+      r = await run([CODEX_HOOK], { ...localEnv(name, h), RELAY_AGENT_ROLE: "auditor", RELAY_AGENT_CAPABILITIES: caps }, CODEX_STDIN);
+    }
+    expect(regs.length, `precondition: the register ran. stderr: ${r.stderr}`).toBeGreaterThan(0);
+    expect(regs[0].args.capabilities, "precondition: the list was dropped").toEqual([]);
+    expect(r.stderr).toMatch(/RELAY_AGENT_CAPABILITIES/);
+    expect(r.stderr).toMatch(/256/);
+    expect(r.stdout + r.stderr).not.toContain("alpha");
   });
 });
