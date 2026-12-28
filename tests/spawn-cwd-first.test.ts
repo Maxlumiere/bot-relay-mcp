@@ -104,6 +104,22 @@ describe.runIf(process.platform === "win32")("spawn_agent without its schema, Wi
 });
 
 describe("spawn_agent without its schema, every platform", () => {
+  it("a cwd longer than the schema's 1024 characters (1025) is refused with VALIDATION before anything, and the reply does not echo it", async () => {
+    const long = "/" + "a".repeat(1024);
+    expect(long).toHaveLength(1025);
+    await expectRefusedBeforeAnything("cwd-too-long", long);
+    const { body } = await spawnWith("cwd-too-long-echo", long);
+    expect(String(body.error)).not.toContain(long);
+    expect(String(body.error).length, "the refusal stays bounded").toBeLessThan(200);
+  });
+  it("KNOWN-GOOD: a cwd of exactly 1024 characters still registers and launches", async () => {
+    const atLimit = "/" + "a".repeat(1023);
+    expect(atLimit).toHaveLength(1024);
+    const { body } = await spawnWith("cwd-at-limit-ok", atLimit);
+    expect(body.success, JSON.stringify(body).slice(0, 300)).toBe(true);
+    expect(launched).toHaveLength(1);
+    expect(getAgentAuthData("cwd-at-limit-ok")).toBeTruthy();
+  });
   it("KNOWN-GOOD: no cwd at all still registers and launches", async () => {
     const { body } = await spawnWith("cwd-none-ok", undefined);
     expect(body.success, JSON.stringify(body)).toBe(true);
