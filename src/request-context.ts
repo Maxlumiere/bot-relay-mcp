@@ -69,6 +69,13 @@ export interface RequestContext {
    * revalidates it synchronously after the last await (src/auth-verdict.ts); a call without one is refused.
    */
   authVerdict?: import("./auth-verdict.js").AuthVerdict;
+  /**
+   * ADR-0056 §2.5 (src/commit-accounting.ts): the highest commit sequence this request's statements on the daemon
+   * connection could have seen. An effect of the request waits for durable(touchedSeq) (the gate, PR-G).
+   */
+  touchedSeq?: number;
+  /** ADR-0056 (ruling 8bf44f52 (2)): whether this request ran ANY statement on the daemon connection. */
+  touched?: boolean;
 }
 
 export const requestContext = new AsyncLocalStorage<RequestContext>();
