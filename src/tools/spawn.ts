@@ -8,7 +8,7 @@ import { fireWebhooks } from "../webhooks.js";
 import { log } from "../logger.js";
 import type { SpawnAgentInput } from "../types.js";
 import { spawnAgent } from "../spawn/dispatcher.js";
-import { validateBriefPath } from "../spawn/validation.js";
+import { validateBriefPath, validateSpawnCwd } from "../spawn/validation.js";
 import { defaultTokenStore } from "../token-store.js";
 import { recheckAuthorization } from "../authorization-scope.js";
 import { ERROR_CODES } from "../error-codes.js";
@@ -78,30 +78,33 @@ export async function handleSpawnAgent(input: SpawnAgentInput) {
   // invariants (exists, readable, size cap) that can't live in the schema.
   // Validation failure returns a structured VALIDATION error and stops here
   // — no pre-register, no driver dispatch.
+  // The cwd gets the schema's own rule here too (validateSpawnCwd): a caller that reaches this handler without the
+  // schema is refused before anything is registered, written or launched.
   let validatedBriefPath: string | undefined;
-  if (typeof input.brief_file_path === "string" && input.brief_file_path.length > 0) {
-    try {
+  try {
+    if (input.cwd !== undefined) validateSpawnCwd(input.cwd);
+    if (typeof input.brief_file_path === "string" && input.brief_file_path.length > 0) {
       validatedBriefPath = validateBriefPath(input.brief_file_path).path;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: JSON.stringify(
-              {
-                success: false,
-                error: msg,
-                error_code: ERROR_CODES.VALIDATION,
-              },
-              null,
-              2
-            ),
-          },
-        ],
-        isError: true,
-      };
     }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text: JSON.stringify(
+            {
+              success: false,
+              error: msg,
+              error_code: ERROR_CODES.VALIDATION,
+            },
+            null,
+            2
+          ),
+        },
+      ],
+      isError: true,
+    };
   }
 
   // v2.1 Phase 4j (1/3): name-collision check before any side effect.

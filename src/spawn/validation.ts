@@ -189,6 +189,21 @@ export function isValidTokenShape(raw: string | undefined | null): raw is string
  */
 export const BRIEF_FILE_MAX_BYTES = 10240;
 
+/**
+ * The schema's cwd rule (SpawnAgentSchema.cwd) for a caller that reaches handleSpawnAgent without the schema: an
+ * absolute path this platform takes (isSpawnPath), and on Windows never two leading slashes (a network path). Throws
+ * with the reason; the handler refuses with VALIDATION before anything is registered, written or launched.
+ */
+export function validateSpawnCwd(raw: unknown, platform: NodeJS.Platform = process.platform): void {
+  if (typeof raw !== "string" || raw.length === 0) throw new Error("cwd must be a non-empty string");
+  if (startsWithTwoSlashesOnWindows(raw, platform)) throw new Error(`cwd ${TWO_SLASHES_REFUSAL}`);
+  if (!isSpawnPath(raw, platform)) {
+    throw new Error(
+      `cwd must be an absolute path this platform takes: /folder/sub, or on Windows also C:\\folder\\sub; names may hold letters, digits, _ . - and space; got ${JSON.stringify(raw)}`
+    );
+  }
+}
+
 export function validateBriefPath(raw: string): { path: string } {
   if (typeof raw !== "string" || raw.length === 0) {
     throw new Error("brief_file_path must be a non-empty string");
