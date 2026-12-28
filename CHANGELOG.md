@@ -11,7 +11,7 @@
   active, is under 10 minutes old and its handle has not expired, and over HTTP it needs the registration secret. A
   valid token still wins: with one, the key changes nothing. The retry must repeat the role, capabilities, class and
   managed flag (else `VALIDATION`). The key with `force` or with `on_name_collision: "suffix"` is `VALIDATION`, and
-  nothing is written. Two retries at once issue one token; the other gets `CONCURRENT_UPDATE`.
+  the registration is not changed. Two retries at once issue one token; the other gets `CONCURRENT_UPDATE`.
 - **Changed:** `relay mint-token --force`, `rotate_token_admin` and `revoke_token` end a registration's handle, so a
   retry with the key can never replace the token they set, and the old handle can no longer abandon that row.
 - **Fixed:** the traffic recorder masks `registration_recovery` and `recovery_handle` by name, and the logger masks a

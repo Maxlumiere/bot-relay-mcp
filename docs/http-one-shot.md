@@ -12,11 +12,15 @@ A session with **no bot-relay MCP wired in** (a plain shell, a script, a non-MCP
 
 `agent_token` is the **first field** of the response body (ADR-0005 #2), so even a truncated read captures it. It is shown **once** (the server stores only a bcrypt hash).
 
+Registering a **new** name over HTTP needs this instance's registration secret, in an `X-Relay-Secret` header. It lives in `<relay instance dir>/secrets/mint.secret` (the directory of the relay's database). Hand it to curl as a header file, so it never appears on a command line (`printf` is a shell builtin, and `cat` sees only the path). A re-register with your token does not need it.
+
 ```bash
 BASE=http://127.0.0.1:3777
+SECRET_FILE="<relay instance dir>/secrets/mint.secret"
 resp=$(curl -s "$BASE/mcp" \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
+  -H @<(printf 'X-Relay-Secret: %s\n' "$(cat "$SECRET_FILE")") \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"register_agent",
        "arguments":{"name":"my-script","role":"worker","capabilities":[]}}}')
 
@@ -35,14 +39,16 @@ then carries no `registration_recovery`. If the reply is lost, send the SAME reg
 issues a new `agent_token`, and the first one stops working. This works only while the registration was never used,
 is under 10 minutes old and its handle has not expired. The retry must repeat the same role, capabilities, class and
 managed flag, and cannot use `force` or `on_name_collision: "suffix"`. Over HTTP it needs the registration secret,
-like the first register. The key also works as `recovery_handle` for `abandon_registration`.
+like the first register. The key also works as `recovery_handle` for `abandon_registration`, which, as with any
+handle, removes the row only once it has no live session.
 
-Send the body on stdin, so the key is never on a command line:
+Send the body on stdin and the secret as a header file, so neither the key nor the secret is ever on a command line:
 
 ```bash
-KEY=$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')
+KEY=$(head -c 32 /dev/urandom | base64 | tr '/+' '_-' | tr -d '=\n')
 printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"register_agent","arguments":{"name":"my-script","role":"worker","capabilities":[],"registration_recovery":"%s"}}}' "$KEY" |
-  curl -s "$BASE/mcp" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' --data-binary @-
+  curl -s "$BASE/mcp" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    -H @<(printf 'X-Relay-Secret: %s\n' "$(cat "$SECRET_FILE")") --data-binary @-
 ```
 
 ## 2. Send a message

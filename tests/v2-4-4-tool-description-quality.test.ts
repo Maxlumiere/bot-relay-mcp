@@ -222,7 +222,7 @@ describe("v2.4.4 — tool description quality", () => {
       post_task_auto: "sha256:f227175138d36cc2117dc77bbadafc2d151a33d0533996a2beb572192091a535",
       post_to_capability: "sha256:add2c4bcf0d20624269cde691d2c84fafb5e493caaa446192e86fde41d421247",
       post_to_channel: "sha256:593b795f55ccd34c8d3cc668f91bc64c6a4be27f79827b09b3895ccea37e59b2",
-      register_agent: "sha256:43f3d8cb5b37ffcf8f089e23727ee2110cc792938699f04ea6cc0623e74b7128",
+      register_agent: "sha256:1bbf0c217e8d162e5b551e9c15c4e526213f0c29d906d2c6f3fdceb454ae8911", // a re-register keeps the token unless recovery_token, or a keyed retry of a new name
       register_task_schema: "sha256:e033e4e0ea0dadb8b391291ec65103a28e175eec029adc8935baa25bbda795d4",
       register_webhook: "sha256:6b0658cc0171525b8db84104342590aa65620df4f2a7bc5d03471bdd0aace0a5",
       report_liveness: "sha256:c61b8f3e87295bd0b76070a180b3b7fbdb5f4a19fdc7efbf07d52c67b70421ba",

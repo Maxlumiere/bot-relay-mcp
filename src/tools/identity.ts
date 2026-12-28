@@ -143,9 +143,9 @@ export function deriveObservedCliProfile(name: string, input: RegisterAgentInput
 
 /**
  * The keyed mint: a registration key with force=true, or with on_name_collision "suffix",
- * is refused as VALIDATION before any write (a suffix retry would make ANOTHER identity; a force is a takeover, not a
- * retry). Returns the refusal's text, or null. Shared by the dispatcher (a retry refused at the token check) and the
- * handler (a new name, or a caller whose token passed).
+ * is refused as VALIDATION before the registration is changed (a valid token's use is stamped first). A suffix retry
+ * would make ANOTHER identity; a force is a takeover, not a retry. Returns the refusal's text, or null. Shared by the
+ * dispatcher (a retry refused at the token check) and the handler (a new name, or a caller whose token passed).
  */
 export function keyedMintConflict(args: { registration_recovery?: unknown; force?: unknown; on_name_collision?: unknown } | null | undefined): string | null {
   if (!args || typeof args.registration_recovery !== "string") return null;
@@ -400,7 +400,7 @@ export function handleRegisterAgent(input: RegisterAgentInput) {
     );
   } catch (err) {
     // The keyed mint retry lost its compare-and-swap: another retry with this key re-issued first, or the row was
-    // used, rotated or revoked since the key was verified. Nothing was written; one reply, no token.
+    // used, rotated or revoked since the key was verified. The registration was not changed; one reply, no token.
     if (keyedRetry && err instanceof ConcurrentUpdateError) {
       return {
         content: [
