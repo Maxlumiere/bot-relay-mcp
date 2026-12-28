@@ -505,6 +505,59 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     await until(() => nativeHandleCount(file) === 1, 5_000, "the hung thread gone, its reservation released");
   });
 
+  it("A2 a CONDEMNED worker's late 'beat' and 'open' are ignored: no 'running', no wal_autocheckpoint 0, no heartbeat, no pragmas", async () => {
+    const { db: raw, file } = daemonDb();
+    const p = plantPragma(raw, /^$/); // records every pragma statement, refuses none
+    const dir = tempDir("ckpt-late-");
+    const prev = process.env.CKPT_LATE_DIR;
+    process.env.CKPT_LATE_DIR = dir;
+    cleanups.push(() => {
+      if (prev === undefined) delete process.env.CKPT_LATE_DIR;
+      else process.env.CKPT_LATE_DIR = prev;
+    });
+    // The controller's info and warn lines, in the order they came.
+    const seen: string[] = [];
+    const si = vi.spyOn(log, "info").mockImplementation((...a: unknown[]) => void seen.push(a.map(String).join(" ")));
+    const sw = vi.spyOn(log, "warn").mockImplementation((...a: unknown[]) => void seen.push(a.map(String).join(" ")));
+    cleanups.push(() => {
+      si.mockRestore();
+      sw.mockRestore();
+    });
+    const w = started(p.db, { workerUrl: path.join(FIX, "thread-late-open.mjs"), hangMs: HANG_MS, backoffMs: 60_000 });
+    await until(() => fs.existsSync(path.join(dir, "waiting")), 10_000, () => `FIXTURE_FAULT: the late body never got "go" (state ${w.state()}, why ${w.why()}, ${Date.now() - w.launches()[0]} ms since the launch)`);
+    expect(w.state(), "FIXTURE_FAULT: the body was condemned before its late messages were posted").toBe("starting");
+    // Hold THIS thread inside a setImmediate callback (the loop's check phase): the body posts its beat and open, and they
+    // wait in the queue while the watchdog falls due. The next pass of the loop updates its clock and runs the timers (the
+    // watchdog) BEFORE it polls for the queued messages. (Held in a timer callback instead, the same pass goes on to poll
+    // with its old clock, and the messages are read first: measured.)
+    let heldUntil = 0;
+    await new Promise<void>((resolve) =>
+      setImmediate(() => {
+        fs.writeFileSync(path.join(dir, "post"), "");
+        const t = Date.now();
+        while (!fs.existsSync(path.join(dir, "posted")) && Date.now() - t < 10_000) {
+          /* held: the body posts */
+        }
+        while (Date.now() - (w.lastBeatAt() ?? 0) <= HANG_MS + 200) {
+          /* held: the watchdog falls due */
+        }
+        heldUntil = Date.now();
+        resolve();
+      }),
+    );
+    expect(fs.existsSync(path.join(dir, "posted")), "FIXTURE_FAULT: the body never posted its late beat and open").toBe(true);
+    await until(() => nativeHandleCount(file) === 1, 10_000, () => `the condemned thread gone, its reservation released (state ${w.state()}, why ${w.why()})`);
+    const hung = seen.findIndex((l) => l.includes(`no heartbeat for ${HANG_MS} ms`));
+    const running = seen.findIndex((l) => l.includes("[checkpoint-worker] running:"));
+    expect(hung, `the watchdog condemned it; the lines: ${JSON.stringify(seen)}`).toBeGreaterThanOrEqual(0);
+    expect(running === -1 || running > hung, `FIXTURE_FAULT: the messages were read BEFORE the watchdog ran, so they were not late and this row proves nothing; the lines: ${JSON.stringify(seen)}`).toBe(true);
+    expect.soft(running, `a late 'open' set no 'running'; the lines: ${JSON.stringify(seen)}`).toBe(-1);
+    expect.soft(p.calls.filter((s) => /wal_autocheckpoint = 0/.test(s)), "a late 'open' set no wal_autocheckpoint 0").toEqual([]);
+    expect.soft(w.workerPragmas(), "a late 'open' left no pragmas").toBeNull();
+    expect.soft(w.lastBeatAt()!, "a late 'beat' moved no heartbeat").toBeLessThan(heldUntil);
+    expect.soft([w.state(), autockpt(raw)]).toEqual(["restarting", 1000]);
+  });
+
   it("A2 A FAILED RESTORE is not hidden: the state is 'unprotected' and the health field says none", async () => {
     const { db } = daemonDb();
     let refuseRestore = false;
