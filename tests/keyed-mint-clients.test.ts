@@ -22,6 +22,11 @@
  * front of a recording proxy before an in-process relay. The proxy opens each SEALED owner-door request with the
  * record's key, so it sees the plaintext register (and so the key), and it can CUT a reply (the relay has done the
  * register; the client gets no answer) or FORCE one. Budget steps read a fixed clock (tests/_helpers/hook-budget-tree).
+ * The same proxy sees a plain POST /mcp (the curl route, `relay pair`) and applies the same policy; it can also DELAY
+ * the relay's real reply (a slow daemon) or HOLD a request (a second window's order). The curl route is a DECLARED
+ * remote whose checked address is the proxy (a hooks copy with that one host answer, as
+ * tests/hook-pr1-owner-http.test.ts), presented its own registration secret; `relay pair` reaches the proxy as a hub
+ * through a trusted tunnel. NOT TESTED here: pair's hidden prompt after a 401 (it needs a TTY).
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import fs from "fs";
@@ -51,12 +56,18 @@ process.env.RELAY_WAKE_COVERAGE_STATUS_PATH = path.join(TEST_DIR, "wake-coverage
 const { startHttpServer } = await import("../src/transport/http.js");
 const { closeDb, getDb, registerAgent: dbRegister, resolveAgentByToken } = await import("../src/db.js");
 const OE = await import("../src/owner-endpoint.js");
+const { writeRemoteMintSecret, remoteScope } = await import("../src/cli/remote.js");
+const { readMintSecret } = await import("../src/mint-secret.js");
+const { sendMessage } = await import("../src/db.js");
 
 const SLOW = { timeout: 60_000 };
 const KEY_RE = /^[A-Za-z0-9_-]{43}$/;
 const SHIM_DIR = path.join(TEST_DIR, "shim");
 const TEST_TMP = path.join(TEST_DIR, "tmp");
 const ARGV_DIR = path.join(TEST_DIR, "argv");
+/** Every shimmed process's name and first four arguments (each cut at its first newline), ONE line each, in start
+ * order: one run's process sequence. */
+const SEQ_FILE = path.join(ARGV_DIR, "seq.txt");
 
 // ---------------------------------------------------------------- the harness (as tests/hook-token-argv.test.ts)
 
@@ -105,7 +116,7 @@ function buildShims(searchPath = process.env.PATH ?? ""): number {
     const front = next !== undefined && startsWithShebang(real);
     fs.writeFileSync(
       path.join(SHIM_DIR, name),
-      `#!/bin/sh\nprintf '%s\\037' "${name}" "$@" >> '${ARGV_DIR}/'$$\nprintf '\\036' >> '${ARGV_DIR}/'$$\n${front ? `PATH=${shQuote(searchPath)}\nexport PATH\n` : ""}exec '${real}' "$@"\n`,
+      `#!/bin/sh\nprintf '%s\\037' "${name}" "$@" >> '${ARGV_DIR}/'$$\nprintf '\\036' >> '${ARGV_DIR}/'$$\nnl='\n'\nprintf '%s %s %s %s %s\\n' "${name}" "\${1%%"$nl"*}" "\${2%%"$nl"*}" "\${3%%"$nl"*}" "\${4%%"$nl"*}" >> '${SEQ_FILE}'\n${front ? `PATH=${shQuote(searchPath)}\nexport PATH\n` : ""}exec '${real}' "$@"\n`,
       { mode: 0o755 },
     );
   }
@@ -115,6 +126,7 @@ function buildShims(searchPath = process.env.PATH ?? ""): number {
 function loggedProcs(): string[][] {
   const out: string[][] = [];
   for (const f of fs.readdirSync(ARGV_DIR)) {
+    if (path.join(ARGV_DIR, f) === SEQ_FILE) continue;
     const text = fs.readFileSync(path.join(ARGV_DIR, f), "utf-8");
     for (const r of text.split("\x1f\x1e")) if (r.length > 0) out.push(r.split("\x1f"));
   }
@@ -139,16 +151,26 @@ function retargetRecordToProxy(port: number): void {
 /** A register the proxy saw: its plaintext arguments, and what the client got. */
 interface Reg {
   args: Record<string, unknown>;
-  /** The relay's own reply (the relay ran the call), even when the client got none. */
+  /** The relay's own reply (the relay ran the call), even when the client got none. "" when it was never forwarded. */
   real: string;
-  outcome: "passed" | "cut" | "forced";
+  outcome: "passed" | "cut" | "forced" | "delayed" | "abandoned";
+  /** "door" (a sealed owner-door exchange) or "mcp" (a plain POST /mcp: the curl route and relay pair). */
+  route: "door" | "mcp";
+  /** ms from the request's arrival to the client closing its connection, when it closed before any reply byte. */
+  gaveUpAfter?: number;
 }
 const regs: Reg[] = [];
 /**
- * What the proxy does with the n-th register_agent of a run (0-based): pass it, CUT it (the relay runs the register,
- * the client's connection is destroyed before any reply byte), or FORCE a reply (the relay still runs the call).
+ * What the proxy does with the n-th register_agent of a run (0-based; `args` its plaintext arguments): pass it, CUT it
+ * (the relay runs the register, the client's connection is destroyed before any reply byte), FORCE a reply (the relay
+ * still runs the call), DELAY the relay's real reply by `delay` ms (a slow daemon: the relay has answered, the client
+ * may be gone), or HOLD the request until `hold` settles before forwarding it (a client that gave up meanwhile is
+ * never forwarded: "abandoned").
  */
-let policy: (n: number) => "pass" | "cut" | { force: string } = () => "pass";
+type Act = "pass" | "cut" | { force: string } | { delay: number } | { hold: Promise<unknown> };
+let policy: (n: number, args: Record<string, unknown>) => Act = () => "pass";
+/** Called once a register's reply (passed, forced or delayed) was written to the client. */
+let onReplied: (r: Reg) => void = () => {};
 
 let relay: HttpServer;
 let relayPort = 0;
@@ -162,24 +184,86 @@ function startProxy(): Promise<void> {
     req.on("end", () => {
       const body = Buffer.concat(chunks).toString("utf-8");
       if (doorRec !== null && (req.url ?? "").startsWith("/owner/v1/")) {
-        doorExchange(req, res, body, doorRec);
+        void doorExchange(req, res, body, doorRec);
         return;
       }
-      const up = http.request({ host: "127.0.0.1", port: relayPort, path: req.url, method: req.method, headers: { ...req.headers, "content-length": Buffer.byteLength(body) } }, (ur) => {
-        res.writeHead(ur.statusCode ?? 502, ur.headers);
-        ur.pipe(res);
-      });
-      up.on("error", () => {
-        res.writeHead(502);
-        res.end();
-      });
-      up.end(body);
+      void mcpExchange(req, res, body);
     });
   });
   return new Promise((r) => proxy.listen(0, "127.0.0.1", () => r()));
 }
 
-function doorExchange(req: http.IncomingMessage, res: http.ServerResponse, body: string, rec: { key: string; instance_id: string; db_path: string }): void {
+/** Watch for the client closing before the reply; returns whether it has. */
+function watchClient(res: http.ServerResponse, reg: Reg | null, since: number): () => boolean {
+  let gone = false;
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      gone = true;
+      if (reg && reg.gaveUpAfter === undefined) reg.gaveUpAfter = Date.now() - since;
+    }
+  });
+  return () => gone || res.destroyed;
+}
+
+/** Forward `body` to the relay; resolves with its status and raw reply. */
+function forward(url: string, method: string | undefined, headers: http.OutgoingHttpHeaders, body: string): Promise<{ status: number; headers: http.IncomingHttpHeaders; raw: string }> {
+  return new Promise((resolve) => {
+    const up = http.request({ host: "127.0.0.1", port: relayPort, path: url, method, headers: { ...headers, host: `127.0.0.1:${relayPort}`, "content-length": Buffer.byteLength(body) } }, (ur) => {
+      const out: Buffer[] = [];
+      ur.on("data", (c) => out.push(c));
+      ur.on("end", () => resolve({ status: ur.statusCode ?? 502, headers: ur.headers, raw: Buffer.concat(out).toString("utf-8") }));
+    });
+    up.on("error", () => resolve({ status: 502, headers: {}, raw: "" }));
+    up.end(body);
+  });
+}
+
+/** Settle `p`, or give up after `ms` (a hold never outlives a row). */
+const within = (p: Promise<unknown>, ms: number) => Promise.race([p, new Promise((r) => setTimeout(r, ms))]);
+
+async function applyAct(
+  act: Act,
+  reg: Reg,
+  res: http.ServerResponse,
+  gone: () => boolean,
+  run: () => Promise<{ status: number; headers: http.IncomingHttpHeaders; raw: string }>,
+  open: (raw: string, status: number) => string,
+  forced: (force: string) => { headers: http.OutgoingHttpHeaders; body: string },
+): Promise<void> {
+  if (typeof act === "object" && "hold" in act) {
+    await within(act.hold, 20_000);
+    if (gone()) {
+      reg.outcome = "abandoned";
+      return;
+    }
+  }
+  const up = await run();
+  reg.real = open(up.raw, up.status);
+  if (act === "cut") {
+    reg.outcome = "cut";
+    res.socket?.destroy();
+    return;
+  }
+  if (typeof act === "object" && "force" in act) {
+    reg.outcome = "forced";
+    const f = forced(act.force);
+    res.writeHead(200, f.headers);
+    res.end(f.body);
+    onReplied(reg);
+    return;
+  }
+  if (typeof act === "object" && "delay" in act) {
+    reg.outcome = "delayed";
+    await new Promise((r) => setTimeout(r, act.delay));
+  } else reg.outcome = "passed";
+  if (gone()) return;
+  res.writeHead(up.status, up.headers);
+  res.end(up.raw);
+  onReplied(reg);
+}
+
+async function doorExchange(req: http.IncomingMessage, res: http.ServerResponse, body: string, rec: { key: string; instance_id: string; db_path: string }): Promise<void> {
+  const since = Date.now();
   const url = req.url ?? "";
   const binding = { instance_id: rec.instance_id, db_path: rec.db_path };
   let env: { ts?: unknown; client_nonce?: unknown } = {};
@@ -194,37 +278,57 @@ function doorExchange(req: http.IncomingMessage, res: http.ServerResponse, body:
     | { args?: { rpc?: { params?: { name?: string; arguments?: Record<string, unknown> } } } }
     | null;
   const isRegister = plain?.args?.rpc?.params?.name === "register_agent";
-  const n = isRegister ? regs.length : -1;
-  const act = isRegister ? policy(n) : "pass";
-  const up = http.request({ host: "127.0.0.1", port: relayPort, path: url, method: req.method, headers: { "content-type": "text/plain", "content-length": Buffer.byteLength(body) } }, (ur) => {
-    const out: Buffer[] = [];
-    ur.on("data", (c) => out.push(c));
-    ur.on("end", () => {
-      const raw = Buffer.concat(out).toString("utf-8");
-      const status = ur.statusCode ?? 502;
-      if (isRegister) {
-        const opened = OE.doorOpen(OE.doorKey(rec.key, "resp"), OE.doorResponseAad(binding, url, ts, nonce, status), JSON.parse(raw || "{}") as Partial<import("../src/owner-endpoint.js").SealedEnvelope>) as { result?: unknown } | null;
-        regs.push({ args: plain?.args?.rpc?.params?.arguments ?? {}, real: JSON.stringify(opened ?? {}), outcome: act === "pass" ? "passed" : act === "cut" ? "cut" : "forced" });
-      }
-      if (act === "cut") {
-        res.socket?.destroy();
-        return;
-      }
-      if (act !== "pass") {
-        const result = (JSON.parse(act.force) as { result?: unknown }).result;
-        res.writeHead(200, { "content-type": "text/plain" });
-        res.end(JSON.stringify(OE.doorSeal(OE.doorKey(rec.key, "resp"), OE.doorResponseAad(binding, url, ts, nonce, 200), { ok: true, result })));
-        return;
-      }
-      res.writeHead(status, { "content-type": "text/plain" });
-      res.end(raw);
-    });
-  });
-  up.on("error", () => {
-    res.writeHead(502);
-    res.end();
-  });
-  up.end(body);
+  const headers = { "content-type": "text/plain" };
+  const run = () => forward(url, req.method, headers, body);
+  if (!isRegister) {
+    const gone = watchClient(res, null, since);
+    const up = await run();
+    if (gone()) return;
+    res.writeHead(up.status, { "content-type": "text/plain" });
+    res.end(up.raw);
+    return;
+  }
+  const args = plain?.args?.rpc?.params?.arguments ?? {};
+  const reg: Reg = { args, real: "", outcome: "passed", route: "door" };
+  const n = regs.push(reg) - 1;
+  const gone = watchClient(res, reg, since);
+  await applyAct(
+    policy(n, args),
+    reg,
+    res,
+    gone,
+    run,
+    (raw, status) => JSON.stringify(OE.doorOpen(OE.doorKey(rec.key, "resp"), OE.doorResponseAad(binding, url, ts, nonce, status), JSON.parse(raw || "{}") as Partial<import("../src/owner-endpoint.js").SealedEnvelope>) ?? {}),
+    (force) => {
+      const result = (JSON.parse(force) as { result?: unknown }).result;
+      return { headers: { "content-type": "text/plain" }, body: JSON.stringify(OE.doorSeal(OE.doorKey(rec.key, "resp"), OE.doorResponseAad(binding, url, ts, nonce, 200), { ok: true, result })) };
+    },
+  );
+}
+
+/** A plain POST /mcp (the curl route, relay pair) or anything else: a register_agent call goes through the policy. */
+async function mcpExchange(req: http.IncomingMessage, res: http.ServerResponse, body: string): Promise<void> {
+  const since = Date.now();
+  let call: { params?: { name?: string; arguments?: Record<string, unknown> } } = {};
+  try {
+    call = JSON.parse(body) as typeof call;
+  } catch {
+    /* not JSON (a /health GET has no body) */
+  }
+  const run = () => forward(req.url ?? "", req.method, req.headers, body);
+  if ((req.url ?? "") !== "/mcp" || call?.params?.name !== "register_agent") {
+    const gone = watchClient(res, null, since);
+    const up = await run();
+    if (gone()) return;
+    res.writeHead(up.status, up.headers);
+    res.end(up.raw);
+    return;
+  }
+  const args = call.params.arguments ?? {};
+  const reg: Reg = { args, real: "", outcome: "passed", route: "mcp" };
+  const n = regs.push(reg) - 1;
+  const gone = watchClient(res, reg, since);
+  await applyAct(policy(n, args), reg, res, gone, run, (raw) => raw, (force) => ({ headers: { "content-type": "application/json" }, body: force }));
 }
 
 /** A forced tool reply carrying one error code. */
@@ -245,10 +349,18 @@ interface RunResult {
   stdout: string;
   stderr: string;
 }
-function run(args: string[], env: Record<string, string>, stdin = ""): Promise<RunResult> {
+/** A fresh run record: no argv logs, no sequence, no registers seen. */
+function resetRun(): void {
   fs.rmSync(ARGV_DIR, { recursive: true, force: true });
   fs.mkdirSync(ARGV_DIR);
   regs.length = 0;
+}
+function run(args: string[], env: Record<string, string>, stdin = ""): Promise<RunResult> {
+  resetRun();
+  return spawnRun(args, env, stdin);
+}
+/** Start one process WITHOUT resetting the run record (two windows in one run). */
+function spawnRun(args: string[], env: Record<string, string>, stdin = ""): Promise<RunResult> {
   return new Promise<RunResult>((resolve, reject) => {
     const child = cp.spawn(BASH, args.map(seamed), { env: { PATH: SHIM_DIR, TMPDIR: TEST_TMP, RELAY_TEST_CLOCK: "0", ...env }, stdio: "pipe" });
     let stdout = "";
@@ -308,6 +420,85 @@ function expectNoArgvHolds(secret: string): void {
 /** The key a register sent (the plaintext the door carried). */
 const keyOf = (r: Reg | undefined): unknown => r?.args.registration_recovery;
 
+// ---------------------------------------------------------------- the curl route: a pinned remote
+/** A REMOTE relay name whose checked address is the loopback proxy (as tests/hook-pr1-owner-http.test.ts). */
+const REMOTE_NAME = "relay.remote.test";
+const remoteScopeDir = () => path.join(TEST_DIR, "agents", remoteScope(REMOTE_NAME, String(proxyPort)));
+/** The registration secret as an operator hands it over (relay pair --secret-file). */
+const HANDED_SECRET = path.join(TEST_DIR, "handed-mint.secret");
+/** The remote scope's vault token for `name`. */
+function vaultedRemote(name: string): string | null {
+  try {
+    return fs.readFileSync(path.join(remoteScopeDir(), `${name}.token`), "utf-8").trim() || null;
+  } catch {
+    return null;
+  }
+}
+/** In the helpers of a tree: relay_curl_config_line REFUSES a `data` directive (as it refuses a CR or LF). */
+const REFUSE_DATA = [
+  "# TEST ONLY: the body is refused by the config-line helper (its CR/LF refusal, on demand).",
+  `eval "$(declare -f relay_curl_config_line | sed '1s/^relay_curl_config_line/relay_curl_config_line_real/')"`,
+  'relay_curl_config_line() { [ "$1" = data ] && return 1; relay_curl_config_line_real "$@"; }',
+  "",
+].join("\n");
+const trees = new Map<string, string>();
+/**
+ * A copy of the SEAMED hooks whose host check answers "relay.remote.test → remote, checked address 127.0.0.1", so curl
+ * reaches the proxy ONLY through the pin (--resolve). Its root holds hooks/, bin/codex-relay (a copy: its hooks are
+ * these), bin/relay and dist (links: node follows bin/relay to the real dist). `extra` is appended to the helpers.
+ */
+function remoteTree(tag: string, extra = ""): string {
+  const hit = trees.get(tag);
+  if (hit) return hit;
+  // Under a bot-relay-mcp/ directory, as installed (check-relay.sh warns about any other install path).
+  const root = path.join(TEST_DIR, "remote-tree-" + tag, "bot-relay-mcp");
+  fs.rmSync(root, { recursive: true, force: true });
+  fs.cpSync(SEAMED_HOOKS!, path.join(root, "hooks"), { recursive: true });
+  fs.mkdirSync(path.join(root, "bin"));
+  fs.copyFileSync(CODEX_RELAY, path.join(root, "bin", "codex-relay"));
+  fs.chmodSync(path.join(root, "bin", "codex-relay"), 0o755);
+  fs.symlinkSync(RELAY_CLI, path.join(root, "bin", "relay"));
+  fs.symlinkSync(path.join(REPO_ROOT, "dist"), path.join(root, "dist"));
+  const helpers = path.join(root, "hooks", "_vault-helpers.sh");
+  const src = fs.readFileSync(helpers, "utf-8");
+  expect(src, "precondition: the host check is ONE function").toMatch(/^relay_host_classify\(\) \{/m);
+  fs.writeFileSync(
+    helpers,
+    src.replace(/^relay_host_classify\(\) \{/m, "relay_host_classify_real() {") +
+      `\n# TEST ONLY: ${REMOTE_NAME} is a remote whose checked address is the loopback proxy.\n` +
+      `relay_host_classify() { case "\${RELAY_HTTP_HOST:-}" in ${REMOTE_NAME}) RELAY_HOST_CLASS=remote; RELAY_HOST_PIN=127.0.0.1; RELAY_HOST_WHY="" ;; *) relay_host_classify_real ;; esac; }\n` +
+      extra,
+  );
+  trees.set(tag, root);
+  return root;
+}
+/** A declared-remote env (the local DB exists, and is not used for credentials: the hooks say so). */
+function remoteEnv(name: string, h: string, extra: Record<string, string> = {}): Record<string, string> {
+  return { ...localEnv(name, h), RELAY_HTTP_HOST: REMOTE_NAME, ...extra };
+}
+/** No curl argv held the register's body. */
+function expectNoCurlArgvBody(): void {
+  const curls = loggedProcs().filter((p) => p[0] === "curl");
+  expect(curls.length, "precondition: curl ran").toBeGreaterThan(0);
+  expect(curls.filter((p) => p.some((a) => a.includes("register_agent"))).map((p) => p.join(" ")), "a curl argv held the register body").toEqual([]);
+}
+/** The run's process sequence: "name arg1 arg2 arg3 arg4", one line per started process, in start order. */
+const readSeq = (): string[] => (fs.existsSync(SEQ_FILE) ? fs.readFileSync(SEQ_FILE, "utf-8").split("\n").filter((l) => l.length > 0) : []);
+/** Every regular file below `dir` (links not followed) whose bytes hold `needle`. */
+function filesHolding(dir: string, needle: string): string[] {
+  const hits: string[] = [];
+  const walk = (d: string) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isSymbolicLink()) continue;
+      if (e.isDirectory()) walk(p);
+      else if (e.isFile() && fs.readFileSync(p).includes(needle)) hits.push(p);
+    }
+  };
+  walk(dir);
+  return hits;
+}
+
 beforeAll(async () => {
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true, force: true });
   fs.mkdirSync(TEST_TMP, { recursive: true });
@@ -323,6 +514,12 @@ beforeAll(async () => {
   const recEnd = Date.now() + 10_000;
   while (!fs.existsSync(OE.ownerEndpointPath(TEST_DB_PATH)) && Date.now() < recEnd) await new Promise((r) => setTimeout(r, 50));
   retargetRecordToProxy(proxyPort);
+  // The pinned remote's OWN registration secret (as `relay remote set-mint-secret` stores it), and a handed-over copy
+  // for relay pair: both the local instance's value, so the in-process relay accepts a new name over HTTP.
+  const secret = readMintSecret(TEST_DIR);
+  expect(secret, "precondition: the instance has its registration secret").toBeTruthy();
+  writeRemoteMintSecret(remoteScopeDir(), secret!);
+  fs.writeFileSync(HANDED_SECRET, `${secret}\n`, { mode: 0o600 });
 }, 60_000);
 afterAll(async () => {
   await new Promise<void>((r) => proxy.close(() => r()));
@@ -332,6 +529,7 @@ afterAll(async () => {
 });
 beforeEach(() => {
   policy = () => "pass";
+  onReplied = () => {};
 });
 
 // ---------------------------------------------------------------- the Claude SessionStart hook
@@ -417,22 +615,22 @@ describe("check-relay.sh: the first mint sends a key, and a register with no ans
 
 // ---------------------------------------------------------------- the Codex launcher and its hook
 
-describe("bin/codex-relay hands its key to its own Codex; the Codex hook sends it", SLOW, () => {
-  /** A stub Codex that writes its environment to a file. */
-  function stubCodex(h: string): { stub: string; envFile: string } {
-    const envFile = path.join(h, "codex-env.txt");
-    const stub = path.join(h, "codex-stub.sh");
-    fs.writeFileSync(stub, `#!/bin/sh\nenv > ${shQuote(envFile)}\nexit 0\n`, { mode: 0o755 });
-    return { stub, envFile };
-  }
-  const envVar = (envFile: string, v: string): string | undefined =>
-    fs.readFileSync(envFile, "utf-8").split("\n").find((l) => l.startsWith(v + "="))?.slice(v.length + 1);
-  function launcherEnv(name: string, h: string, stub: string, extra: Record<string, string> = {}): Record<string, string> {
-    const env = { ...localEnv(name, h), RELAY_AGENT_ROLE: "auditor", RELAY_CODEX_LAUNCHER: stub, ...extra };
-    delete (env as Record<string, string>).RELAY_AGENT_NAME;
-    return env;
-  }
+/** A stub Codex that writes its environment to a file. */
+function stubCodex(h: string): { stub: string; envFile: string } {
+  const envFile = path.join(h, "codex-env.txt");
+  const stub = path.join(h, "codex-stub.sh");
+  fs.writeFileSync(stub, `#!/bin/sh\nenv > ${shQuote(envFile)}\nexit 0\n`, { mode: 0o755 });
+  return { stub, envFile };
+}
+const envVar = (envFile: string, v: string): string | undefined =>
+  fs.readFileSync(envFile, "utf-8").split("\n").find((l) => l.startsWith(v + "="))?.slice(v.length + 1);
+function launcherEnv(name: string, h: string, stub: string, extra: Record<string, string> = {}): Record<string, string> {
+  const env = { ...localEnv(name, h), RELAY_AGENT_ROLE: "auditor", RELAY_CODEX_LAUNCHER: stub, ...extra };
+  delete (env as Record<string, string>).RELAY_AGENT_NAME;
+  return env;
+}
 
+describe("bin/codex-relay hands its key to its own Codex; the Codex hook sends it", SLOW, () => {
   it("a CUT launch register: the launcher does not retry, and exports its key to Codex as RELAY_LAUNCH_REGISTRATION", async () => {
     const name = "kc-lx-cut";
     const h = home("lx-cut");
@@ -530,5 +728,318 @@ describe("relay owner tool: the key comes from RELAY_REGISTRATION_KEY, never fro
     expect(regs.length, `precondition: the register was sent. stderr: ${r.stderr}`).toBe(1);
     expect(keyOf(regs[0])).toBeUndefined();
     expect(regs[0].args.recovery_token).toBe("recovery-ticket-xyz");
+  });
+});
+
+// ---------------------------------------------------------------- the Claude hook: the retry's budget, its texts, its traces
+
+/** The retry's budget steps (as ruled): "the registration retry" before the mail read (the pre-mail budget), and once
+ * more after it with the margin (its step name starts the same way). Both match this pattern. */
+const RETRY_STEPS = "the registration retry*";
+
+describe("check-relay.sh: the retry's budget, a slow daemon, a second window, and no trace of the key", SLOW, () => {
+  it("a real daemon that answers after 5 s: the first attempt keeps its 4 s; with no pre-mail time left the hook delivers the mail, THEN retries with the same key, and the token is stored", async () => {
+    const name = "kc-cr-slow";
+    dbRegister("kc-mail-sender", "tester", []);
+    sendMessage("kc-mail-sender", name, "kc-slow-daemon-mail-marker", "normal");
+    policy = (n) => (n === 0 ? { delay: 5000 } : "pass");
+    // The real arithmetic after a 4 s register: ~5 s spent, so the pre-mail budget (10 - 5 - 3 - 2) is 0 and the
+    // margin (10 - 5 - 3) is 2. Only the retry steps read that clock; every other step keeps the fixed one.
+    const r = await run([CHECK_RELAY], localEnv(name, home("cr-slow"), { RELAY_TEST_ELAPSED_AT: RETRY_STEPS, RELAY_TEST_ELAPSED: "5" }));
+    expect(regs[0]?.gaveUpAfter, `precondition: the first attempt gave up at its 4 s. stderr: ${r.stderr}`).toBeGreaterThanOrEqual(3500);
+    expect(regs[0].gaveUpAfter).toBeLessThan(5000);
+    expect(mintedIn(regs[0].real), "precondition: the slow register DID mint").not.toBeNull();
+    expect(regs.length, `the hook retried. stderr: ${r.stderr}`).toBe(2);
+    expect(keyOf(regs[0])).toEqual(expect.stringMatching(KEY_RE));
+    expect(keyOf(regs[1]), "the retry repeats the SAME key").toBe(keyOf(regs[0]));
+    const seq = readSeq();
+    const registers = seq.flatMap((l, i) => (/ owner tool register_agent$/.test(l) ? [i] : []));
+    expect(registers.length, seq.join("\n")).toBe(2);
+    const mailRead = seq.findIndex((l, i) => i > registers[0] && i < registers[1] && /^node .* (pending|owner peek) /.test(l));
+    expect(mailRead, `the mail read ran between the two registers:\n${seq.join("\n")}`).toBeGreaterThan(-1);
+    expect(r.stdout, "the mail was delivered").toContain("kc-slow-daemon-mail-marker");
+    const issued = mintedIn(regs[1].real);
+    expect(issued, "the retry re-issued").not.toBeNull();
+    expect(vaulted(name)).toBe(issued);
+    expect(await live(name, issued!)).toBe(true);
+  });
+
+  it("no budget for a retry: no retry, the skip named, and the fact told (\"the registration got no answer; it may have been made\" + relay recover)", async () => {
+    const name = "kc-cr-starve";
+    policy = (n) => (n === 0 ? "cut" : "pass");
+    const r = await run([CHECK_RELAY], localEnv(name, home("cr-starve"), { RELAY_TEST_STARVE: RETRY_STEPS }));
+    expect(regs.length, `no retry. stderr: ${r.stderr}`).toBe(1);
+    const out = r.stdout + r.stderr;
+    expect(out).toContain("no time budget left for the registration retry");
+    expect(out).toContain("the registration got no answer; it may have been made");
+    expect(out).toContain(`if no other window runs as ${name}: relay recover ${name}`);
+  });
+
+  it("KNOWN-GOOD (an older daemon): a reply carrying the server's OWN handle is a decision: no keyed retry, its token stored as today", async () => {
+    const name = "kc-cr-older";
+    const token = "olderDaemonToken_" + "x".repeat(24);
+    const reply = { success: true, agent: { name, role: "tester" }, agent_token: token, registration_recovery: "S".repeat(43) };
+    policy = () => ({ force: JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify(reply) }] } }) });
+    const r = await run([CHECK_RELAY], localEnv(name, home("cr-older")));
+    expect(regs.length, `stderr: ${r.stderr}`).toBe(1);
+    expect(vaulted(name)).toBe(token);
+  });
+
+  it("the key is in no output (RELAY_HOOK_DEBUG on) and in no file under the test's relay home, HOME or TMPDIR", async () => {
+    const name = "kc-cr-trace";
+    policy = (n) => (n === 0 ? "cut" : "pass");
+    const r = await run([CHECK_RELAY], localEnv(name, home("cr-trace"), { RELAY_HOOK_DEBUG: "1" }));
+    expect(regs.length, `precondition: the retry ran. stderr: ${r.stderr}`).toBe(2);
+    const key = keyOf(regs[0]) as string;
+    expect(key).toEqual(expect.stringMatching(KEY_RE));
+    expect(r.stdout + r.stderr).not.toContain(key);
+    // TEST_DIR holds the DB and its vault, every HOME, TMPDIR, and the argv logs. (macOS mktemp ignores TMPDIR: there a
+    // temp file elsewhere is not seen; Linux CI sees it.)
+    expect(filesHolding(TEST_DIR, key)).toEqual([]);
+  });
+
+  it("a SECOND window of the same name: B sends its OWN key (never A's) and is refused on A's live row; A's retry gets the token", async () => {
+    const name = "kc-cr-two";
+    const hA = home("two-a");
+    const hB = home("two-b");
+    resetRun();
+    let keyA: unknown;
+    let b: Promise<RunResult> | null = null;
+    let bReplied!: () => void;
+    const bDone = new Promise<void>((resolve) => (bReplied = resolve));
+    // A's first register makes the row and its reply is cut; B starts then. A's later registers wait for B's reply.
+    policy = (n, args) => {
+      if (n === 0) {
+        keyA = args.registration_recovery;
+        b = spawnRun([CHECK_RELAY], localEnv(name, hB, { RELAY_TERMINAL_TITLE: "window-B" }));
+        return "cut";
+      }
+      return args.terminal_title_ref === "window-A" ? { hold: bDone } : "pass";
+    };
+    onReplied = (g) => {
+      if (g.args.terminal_title_ref === "window-B") bReplied();
+    };
+    const a = await spawnRun([CHECK_RELAY], localEnv(name, hA, { RELAY_TERMINAL_TITLE: "window-A" }));
+    const bRun = await (b ?? Promise.resolve({ code: null, stdout: "", stderr: "B never started" }));
+    const aRegs = regs.filter((g) => g.args.terminal_title_ref === "window-A");
+    const bRegs = regs.filter((g) => g.args.terminal_title_ref === "window-B");
+    expect(keyA, `A's first mint carried a key. A stderr: ${a.stderr}`).toEqual(expect.stringMatching(KEY_RE));
+    expect(bRegs.length, `B registered. B stderr: ${bRun.stderr}`).toBeGreaterThan(0);
+    for (const g of bRegs) {
+      expect(keyOf(g), "B's own key").toEqual(expect.stringMatching(KEY_RE));
+      expect(keyOf(g), "B never sends A's key").not.toBe(keyA);
+    }
+    expect(bRegs[0].real, "B is refused on A's live row").toContain("NAME_COLLISION_ACTIVE");
+    for (const g of aRegs) expect(keyOf(g), "A repeats its own key").toBe(keyA);
+    const issued = aRegs.filter((g) => g.outcome === "passed").map((g) => mintedIn(g.real));
+    expect(issued.length, `A's retry re-issued. A stderr: ${a.stderr}`).toBe(1);
+    expect(issued[0]).not.toBeNull();
+    expect(vaulted(name)).toBe(issued[0]);
+    expect(await live(name, issued[0]!)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------- the curl route (a declared remote)
+
+describe("the curl route: the body and the key ride curl's config on STDIN in all three shell clients, never argv", SLOW, () => {
+  it("check-relay.sh: a CUT reply is retried with the SAME key; the re-issued token goes to the remote's own vault", async () => {
+    const name = "kc-rm-cr";
+    const root = remoteTree("pinned");
+    policy = (n) => (n === 0 ? "cut" : "pass");
+    const r = await run([path.join(root, "hooks", "check-relay.sh")], remoteEnv(name, home("rm-cr")));
+    expect(regs[0]?.route, `precondition: the register went over the curl route. stderr: ${r.stderr}`).toBe("mcp");
+    const first = mintedIn(regs[0].real);
+    expect(first, `precondition: the cut register DID mint (the remote's secret was presented): ${regs[0].real.slice(0, 300)}`).not.toBeNull();
+    expect(regs.filter((g) => g.route === "mcp").length, `the hook retried on the curl route. stderr: ${r.stderr}`).toBe(2);
+    const key = keyOf(regs[0]);
+    expect(key).toEqual(expect.stringMatching(KEY_RE));
+    expect(keyOf(regs[1])).toBe(key);
+    const second = mintedIn(regs[1].real);
+    expect(second, "the retry re-issued").not.toBeNull();
+    expect(vaultedRemote(name)).toBe(second);
+    expect(await live(name, first!)).toBe(false);
+    expectNoArgvHolds(key as string);
+    expectNoCurlArgvBody();
+  });
+
+  it("codex-session-start.sh: a CUT reply is retried with the SAME key; the re-issued token goes to the remote's own vault", async () => {
+    const name = "kc-rm-cx";
+    const root = remoteTree("pinned");
+    policy = (n) => (n === 0 ? "cut" : "pass");
+    const r = await run([path.join(root, "hooks", "codex", "codex-session-start.sh")], { ...remoteEnv(name, home("rm-cx")), RELAY_AGENT_ROLE: "auditor" }, CODEX_STDIN);
+    expect(regs[0]?.route, `precondition: the register went over the curl route. stderr: ${r.stderr}`).toBe("mcp");
+    expect(mintedIn(regs[0].real), `precondition: the cut register DID mint (the remote's secret was presented): ${regs[0].real.slice(0, 300)}`).not.toBeNull();
+    expect(regs.filter((g) => g.route === "mcp").length, `the hook retried on the curl route. stderr: ${r.stderr}`).toBe(2);
+    const key = keyOf(regs[0]);
+    expect(key).toEqual(expect.stringMatching(KEY_RE));
+    expect(keyOf(regs[1])).toBe(key);
+    const second = mintedIn(regs[1].real);
+    expect(second, "the retry re-issued").not.toBeNull();
+    expect(vaultedRemote(name)).toBe(second);
+    expectNoArgvHolds(key as string);
+    expectNoCurlArgvBody();
+  });
+
+  it("bin/codex-relay: a CUT launch register is not retried, its key goes to Codex as RELAY_LAUNCH_REGISTRATION, and no argv held it", async () => {
+    const name = "kc-rm-lx";
+    const root = remoteTree("pinned");
+    const h = home("rm-lx");
+    const { stub, envFile } = stubCodex(h);
+    policy = () => "cut";
+    const env = { ...launcherEnv(name, h, stub), RELAY_HTTP_HOST: REMOTE_NAME };
+    const r = await run([path.join(root, "bin", "codex-relay"), name], env);
+    expect(regs.length, `one launch register on the curl route. stderr: ${r.stderr}`).toBe(1);
+    expect(regs[0].route).toBe("mcp");
+    expect(mintedIn(regs[0].real), `precondition: the cut register DID mint: ${regs[0].real.slice(0, 300)}`).not.toBeNull();
+    const key = keyOf(regs[0]);
+    expect(key).toEqual(expect.stringMatching(KEY_RE));
+    expect(envVar(envFile, "RELAY_LAUNCH_REGISTRATION")).toBe(key);
+    expectNoArgvHolds(key as string);
+    expectNoCurlArgvBody();
+  });
+
+  it.each([
+    { entry: "hooks/check-relay.sh", tag: "cr" },
+    { entry: "hooks/codex/codex-session-start.sh", tag: "cx" },
+    { entry: "bin/codex-relay", tag: "lx" },
+  ])("$entry: when relay_curl_config_line refuses the body, NO register request is sent, and the client says so", async ({ entry, tag }) => {
+    const name = `kc-rf-${tag}`;
+    const root = remoteTree("refuse", REFUSE_DATA);
+    const h = home(`rf-${tag}`);
+    let r: RunResult;
+    if (tag === "lx") {
+      const { stub } = stubCodex(h);
+      r = await run([path.join(root, entry), name], { ...launcherEnv(name, h, stub), RELAY_HTTP_HOST: REMOTE_NAME });
+    } else {
+      r = await run([path.join(root, entry)], { ...remoteEnv(name, h), RELAY_AGENT_ROLE: "auditor" }, tag === "cx" ? CODEX_STDIN : "");
+    }
+    expect(regs.length, `no register request. stderr: ${r.stderr}`).toBe(0);
+    expect(r.stdout + r.stderr).toContain("the registration request could not be put in curl's config");
+  });
+});
+
+// ---------------------------------------------------------------- the launcher prepares what the hook prepares
+
+describe("bin/codex-relay prepares the role and capabilities EXACTLY as the Codex hook (else the retry differs: VALIDATION)", SLOW, () => {
+  const caps60 = Array.from({ length: 60 }, (_, i) => `cap${String(i).padStart(2, "0")}`).join(",");
+  it.each([
+    { label: "a capability list over 256 characters", tag: "long", role: "auditor", caps: caps60 },
+    { label: "a capability list holding a space", tag: "space", role: "auditor", caps: "alpha, beta" },
+    { label: "a role holding a newline", tag: "nl", role: "auditor\nsecond", caps: "alpha" },
+  ])("$label: the launch register carries the role and capabilities the Codex hook's register carries", async ({ tag, role, caps }) => {
+    const hl = home(`px-l-${tag}`);
+    const { stub } = stubCodex(hl);
+    await run([CODEX_RELAY, `kc-px-l-${tag}`], launcherEnv(`kc-px-l-${tag}`, hl, stub, { RELAY_AGENT_ROLE: role, RELAY_AGENT_CAPABILITIES: caps }));
+    const launcher = regs[0];
+    const rh = await run([CODEX_HOOK], { ...localEnv(`kc-px-h-${tag}`, home(`px-h-${tag}`)), RELAY_AGENT_ROLE: role, RELAY_AGENT_CAPABILITIES: caps }, CODEX_STDIN);
+    const hook = regs[0];
+    expect(hook, `precondition: the Codex hook registered. stderr: ${rh.stderr}`).toBeDefined();
+    expect(launcher, "the launcher registered").toBeDefined();
+    expect({ role: launcher?.args.role, capabilities: launcher?.args.capabilities }).toEqual({ role: hook.args.role, capabilities: hook.args.capabilities });
+  });
+});
+
+// ---------------------------------------------------------------- the Codex hook's own retry
+
+describe("codex-session-start.sh retries its own register with no answer (the door route)", SLOW, () => {
+  it("a CUT reply: ONE retry with the SAME key re-issues; the token is vaulted and live, the first one dead", async () => {
+    const name = "kc-cx-cut";
+    policy = (n) => (n === 0 ? "cut" : "pass");
+    const r = await run([CODEX_HOOK], { ...localEnv(name, home("cx-cut")), RELAY_AGENT_ROLE: "auditor" }, CODEX_STDIN);
+    expect(mintedIn(regs[0]?.real ?? ""), `precondition: the cut register DID mint. stderr: ${r.stderr}`).not.toBeNull();
+    expect(regs.length, `the hook retried. stderr: ${r.stderr}`).toBe(2);
+    expect(keyOf(regs[0])).toEqual(expect.stringMatching(KEY_RE));
+    expect(keyOf(regs[1])).toBe(keyOf(regs[0]));
+    const first = mintedIn(regs[0].real);
+    const second = mintedIn(regs[1].real);
+    expect(first, "precondition: the cut register DID mint").not.toBeNull();
+    expect(vaulted(name)).toBe(second);
+    expect(await live(name, first!)).toBe(false);
+    expect(await live(name, second!)).toBe(true);
+    expectNoArgvHolds(keyOf(regs[0]) as string);
+  });
+});
+
+// ---------------------------------------------------------------- relay pair
+
+describe("relay pair: a register with no answer is retried once, in process, with the same key", SLOW, () => {
+  /** `relay pair` against the proxy as a hub reached through a trusted tunnel; the client is another instance. */
+  function pair(h: string, name: string, out: string): Promise<RunResult> {
+    const script = path.join(h, "pair.sh");
+    fs.writeFileSync(
+      script,
+      `#!/bin/bash\nexec node ${shQuote(RELAY_CLI)} pair ${shQuote(`http://127.0.0.1:${proxyPort}`)} --name ${shQuote(name)} --role tester --output ${shQuote(out)} --secret-file ${shQuote(HANDED_SECRET)} --yes\n`,
+      { mode: 0o755 },
+    );
+    return run([script], { HOME: h, RELAY_HOME: h, RELAY_DB_PATH: path.join(h, "client", "relay.db"), RELAY_HTTP_TRUSTED_TUNNEL_PORT: String(proxyPort) });
+  }
+  const tokenIn = (out: string): unknown => (JSON.parse(fs.readFileSync(out, "utf-8")) as Record<string, { headers?: Record<string, unknown> }>)["bot-relay"]?.headers?.["X-Agent-Token"];
+
+  it("a CUT reply: one retry with the SAME key; the config holds the re-issued token, the first one is dead; no argv held the key", async () => {
+    const name = "kc-pair-cut";
+    const h = home("pair-cut");
+    const out = path.join(h, "pair-config.json");
+    policy = (n) => (n === 0 ? "cut" : "pass");
+    const r = await pair(h, name, out);
+    expect(mintedIn(regs[0]?.real ?? ""), `precondition: the cut register DID mint. stderr: ${r.stderr}`).not.toBeNull();
+    expect(regs.length, `pair retried. stderr: ${r.stderr}`).toBe(2);
+    const key = keyOf(regs[0]);
+    expect(key).toEqual(expect.stringMatching(KEY_RE));
+    expect(keyOf(regs[1])).toBe(key);
+    expect(r.code, `stderr: ${r.stderr}`).toBe(0);
+    const first = mintedIn(regs[0].real);
+    const second = mintedIn(regs[1].real);
+    expect(first, "precondition: the cut register DID mint").not.toBeNull();
+    expect(tokenIn(out)).toBe(second);
+    expect(await live(name, first!)).toBe(false);
+    expect(await live(name, second!)).toBe(true);
+    expectNoArgvHolds(key as string);
+  });
+
+  it("KNOWN-GOOD: NAME_COLLISION_ACTIVE is a decision: no retry, exit 2, no config", async () => {
+    const name = "kc-pair-coll";
+    const h = home("pair-coll");
+    const out = path.join(h, "pair-config.json");
+    policy = () => ({ force: forcedError("NAME_COLLISION_ACTIVE") });
+    const r = await pair(h, name, out);
+    expect(regs.length, `stderr: ${r.stderr}`).toBe(1);
+    expect(r.code).toBe(2);
+    expect(fs.existsSync(out)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------- (d) a failed vault write is told
+
+describe("a token minted but not stored is TOLD (the Codex hook and the launcher; the Claude hook already does)", SLOW, () => {
+  /** The vault directory made read-only for the run: the token's write fails after the mint. */
+  async function withReadOnlyVault<T>(fn: () => Promise<T>): Promise<T> {
+    const dir = path.join(TEST_DIR, "agents");
+    fs.chmodSync(dir, 0o500);
+    try {
+      return await fn();
+    } finally {
+      fs.chmodSync(dir, 0o700);
+    }
+  }
+
+  it("codex-session-start.sh: the vault write fails after a mint: it says so, and names relay recover", async () => {
+    const name = "kc-vw-cx";
+    const r = await withReadOnlyVault(() => run([CODEX_HOOK], { ...localEnv(name, home("vw-cx")), RELAY_AGENT_ROLE: "auditor" }, CODEX_STDIN));
+    expect(mintedIn(regs[0]?.real ?? ""), `precondition: the register minted. stderr: ${r.stderr}`).not.toBeNull();
+    expect(vaulted(name), "precondition: nothing was stored").toBeNull();
+    const out = r.stdout + r.stderr;
+    expect(out).toContain("vault write failed");
+    expect(out).toContain(`relay recover ${name}`);
+  });
+
+  it("bin/codex-relay: the vault write fails after a mint: it says so on stderr, and names relay recover", async () => {
+    const name = "kc-vw-lx";
+    const h = home("vw-lx");
+    const { stub } = stubCodex(h);
+    const r = await withReadOnlyVault(() => run([CODEX_RELAY, name], launcherEnv(name, h, stub)));
+    expect(mintedIn(regs[0]?.real ?? ""), `precondition: the register minted. stderr: ${r.stderr}`).not.toBeNull();
+    expect(vaulted(name), "precondition: nothing was stored").toBeNull();
+    expect(r.stderr).toContain("vault write failed");
+    expect(r.stderr).toContain(`relay recover ${name}`);
   });
 });
