@@ -2,12 +2,14 @@
 
 ## Unreleased
 
-### A condemned checkpoint worker's late "open" and "beat" are ignored
+### A checkpoint worker's late "open" and "beat" are ignored once it is condemned, stopped or ended
 
-- **Fixed:** when the watchdog ends a checkpoint worker that sent no heartbeat, a message that worker had already
-  queued could still be read afterwards. A late "open" said "running" and turned the daemon connection's own
-  checkpoints off again (`wal_autocheckpoint 0`), so nothing checkpointed the database until the thread exited; a late
-  heartbeat counted as one. Both are now ignored once the watchdog has condemned that thread.
+- **Fixed:** a message a checkpoint worker had already queued could be read after the controller was done with that
+  worker. When the watchdog ended a worker with no heartbeat for the limit, a late "open" said "running" and turned
+  the daemon connection's own checkpoints off again (`wal_autocheckpoint 0`) until the thread's exit, and a late
+  heartbeat counted as one. At a stop, an "open" still queued did the same after the stop had restored them, and
+  nothing set them back: the daemon connection stayed open with no worker and no checkpoints. Both messages are now
+  ignored once that worker is condemned, being stopped or ended.
 
 ### A lost register reply can be retried with the client's own key
 
