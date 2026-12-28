@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### A condemned checkpoint worker's late "open" and "beat" are ignored
+
+- **Fixed:** when the watchdog ends a checkpoint worker that sent no heartbeat, a message that worker had already
+  queued could still be read afterwards. A late "open" said "running" and turned the daemon connection's own
+  checkpoints off again (`wal_autocheckpoint 0`), so nothing checkpointed the database until the thread exited; a late
+  heartbeat counted as one. Both are now ignored once the watchdog has condemned that thread.
+
 ### A lost register reply can be retried with the client's own key
 
 - **Added:** `register_agent` takes an optional `registration_recovery`: the client's own key, exactly 43 base64url

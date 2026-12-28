@@ -281,6 +281,10 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
     worker = w;
     lastBeat = Date.now();
     let ended = false;
+    // Set when the watchdog condemns THIS thread. Its messages already queued, and any it sends before it is gone, are
+    // then read after the condemnation: a late "open" or "beat" is ignored, so it never turns the daemon connection's own
+    // checkpoints off again, says "running" or moves the heartbeat.
+    let condemned = false;
     const end = (reason: string) => {
       if (ended) return;
       ended = true;
@@ -300,6 +304,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
       for (const r of waiters) r();
     };
     w.on("message", (m: WorkerMessage) => {
+      if (condemned && (m.type === "open" || m.type === "beat")) return;
       if (m.type === "beat") lastBeat = Date.now();
       else if (m.type === "identity") {
         // Ruling 11e9fcb4 (8): the worker has loaded its binding and opened ONLY an in-memory connection. PROOF before
@@ -353,6 +358,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
     watchdog = setInterval(() => {
       if (lastBeat !== null && Date.now() - lastBeat > cfg.hangMs) {
         log.warn(`[checkpoint-worker] no heartbeat for ${cfg.hangMs} ms: the worker is hung; it is terminated`);
+        condemned = true;
         if (watchdog !== null) clearInterval(watchdog);
         watchdog = null;
         // Ruling 11e9fcb4 (2): the daemon connection checkpoints again AT ONCE, without waiting for the exit (a worker
