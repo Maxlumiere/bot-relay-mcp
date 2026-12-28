@@ -1295,24 +1295,86 @@ if [ "$SKIP_REGISTER" -eq 0 ] && [ "$RELAY_CRED_OK" = 1 ] && { [ "$RELAY_CRED_RO
   RELAY_AGENT_PID_START=""
   [ -n "$RELAY_AGENT_PID" ] && RELAY_AGENT_PID_START=$(RELAY_PS_BUDGET=premail relay_pid_start "$RELAY_AGENT_PID" || printf '')
   REG_ARGS="{\"name\":\"${AGENT_NAME}\",\"role\":\"${AGENT_ROLE}\",\"capabilities\":${CAPS_JSON},\"cli_profile\":\"claude\"${RELAY_TERMINAL_TITLE_VALUE:+,\"terminal_title_ref\":\"${RELAY_TERMINAL_TITLE_VALUE}\"}${RELAY_HOST_PID_CHAIN:+,\"host_shell_pids\":${RELAY_HOST_PID_CHAIN}}${RELAY_HOST_GUID:+,\"host_id\":\"${RELAY_HOST_GUID}\"}${RELAY_AGENT_PID:+,\"agent_pid\":${RELAY_AGENT_PID}}${RELAY_AGENT_PID_START:+,\"agent_pid_start\":\"${RELAY_AGENT_PID_START}\"}}"
-  if [ "$RELAY_CRED_ROUTE" = door ]; then
-    # Hook PR 3: a sealed exchange; the token from the environment and the registration secret from its file (read
-    # by the relay CLI), never argv. A failed exchange reads as "not reached" (000), its reason on stderr.
-    REG_BODY=$(RELAY_AGENT_TOKEN="${RELAY_AGENT_TOKEN:-}" relay_owner_tool "$_door_bin" "$RELAY_STEP_SECS" register_agent "$REG_ARGS" 2>&1) \
-      || REG_BODY="${REG_BODY}
-HTTP_STATUS:000"
-  else
-    # #433 R1 P1-2 (as ruled): a remote is presented ITS OWN registration secret only, never the local one.
-    if [ -n "${RELAY_VAULT_SCOPE:-}" ] && ! relay_mint_secret_curl_config >/dev/null 2>&1; then
-      relay_say "[RELAY] no registration secret for the remote relay: $(relay_remote_mint_hint)." stderr
-    fi
-    # PR-D: the registration secret, and the token, ride curl's config on STDIN (never argv, never env).
-    REG_BODY=$({ relay_mint_secret_curl_config || true; relay_curl_token_config "${RELAY_AGENT_TOKEN:-}" || true; } | curl "${RELAY_CURL_GUARD[@]}" -s -m "$RELAY_STEP_SECS" -w "\nHTTP_STATUS:%{http_code}\n" -K - \
-      -X POST "http://${HTTP_HOST}:${HTTP_PORT}/mcp" \
-      "${REG_HEADERS[@]}" \
-      -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":${REG_ARGS}}}" \
-      2>&1)
+  # The keyed mint (as ruled): a FIRST mint (no token) carries this run's registration key, made here and kept in this
+  # shell's memory only (never a file, never exported). A register that got NO decision (relay_register_no_decision)
+  # is sent again with the SAME key, at most twice, each only with budget: the relay then re-issues the never-used
+  # token of the row the lost reply made, instead of refusing the name. Any other answer is a decision: no retry.
+  RELAY_REG_KEY=""
+  if [ -z "${RELAY_AGENT_TOKEN:-}" ]; then
+    RELAY_REG_KEY=$(relay_new_registration_key) || RELAY_REG_KEY=""
   fi
+  RELAY_REG_NOT_SENT=0
+  RELAY_REG_RETRIES=0
+  RELAY_REG_SENT_NO_ANSWER=0
+  RELAY_REG_LATE=0
+  # What the register finally got (the texts state these facts, as ruled): no answer at all (and no retry left), or a
+  # refusal after a lost reply. With a retry still to come after the mail read, neither is final yet.
+  relay_register_settle_facts() {
+    RELAY_REG_FINAL_NO_ANSWER=0
+    RELAY_REG_RETRY_REFUSED=""
+    if [ "$RELAY_REG_NOT_SENT" -eq 0 ] && relay_register_no_decision "$REG_BODY"; then
+      [ "$RELAY_REG_REFUSED_CONN" -eq 1 ] || RELAY_REG_SENT_NO_ANSWER=1
+      [ "$RELAY_REG_SENT_NO_ANSWER" -eq 1 ] && [ "$RELAY_REG_LATE" -eq 0 ] && RELAY_REG_FINAL_NO_ANSWER=1
+    elif [ "$RELAY_REG_SENT_NO_ANSWER" -eq 1 ] && printf '%s' "$REG_BODY" | grep -qE '"isError":[[:space:]]*true'; then
+      RELAY_REG_RETRY_REFUSED=$(relay_register_error_code "$REG_BODY")
+    fi
+    return 0
+  }
+  # One register request; REG_BODY = the reply + its HTTP_STATUS line. RELAY_REG_REFUSED_CONN=1 when the connection
+  # was refused (nothing reached the relay).
+  relay_register_send() {
+    RELAY_REG_REFUSED_CONN=0
+    if [ "$RELAY_CRED_ROUTE" = door ]; then
+      # Hook PR 3: a sealed exchange; the token and the key from the environment of that ONE call, the registration
+      # secret from its file (read by the relay CLI), never argv. A failed exchange reads as "not reached" (000), its
+      # reason on stderr.
+      REG_BODY=$(RELAY_AGENT_TOKEN="${RELAY_AGENT_TOKEN:-}" RELAY_REGISTRATION_KEY="$RELAY_REG_KEY" relay_owner_tool "$_door_bin" "$RELAY_STEP_SECS" register_agent "$REG_ARGS" 2>&1) \
+        || REG_BODY="${REG_BODY}
+HTTP_STATUS:000"
+      case "$REG_BODY" in *ECONNREFUSED*) RELAY_REG_REFUSED_CONN=1 ;; esac
+    else
+      # PR-D + the keyed mint: the registration secret, the token AND the body (it holds the key) ride curl's config
+      # on STDIN, never argv. A body the config line refuses is NOT sent: said loudly.
+      local reg_args="$REG_ARGS" reg_data rc
+      [ -n "$RELAY_REG_KEY" ] && reg_args="${REG_ARGS%?},\"registration_recovery\":\"${RELAY_REG_KEY}\"}"
+      if ! reg_data=$(relay_curl_config_line data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":${reg_args}}}"); then
+        RELAY_REG_NOT_SENT=1
+        REG_BODY=""
+        relay_say "[RELAY] the registration request could not be put in curl's config (it never goes on the command line): no request was sent." stderr
+        return 1
+      fi
+      REG_BODY=$({ relay_mint_secret_curl_config || true; relay_curl_token_config "${RELAY_AGENT_TOKEN:-}" || true; printf '%s\n' "$reg_data"; } | curl "${RELAY_CURL_GUARD[@]}" -s -m "$RELAY_STEP_SECS" -w "\nHTTP_STATUS:%{http_code}\n" -K - \
+        -X POST "http://${HTTP_HOST}:${HTTP_PORT}/mcp" \
+        "${REG_HEADERS[@]}" \
+        2>&1)
+      rc=$?
+      [ "$rc" -eq 7 ] && RELAY_REG_REFUSED_CONN=1
+    fi
+    return 0
+  }
+  # #433 R1 P1-2 (as ruled): a remote is presented ITS OWN registration secret only, never the local one.
+  if [ "$RELAY_CRED_ROUTE" != door ] && [ -n "${RELAY_VAULT_SCOPE:-}" ] && ! relay_mint_secret_curl_config >/dev/null 2>&1; then
+    relay_say "[RELAY] no registration secret for the remote relay: $(relay_remote_mint_hint)." stderr
+  fi
+  RELAY_REG_LAST_SECS="$RELAY_STEP_SECS"
+  relay_register_send
+  while [ -n "$RELAY_REG_KEY" ] && [ "$RELAY_REG_NOT_SENT" -eq 0 ] && relay_register_no_decision "$REG_BODY"; do
+    [ "$RELAY_REG_REFUSED_CONN" -eq 1 ] || RELAY_REG_SENT_NO_ANSWER=1
+    [ "$RELAY_REG_RETRIES" -lt 2 ] || break
+    if [ "$(relay_budget_left "the registration retry")" -lt 1 ]; then
+      RELAY_REG_LATE=1 # no pre-mail time: the one retry follows the mail read (its own budget step there)
+      break
+    fi
+    relay_budget_for "the registration retry" 4 || break
+    RELAY_REG_RETRIES=$((RELAY_REG_RETRIES + 1))
+    RELAY_REG_LAST_SECS="$RELAY_STEP_SECS"
+    relay_register_send
+  done
+  relay_register_settle_facts
+  # relay_register_take_reply — what a register reply gives this run (as ruled): the token captured and vaulted, the
+  # "CANNOT SEND" announcement, the debug summary. Called for the first reply here, and for the one retry after the
+  # mail read. The verdict block is NOT in it (each caller settles its own verdict).
+  relay_register_take_reply() {
   # v2.6.1 — capture fresh agent_token from the response body and persist
   # to the vault. register_agent only returns `agent_token` on first-mint
   # paths (legacy_bootstrap → active or fresh INSERT); subsequent re-
@@ -1372,10 +1434,21 @@ HTTP_STATUS:000"
     if [ "$RELAY_REG_MINT_REFUSED" -eq 1 ]; then
       echo "[relay] Cause: the relay needs its registration secret to register a NEW name (MINT_SECRET_REQUIRED), and this hook could not present a valid one." >&2
       relay_say "[relay] It reads it from $RELAY_MINT_SECRET_FILE: check that file exists and is readable by you (the daemon creates it when it starts; \`relay init\` creates it too), then restart." stderr
+    elif [ -n "$RELAY_REG_RETRY_REFUSED" ]; then
+      # The first reply was lost and the retry refused: the holder may be this window's own lost registration, or a
+      # live window. Facts only (as ruled), and the condition kept.
+      echo "[relay] The first registration got no answer and the retry was refused ($RELAY_REG_RETRY_REFUSED)." >&2
+      relay_say "[relay] if no other window runs as $AGENT_NAME: relay recover $AGENT_NAME" stderr
     else
       relay_say "[relay] Most likely: the name \"$AGENT_NAME\" is already held by another ACTIVE agent." stderr
       echo "[relay] Choose a unique RELAY_AGENT_NAME and restart, or set RELAY_HOOK_DEBUG=1 to see the server's reason." >&2
     fi
+  fi
+  if [ -z "${RELAY_AGENT_TOKEN:-}" ] && [ "$RELAY_REG_FINAL_NO_ANSWER" -eq 1 ]; then
+    # Sent, no answer, no retry left: the relay may have made the row (a token nobody holds).
+    echo "[RELAY] *** REGISTRATION FAILED — you can read mail but CANNOT SEND ***" >&2
+    echo "[relay] the registration got no answer; it may have been made." >&2
+    relay_say "[relay] if no other window runs as $AGENT_NAME: relay recover $AGENT_NAME" stderr
   fi
   # If $RELAY_HOOK_DEBUG is set, print a SUMMARY of the reply (status + allowlisted error_code), never the reply.
   # Otherwise stay quiet: the token-less failure case is announced just above, and
@@ -1386,6 +1459,8 @@ HTTP_STATUS:000"
     # A summary, never the reply: it carries the minted token, and its free text can echo the sent secret.
     relay_say "[bot-relay hook debug] register_agent reply: $(printf '%s' "$REG_BODY" | relay_reply_summary)" stderr
   fi
+  }
+  relay_register_take_reply
 fi
 
 # --- ADR-0036 S1 (§8a D7 f): the verdict reflects what register actually did ---
@@ -1397,7 +1472,9 @@ REGISTER_ATTEMPTED=0
 if [ "$REGISTER_RAN" -eq 1 ]; then
   REGISTER_ATTEMPTED=1
   # The register curl appends "HTTP_STATUS:<code>"; 000 = connection refused or timed out.
-  if printf '%s\n' "${REG_BODY:-}" | grep -q '^HTTP_STATUS:000$'; then
+  if [ "${RELAY_REG_FINAL_NO_ANSWER:-0}" -eq 1 ] || [ "${RELAY_REG_LATE:-0}" -eq 1 ]; then
+    : # sent, no answer: neither proved up nor down (its own text below)
+  elif printf '%s\n' "${REG_BODY:-}" | grep -q '^HTTP_STATUS:000$'; then
     DAEMON_REACHABLE=0
   elif printf '%s\n' "${REG_BODY:-}" | grep -qE '^HTTP_STATUS:[1-9][0-9]{2}$'; then
     DAEMON_REACHABLE=1
@@ -1433,6 +1510,12 @@ RELAY_REG_DECODE_JS='/*relay-reg-decode*/let s="";process.stdin.on("data",(d)=>{
 if [ "${RELAY_LIVENESS_CUT:-0}" = 1 ] && command -v relay_verdict_raise >/dev/null 2>&1; then
   if [ "$RELAY_CRED_ROUTE" != door ] && ! command -v curl >/dev/null 2>&1; then
     relay_verdict_raise "DEGRADED" "curl unavailable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\"" other
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_LATE:-0}" -eq 1 ]; then
+    relay_verdict_raise "DEGRADED" "the relay did not answer the registration in ${RELAY_REG_LAST_SECS}s; it may have been made; one retry follows the mail read" " agent=\"$AGENT_NAME\"" other
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_FINAL_NO_ANSWER:-0}" -eq 1 ]; then
+    relay_verdict_raise "REGISTER_FAILED" "the registration got no answer; it may have been made (if no other window runs as $(relay_verdict_value "$AGENT_NAME"): relay recover)" " agent=\"$AGENT_NAME\""
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ -n "${RELAY_REG_RETRY_REFUSED:-}" ]; then
+    relay_verdict_raise "REGISTER_FAILED" "the first registration got no answer and the retry was refused ($RELAY_REG_RETRY_REFUSED)" " agent=\"$AGENT_NAME\""
   elif [ "$DAEMON_REACHABLE" = "0" ]; then
     relay_verdict_raise "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$(relay_verdict_value "$HTTP_PORT")\"" other
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ]; then
@@ -1460,6 +1543,12 @@ if [ "${RELAY_LIVENESS_CUT:-0}" = 1 ] && command -v relay_verdict_raise >/dev/nu
 elif [ "$RELAY_VERDICT" = "HEALTHY" ] && command -v relay_verdict_set >/dev/null 2>&1; then
   if [ "$RELAY_CRED_ROUTE" != door ] && ! command -v curl >/dev/null 2>&1; then
     relay_verdict_set "DEGRADED" "curl unavailable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\""
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_LATE:-0}" -eq 1 ]; then
+    relay_verdict_set "DEGRADED" "the relay did not answer the registration in ${RELAY_REG_LAST_SECS}s; it may have been made; one retry follows the mail read" " agent=\"$AGENT_NAME\""
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_FINAL_NO_ANSWER:-0}" -eq 1 ]; then
+    relay_verdict_set "REGISTER_FAILED" "the registration got no answer; it may have been made (if no other window runs as $(relay_verdict_value "$AGENT_NAME"): relay recover)" " agent=\"$AGENT_NAME\""
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ -n "${RELAY_REG_RETRY_REFUSED:-}" ]; then
+    relay_verdict_set "REGISTER_FAILED" "the first registration got no answer and the retry was refused ($RELAY_REG_RETRY_REFUSED)" " agent=\"$AGENT_NAME\""
   elif [ "$DAEMON_REACHABLE" = "0" ]; then
     relay_verdict_set "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$(relay_verdict_value "$HTTP_PORT")\""
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_MINT_REFUSED:-0}" -eq 1 ]; then
@@ -1573,6 +1662,28 @@ fi
 
 # --- Deliver pending messages (defined above: relay_deliver_pending_mail) ---
 relay_deliver_pending_mail
+
+# --- The registration retry after the mail read (as ruled) ---
+# The first register got no answer and no pre-mail time was left: ONE retry now, with the same key, on the margin.
+# Its result is only RAISED onto the verdict (a refusal ranks above a mail verdict, so none can hide it); a success
+# keeps the DEGRADED the slow first answer earned. The task and doorbell reads after it may then find no time left:
+# they say so.
+if [ "${RELAY_REG_LATE:-0}" -eq 1 ]; then
+  RELAY_REG_LATE=0
+  if relay_budget_for "the registration retry after the mail read" 4 margin; then
+    RELAY_REG_RETRIES=$((RELAY_REG_RETRIES + 1))
+    relay_register_send
+  fi
+  relay_register_settle_facts
+  relay_register_take_reply
+  if [ -n "$RELAY_REG_RETRY_REFUSED" ]; then
+    command -v relay_verdict_raise >/dev/null 2>&1 && relay_verdict_raise "REGISTER_FAILED" "the first registration got no answer and the retry was refused ($RELAY_REG_RETRY_REFUSED)" " agent=\"$AGENT_NAME\""
+  elif [ "$RELAY_REG_FINAL_NO_ANSWER" -eq 1 ]; then
+    command -v relay_verdict_raise >/dev/null 2>&1 && relay_verdict_raise "REGISTER_FAILED" "the registration got no answer; it may have been made (if no other window runs as $(relay_verdict_value "$AGENT_NAME"): relay recover)" " agent=\"$AGENT_NAME\""
+  elif [ -n "${RELAY_AGENT_TOKEN:-}" ]; then
+    relay_say "[RELAY] registered after the mail read; the token is saved." stderr
+  fi
+fi
 
 # --- Deliver active tasks (parameter-bound) ---
 # Every field leaves sqlite3 HEX-encoded, so no byte of a title can forge a row or

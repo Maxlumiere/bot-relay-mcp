@@ -36,6 +36,7 @@
  */
 import * as readline from "readline/promises";
 import fs from "fs";
+import crypto from "crypto";
 import path from "path";
 import { withDeadline } from "../http-deadline.js";
 import { restrictToOwnerWindows } from "../fs-perms.js";
@@ -450,6 +451,10 @@ export async function run(argv: string[]): Promise<number> {
     "  Ask the hub's operator for it (the hub keeps it at <relay instance dir>/secrets/mint.secret and never\n" +
     "  prints it), save it to a file readable only by you, then re-run with --secret-file PATH.\n";
 
+  // The keyed mint (as ruled): this first mint carries a registration key, kept in this process's memory only (never
+  // a file, never argv). A register that got no decision is sent again with the SAME key (registerWithRetry), so the
+  // hub re-issues the never-used token of the row a lost reply made, instead of refusing the name.
+  const registrationKey = crypto.randomBytes(32).toString("base64url");
   const attemptRegister = async (): Promise<{
     status: number;
     body: any;
@@ -477,6 +482,7 @@ export async function run(argv: string[]): Promise<number> {
               name: agentName!,
               role: args.role,
               capabilities: args.capabilities,
+              registration_recovery: registrationKey,
             },
           },
         }),
@@ -496,10 +502,34 @@ export async function run(argv: string[]): Promise<number> {
     });
   };
 
+  /**
+   * One register, sent again (at most twice, the same key) while it got NO decision: the request failed or timed out
+   * (no answer), an HTTP 5xx, CONCURRENT_UPDATE, or a 2xx body holding neither a token, an error nor a success. Any
+   * other answer is a decision. A request that failed with no retry left throws its failure.
+   */
+  let retriesLeft = 2; // per process, across the 401 prompt's second register too
+  const registerWithRetry = async (): Promise<{ status: number; body: any }> => {
+    for (;;) {
+      let r: { status: number; body: any };
+      try {
+        r = await attemptRegister();
+      } catch (err) {
+        if (retriesLeft-- > 0) continue;
+        throw err;
+      }
+      const b = r.body ?? {};
+      const decided =
+        r.status < 500 &&
+        b.error_code !== "CONCURRENT_UPDATE" &&
+        (typeof b.agent_token === "string" || typeof b.success === "boolean" || typeof b.error_code === "string" || r.status === 401 || b.auth_error === true);
+      if (decided || retriesLeft-- <= 0) return r;
+    }
+  };
+
   // --- Step 4: register (handle 401 → prompt for secret → retry once) ---
   let result: { status: number; body: any };
   try {
-    result = await attemptRegister();
+    result = await registerWithRetry();
   } catch (err) {
     process.stderr.write(
       `relay pair: register_agent request failed: ${err instanceof Error ? err.message : String(err)}\n`
@@ -519,7 +549,7 @@ export async function run(argv: string[]): Promise<number> {
       return 1;
     }
     try {
-      result = await attemptRegister();
+      result = await registerWithRetry();
     } catch (err) {
       process.stderr.write(
         `relay pair: retry after secret failed: ${err instanceof Error ? err.message : String(err)}\n`

@@ -299,11 +299,18 @@ export async function run(argv: string[]): Promise<number> {
         }
         if (toolArgs === null || typeof toolArgs !== "object" || Array.isArray(toolArgs)) return fail("--args-json must be a JSON object");
         // Credentials never ride argv: they come from this process's environment (and the secret from its file).
-        if (["agent_token", "recovery_token", "mint_secret", "http_secret"].some((k) => k in toolArgs)) return fail("--args-json must not carry a credential (it comes from the environment)");
+        if (["agent_token", "recovery_token", "mint_secret", "http_secret", "registration_recovery"].some((k) => k in toolArgs)) return fail("--args-json must not carry a credential (it comes from the environment)");
         if (a.withRecovery) {
           const rec = process.env.RELAY_RECOVERY_TOKEN;
           if (!rec) return fail("--with-recovery-token: RELAY_RECOVERY_TOKEN is not set");
           toolArgs = { ...toolArgs, recovery_token: rec };
+        } else if (tool === "register_agent" && process.env.RELAY_REGISTRATION_KEY) {
+          // The client's registration key (a first mint's retry proof) comes from the environment, never argv, and only
+          // for a register; never beside a recovery. A malformed key sends nothing.
+          const key = process.env.RELAY_REGISTRATION_KEY;
+          const { REGISTRATION_KEY_PATTERN } = await import("../types.js"); // the server's own pattern (loaded only here)
+          if (!REGISTRATION_KEY_PATTERN.test(key)) return fail("RELAY_REGISTRATION_KEY is not 43 base64url characters: nothing was sent");
+          toolArgs = { ...toolArgs, registration_recovery: key };
         }
         agentName = typeof toolArgs.name === "string" ? toolArgs.name : typeof toolArgs.agent_name === "string" ? toolArgs.agent_name : "";
         if (!AGENT_RE.test(agentName)) agentName = "unnamed";
