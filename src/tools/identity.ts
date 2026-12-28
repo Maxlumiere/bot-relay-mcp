@@ -141,7 +141,44 @@ export function deriveObservedCliProfile(name: string, input: RegisterAgentInput
   void trackProfileProbe(probeAgentProfile(input.agent_pid, input.agent_pid_start ?? null).then(land));
 }
 
+/**
+ * The keyed mint: a registration key with force=true, or with on_name_collision "suffix",
+ * is refused as VALIDATION before the registration is changed (a valid token's use is stamped first). A suffix retry
+ * would make ANOTHER identity; a force is a takeover, not a retry. Returns the refusal's text, or null. Shared by the
+ * dispatcher (a retry refused at the token check) and the handler (a new name, or a caller whose token passed).
+ */
+export function keyedMintConflict(args: { registration_recovery?: unknown; force?: unknown; on_name_collision?: unknown } | null | undefined): string | null {
+  if (!args || typeof args.registration_recovery !== "string") return null;
+  if (args.force === true) return "registration_recovery cannot be combined with force=true: a keyed retry repeats the first register, it never takes a name over.";
+  if (args.on_name_collision === "suffix") return 'registration_recovery cannot be combined with on_name_collision "suffix": a retry must not make another identity.';
+  return null;
+}
+
+/** A keyed retry repeats the first register: which of role, capabilities, class and managed differs (or null). */
+function keyedRetryDifference(row: { role: string; capabilities?: string | null; class?: string | null; managed?: number | null }, input: RegisterAgentInput): string | null {
+  if (row.role !== input.role) return "role";
+  let stored: string[] = [];
+  try {
+    stored = JSON.parse(row.capabilities ?? "[]") as string[];
+  } catch {
+    stored = [];
+  }
+  if (JSON.stringify([...stored].sort()) !== JSON.stringify([...input.capabilities].sort())) return "capabilities";
+  if ((row.class ?? null) !== (input.class ?? null)) return "class";
+  if ((row.managed ? 1 : 0) !== (input.managed ? 1 : 0)) return "managed";
+  return null;
+}
+
+function validationReply(error: string) {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify({ success: false, error, error_code: ERROR_CODES.VALIDATION }, null, 2) }],
+    isError: true,
+  };
+}
+
 export function handleRegisterAgent(input: RegisterAgentInput) {
+  const keyConflict = keyedMintConflict(input);
+  if (keyConflict) return validationReply(keyConflict);
   // v2.1 Phase 4b.1 v2: capture the pre-transition auth_state so we can
   // surface `recovery_completed: true` in the response. The source of truth
   // is the atomic transition inside registerAgent (CAS-gated) — this read is
@@ -199,12 +236,22 @@ export function handleRegisterAgent(input: RegisterAgentInput) {
   //     exists yet, by definition no concurrent session.
   //   - force=true: explicit operator opt-in.
   const EXEMPT_AUTH_STATES = new Set(["recovery_pending", "legacy_bootstrap"]);
+  // The keyed mint retry: the dispatcher verified this name's registration key (src/server.ts keyedRetry). The
+  // "holder" of the live session is the same client retrying a lost reply, so the collision check is skipped; the
+  // retry must repeat the first register's role, capabilities, class and managed.
+  const keyedRetry = requestedRow ? currentContext().verifiedMintKey : undefined;
+  if (keyedRetry && requestedRow) {
+    const differs = keyedRetryDifference(requestedRow, input);
+    if (differs) {
+      return validationReply(`A registration retry with registration_recovery must repeat the first register: its ${differs} differs. Nothing was changed.`);
+    }
+  }
   // v2.26 auto-suffix: `effectiveName` is the name we actually register — the
   // requested name unless it is actively held AND the caller opted into
   // on_name_collision="suffix", in which case a relay-assigned `<name>-N`.
   let effectiveName = input.name;
   let assignedSuffix = false;
-  if (!input.force && requestedRow && !EXEMPT_AUTH_STATES.has(requestedRow.auth_state ?? "active")) {
+  if (!keyedRetry && !input.force && requestedRow && !EXEMPT_AUTH_STATES.has(requestedRow.auth_state ?? "active")) {
     // isNameActivelyHeld is the SSOT active-held triple (session_id + last_seen
     // freshness + active status), NOT the `status` column. resolveAvailableInstanceName
     // uses the SAME predicate for reuse, so the suffix path can never disagree
@@ -345,9 +392,34 @@ export function handleRegisterAgent(input: RegisterAgentInput) {
         // handler runs, so the PID write inherits the existing name-auth.
         host_shell_pids: input.host_shell_pids,
         host_id: input.host_id,
+        // The keyed mint: on a new name the client's key becomes the handle; on a verified retry the re-issue is a CAS
+        // on what the dispatcher verified.
+        registrationKey: input.registration_recovery,
+        keyedRetry,
       }
     );
   } catch (err) {
+    // The keyed mint retry lost its compare-and-swap: another retry with this key re-issued first, or the row was
+    // used, rotated or revoked since the key was verified. The registration was not changed; one reply, no token.
+    if (keyedRetry && err instanceof ConcurrentUpdateError) {
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                success: false,
+                error: `The registration retry for "${input.name}" was not applied: the registration changed after its key was checked (another retry, a token use, a rotation or a revoke). No token was issued.`,
+                error_code: ERROR_CODES.CONCURRENT_UPDATE,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+        isError: true,
+      };
+    }
     // ADR-0012 — a force TAKEOVER lost its compare-and-swap (another relaunch
     // won, or the row went live). Surface a DISTINCT code so the client re-reads
     // + warns LOUDLY, never retry-force, never come up mute.

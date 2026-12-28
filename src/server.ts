@@ -56,8 +56,11 @@ import {
   ExpandCapabilitiesSchema,
   SetDashboardThemeSchema,
   PeekInboxVersionSchema,
+  REGISTRATION_KEY_PATTERN,
 } from "./types.js";
+import type { AgentRecord } from "./types.js";
 import {
+  keyedMintConflict,
   handleRegisterAgent,
   handleDiscoverAgents,
   handleUnregisterAgent,
@@ -72,6 +75,7 @@ import { runAuthorized } from "./authorization-scope.js";
 import { defaultTokenStore } from "./token-store.js";
 import { hostOnly } from "./url-host.js";
 import { getDb, logAudit, getAuthGeneration, abandonPrecondition, checkAndRecordRateLimit, getAgentAuthData, getAgents, resolveAgentByTokenVerdict, explicitCallerCacheGetVerdict, explicitCallerCachePut, markAgentAuthenticated } from "./db.js";
+import { KEYED_RETRY_WINDOW_MS } from "./db.js";
 import { AuthStampBusyError } from "./db.js";
 import { loadConfig } from "./config.js";
 import { log } from "./logger.js";
@@ -408,7 +412,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
         description:
           "Register this terminal as a named agent so other agents can address it.\n\n" +
           "When to use: call this first thing in any session that needs to send/receive messages, post tasks, or join channels. Idempotent upsert, safe to call again on reconnect. The SessionStart hook (`hooks/check-relay.sh`) typically calls it for you.\n\n" +
-          "Behavior: creates or updates the agent row keyed by `name`. First registration mints a fresh agent_token (returned ONCE, store it in `RELAY_AGENT_TOKEN`). Re-registering preserves the existing token unless `recovery_token` is presented (v2.1 Phase 4b.1 v2 recovery flow). Capabilities are immutable on re-register (v1.7.1), use `expand_capabilities` for additive changes.\n\n" +
+          "Behavior: creates or updates the agent row keyed by `name`. First registration mints a fresh agent_token (returned ONCE, store it in `RELAY_AGENT_TOKEN`). Re-registering preserves the existing token unless `recovery_token` is presented (v2.1 Phase 4b.1 v2 recovery flow), or a new name's never-used registration is retried with its own `registration_recovery` key (see that field). Capabilities are immutable on re-register (v1.7.1), use `expand_capabilities` for additive changes.\n\n" +
           "Returns: `{ success: true, agent: AgentWithStatus, protocol_version, message }`. First-time registration also includes `agent_token` (shown ONCE — store in `RELAY_AGENT_TOKEN`) and `auth_note`. If the request asked for capabilities that differ from the stored set, `capabilities_note` explains the immutability. If queued auto-routed tasks were assigned at register time, `auto_assigned_tasks: { task_id, title, priority }[]` lists them. Successful recovery flow includes `recovery_completed: true`.\n\n" +
           "Errors: `AUTH_FAILED` (recovery_pending row presented without recovery_token), `RECOVERY_REQUIRED` (token rejected, present recovery_token), `INVALID_INPUT` (name/role/capabilities malformed), `RATE_LIMITED`.",
         inputSchema: zodToJsonSchema(RegisterAgentSchema),
@@ -436,9 +440,9 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
       {
         name: "abandon_registration",
         description:
-          "Self-clean YOUR OWN botched (orphaned) registration when you lost the agent_token before ever authenticating — e.g. a curl/script caller truncated the register response. Authenticated by the one-time `registration_recovery` handle returned in the register_agent response (NOT the lost token), so it needs no auth token.\n\n" +
+          "Self-clean YOUR OWN botched (orphaned) registration when you lost the agent_token before ever authenticating — e.g. a curl/script caller truncated the register response. Authenticated by the one-time `registration_recovery` handle returned in the register_agent response, or by your own key if you sent one as `registration_recovery` (NOT the lost token), so it needs no auth token.\n\n" +
           "When to use: you registered but never captured/used the token, and the row is now an orphan you can't unregister (unregister needs the token you lost). NOT for a live agent that lost its token mid-session — that agent has authenticated, so this is refused; use `rotate_token` / `relay recover` instead.\n\n" +
-          "Behavior: verifies the `registration_recovery` handle (bcrypt, name-scoped, one-time, TTL-bound) and — ONLY if the target row has NEVER authenticated (the keystone) — deletes it, bumps the auth generation, and fires an `agent.unregistered` webhook. The keystone is re-asserted inside the DELETE, so it can never reach a working agent (a row that authenticates between check and delete is left intact) — the safe, self-serve alternative to the operator kill endpoint. Orphans are also auto-GC'd after ~30min (never-authed + session-less + older than the orphan TTL) as a backstop.\n\n" +
+          "Behavior: verifies the `registration_recovery` handle (bcrypt, name-scoped, one-time, TTL-bound) and — ONLY if the target row has NEVER authenticated (the keystone) — deletes it, bumps the auth generation, and fires an `agent.unregistered` webhook. The keystone is re-asserted inside the DELETE, so it can never reach a working agent (a row that authenticates between check and delete is left intact) — the safe, self-serve alternative to the operator kill endpoint. Nothing else removes an orphan: there is no automatic cleanup, so a never-used registration stays (session-less, harmless) until it is abandoned, unregistered or recovered.\n\n" +
           "Returns: `{ success, name, abandoned }`. Errors (AUTH_FAILED): agent has authenticated (not an orphan), invalid/expired handle, or no such registration.",
         inputSchema: zodToJsonSchema(AbandonRegistrationSchema),
       },
@@ -1089,13 +1093,15 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
    * receives a token"). Every register_agent path that issues a token with NO credential bound to the row
    * calls this: `create` (a new name) and `legacy` (a pre-v1.7 row with no token hash). Over HTTP the caller
    * must present the instance's registration secret; stdio is out of scope. SYNC (readFileSync +
-   * timingSafeEqual, src/mint-gate.ts): no await between it and the handler's write. A refusal is tool-level
+   * timingSafeEqual, src/mint-gate.ts): on the create and legacy paths no await sits between it and the handler's
+   * write. On the keyed retry (`retry`) the key's compare DOES await after it; the re-issue is guarded by the CAS on
+   * the verified handle and token hashes in registerAgent, not by the absence of an await. A refusal is tool-level
    * (MINT_SECRET_REQUIRED), audited by the dispatcher's bounded rejection audit, and spends the source's mint
    * budget. Returns null when allowed. The other token-issuing paths carry a credential bound to the row
    * (a recovery token, the agent's own token) or an authenticated capability (admin rotate, revoke with
    * recovery, spawn_agent): tests/pr-d-mint-gate.test.ts enumerates them.
    */
-  function mintGateRefusal(claimedName: string, kind: "create" | "legacy"): any | null {
+  function mintGateRefusal(claimedName: string, kind: "create" | "legacy" | "retry"): any | null {
     const ctx = currentContext();
     const gate = checkMintGate(ctx.transport, ctx.presentedSecret);
     if (gate.ok) return null;
@@ -1103,7 +1109,12 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     // The full cause (a path, a uid, mode or SID) goes to the daemon's own log, bounded by the refusal budget above;
     // the reply carries only the generic detail (ADR-0052 PR2).
     if (gate.reason === "unavailable") log.warn(`[mint] refused a new-name register: ${gate.cause}`);
-    const what = kind === "create" ? `Registering a NEW agent name ("${claimedName}")` : `Re-registering the pre-v1.7 agent "${claimedName}" (it has no token yet)`;
+    const what =
+      kind === "create"
+        ? `Registering a NEW agent name ("${claimedName}")`
+        : kind === "retry"
+          ? `Retrying the registration of "${claimedName}" with its registration key`
+          : `Re-registering the pre-v1.7 agent "${claimedName}" (it has no token yet)`;
     return authError(
       `${what} over HTTP requires this relay's registration secret: ${gate.detail}. Clients send it as the ` +
         `X-Relay-Secret header, read at use time from <relay instance dir>/secrets/mint.secret. Update the relay ` +
@@ -1112,6 +1123,41 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
       ERROR_CODES.MINT_SECRET_REQUIRED,
       `mint_secret_${gate.reason}`,
     );
+  }
+
+  /**
+   * The keyed mint retry, reached only after the token check refused with a decided verdict.
+   * Returns undefined when this is not a keyed retry: no key, a malformed key, a row outside the bounds, or a key that
+   * does not verify; the caller then gives today's reply. Otherwise this call's answer:
+   *   - key + force, or key + on_name_collision "suffix": VALIDATION (a suffix retry would make another identity);
+   *   - the mint gate's refusal (the retry issues a token bound to nothing but the key, as a create does);
+   *   - a throttled or busy compare: the undecided reply;
+   *   - a verified key: allowed, with the evidence in the request context for registerAgent's CAS.
+   * Bounds, all on the row read before the await: auth_state exactly "active" (rotation_grace reaches this code too),
+   * never established, a handle stored and not expired, created under 10 minutes ago. Then the mint gate, then the
+   * pooled, throttled compare. The key is never echoed.
+   */
+  async function keyedRetry(claimedName: string, args: any, existing: AgentRecord): Promise<any | null | undefined> {
+    const key = typeof args?.registration_recovery === "string" ? args.registration_recovery : null;
+    if (!key) return undefined;
+    const conflict = keyedMintConflict(args);
+    if (conflict) return authError(conflict, ERROR_CODES.VALIDATION, "keyed_mint_conflict");
+    if (!REGISTRATION_KEY_PATTERN.test(key)) return undefined;
+    const handleHash = existing.registration_recovery_hash ?? null;
+    if (existing.auth_state !== "active" || existing.established_at || !handleHash) return undefined;
+    const now = Date.now();
+    const expires = existing.registration_recovery_expires_at ? new Date(existing.registration_recovery_expires_at).getTime() : NaN;
+    if (!(expires > now)) return undefined;
+    if (!(now - new Date(existing.created_at).getTime() < KEYED_RETRY_WINDOW_MS)) return undefined;
+    const refusal = mintGateRefusal(claimedName, "retry");
+    if (refusal) return refusal;
+    const v = await verifySecretHash(claimedName, handleHash, key);
+    if (v === "throttled" || v === "busy") return undecidedAuthError({ refused: v });
+    if (v !== "ok") return undefined;
+    const ctx = requestContext.getStore();
+    if (!ctx) return undefined; // nowhere to carry the evidence: no re-issue
+    ctx.verifiedMintKey = { handleHash, tokenHash: existing.token_hash ?? null, key };
+    return allow({ kind: "none", why: "keyed-retry" }); // registerAgent re-issues only by CAS on this evidence
   }
 
   /**
@@ -1139,6 +1185,8 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     //   recovery_pending   → require a valid recovery_token in args
     //   active             → standard re-register, valid token required
     if (toolName === "register_agent") {
+      const regCtx = requestContext.getStore();
+      if (regCtx) regCtx.verifiedMintKey = undefined;
       // Remote-privilege gate, REGISTER side (src/remote-privilege.ts): over HTTP, a request for a privileged
       // capability is refused unless the deployment is pure loopback (or the operator opted in). Before every
       // other register branch, so a bootstrap AND a re-register are both covered.
@@ -1223,6 +1271,11 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
       if (!result.ok) {
         const undecided = undecidedAuthError(result);
         if (undecided) return undecided;
+        // The keyed mint retry: only AFTER the token was refused with a decided verdict,
+        // so a valid token always wins and a wrong or stale one is ignored like a create ignores it. A key that does
+        // not verify (or a row outside the bounds) falls through to today's replies below.
+        const keyed = await keyedRetry(claimedName, args, existing);
+        if (keyed !== undefined) return keyed;
         // v2.1.3 I5: when the active row has a live session_id, a different
         // caller presenting a wrong (or missing) token is almost certainly
         // a name-collision attempt (two concurrent terminals claiming the

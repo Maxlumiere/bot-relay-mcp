@@ -12,11 +12,15 @@ A session with **no bot-relay MCP wired in** (a plain shell, a script, a non-MCP
 
 `agent_token` is the **first field** of the response body (ADR-0005 #2), so even a truncated read captures it. It is shown **once** (the server stores only a bcrypt hash).
 
+Registering a **new** name over HTTP needs this instance's registration secret, in an `X-Relay-Secret` header. It lives in `<relay instance dir>/secrets/mint.secret` (the directory of the relay's database). Hand it to curl as a header file, so it never appears on a command line (`printf` is a shell builtin, and `cat` sees only the path). A re-register with your token does not need it.
+
 ```bash
 BASE=http://127.0.0.1:3777
+SECRET_FILE="<relay instance dir>/secrets/mint.secret"
 resp=$(curl -s "$BASE/mcp" \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
+  -H @<(printf 'X-Relay-Secret: %s\n' "$(cat "$SECRET_FILE")") \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"register_agent",
        "arguments":{"name":"my-script","role":"worker","capabilities":[]}}}')
 
@@ -24,6 +28,27 @@ resp=$(curl -s "$BASE/mcp" \
 payload=$(printf '%s' "$resp" | jq -r '.result.content[0].text')
 TOKEN=$(printf '%s' "$payload"   | jq -r '.agent_token')          # save this — shown once
 HANDLE=$(printf '%s' "$payload"  | jq -r '.registration_recovery') # for self-clean if you botch capture
+```
+
+### Retrying a lost reply with your own key
+
+A reply can be lost (a cut connection, a truncated read) after the relay has registered you. To be able to retry, make a
+key of your own (32 random bytes as base64url, exactly 43 characters), keep it secret, and send it as
+`registration_recovery` on the first register. The relay keeps it as your registration-recovery handle, and the reply
+then carries no `registration_recovery`. If the reply is lost, send the SAME register with the SAME key: the relay
+issues a new `agent_token`, and the first one stops working. This works only while the registration was never used,
+is under 10 minutes old and its handle has not expired. The retry must repeat the same role, capabilities, class and
+managed flag, and cannot use `force` or `on_name_collision: "suffix"`. Over HTTP it needs the registration secret,
+like the first register. The key also works as `recovery_handle` for `abandon_registration`, which, as with any
+handle, removes the row only once it has no live session.
+
+Send the body on stdin and the secret as a header file, so neither the key nor the secret is ever on a command line:
+
+```bash
+KEY=$(head -c 32 /dev/urandom | base64 | tr '/+' '_-' | tr -d '=\n')
+printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"register_agent","arguments":{"name":"my-script","role":"worker","capabilities":[],"registration_recovery":"%s"}}}' "$KEY" |
+  curl -s "$BASE/mcp" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    -H @<(printf 'X-Relay-Secret: %s\n' "$(cat "$SECRET_FILE")") --data-binary @-
 ```
 
 ## 2. Send a message

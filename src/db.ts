@@ -3261,6 +3261,8 @@ export class AuthStampBusyError extends Error {
 
 /** ADR-0005 — orphan TTL (handle expiry + GC threshold). Default 30min (> any legit register→first-auth gap). Env: RELAY_ORPHAN_TTL_MINUTES. */
 const ORPHAN_TTL_DEFAULT_MINUTES = 30;
+/** The keyed mint retry's window: a registration created under 10 minutes ago. */
+export const KEYED_RETRY_WINDOW_MS = 10 * 60_000;
 function orphanTtlMs(): number {
   const raw = process.env.RELAY_ORPHAN_TTL_MINUTES;
   const n = raw !== undefined && raw !== "" ? Number(raw) : ORPHAN_TTL_DEFAULT_MINUTES;
@@ -5289,6 +5291,9 @@ export function mintAgentToken(
           "agent_status = 'offline', auth_state = 'active', " +
           "previous_token_hash = NULL, previous_token_lookup = NULL, rotation_grace_expires_at = NULL, " +
           "recovery_token_hash = NULL, revoked_at = NULL, " +
+          // The keyed mint: the operator's new token ENDS a never-established row's registration key, so a keyed
+          // retry can never replace it.
+          "registration_recovery_hash = NULL, registration_recovery_expires_at = NULL, " +
           "description = ? " +
           // SEC-20.T2 (Codex #315 R2 N1): a compare-and-set on what was READ. A revoke committed by another
           // process between the read above and this write must never be overwritten to 'active': the row must
@@ -5396,6 +5401,18 @@ export function registerAgent(
      * is no unconditional-force bypass left at the MCP surface.
      */
     expected_session_id?: string | null;
+    /**
+     * The keyed mint: the client's own registration key. On a FIRST register it is stored (hashed) as the
+     * registration-recovery handle in place of a server-made one, and no handle is returned. Ignored on a re-register.
+     */
+    registrationKey?: string;
+    /**
+     * The keyed mint retry: what the dispatcher verified (the handle hash the key matched, the token hash the row held
+     * then, and the key). The re-issue is the re-register UPDATE below with added predicates: the row still active,
+     * never established, carrying THAT handle and THAT token hash, the handle unexpired and the row under 10 minutes
+     * old. So of two retries at once exactly one re-issues; the other matches 0 rows (ConcurrentUpdateError).
+     */
+    keyedRetry?: { handleHash: string; tokenHash: string | null; key: string };
   } = {}
 ): { agent: AgentWithStatus; plaintext_token: string | null; auto_assigned: QueuedAssignment[]; registration_recovery: string | null; observed_gen: string } {
   const db = getDb();
@@ -5428,7 +5445,7 @@ export function registerAgent(
     // preserves observability on the legacy path + is harmless on the
     // enforced path (won't fire because the handler rejects first).
     const ageMinutes = (Date.now() - new Date(existing.last_seen).getTime()) / 60_000;
-    if (ageMinutes < 10 && existing.session_id && !options.force) {
+    if (ageMinutes < 10 && existing.session_id && !options.force && !options.keyedRetry) {
       log.warn(
         `[register] agent "${name}" had an online session (${existing.session_id}) ` +
         `within the last 10 minutes. Its session is being rotated to a new UUID by this register call. ` +
@@ -5450,7 +5467,10 @@ export function registerAgent(
     let newRecoveryHash: string | null = existing.recovery_token_hash ?? null;
     let newRevokedAt: string | null = existing.revoked_at ?? null;
 
-    if (existingState === "legacy_bootstrap" || existingState === "recovery_pending") {
+    // The keyed mint retry joins this branch: a new token (the first one dies with this write) on an active row, whose
+    // recovery_token_hash and revoked_at are already NULL. The key (the handle) stays.
+    const keyed = options.keyedRetry;
+    if (existingState === "legacy_bootstrap" || existingState === "recovery_pending" || keyed) {
       plaintext_token = generateToken();
       newHash = hashToken(plaintext_token);
       newAuthState = "active";
@@ -5543,7 +5563,11 @@ export function registerAgent(
       "signal_received_at = NULL, signal_kind = NULL, server_version = ?, " +
       "cli_profile = COALESCE(?, cli_profile), cli_profile_observed = NULL, cli_profile_observed_gen = ? " +
       "WHERE name = ? AND auth_state = ? AND token_hash IS ? AND recovery_token_hash IS ?" +
-      (applySessionCas ? " AND session_id IS ?" : "");
+      (applySessionCas ? " AND session_id IS ?" : "") +
+      (keyed
+        ? " AND established_at IS NULL AND registration_recovery_hash IS ? AND registration_recovery_expires_at > ? AND created_at > ?"
+        : "");
+    const keyedNow = Date.now();
     const r = db.prepare(reregisterSql).run(
       role, timestamp, newHash,
       // ADR-0003: rotate the lookup digest only when a NEW token was issued;
@@ -5557,8 +5581,13 @@ export function registerAgent(
       // profile an earlier register established.
       normalizeCliProfile(options.cli_profile),
       observed_gen,
-      name, existingState, existing.token_hash, casRecoveryHash,
-      ...(applySessionCas ? [options.expected_session_id ?? null] : [])
+      // The keyed retry pins auth_state 'active' and the token hash the DISPATCHER read before its awaited compare
+      // (not this function's fresh read, which a concurrent retry may already have moved).
+      name, keyed ? "active" : existingState, keyed ? keyed.tokenHash : existing.token_hash, casRecoveryHash,
+      ...(applySessionCas ? [options.expected_session_id ?? null] : []),
+      ...(keyed
+        ? [keyed.handleHash, new Date(keyedNow).toISOString(), new Date(keyedNow - KEYED_RETRY_WINDOW_MS).toISOString()]
+        : [])
     );
     if (r.changes !== 1) {
       if (applySessionCas) {
@@ -5599,8 +5628,10 @@ export function registerAgent(
     // the registrant can abandon its OWN botched registration (lost token)
     // without the destructive operator endpoint. Stored bcrypt-hashed with a
     // short TTL; retired on first successful auth (markAgentAuthenticated).
-    registration_recovery = generateToken();
-    const regRecoveryHash = hashToken(registration_recovery);
+    // The keyed mint: a client that sent its own key keeps it as the handle, and gets none back (a handle in the
+    // reply then means "your key was not used").
+    if (!options.registrationKey) registration_recovery = generateToken();
+    const regRecoveryHash = hashToken(options.registrationKey ?? registration_recovery!);
     const regRecoveryExpiresAt = new Date(Date.now() + orphanTtlMs()).toISOString();
     const id = uuidv4();
     const description = options.description ?? null;
@@ -5670,7 +5701,10 @@ export function registerAgent(
   // branches converge here: re-register sets plaintext_token (null when the token
   // was preserved → skipped), first-registration sets both token + recovery.
   // Never before commit; a failed re-register plants no throwaway.
-  registerPersistedSecret(name, plaintext_token, registration_recovery);
+  // The keyed mint: the client's key is a persisted secret too, registered at the first mint AND at every re-issue,
+  // so it never ages out of the registry's window while it can still re-issue.
+  const persistedKey = !existing ? options.registrationKey ?? null : options.keyedRetry?.key ?? null;
+  registerPersistedSecret(name, plaintext_token, registration_recovery, persistedKey);
   return { agent: agentWithStatus, plaintext_token, auto_assigned, registration_recovery, observed_gen };
 }
 
@@ -5923,7 +5957,9 @@ export function rotateAgentTokenAdmin(
     if (graceSec === 0) {
       const r = db
         .prepare(
-          "UPDATE agents SET token_hash = ?, token_lookup = ?, previous_token_lookup = NULL " +
+          "UPDATE agents SET token_hash = ?, token_lookup = ?, previous_token_lookup = NULL, " +
+            // The keyed mint: an admin rotation ends the registration key.
+            "registration_recovery_hash = NULL, registration_recovery_expires_at = NULL " +
             "WHERE name = ? AND auth_state = 'active' AND managed = 1"
         )
         .run(newHash, computeTokenLookup(newPlaintextToken), targetName);
@@ -5946,7 +5982,9 @@ export function rotateAgentTokenAdmin(
              previous_token_hash = token_hash,
              previous_token_lookup = token_lookup,
              auth_state = 'rotation_grace',
-             rotation_grace_expires_at = ?
+             rotation_grace_expires_at = ?,
+             registration_recovery_hash = NULL,
+             registration_recovery_expires_at = NULL
            WHERE name = ?
              AND auth_state = 'active'
              AND managed = 1`
@@ -5970,7 +6008,8 @@ export function rotateAgentTokenAdmin(
 
   const r = db
     .prepare(
-      "UPDATE agents SET token_hash = ?, token_lookup = ?, previous_token_lookup = NULL " +
+      "UPDATE agents SET token_hash = ?, token_lookup = ?, previous_token_lookup = NULL, " +
+        "registration_recovery_hash = NULL, registration_recovery_expires_at = NULL " +
         "WHERE name = ? AND auth_state = 'active' AND managed = 0"
     )
     .run(newHash, computeTokenLookup(newPlaintextToken), targetName);
@@ -6066,7 +6105,9 @@ export function revokeAgentToken(
   const r = db.prepare(
     "UPDATE agents " +
     "SET auth_state = ?, revoked_at = ?, recovery_token_hash = ?, " +
-    "    previous_token_hash = NULL, previous_token_lookup = NULL, rotation_grace_expires_at = NULL " +
+    "    previous_token_hash = NULL, previous_token_lookup = NULL, rotation_grace_expires_at = NULL, " +
+    // The keyed mint: a revoke ends the registration key.
+    "    registration_recovery_hash = NULL, registration_recovery_expires_at = NULL " +
     "WHERE name = ? AND auth_state IN ('active','legacy_bootstrap','recovery_pending','rotation_grace')"
   ).run(newState, revokedAt, recoveryHash, targetName);
   // ADR-0003: revoke keeps token_hash for forensics, so the token still

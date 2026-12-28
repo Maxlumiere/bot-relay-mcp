@@ -52,6 +52,10 @@ const REDACT_KEYS: ReadonlySet<string> = new Set([
   "secret",
   "X-From-Agent-Token",
   "plaintext_token",
+  // The keyed mint: the client's registration key, sent as register_agent's registration_recovery and as
+  // abandon_registration's recovery_handle. A replay must substitute its own 43-character key for the marker.
+  "registration_recovery",
+  "recovery_handle",
 ]);
 
 function isEnabled(): boolean {

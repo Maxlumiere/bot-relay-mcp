@@ -200,7 +200,7 @@ describe("v2.4.4 — tool description quality", () => {
     // (gitleaks generic-api-key) reads a 64-hex value under a token-named
     // key (revoke_token, rotate_token, ...) as a credential.
     const EXPECTED_HASHES: Record<string, string> = {
-      abandon_registration: "sha256:662bb7435196f3e0fffc02505fd9bc43cba39474fdf789cffd797494b0d0fac9",
+      abandon_registration: "sha256:cd678049086a5c02f351fc39b003504b7bcd5fb609de76cd75dcd1028155dabb",
       broadcast: "sha256:0745f040a35264b317b13c72a24f2cc57f12d741c67b100f978b377806fc49e0",
       create_channel: "sha256:fe2f8015af0266fb60327c65619542a0be390fbde2f283bb19b7073fc7caef90",
       delete_webhook: "sha256:8555c101cfd3ef543296068a0ff9afcc8b0dc22c87d3d5c4f70d0c226fda2da1",
@@ -222,7 +222,7 @@ describe("v2.4.4 — tool description quality", () => {
       post_task_auto: "sha256:f227175138d36cc2117dc77bbadafc2d151a33d0533996a2beb572192091a535",
       post_to_capability: "sha256:add2c4bcf0d20624269cde691d2c84fafb5e493caaa446192e86fde41d421247",
       post_to_channel: "sha256:593b795f55ccd34c8d3cc668f91bc64c6a4be27f79827b09b3895ccea37e59b2",
-      register_agent: "sha256:43f3d8cb5b37ffcf8f089e23727ee2110cc792938699f04ea6cc0623e74b7128",
+      register_agent: "sha256:1bbf0c217e8d162e5b551e9c15c4e526213f0c29d906d2c6f3fdceb454ae8911", // a re-register keeps the token unless recovery_token, or a keyed retry of a new name
       register_task_schema: "sha256:e033e4e0ea0dadb8b391291ec65103a28e175eec029adc8935baa25bbda795d4",
       register_webhook: "sha256:6b0658cc0171525b8db84104342590aa65620df4f2a7bc5d03471bdd0aace0a5",
       report_liveness: "sha256:c61b8f3e87295bd0b76070a180b3b7fbdb5f4a19fdc7efbf07d52c67b70421ba",

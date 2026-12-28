@@ -44,6 +44,7 @@ export type AuthVerdict =
         | "new-name"
         | "legacy-migration"
         | "recovery-cas"
+        | "keyed-retry"
         | "abandon-precondition"
         | "abandon-cas"
         | "no-auth-tool"
