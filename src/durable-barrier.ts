@@ -513,12 +513,28 @@ export function walSyncPrimitive(dbPath: string, opts: WalPrimitiveOptions = {})
   let closed = false;
   /** A completed close, or the exit's: reopen() refuses. */
   let closedForGood = false;
+  /**
+   * A close that COMPLETED (the wait loop ended with BUSY at 0): from then on close() is true and idle() is true, whatever
+   * BUSY reads (a thread terminate() killed between raising BUSY and its finally leaves it at 1 for ever). Not
+   * closedForGood: the exit's close sets that on a close that was refused, with the sync still running.
+   */
+  let completed = false;
   let nextId = 0;
   const pending = new Map<number, { x: Handle; resolve: () => void; reject: (e: Error) => void }>();
+  // The number is given up FIRST, then closed ONCE. A failed close is logged and never retried, never thrown: after a
+  // close the OS may hand the same number to the next open (MEASURED), so a second close could close another file,
+  // in this process possibly one of SQLite's. Not thrown: a caller (the close, the thread's message handler) must go
+  // on to its own end (terminate the thread; reject the waiter).
   const closeFd = (x: Handle) => {
     if (x.fd < 0) return;
-    fs.closeSync(x.fd);
+    const fd = x.fd;
     x.fd = -1;
+    try {
+      fs.closeSync(fd);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code ?? "unknown";
+      log.warn(`[durable] closing the -wal handle failed (${code}); it is not closed again: its number may already name another file`);
+    }
   };
   const release = (x: Handle) => {
     if (x.retired && x.outstanding === 0) {
@@ -593,7 +609,7 @@ export function walSyncPrimitive(dbPath: string, opts: WalPrimitiveOptions = {})
       });
     },
     idle(): boolean {
-      return Atomics.load(ctl, 0) === 0;
+      return completed || Atomics.load(ctl, 0) === 0;
     },
     reopen(): boolean {
       // After a close past its bound (nothing was closed: the handle and the thread are as they were): accept syncs
@@ -608,6 +624,7 @@ export function walSyncPrimitive(dbPath: string, opts: WalPrimitiveOptions = {})
     },
     close(waitMs = closeWaitMs, final = false): boolean {
       if (final) closedForGood = true;
+      if (completed) return true; // idempotent once it returned true
       if (!closed) {
         closed = true;
         Atomics.store(ctl, 1, 1);
@@ -621,6 +638,7 @@ export function walSyncPrimitive(dbPath: string, opts: WalPrimitiveOptions = {})
         Atomics.wait(ctl, 0, busy, left);
       }
       closedForGood = true;
+      completed = true;
       if (h) retire(h);
       for (const x of [...retired]) {
         x.outstanding = 0;

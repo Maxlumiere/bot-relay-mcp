@@ -24,7 +24,7 @@ delete process.env.RELAY_AGENT_TOKEN;
 delete process.env.RELAY_AGENT_NAME;
 
 const dbm = await import("../src/db.js");
-const { DurabilityBarrier, DurabilityError, DEFAULT_DEADLINE_MS, DEFAULT_CATCH_UP_MS, gateRequest } = await import("../src/durable-barrier.js");
+const { DurabilityBarrier, DurabilityError, DEFAULT_DEADLINE_MS, DEFAULT_CATCH_UP_MS, gateRequest, getProcessBarrier } = await import("../src/durable-barrier.js");
 const { installCommitAccounting } = await import("../src/commit-accounting.js");
 const { startDaemonDurability } = await import("../src/daemon-durability.js");
 const { requestContext } = await import("../src/request-context.js");
@@ -216,17 +216,31 @@ describe("the barrier core (§2.2) and its failure policy (§2.7, row 13)", () =
     expect(b.state()).toBe("closed");
   });
 
-  it("THE LATCH with TWO syncs in flight: the first fails, the second (already queued) SUCCEEDS: durableSeq does not move and its waiter rejects", async () => {
+  it("THE LATCH with TWO syncs in flight: the first fails, the second (already queued) SUCCEEDS: durableSeq does not move and its waiter rejects", { timeout: 15_000 }, async () => {
     const errors = vi.spyOn(log, "error").mockImplementation(() => undefined);
     cleanups.push(() => errors.mockRestore());
     let seq = 1;
-    const { b, st } = barrierWith({ seq: () => seq, deadlineMs: 200 });
+    // The waiter's deadline timer and the in-flight sync's overdue timer have the same length and start a moment apart:
+    // the second sync starts only once the in-flight one is overdue. The FIRST seq read (start(), before it makes its
+    // timer) holds 10 ms, so the two timers are always 10 ms apart, and the row waits for the second sync.
+    let held = false;
+    const seqFn = () => {
+      if (!held) {
+        held = true;
+        const end = Date.now() + 10;
+        while (Date.now() < end) {
+          /* hold the window open */
+        }
+      }
+      return seq;
+    };
+    const { b, st } = barrierWith({ seq: seqFn, deadlineMs: 1_500 });
     void settled(b.durable(1));
-    await until(() => b.stats().deadlineFailures === 1, 2_000, "the first sync overdue");
+    await until(() => b.stats().deadlineFailures === 1, 5_000, "the first sync overdue");
     await tick();
     seq = 2;
     const second = settled(b.durable(2));
-    expect(st.calls.length).toBe(2);
+    await until(() => st.calls.length === 2, 5_000, "the second sync, once the first is overdue");
     st.calls[0].reject(fsyncFailed());
     await tick();
     st.calls[1].resolve();
@@ -1184,6 +1198,160 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     };
     dbm.closeDb();
     expect(order).toEqual(["barrier closed", "connection closed"]);
+  });
+
+  /** A started daemon barrier on the real primitive, one sync done (its thread exists), that thread and its control buffer. */
+  async function syncedBarrier(db: any): Promise<{ d: ReturnType<typeof startDaemonDurability>; ctl: Int32Array; exited: Promise<void> }> {
+    const threads: { worker: any; ctl: Int32Array }[] = [];
+    const d = startDaemonDurability(db, { primitive: { _onThreadForTests: (worker: unknown, ctl: Int32Array) => threads.push({ worker, ctl }) } } as never);
+    db.prepare(`CREATE TABLE synced_${Math.random().toString(36).slice(2, 8)} (x)`).run();
+    await d.barrier.durable(d.accounting!.commitSeq());
+    expect(threads.length, "precondition: the sync thread exists").toBe(1);
+    const exited = new Promise<void>((r) => threads[0]!.worker.once("exit", () => r()));
+    return { d, ctl: threads[0]!.ctl, exited };
+  }
+  async function withinMs<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => (t = setTimeout(() => reject(new Error(`timed out after ${ms} ms waiting for: ${what}`)), ms)));
+    try {
+      return await Promise.race([p, late]);
+    } finally {
+      clearTimeout(t);
+    }
+  }
+  /**
+   * A one-shot failure: the FIRST fs.closeSync of a descriptor on the -wal's inode throws EIO WITHOUT closing it; every
+   * other close is real. A cleanup closes the descriptor it left open. Counts the calls for that descriptor's number.
+   */
+  function walCloseFailsOnce(walPath: string): { failedFd: () => number; callsForFd: () => number } {
+    const wal = fs.statSync(walPath);
+    const realClose = fs.closeSync.bind(fs);
+    let failedFd = -1;
+    let calls = 0;
+    const spy = vi.spyOn(fs, "closeSync").mockImplementation(((fd: number) => {
+      if (failedFd === -1) {
+        let isWal = false;
+        try {
+          const st = fs.fstatSync(fd);
+          isWal = st.ino === wal.ino && st.dev === wal.dev;
+        } catch {
+          /* not an open descriptor */
+        }
+        if (isWal) {
+          failedFd = fd;
+          calls++;
+          throw Object.assign(new Error("EIO: i/o error, close (planted)"), { code: "EIO" });
+        }
+      } else if (fd === failedFd) {
+        calls++;
+      }
+      realClose(fd);
+    }) as typeof fs.closeSync);
+    cleanups.push(() => {
+      spy.mockRestore();
+      if (failedFd !== -1) {
+        try {
+          realClose(failedFd); // the descriptor the planted failure left open (nothing else closed that number)
+        } catch {
+          /* already closed */
+        }
+      }
+    });
+    return { failedFd: () => failedFd, callsForFd: () => calls };
+  }
+  /** BUSY stuck at 1, as a thread terminate() killed between raising BUSY and its finally leaves it; back to 0 after. */
+  function plantStuckBusy(ctl: Int32Array): void {
+    Atomics.store(ctl, 0, 1);
+    cleanups.push(() => void Atomics.store(ctl, 0, 0));
+  }
+
+  it("A COMPLETED CLOSE STAYS COMPLETED: after closeDb() completed, a BUSY stuck at 1 does not matter: closeSync() is true at once and stop() returns at once", { timeout: 15_000 }, async () => {
+    const db = dbm.getDb() as any;
+    const { d, ctl, exited } = await syncedBarrier(db);
+    dbm.closeDb();
+    expect(dbm.peekDb(), "precondition: the close completed").toBeNull();
+    await withinMs(exited, 5_000, "the sync thread's exit (its finally could lower a BUSY planted before)");
+    plantStuckBusy(ctl);
+    let t0 = performance.now();
+    expect(d.barrier.closeSync(), "idempotent once it returned true").toBe(true);
+    expect(performance.now() - t0, "at once, not the 2 s close bound").toBeLessThan(500);
+    t0 = performance.now();
+    await d.stop(2_000);
+    expect(performance.now() - t0, "stop() does not spend its budget on the dead BUSY").toBeLessThan(500);
+  });
+
+  it("A COMPLETED CLOSE UNREGISTERS ITS STEP: a later closeDb() does not call that barrier's closeSync", { timeout: 15_000 }, async () => {
+    const db = dbm.getDb() as any;
+    const { d } = await syncedBarrier(db);
+    dbm.closeDb();
+    expect(dbm.peekDb(), "precondition: the close completed").toBeNull();
+    const spy = vi.spyOn(d.barrier, "closeSync");
+    cleanups.push(() => spy.mockRestore());
+    dbm.getDb();
+    dbm.closeDb();
+    expect(spy.mock.calls.length, "the finished barrier's before-close step is gone").toBe(0);
+  });
+
+  it("A NEWER BARRIER IS NOT CLEARED BY AN OLDER ONE: the first barrier's stop() after its closeDb() leaves the second as the process barrier; the second serves durable() and closes", { timeout: 15_000 }, async () => {
+    const first = await syncedBarrier(dbm.getDb() as any);
+    dbm.closeDb();
+    expect(dbm.peekDb(), "precondition: the first close completed").toBeNull();
+    const db2 = dbm.getDb() as any;
+    const second = startDaemonDurability(db2);
+    cleanups.push(() => second.stop(2_000));
+    expect(getProcessBarrier(), "precondition: the second is the process barrier").toBe(second.barrier);
+    await first.d.stop(2_000);
+    expect(getProcessBarrier(), "the first one's stop() leaves the second").toBe(second.barrier);
+    db2.prepare("CREATE TABLE second_barrier (x)").run();
+    const r = await settled(second.barrier.durable(second.accounting!.commitSeq()));
+    expect(r.ok, String((r as { e?: Error }).e)).toBe(true);
+    expect(() => dbm.closeDb()).not.toThrow();
+    expect(second.barrier.state()).toBe("closed");
+  });
+
+  it("THE -wal DESCRIPTOR'S CLOSE FAILS (EIO, once) at closeDb(): the close completes with ONE WARN (EIO, no path), that number is closed once and never again, the sync thread exits, and a later closeDb() passes", { timeout: 15_000 }, async () => {
+    const warns = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+    cleanups.push(() => warns.mockRestore());
+    const db = dbm.getDb() as any;
+    const { exited } = await syncedBarrier(db);
+    const plant = walCloseFailsOnce(`${process.env.RELAY_DB_PATH}-wal`);
+    expect(() => dbm.closeDb(), "the close completes").not.toThrow();
+    expect(dbm.peekDb()).toBeNull();
+    expect(plant.failedFd(), "precondition: the planted failure fired").not.toBe(-1);
+    const lines = warns.mock.calls.map((c) => c.map(String).join(" "));
+    expect(lines, "exactly one WARN").toHaveLength(1);
+    expect(lines[0]).toMatch(/EIO/);
+    expect(lines[0], "no path").not.toContain(path.dirname(process.env.RELAY_DB_PATH!));
+    expect(plant.callsForFd(), "that number closed once, never retried").toBe(1);
+    await withinMs(exited, 5_000, "the sync thread's exit");
+    dbm.getDb();
+    expect(() => dbm.closeDb(), "a later closeDb() passes").not.toThrow();
+    expect(plant.callsForFd(), "still once").toBe(1);
+  });
+
+  it("A NEWER BARRIER IS NOT CLEARED BY AN OLDER ONE (wasm): the first wasm barrier's stop() leaves the second as the process barrier", async () => {
+    const file = path.join(DIR, "plain-two.db");
+    const n = openNativeDb(file, {}, readDriverHeader(file));
+    n.exec("CREATE TABLE t (x)");
+    n.close();
+    const wasm = await openReadOnly(file, "wasm");
+    cleanups.push(() => wasm.close());
+    const first = startDaemonDurability(wasm);
+    const second = startDaemonDurability(wasm);
+    cleanups.push(() => second.stop(0));
+    expect(getProcessBarrier(), "precondition: the second is the process barrier").toBe(second.barrier);
+    await first.stop(0);
+    expect(getProcessBarrier(), "the first one's stop() leaves the second").toBe(second.barrier);
+    await second.stop(0);
+    expect(getProcessBarrier(), "the second one's own stop() clears it").toBeNull();
+  });
+
+  it("KNOWN-GOOD: a close that did not complete is not completed: with a sync hung, closeSync(0, true) is false, and closeSync(0) is STILL false while it runs", { timeout: 15_000 }, async () => {
+    const db = dbm.getDb() as any;
+    const h = await hungBarrier(db, { pauseMs: 1_500 });
+    expect(h.d.barrier.closeSync(0, true), "the exit's close over a hung sync").toBe(false);
+    expect(h.d.barrier.closeSync(0), "the sync still runs: nothing was closed").toBe(false);
+    expect(await h.waiter).toBe("rejected");
   });
 });
 

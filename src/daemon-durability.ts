@@ -21,7 +21,7 @@
 import { getDbPath, registerBeforeCloseDb } from "./db.js";
 import { driverOf, type CompatDatabase } from "./sqlite-compat.js";
 import { installCommitAccounting, type CommitAccounting } from "./commit-accounting.js";
-import { DurabilityBarrier, setProcessBarrier, walSyncPrimitive, type WalPrimitiveOptions } from "./durable-barrier.js";
+import { DurabilityBarrier, getProcessBarrier, setProcessBarrier, walSyncPrimitive, type WalPrimitiveOptions } from "./durable-barrier.js";
 import { log } from "./logger.js";
 
 export interface DaemonDurability {
@@ -44,7 +44,8 @@ export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean
     const barrier = new DurabilityBarrier({ commitSeq: () => 0, inTransaction: () => false, primitive: null });
     setProcessBarrier(barrier);
     log.info("[durable] the daemon connection is wasm: its write-back is its own durability; the barrier resolves at once");
-    return { barrier, accounting: null, pragmas: null, stop: async () => setProcessBarrier(null) };
+    // Only if it is still this one: an older barrier's stop() never clears its successor.
+    return { barrier, accounting: null, pragmas: null, stop: async () => (getProcessBarrier() === barrier ? setProcessBarrier(null) : undefined) };
   }
   db.pragma("synchronous = NORMAL");
   db.pragma("fullfsync = 1");
@@ -72,7 +73,7 @@ export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean
   const detach = () => {
     offAdvance();
     accounting.uninstall();
-    setProcessBarrier(null);
+    if (getProcessBarrier() === barrier) setProcessBarrier(null); // never an older barrier clearing its successor
   };
   // Review R1 A2: the -wal handle closes BEFORE the connection on every close path. A hung sync reports NOT READY
   // (db.ts closeDb's contract, #553 ruling 11e9fcb4 (1b)): the close is refused by name, except the shutdown's close
@@ -87,6 +88,7 @@ export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean
       if (!forExit) barrier.reopen();
       return false;
     }
+    offClose(); // a completed close is final: this step has nothing left to close in a later closeDb()
     detach();
     return true;
   }, "the durability barrier (a WAL sync still running: its -wal handle stays open)");
