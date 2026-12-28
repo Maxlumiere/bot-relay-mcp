@@ -12,9 +12,9 @@ import {
   abandonVerifiedRegistration,
   rotateAgentToken,
   rotateAgentTokenAdmin,
+  sweepExpiredRotationGrace,
   revokeAgentToken,
   getAgentAuthData,
-  sendMessage,
   logAudit,
   ConcurrentUpdateError,
   ForcePreconditionError,
@@ -676,6 +676,31 @@ export function handleAbandonRegistration(input: AbandonRegistrationInput) {
 }
 
 /**
+ * The push message that carries a managed agent's new token (docs/managed-agent-protocol.md, version=1 envelope, frozen).
+ * `headline` is the sentence before "Old token valid until ...".
+ */
+function rotationPushBody(
+  agentName: string,
+  headline: string,
+  o: { newPlaintextToken: string; graceExpiresAt: string },
+  rotatedAt: string,
+  rotator: string,
+): string {
+  const payload = {
+    protocol: "bot-relay-token-rotation",
+    version: 1,
+    event: "token_rotated",
+    agent_name: agentName,
+    new_token: o.newPlaintextToken,
+    rotated_at: rotatedAt,
+    grace_expires_at: o.graceExpiresAt,
+    grace_seconds: Math.max(0, Math.floor((new Date(o.graceExpiresAt).getTime() - Date.now()) / 1000)),
+    rotator,
+  };
+  return `[RELAY SECURITY] ${headline} Old token valid until ${o.graceExpiresAt}.\n` + "```json\n" + JSON.stringify(payload, null, 2) + "\n```\n";
+}
+
+/**
  * v2.1 Phase 4b.1 — rotate the caller's own token. Dispatcher auth already
  * verified `agent_token` matches `agent_name`'s current bcrypt hash; so we
  * can safely read the hash, CAS-swap it, and return the fresh plaintext.
@@ -720,7 +745,7 @@ export function handleRotateToken(input: RotateTokenInput) {
         : rotateState === "recovery_pending"
         ? "Target is in recovery; use register_agent with the admin-issued recovery_token instead of rotating."
         : rotateState === "rotation_grace"
-        ? "Target is already in a rotation grace window. Wait for it to expire (or use the new token to re-auth) before rotating again."
+        ? `A rotation already took effect: its grace window ends at ${existing.rotation_grace_expires_at ?? "(unknown)"}. Its new token was sent to your own inbox: read it with get_messages (status "all" also shows it if it was already read), using the token you hold, before then. Rotate again only after that.`
         : "Token_hash missing on an active row — data integrity error.";
     return {
       content: [
@@ -744,47 +769,18 @@ export function handleRotateToken(input: RotateTokenInput) {
     // v2.1 Phase 4b.2: rotateAgentToken branches internally on `managed` and
     // returns the agent class + grace expiry so this handler can shape the
     // response accordingly.
+    const rotatedAt = new Date().toISOString();
+    // A managed rotation with a grace window delivers the new token by a priority=high push message, stored in the
+    // SAME transaction as the swap (ADR-0056 §2.8): if it cannot be stored, nothing is rotated and this call errors.
+    // Format is frozen per docs/managed-agent-protocol.md (version=1 envelope).
     const outcome = rotateAgentToken(input.agent_name, existing.token_hash, {
       graceSeconds: input.grace_seconds,
+      push: (o) => ({
+        from: input.agent_name,
+        content: rotationPushBody(input.agent_name, `Token rotated for "${input.agent_name}".`, o, rotatedAt, "self"),
+      }),
     });
-    const rotatedAt = new Date().toISOString();
-    let pushSent = false;
-
-    if (outcome.agentClass === "managed" && outcome.graceExpiresAt) {
-      // Deliver the new token to the target agent via a priority=high
-      // push-message. Best-effort — rotation succeeds at the CAS layer
-      // regardless of send outcome. Format is frozen per
-      // docs/managed-agent-protocol.md (version=1 envelope).
-      const payload = {
-        protocol: "bot-relay-token-rotation",
-        version: 1,
-        event: "token_rotated",
-        agent_name: input.agent_name,
-        new_token: outcome.newPlaintextToken,
-        rotated_at: rotatedAt,
-        grace_expires_at: outcome.graceExpiresAt,
-        grace_seconds: Math.max(
-          0,
-          Math.floor((new Date(outcome.graceExpiresAt).getTime() - Date.now()) / 1000)
-        ),
-        rotator: "self",
-      };
-      const body =
-        `[RELAY SECURITY] Token rotated for "${input.agent_name}". Old token valid until ${outcome.graceExpiresAt}.\n` +
-        "```json\n" +
-        JSON.stringify(payload, null, 2) +
-        "\n```\n";
-      try {
-        sendMessage(input.agent_name, input.agent_name, body, "high");
-        pushSent = true;
-      } catch (err) {
-        log.warn(
-          `[rotate_token] push-message delivery failed for "${input.agent_name}": ${
-            err instanceof Error ? err.message : String(err)
-          }`
-        );
-      }
-    }
+    const pushSent = outcome.agentClass === "managed" && outcome.graceExpiresAt !== null;
 
     log.info(
       outcome.agentClass === "managed"
@@ -896,7 +892,18 @@ export function handleRotateTokenAdmin(input: RotateTokenAdminInput) {
     };
   }
 
-  const target = getAgentAuthData(input.target_agent_name);
+  let target = getAgentAuthData(input.target_agent_name);
+  // A grace that has ENDED but not yet been swept (the sweep piggybacks on every 5th authenticated call, server.ts) is
+  // swept now, so the admin recovery (docs/managed-agent-protocol.md: grace_seconds 0) is not refused until then. Here
+  // only: the self handler must not let a call authenticated with the old token just before the end rotate on.
+  if (
+    target?.auth_state === "rotation_grace" &&
+    target.rotation_grace_expires_at &&
+    new Date(target.rotation_grace_expires_at).getTime() <= Date.now()
+  ) {
+    sweepExpiredRotationGrace();
+    target = getAgentAuthData(input.target_agent_name);
+  }
   if (!target) {
     return {
       content: [
@@ -931,7 +938,10 @@ export function handleRotateTokenAdmin(input: RotateTokenAdminInput) {
           text: JSON.stringify(
             {
               success: false,
-              error: `Cannot rotate token for "${input.target_agent_name}" (auth_state="${targetState}"). Target must be 'active' — wait for grace expiry / recover / unregister first as applicable.`,
+              error:
+                targetState === "rotation_grace"
+                  ? `Cannot rotate token for "${input.target_agent_name}" (auth_state="rotation_grace"): a rotation already took effect, and its grace window ends at ${target.rotation_grace_expires_at ?? "(unknown)"}. Its new token was sent to the target's own inbox, which the target reads with the token it holds until then.`
+                  : `Cannot rotate token for "${input.target_agent_name}" (auth_state="${targetState}"). Target must be 'active' — wait for grace expiry / recover / unregister first as applicable.`,
               error_code: ERROR_CODES.INVALID_STATE,
             },
             null,
@@ -944,43 +954,22 @@ export function handleRotateTokenAdmin(input: RotateTokenAdminInput) {
   }
 
   try {
+    const rotatedAt = new Date().toISOString();
+    // As handleRotateToken: the push message to the TARGET is stored in the same transaction as the target's swap.
     const outcome = rotateAgentTokenAdmin(input.target_agent_name, {
       graceSeconds: input.grace_seconds,
-    });
-    const rotatedAt = new Date().toISOString();
-    let pushSent = false;
-
-    if (outcome.agentClass === "managed" && outcome.graceExpiresAt) {
-      const payload = {
-        protocol: "bot-relay-token-rotation",
-        version: 1,
-        event: "token_rotated",
-        agent_name: input.target_agent_name,
-        new_token: outcome.newPlaintextToken,
-        rotated_at: rotatedAt,
-        grace_expires_at: outcome.graceExpiresAt,
-        grace_seconds: Math.max(
-          0,
-          Math.floor((new Date(outcome.graceExpiresAt).getTime() - Date.now()) / 1000)
+      push: (o) => ({
+        from: input.rotator_name,
+        content: rotationPushBody(
+          input.target_agent_name,
+          `Token rotated for "${input.target_agent_name}" by admin "${input.rotator_name}".`,
+          o,
+          rotatedAt,
+          input.rotator_name,
         ),
-        rotator: input.rotator_name,
-      };
-      const body =
-        `[RELAY SECURITY] Token rotated for "${input.target_agent_name}" by admin "${input.rotator_name}". Old token valid until ${outcome.graceExpiresAt}.\n` +
-        "```json\n" +
-        JSON.stringify(payload, null, 2) +
-        "\n```\n";
-      try {
-        sendMessage(input.rotator_name, input.target_agent_name, body, "high");
-        pushSent = true;
-      } catch (err) {
-        log.warn(
-          `[rotate_token_admin] push-message delivery failed for "${input.target_agent_name}": ${
-            err instanceof Error ? err.message : String(err)
-          }`
-        );
-      }
-    }
+      }),
+    });
+    const pushSent = outcome.agentClass === "managed" && outcome.graceExpiresAt !== null;
 
     // Audit log entry names BOTH admin + target per spec §4.3 test 5.
     logAudit(

@@ -130,9 +130,20 @@ Operators in high-security environments SHOULD configure `RELAY_ENCRYPTION_KEYRI
 
 ---
 
-## Best-effort delivery
+## Delivery: the push and the rotation commit together
 
-Push-message delivery is **best-effort**. The rotation's DB-level CAS write is the source of truth — if `send_message` throws (e.g. DB write error, disk full), the rotation still succeeds. The caller's tool response will set `push_sent: false` and the operator should fall back to out-of-band delivery of the `new_token` (visible in the same tool response) or, if the token is lost entirely, use `relay recover <agent-name>` to clear the registration and allow fresh bootstrap.
+The push message is stored in the **same transaction** as the token swap. If it cannot be stored (for example a DB write error or a full disk), nothing is rotated: the tool call returns an error, the old token stays the only token, and a retry is a first attempt. So a rotation that took effect always has its push message in the agent's inbox, and `push_sent` is `true` on every rotation with a grace window.
+
+With the wasm driver (`RELAY_SQLITE_DRIVER=wasm`), the transaction commits in memory and is then written to the database file. If that write fails, the rotation has taken effect in the running relay: the new token works and is in the inbox, but the tool call returns an error that says so. If the relay stops before its next successful write to the database file, the rotation is undone and the old token stays valid.
+
+If the rotate's reply is lost, the caller recovers with what it still holds:
+
+- A retry of the rotate during the grace window is refused with `INVALID_STATE`. Its error names the end of the grace window and says the new token is in the agent's own inbox.
+- The agent reads that message with `get_messages`, using its OLD token, which stays valid until `grace_expires_at`.
+
+So the grace window must leave time for both: `grace_seconds` is either `0` (a hard cut, asked for) or at least 60. A value from 1 to 59 is refused with `VALIDATION`. `RELAY_ROTATION_GRACE_SECONDS` from 1 to 59 is raised to 60, with a warning.
+
+An agent that does not read its inbox before the grace ends is locked out. An admin recovers it, keeping its row and audit history, with `rotate_token_admin` and `grace_seconds: 0`: the new token then comes back to the admin, to deliver out-of-band. With a grace window it would go to the inbox, which the agent can no longer read.
 
 Reference Managed Agents SHOULD treat a missed `token_rotated` event the same as any other delivery failure: poll `get_messages` on every tool call's post-auth hook, process every protocol message, and persist before acking. The relay's SessionStart / PostToolUse / Stop hooks deliver messages on every active moment of an agent's lifetime.
 
