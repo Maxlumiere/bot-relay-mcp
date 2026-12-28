@@ -200,7 +200,7 @@ describe("v2.4.4 — tool description quality", () => {
     // (gitleaks generic-api-key) reads a 64-hex value under a token-named
     // key (revoke_token, rotate_token, ...) as a credential.
     const EXPECTED_HASHES: Record<string, string> = {
-      abandon_registration: "sha256:662bb7435196f3e0fffc02505fd9bc43cba39474fdf789cffd797494b0d0fac9",
+      abandon_registration: "sha256:09c9e2b06de560c2353b420999348da38077a41895ec59b8b6a7e0b42834030e",
       broadcast: "sha256:0745f040a35264b317b13c72a24f2cc57f12d741c67b100f978b377806fc49e0",
       create_channel: "sha256:fe2f8015af0266fb60327c65619542a0be390fbde2f283bb19b7073fc7caef90",
       delete_webhook: "sha256:8555c101cfd3ef543296068a0ff9afcc8b0dc22c87d3d5c4f70d0c226fda2da1",

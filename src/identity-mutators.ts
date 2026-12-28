@@ -92,9 +92,11 @@ export const VERIFY_SITES: Readonly<Record<string, VerifySite>> = Object.freeze(
   },
   "src/db.ts:abandonRegistration": { awaits: ["verifySecretHash"], kind: "guarded", writes: "the abandon delete: a CAS on the verified registration-recovery hash" },
   "src/server.ts:createRelayServer": {
-    awaits: ["verifySecretHash", "authenticateAgent", "verifySecretHash", "authenticateAgent", "explicitCallerCachePut", "resolveCallerByToken"],
+    awaits: ["verifySecretHash", "verifySecretHash", "authenticateAgent", "verifySecretHash", "authenticateAgent", "explicitCallerCachePut", "resolveCallerByToken"],
     kind: "dispatcher",
-    writes: "the tool handlers' writes, after the final auth-generation re-check; the explicit-caller cache via explicitCallerCachePut (generation read with the row)",
+    writes:
+      "the tool handlers' writes, after the final auth-generation re-check; the explicit-caller cache via explicitCallerCachePut (generation read with the row); " +
+      "the keyed mint retry's re-issue (keyedRetry's verify): registerAgent's CAS on the verified handle hash AND the token hash read before the compare",
   },
   "src/tools/status.ts:checkToken": { awaits: ["findAgentRowByToken", "authorizeAgentToken"], kind: "guarded", writes: "first_authed_at + established_at (monotonic), after a synchronous revalidate with no await before the stamp (SEC-20)" },
   "src/authorize-token.ts:authorizeAgentToken": { awaits: ["authenticateAgent"], kind: "none", writes: "returns the verdict, revalidated on a fresh read after the await (SEC-20: the one authorizer outside the dispatcher)" },

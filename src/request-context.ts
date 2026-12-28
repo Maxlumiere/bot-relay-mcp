@@ -65,6 +65,13 @@ export interface RequestContext {
    */
   verifiedAbandonHash?: string | null;
   /**
+   * The keyed mint retry: what the dispatcher read and verified before its awaited key compare (the row's
+   * registration-recovery hash the client's key matched, and the token hash the row held then), plus the key itself
+   * for the secret registry. registerAgent re-issues only while the row still carries BOTH hashes, so two retries at
+   * once issue one token. Unset: no verified key.
+   */
+  verifiedMintKey?: { handleHash: string; tokenHash: string | null; key: string };
+  /**
    * PR-B (architect b11ef8ad): the verdict enforceAuth allowed this call on, with its evidence. The dispatcher
    * revalidates it synchronously after the last await (src/auth-verdict.ts); a call without one is refused.
    */

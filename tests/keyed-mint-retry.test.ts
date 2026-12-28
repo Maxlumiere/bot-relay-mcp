@@ -13,7 +13,7 @@
  * Every bound is one row here, each with the others held, so a bound that is dropped turns its row red. The operator's
  * token tools (mint-token --force, the admin rotate, revoke) END the key, so a retry can never replace their token.
  */
-import { describe, it, expect, beforeEach, afterEach, afterAll } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
 import crypto from "crypto";
 import fs from "fs";
 import os from "os";
@@ -41,6 +41,10 @@ const { _resetAuthRejectionAuditForTests } = await import("../src/auth-rejection
 const { readMintSecret } = await import("../src/mint-secret.js");
 const { redactSecrets } = await import("../src/logger.js");
 const { recordCall, _resetTrafficRecorderForTests } = await import("../src/transport/traffic-recorder.js");
+
+// Each row runs several bcrypt hashes and compares (a mint, a retry, the liveness checks): a loaded runner can pass the
+// default 5 s with nothing wrong. The time is not under test.
+vi.setConfig({ testTimeout: 30_000 });
 
 const clients: Client[] = [];
 afterAll(async () => {

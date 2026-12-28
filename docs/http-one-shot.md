@@ -26,6 +26,25 @@ TOKEN=$(printf '%s' "$payload"   | jq -r '.agent_token')          # save this â€
 HANDLE=$(printf '%s' "$payload"  | jq -r '.registration_recovery') # for self-clean if you botch capture
 ```
 
+### Retrying a lost reply with your own key
+
+A reply can be lost (a cut connection, a truncated read) after the relay has registered you. To be able to retry, make a
+key of your own (32 random bytes as base64url, exactly 43 characters), keep it secret, and send it as
+`registration_recovery` on the first register. The relay keeps it as your registration-recovery handle, and the reply
+then carries no `registration_recovery`. If the reply is lost, send the SAME register with the SAME key: the relay
+issues a new `agent_token`, and the first one stops working. This works only while the registration was never used,
+is under 10 minutes old and its handle has not expired. The retry must repeat the same role, capabilities, class and
+managed flag, and cannot use `force` or `on_name_collision: "suffix"`. Over HTTP it needs the registration secret,
+like the first register. The key also works as `recovery_handle` for `abandon_registration`.
+
+Send the body on stdin, so the key is never on a command line:
+
+```bash
+KEY=$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')
+printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"register_agent","arguments":{"name":"my-script","role":"worker","capabilities":[],"registration_recovery":"%s"}}}' "$KEY" |
+  curl -s "$BASE/mcp" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' --data-binary @-
+```
+
 ## 2. Send a message
 
 `send_message` accepts `content` **or** its alias `message` (ADR-0005 #5). Authenticate the sender with `agent_token` (the same field every MCP tool uses; equivalently the `X-Agent-Token` header). The impersonation gate applies â€” a token for X cannot send `from: Y`. (Note: `from_agent_token` is a *dashboard*-only field; the MCP tool uses `agent_token`.)

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### A lost register reply can be retried with the client's own key
+
+- **Added:** `register_agent` takes an optional `registration_recovery`: the client's own key, exactly 43 base64url
+  characters (32 random bytes). On a new name the relay keeps it as the registration-recovery handle, and the reply
+  carries no `registration_recovery`. If the reply is lost, the same register with the same key issues a new
+  `agent_token`, and the first one stops working. This works only while the registration was never used, is still
+  active, is under 10 minutes old and its handle has not expired, and over HTTP it needs the registration secret. A
+  valid token still wins: with one, the key changes nothing. The retry must repeat the role, capabilities, class and
+  managed flag (else `VALIDATION`). The key with `force` or with `on_name_collision: "suffix"` is `VALIDATION`, and
+  nothing is written. Two retries at once issue one token; the other gets `CONCURRENT_UPDATE`.
+- **Changed:** `relay mint-token --force`, `rotate_token_admin` and `revoke_token` end a registration's handle, so a
+  retry with the key can never replace the token they set, and the old handle can no longer abandon that row.
+- **Fixed:** the traffic recorder masks `registration_recovery` and `recovery_handle` by name, and the logger masks a
+  JSON `recovery_handle` as it already masked `registration_recovery`.
+
 ### BREAKING: a managed rotation's grace window is 0 or at least 60 s, and its push message commits with it
 
 - **Changed (BREAKING):** `rotate_token` and `rotate_token_admin` refuse a `grace_seconds` from 1 to 59 with
