@@ -275,7 +275,7 @@ describe("the keyed retry's bounds: each one alone refuses", () => {
     const name = uniq("km-otherkey");
     const { token } = await keyedMint(name);
     const other = newKey();
-    await expectRefused(name, other, () => register(name, { registration_recovery: other }));
+    await expectRefused(name, other, () => register(name, { registration_recovery: other }), "NAME_COLLISION_ACTIVE");
     expect(await live(name, token)).toBe(true);
   });
 
@@ -283,7 +283,7 @@ describe("the keyed retry's bounds: each one alone refuses", () => {
     const name = uniq("km-used");
     const { key, token } = await keyedMint(name);
     expect(await live(name, token)).toBe(true);
-    await expectRefused(name, key, () => register(name, { registration_recovery: key }));
+    await expectRefused(name, key, () => register(name, { registration_recovery: key }), "NAME_COLLISION_ACTIVE");
   });
 
   it("established_at set while the handle is still stored: refused", async () => {
@@ -291,7 +291,7 @@ describe("the keyed retry's bounds: each one alone refuses", () => {
     const { key } = await keyedMint(name);
     db.getDb().prepare("UPDATE agents SET established_at = ? WHERE name = ?").run(new Date().toISOString(), name);
     expect(row(name).registration_recovery_hash).not.toBeNull();
-    await expectRefused(name, key, () => register(name, { registration_recovery: key }));
+    await expectRefused(name, key, () => register(name, { registration_recovery: key }), "NAME_COLLISION_ACTIVE");
   });
 
   it("auth_state rotation_grace (not exactly active): refused", async () => {
@@ -300,14 +300,14 @@ describe("the keyed retry's bounds: each one alone refuses", () => {
     db.getDb()
       .prepare("UPDATE agents SET auth_state = 'rotation_grace', rotation_grace_expires_at = ? WHERE name = ?")
       .run(new Date(Date.now() + 60_000).toISOString(), name);
-    await expectRefused(name, key, () => register(name, { registration_recovery: key }));
+    await expectRefused(name, key, () => register(name, { registration_recovery: key }), "NAME_COLLISION_ACTIVE");
   });
 
   it("no handle stored: refused", async () => {
     const name = uniq("km-nohandle");
     const { key } = await keyedMint(name);
     db.getDb().prepare("UPDATE agents SET registration_recovery_hash = NULL WHERE name = ?").run(name);
-    await expectRefused(name, key, () => register(name, { registration_recovery: key }));
+    await expectRefused(name, key, () => register(name, { registration_recovery: key }), "NAME_COLLISION_ACTIVE");
   });
 
   it("10 minutes or more since created_at (the handle not expired): refused", async () => {
@@ -315,7 +315,7 @@ describe("the keyed retry's bounds: each one alone refuses", () => {
     const { key } = await keyedMint(name);
     db.getDb().prepare("UPDATE agents SET created_at = ? WHERE name = ?").run(new Date(Date.now() - 11 * 60_000).toISOString(), name);
     expect(new Date(row(name).registration_recovery_expires_at).getTime()).toBeGreaterThan(Date.now());
-    await expectRefused(name, key, () => register(name, { registration_recovery: key }));
+    await expectRefused(name, key, () => register(name, { registration_recovery: key }), "NAME_COLLISION_ACTIVE");
   });
 
   it("the handle expired by a short orphan TTL: refused", async () => {
@@ -324,7 +324,7 @@ describe("the keyed retry's bounds: each one alone refuses", () => {
     const { key } = await keyedMint(name);
     await new Promise((r) => setTimeout(r, 400));
     expect(new Date(row(name).registration_recovery_expires_at).getTime()).toBeLessThan(Date.now());
-    await expectRefused(name, key, () => register(name, { registration_recovery: key }));
+    await expectRefused(name, key, () => register(name, { registration_recovery: key }), "NAME_COLLISION_ACTIVE");
   });
 
   for (const [label, change] of [

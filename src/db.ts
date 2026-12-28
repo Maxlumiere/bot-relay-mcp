@@ -5445,7 +5445,7 @@ export function registerAgent(
     // preserves observability on the legacy path + is harmless on the
     // enforced path (won't fire because the handler rejects first).
     const ageMinutes = (Date.now() - new Date(existing.last_seen).getTime()) / 60_000;
-    if (ageMinutes < 10 && existing.session_id && !options.force) {
+    if (ageMinutes < 10 && existing.session_id && !options.force && !options.keyedRetry) {
       log.warn(
         `[register] agent "${name}" had an online session (${existing.session_id}) ` +
         `within the last 10 minutes. Its session is being rotated to a new UUID by this register call. ` +
