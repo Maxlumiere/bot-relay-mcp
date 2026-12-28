@@ -49,6 +49,11 @@
 { set +x; } 2>/dev/null
 case "${BASH_XTRACEFD:-}" in '' | *[!0-9]*) ;; *) [ "$((10#$BASH_XTRACEFD))" -le 2 ] || unset BASH_XTRACEFD ;; esac
 
+# The launcher's registration key (bin/codex-relay, the keyed mint): taken into this shell's own variable (never
+# exported) and removed from the environment BEFORE any child starts, so no child inherits it, used or not.
+CODEX_LAUNCH_KEY="${RELAY_LAUNCH_REGISTRATION:-}"
+unset RELAY_LAUNCH_REGISTRATION
+
 set -u
 
 # VERDICT BY CONSTRUCTION — first executable code after `set -u`, so no exit
@@ -128,6 +133,8 @@ relay_whole_match "$AGENT_ROLE" '^[A-Za-z0-9_.-]{1,64}$' || AGENT_ROLE="user"
 if [ -n "$AGENT_CAPS" ]; then
   if [ ${#AGENT_CAPS} -gt 256 ] || ! relay_whole_match "$AGENT_CAPS" '^[A-Za-z0-9_.,-]+$'; then
     AGENT_CAPS=""
+    # Said, never silent (a first register without capabilities keeps none): the variable and the rule, not the value.
+    echo "[relay] RELAY_AGENT_CAPABILITIES is not used: it must be names of letters, digits, '_', '.' and '-' separated by commas, with no space, at most 256 characters in all. This agent registers without capabilities." >&2
   fi
 fi
 relay_whole_match "$HTTP_HOST" '^[A-Za-z0-9_.:-]{1,253}$' || exit 0
@@ -325,8 +332,8 @@ if [ "$SKIP_REGISTER_HANDOFF" -eq 0 ]; then
   # again with the SAME key, at most twice, each only with budget. Any other answer is a decision: no retry.
   CODEX_REG_KEY=""
   if [ -z "${RELAY_AGENT_TOKEN:-}" ] && command -v relay_new_registration_key >/dev/null 2>&1; then
-    if relay_whole_match "${RELAY_LAUNCH_REGISTRATION:-}" '^[A-Za-z0-9_-]{43}$'; then
-      CODEX_REG_KEY="$RELAY_LAUNCH_REGISTRATION"
+    if relay_whole_match "$CODEX_LAUNCH_KEY" '^[A-Za-z0-9_-]{43}$'; then
+      CODEX_REG_KEY="$CODEX_LAUNCH_KEY"
     else
       CODEX_REG_KEY=$(relay_new_registration_key) || CODEX_REG_KEY=""
     fi
@@ -374,16 +381,25 @@ if [ "$SKIP_REGISTER_HANDOFF" -eq 0 ]; then
           2>/dev/null)
       fi
       rc=$?
+      # 7 = nothing was sent (a refused connection). A whole token in the reply is a decision whatever curl's exit code
+      # (a cut after it); only without one, any other failure (a body cut in the middle: 18; a timeout: 28) got NO
+      # answer, whatever part of a body came.
       [ "$rc" -eq 7 ] && CODEX_REG_REFUSED_CONN=1
+      if [ "$rc" -ne 0 ] && [ "$rc" -ne 7 ] && ! { command -v relay_register_holds_token >/dev/null 2>&1 && relay_register_holds_token "$REG_BODY"; }; then
+        REG_BODY="${REG_BODY}
+HTTP_STATUS:000"
+      fi
     else
       # A sealed exchange through the owner door (the token and the key from the environment of that ONE call, never
-      # argv). A failed exchange reads as "not reached" (000).
+      # argv). A failed exchange reads as "not reached" (000); the owner tool's exit 7 says nothing was sent.
       if ! relay_budget_for "$step" 4 margin; then
         CODEX_REG_NO_BUDGET=1
         return 1
       fi
-      REG_BODY=$(RELAY_AGENT_TOKEN="${RELAY_AGENT_TOKEN:-}" RELAY_REGISTRATION_KEY="$CODEX_REG_KEY" relay_owner_tool "$CODEX_CLI" "$RELAY_STEP_SECS" register_agent "$CODEX_REG_ARGS" 2>/dev/null) \
-        || REG_BODY="${REG_BODY}
+      REG_BODY=$(RELAY_AGENT_TOKEN="${RELAY_AGENT_TOKEN:-}" RELAY_REGISTRATION_KEY="$CODEX_REG_KEY" relay_owner_tool "$CODEX_CLI" "$RELAY_STEP_SECS" register_agent "$CODEX_REG_ARGS" 2>/dev/null)
+      rc=$?
+      [ "$rc" -eq 7 ] && CODEX_REG_REFUSED_CONN=1
+      [ "$rc" -ne 0 ] && REG_BODY="${REG_BODY}
 HTTP_STATUS:000"
     fi
     return 0
@@ -413,24 +429,34 @@ HTTP_STATUS:000"
 
   # The retries (with the key only), and what the register finally got (the texts state these facts, as ruled).
   CODEX_REG_RETRIES=0
+  # The facts kept across the attempts: a register was SENT and got no answer (it may have made the row), or got an
+  # answer that decided nothing (5xx, CONCURRENT_UPDATE, an undecodable body). A refused connection sent nothing.
   CODEX_REG_SENT_NO_ANSWER=0
+  CODEX_REG_SENT_NO_DECISION=0
   CODEX_REG_FINAL_NO_ANSWER=0
   CODEX_REG_RETRY_REFUSED=""
   CODEX_REG_DECIDED=0
+  CODEX_STATUS_2XX_RE=$'(^|\n)HTTP_STATUS:2[0-9][0-9](\n|$)' # an HTTP_STATUS line of a 2xx, as a whole line
+  codex_register_note_attempt() {
+    [ "$CODEX_REG_REFUSED_CONN" -eq 1 ] && return 0
+    relay_register_no_decision "$REG_BODY" || return 0
+    if relay_register_no_answer "$REG_BODY"; then CODEX_REG_SENT_NO_ANSWER=1; else CODEX_REG_SENT_NO_DECISION=1; fi
+  }
   if [ "$CODEX_REG_RAN" -eq 1 ] && [ "$CODEX_REG_NOT_SENT" -eq 0 ] && command -v relay_register_no_decision >/dev/null 2>&1; then
+    codex_register_note_attempt
     while [ -n "$CODEX_REG_KEY" ] && [ "$CODEX_REG_NOT_SENT" -eq 0 ] && relay_register_no_decision "$REG_BODY"; do
-      [ "$CODEX_REG_REFUSED_CONN" -eq 1 ] || CODEX_REG_SENT_NO_ANSWER=1
       [ "$CODEX_REG_RETRIES" -lt 2 ] || break
       CODEX_REG_RETRIES=$((CODEX_REG_RETRIES + 1))
       codex_register_send "the registration retry" || break
+      codex_register_note_attempt
     done
     if [ "$CODEX_REG_NOT_SENT" -eq 0 ] && relay_register_no_decision "$REG_BODY"; then
-      [ "$CODEX_REG_REFUSED_CONN" -eq 1 ] || CODEX_REG_SENT_NO_ANSWER=1
-      # "No answer" only for a keyed first mint whose reply never came (000), never for an answer that decided nothing.
-      [ -n "$CODEX_REG_KEY" ] && [ "$CODEX_REG_REFUSED_CONN" -eq 0 ] && relay_register_no_answer "$REG_BODY" && CODEX_REG_FINAL_NO_ANSWER=1
+      # Once a keyed first mint was SENT without an answer, that is the final fact, whatever a later retry met (a
+      # refused connection: the daemon restarting). Never for an answer that decided nothing.
+      [ -n "$CODEX_REG_KEY" ] && [ "$CODEX_REG_SENT_NO_ANSWER" -eq 1 ] && CODEX_REG_FINAL_NO_ANSWER=1
     else
       CODEX_REG_DECIDED=1
-      if [ "$CODEX_REG_SENT_NO_ANSWER" -eq 1 ] && printf '%s' "$REG_BODY" | grep -qE '"isError":[[:space:]]*true'; then
+      if { [ "$CODEX_REG_SENT_NO_ANSWER" -eq 1 ] || [ "$CODEX_REG_SENT_NO_DECISION" -eq 1 ]; } && printf '%s' "$REG_BODY" | grep -qE '"isError":[[:space:]]*true'; then
         CODEX_REG_RETRY_REFUSED=$(relay_register_error_code "$REG_BODY")
       fi
     fi
@@ -455,11 +481,17 @@ HTTP_STATUS:000"
     relay_say "[relay] the registration got no answer; it may have been made. If no other window runs as $AGENT_NAME: relay recover $AGENT_NAME" stderr
     RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. The registration of \"${AGENT_NAME}\" got no answer; it may have been made. If no other window runs as ${AGENT_NAME}, the operator runs: relay recover ${AGENT_NAME}. "
   elif [ "$CODEX_REG_DECIDED" -eq 1 ] && printf '%s' "$REG_BODY" | grep -qE '"isError":[[:space:]]*true'; then
-    if [ -n "$CODEX_REG_RETRY_REFUSED" ]; then
+    if [ -n "$CODEX_REG_RETRY_REFUSED" ] && [ "$CODEX_REG_SENT_NO_ANSWER" -eq 1 ]; then
       command -v relay_verdict_set >/dev/null 2>&1 \
         && relay_verdict_set "REGISTER_FAILED" "the first registration got no answer and the retry was refused ($(relay_verdict_value "$CODEX_REG_RETRY_REFUSED"))" " agent=\"$AGENT_NAME\""
       relay_say "[relay] the first registration got no answer and the retry was refused ($CODEX_REG_RETRY_REFUSED). If no other window runs as $AGENT_NAME: relay recover $AGENT_NAME" stderr
       RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. The first registration of \"${AGENT_NAME}\" got no answer and the retry was refused (${CODEX_REG_RETRY_REFUSED}). If no other window runs as ${AGENT_NAME}, the operator runs: relay recover ${AGENT_NAME}. "
+    elif [ -n "$CODEX_REG_RETRY_REFUSED" ]; then
+      # The first answer decided nothing (5xx, CONCURRENT_UPDATE): that fact, not "no answer".
+      command -v relay_verdict_set >/dev/null 2>&1 \
+        && relay_verdict_set "REGISTER_FAILED" "the first registration got no decision and the retry was refused ($(relay_verdict_value "$CODEX_REG_RETRY_REFUSED"))" " agent=\"$AGENT_NAME\""
+      relay_say "[relay] the first registration got no decision and the retry was refused ($CODEX_REG_RETRY_REFUSED). If no other window runs as $AGENT_NAME: relay recover $AGENT_NAME" stderr
+      RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. The first registration of \"${AGENT_NAME}\" got no decision and the retry was refused (${CODEX_REG_RETRY_REFUSED}). If no other window runs as ${AGENT_NAME}, the operator runs: relay recover ${AGENT_NAME}. "
     elif printf '%s' "$REG_BODY" | grep -qE 'error_code\\?"[[:space:]]*:[[:space:]]*\\?"MINT_SECRET_REQUIRED\\?"'; then
       RELAY_MINT_SECRET_FILE=$(relay_mint_secret_file 2>/dev/null) || RELAY_MINT_SECRET_FILE="<relay instance dir>/secrets/mint.secret"
       command -v relay_verdict_set >/dev/null 2>&1 \
@@ -472,7 +504,9 @@ HTTP_STATUS:000"
         && relay_verdict_set "REGISTER_FAILED" "register_agent returned an error (for example the name is held by another live agent)" " agent=\"$AGENT_NAME\""
       RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. register_agent for \"${AGENT_NAME}\" returned an error (for example the name is held by another live agent): tell the operator. "
     fi
-  elif [ "$CODEX_REG_DECIDED" -eq 1 ] && command -v relay_verdict_set >/dev/null 2>&1; then
+  elif [ "$CODEX_REG_DECIDED" -eq 1 ] && [[ "$REG_BODY" =~ $CODEX_STATUS_2XX_RE ]] && command -v relay_verdict_set >/dev/null 2>&1; then
+    # Health only from an answer the relay gave with a 2xx: an HTTP 4xx is a decision (no retry), never health; it
+    # leaves today's CANNOT-JUDGE.
     relay_verdict_set "HEALTHY" "registered with the relay over HTTP" " agent=\"$AGENT_NAME\""
   fi
   if [ "$CODEX_REG_DECIDED" -eq 1 ] && command -v write_relay_token_to_vault >/dev/null 2>&1; then

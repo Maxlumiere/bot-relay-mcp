@@ -95,6 +95,8 @@ register_at_launch() {
   if [ -n "$AGENT_CAPS" ]; then
     if [ ${#AGENT_CAPS} -gt 256 ] || ! [[ "$AGENT_CAPS" =~ $re_caps ]]; then
       AGENT_CAPS=""
+      # Said, never silent (a first register without capabilities keeps none): the variable and the rule, not the value.
+      echo "[relay] RELAY_AGENT_CAPABILITIES is not used: it must be names of letters, digits, '_', '.' and '-' separated by commas, with no space, at most 256 characters in all. This agent registers without capabilities." >&2
     fi
   fi
   [[ "$HTTP_HOST" =~ $re_host ]] || return 0
@@ -194,8 +196,9 @@ register_at_launch() {
     # A sealed exchange: the token and the key from the environment of that ONE call, the registration secret from its
     # file, never argv. A failed exchange is a register with no answer.
     relay_budget_for "the launch register" 2 margin || return 0
-    reg_body=$(RELAY_AGENT_TOKEN="$token" RELAY_REGISTRATION_KEY="$key" relay_owner_tool "$relay_cli" "$RELAY_STEP_SECS" register_agent "$args" 2>/dev/null) \
-      || reg_body="${reg_body}
+    reg_body=$(RELAY_AGENT_TOKEN="$token" RELAY_REGISTRATION_KEY="$key" relay_owner_tool "$relay_cli" "$RELAY_STEP_SECS" register_agent "$args" 2>/dev/null)
+    rc=$? # the owner tool's 7: nothing was sent (as curl's 7)
+    [ "$rc" -ne 0 ] && reg_body="${reg_body}
 HTTP_STATUS:000"
   else
     [ -n "$key" ] && args="${args%?},\"registration_recovery\":\"${key}\"}"
@@ -210,6 +213,10 @@ HTTP_STATUS:000"
       "${reg_headers[@]}" \
       2>/dev/null)
     rc=$?
+    # A whole token in the reply is a decision whatever curl's exit code (a cut after it); only without one, any failure
+    # but 7 (a body cut in the middle: 18; a timeout: 28) got NO answer, whatever part of a body came.
+    [ "$rc" -ne 0 ] && [ "$rc" -ne 7 ] && ! relay_register_holds_token "$reg_body" && reg_body="${reg_body}
+HTTP_STATUS:000"
   fi
   # No decision (relay_register_no_decision): hand the key on, unless nothing reached the relay (a refused connection).
   if [ -n "$key" ] && [ "$rc" -ne 7 ] && command -v relay_register_no_decision >/dev/null 2>&1 && relay_register_no_decision "$reg_body"; then
@@ -217,13 +224,10 @@ HTTP_STATUS:000"
     return 0
   fi
 
-  # A collision (live same-name session) or any error → not a success envelope →
-  # no session_id captured → no marker → the hook registers normally. Only a
-  # `"success": true` (SSE-escaped) envelope proceeds.
-  echo "$reg_body" | grep -q '\\"success\\":[[:space:]]*true' || return 0
-
   # First register on a brand-new name mints a token — capture + vault it (same
-  # SSE-escaped shape + parser as codex-session-start.sh).
+  # SSE-escaped shape + parser as codex-session-start.sh). A WHOLE token is stored
+  # even when the reply was cut after it, before its success envelope: it is the
+  # relay's mint, never thrown away.
   if [ -z "$token" ] && command -v write_relay_token_to_vault >/dev/null 2>&1; then
     local minted
     minted=$(echo "$reg_body" | grep -oE '\\"agent_token\\":[[:space:]]*\\"[A-Za-z0-9_=.-]{8,128}\\"' | head -1 | sed -E 's/.*\\"([A-Za-z0-9_=.-]{8,128})\\"$/\1/')
@@ -232,6 +236,11 @@ HTTP_STATUS:000"
       echo "[relay] Bootstrap failed for $AGENT_NAME — register_agent succeeded but vault write failed. Run \`relay recover $AGENT_NAME\` and re-spawn." >&2
     fi
   fi
+
+  # A collision (live same-name session) or any error → not a success envelope →
+  # no session_id captured → no marker → the hook registers normally. Only a
+  # `"success": true` (SSE-escaped) envelope proceeds.
+  echo "$reg_body" | grep -q '\\"success\\":[[:space:]]*true' || return 0
 
   # Capture the registered session_id (nested agent.session_id, SSE-escaped) as
   # the handoff marker. The hook skips its register ONLY if this equals the row's

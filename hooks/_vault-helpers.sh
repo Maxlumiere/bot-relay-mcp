@@ -803,6 +803,14 @@ relay_register_no_decision() {
   return 0
 }
 
+# relay_register_holds_token REPLY — 0 when REPLY holds a WHOLE minted token (its closing quote included). That is a
+# decision whatever the transfer's own exit code: a reply cut AFTER the token still gave it to us, and it is never
+# thrown away (only a reply without one, cut or timed out, is "no answer").
+relay_register_holds_token() {
+  local re='\\"agent_token\\":[[:space:]]*\\"[A-Za-z0-9_=.-]{8,128}\\"'
+  [[ "$1" =~ $re ]]
+}
+
 # relay_register_no_answer REPLY — 0 when the register got NO ANSWER at all (HTTP 000: a timeout, a cut; or nothing
 # came back), as opposed to an answer that decided nothing (a 5xx, CONCURRENT_UPDATE, an undecodable body).
 relay_register_no_answer() {
