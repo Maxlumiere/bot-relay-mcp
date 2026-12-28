@@ -409,6 +409,18 @@ describe("the other surfaces", () => {
     expect(redactSecrets(`{"recovery_handle": "${loose}"}`)).not.toContain(loose);
   });
 
+  it("the key is a persisted secret: a BARE key in a log line is masked by value, after the first mint and after a re-issue", async () => {
+    const name = uniq("km-persist");
+    const { key } = await keyedMint(name);
+    expect(redactSecrets(`a line naming ${key} with no field around it`)).not.toContain(key);
+    const r = await register(name, { registration_recovery: key });
+    expect(r.isError, r.text.slice(0, 300)).toBe(false);
+    expect(redactSecrets(`after the re-issue: ${key}`)).not.toContain(key);
+    // CONTROL: a value never registered is left as it is (the mask is by value, not by shape).
+    const stranger = newKey();
+    expect(redactSecrets(`a line naming ${stranger}`)).toContain(stranger);
+  });
+
   it("the traffic recorder masks the registration_recovery and recovery_handle fields by name", () => {
     const trafficPath = path.join(ROOT, `traffic-${++seq}.jsonl`);
     process.env.RELAY_RECORD_TRAFFIC = trafficPath;
