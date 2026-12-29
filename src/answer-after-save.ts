@@ -26,7 +26,7 @@ import { type DurabilityBarrier, DurabilityError, DurableInTransactionError, gat
 import { ERROR_CODES } from "./error-codes.js";
 import { log } from "./logger.js";
 import { describeError } from "./public-error.js";
-import { requestContext } from "./request-context.js";
+import { giveBackPlace, requestContext } from "./request-context.js";
 import { saveNotConfirmedStep } from "./save-not-confirmed-texts.js";
 
 /** Why the save was not confirmed: the barrier's own code, or "unexpected" (any other error inside the wait). Log only. */
@@ -67,6 +67,8 @@ export async function answerAfterSave(
       log.warn(`[durable] ${opts.where}: an answer without a request store waits for every commit (counted as touched)`);
       s = { touched: true, touchedSeq: 0 };
     }
+    // Ruling b5f4bad1 (c): a request that waits gives its place in the HTTP limit of requests at once back, for good.
+    if (s.touched) giveBackPlace();
     await gateRequest(barrier, s, { signal: opts.signal });
     // B2: one more look at the signal once the wait is over. Between here and the SDK's own look there are only
     // microtasks, so a caller that is gone now is answered as cancelled (the drain's restore runs), never delivered.

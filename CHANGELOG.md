@@ -162,6 +162,9 @@
 - **Changed:** the same holds for every `/api` route (the dashboard's actions, `/api/snapshot` with its `304`,
   `/api/keyring`) and for the owner door's own reads (`/owner/v1/peek`, `/owner/v1/session`). A caller that goes away
   while its answer waits gets nothing written.
+- **Changed:** an HTTP request that waits for its save gives its place in the per-address limit of requests at once
+  (`RELAY_HTTP_MAX_CONCURRENT_PER_IP`, 10) back when the wait starts, so callers arriving while saves are slow are not
+  refused with `429`; the limit still counts requests whose body is arriving and requests at work.
 - **Added:** when the save cannot be confirmed, the answer is `SAVE_NOT_CONFIRMED` with a `ref`: a tool result with
   `isError: true` for `tools/call`, an MCP error carrying `error_code` and `ref` for the other requests, HTTP `503`
   with `{success: false, error, error_code, ref}` on `/api` (with no `Retry-After`), and a sealed `503` for the owner

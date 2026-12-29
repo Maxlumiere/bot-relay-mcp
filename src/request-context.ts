@@ -112,6 +112,23 @@ export interface RequestContext {
 
 export const requestContext = new AsyncLocalStorage<RequestContext>();
 
+/**
+ * ADR-0056 G-c1 (ruling b5f4bad1 (c)): the HTTP limiter's "give this request's place back" (src/transport/http.ts,
+ * RELAY_HTTP_MAX_CONCURRENT_PER_IP). The limiter runs the rest of the request inside it; answerAfterSave gives the
+ * place back, for good, when the request starts to wait for its save. The function runs at most once per request:
+ * the response's finish and close then count nothing a second time.
+ */
+const placeGiveBack = new AsyncLocalStorage<() => void>();
+
+/** Run `fn` (the rest of the request) with its place's give-back function. */
+export function withPlaceGiveBack<T>(giveBack: () => void, fn: () => T): T {
+  return placeGiveBack.run(giveBack, fn);
+}
+
+/** Give the current HTTP request's place in the limit back. Outside an HTTP request (stdio) it does nothing. */
+export function giveBackPlace(): void {
+  placeGiveBack.getStore()?.();}
+
 /** Returns the current request context, or a stdio default if none is set. */
 export function currentContext(): RequestContext {
   return requestContext.getStore() ?? { transport: "stdio" };

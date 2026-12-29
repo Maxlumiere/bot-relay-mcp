@@ -80,7 +80,7 @@ import { publicHealthFields } from "../public-health.js";
 import { PROTOCOL_VERSION } from "../protocol.js";
 import { pushKanbanSnapshotOnce } from "../dashboard-push.js";
 import { hasForwardingHeader, isPureLoopback, remotePrivilegeOptIn, REMOTE_PRIVILEGE_OPT_IN } from "../remote-privilege.js";
-import { requestContext } from "../request-context.js";
+import { requestContext, withPlaceGiveBack } from "../request-context.js";
 import { canonicalCidr, canonicalIp, cidrContains, formatIp, isLoopbackPeer, type CanonicalCidr } from "../cidr.js";
 import type { Server } from "http";
 import { structuralBoundMiddleware } from "../structural-bound.js";
@@ -793,7 +793,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // Implementation notes: fixed-window counter (cheaper than a sliding window
   // and sufficient for DoS-class flood rejection). Concurrent cap tracked via
   // per-IP active counter incremented on request, decremented on response
-  // finish/close. Keyed on the extracted source IP so trusted-proxy XFF rules
+  // finish/close, or earlier when the request starts to wait for its save. Keyed on the extracted source IP so trusted-proxy XFF rules
   // apply (v1.6 semantics preserved).
   const rateLimitPerMinute = Math.max(
     1,
@@ -848,8 +848,9 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       return;
     }
     activeByIp.set(ip, active + 1);
-    // Decrement on response finish or client abort. Both events always fire
-    // exactly once per request lifecycle.
+    // Decrement on response finish or client abort, or (ADR-0056 G-c1, ruling b5f4bad1 (c)) for good when the request
+    // starts to wait for its save (answerAfterSave): a request waiting for its save no longer holds a place, so a
+    // burst of callers is not refused while saves are slow. Whichever comes first counts; the others count nothing.
     let decremented = false;
     const decrement = () => {
       if (decremented) return;
@@ -868,7 +869,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       }
     }
 
-    next();
+    withPlaceGiveBack(decrement, next);
   };
   app.use(rateLimitCheck);
 
