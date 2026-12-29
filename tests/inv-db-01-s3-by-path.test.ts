@@ -31,6 +31,7 @@ import { openRawRelayDb } from "../src/cli/_instance-db.js";
 import { hookDbVerdict } from "../src/hook-db-verdict.js";
 import { exportRelayState, importRelayState, _setBeforeRestoreSwapForTests } from "../src/backup.js";
 import * as backupMod from "../src/backup.js";
+import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 /**
@@ -1090,28 +1091,27 @@ describe("INV-DB-01 slice 3: by-path opens follow the instance", () => {
 
   it("R2 P2-4 twin: the HTTP DAEMON with the same unreadable own config starts with the WARN and answers /health", async () => {
     malformedOwnConfig();
-    const port = 20000 + Math.floor(Math.random() * 30000);
-    const child = spawn(process.execPath, [path.join(REPO, "dist", "index.js")], {
-      env: flatEnv({ RELAY_TRANSPORT: "http", RELAY_HTTP_PORT: String(port), RELAY_HTTP_HOST: "127.0.0.1" }),
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    children.push(child);
-    let stderr = "";
-    child.stderr!.on("data", (d) => (stderr += String(d)));
+    // Ready on its OWN listening line for its own host and port (never "something answered on the port"); a fresh port
+    // only after its own EADDRINUSE exit; a daemon that never comes up fails here with its stderr.
+    const d = await spawnDaemonReady({ args: [path.join(REPO, "dist", "index.js")], env: flatEnv({ RELAY_TRANSPORT: "http" }) });
+    children.push(d.child);
     let status = 0;
-    for (let i = 0; i < 60 && status !== 200; i++) {
-      await new Promise((r) => setTimeout(r, 500));
-      try {
-        status = (await fetch(`http://127.0.0.1:${port}/health`)).status;
-      } catch {
-        /* not up yet */
-      }
+    // The child that announced itself is the one that answered: it still runs after the answer, before our SIGTERM
+    // (a child that exited could leave its port, and its warning, to a stranger's 200).
+    let runningAfterAnswer = false;
+    try {
+      status = (await fetch(`${d.baseUrl}/health`, { signal: AbortSignal.timeout(15_000) })).status;
+      runningAfterAnswer = d.child.exitCode === null && d.child.signalCode === null;
+    } finally {
+      d.child.kill("SIGTERM");
+      await waitExitOf(d.child);
     }
-    child.kill("SIGTERM");
-    await waitExitOf(child);
+    // The helper keeps capturing after readiness: its tail holds everything the daemon said, through its exit.
+    const stderr = d.stderr();
     expect(status, `the daemon answered /health: ${stderr.slice(-800)}`).toBe(200);
+    expect(runningAfterAnswer, `the daemon still ran after its answer, before the SIGTERM: ${stderr.slice(-800)}`).toBe(true);
     expect(stderr, "the daemon warned about its unreadable config").toMatch(/could not read this instance's sqlite_driver/);
-  }, 60_000);
+  }, 20_000 + SPAWN_READY_WORST_MS);
 
   // --- G5: a DB file is never unlinked: a refusal leaves it and names it ---
 

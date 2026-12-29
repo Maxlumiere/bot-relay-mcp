@@ -690,8 +690,8 @@ describe("item 9: the stderr capture is bounded (the tail is kept)", () => {
 });
 
 /**
- * The scan. NAMED BOUNDARY: it finds a file by the word getFreePort or an import of _helpers/port; a port taken another
- * way (a literal, a computed property name) is not seen. The allowlist is the files not yet migrated (PR-2, after item
+ * The scan. NAMED BOUNDARY: it finds a file by the word getFreePort or an import of _helpers/port, and a port made with
+ * Math.random() by randomPorts' own rule; a port taken another way (a literal, a computed property name) is not seen. The allowlist is the files not yet migrated (PR-2, after item
  * 8 lands); it is EXACT both ways: a new user fails, and so does an entry for a file that no longer uses it.
  */
 function usesGetFreePort(src: string): boolean {
@@ -754,6 +754,26 @@ function localPickers(src: string): string[] {
     }
     const body = code.slice(open, end + 1);
     if (listensOnZero.test(body) && closesThenHandsOn.test(body)) out.push((m[1] ?? m[2])!);
+  }
+  return out;
+}
+/**
+ * The RANDOM ports in a source: a Math.random() call whose own clause (the code from the nearest `;`, `{`, `}` or `,`
+ * before it) names a port (`port`, `ports`, `xPort`, `X_PORT`, `PORT`) or is a listen(...) argument. E.g.
+ * `const port = 20000 + Math.floor(Math.random() * 30000);` or `RELAY_HTTP_PORT: String(20000 + Math.random() * 1e4)`.
+ * Such a port is no more free than a getFreePort one, and a stranger already listening on it answers /health.
+ * Returns each flagged clause, trimmed. NAMED LIMIT: a random number that reaches a port through another name (a
+ * variable or a helper not named for a port) is not seen.
+ */
+function randomPorts(src: string): string[] {
+  const code = codeOf(src);
+  const portName = /\bports?\b|[a-z0-9]Ports?\b|(?:\b|_)PORTS?\b|\.listen\s*\(/;
+  const out: string[] = [];
+  for (const m of code.matchAll(/\bMath\s*\.\s*random\s*\(/g)) {
+    const before = code.slice(0, m.index!);
+    const from = Math.max(before.lastIndexOf(";"), before.lastIndexOf("{"), before.lastIndexOf("}"), before.lastIndexOf(","));
+    const clause = before.slice(from + 1);
+    if (portName.test(clause)) out.push(`${clause}${m[0]}`.replace(/\s+/g, " ").trim());
   }
   return out;
 }
@@ -992,6 +1012,29 @@ describe("item 9: the scan, no getFreePort outside the helper but the unmigrated
       .sort();
     expect(users.filter((f) => !UNMIGRATED_LOCAL.has(f)), "a local pick-then-close port picker that is not on the list: use spawnDaemonReady").toEqual([]);
     expect([...UNMIGRATED_LOCAL].filter((f) => !users.includes(f)), "a list entry that no longer defines a local picker: remove it").toEqual([]);
+  });
+
+  it("the random-port detector's own controls: KNOWN-BAD forms it must flag, and a Math.random() that is no port", () => {
+    // KNOWN-BAD: the exact form a daemon row once used, and its spellings.
+    expect(randomPorts("    const port = 20000 + Math.floor(Math.random() * 30000);"), "the 20000 + random * 30000 form").toHaveLength(1);
+    expect(randomPorts("const port =\n  20000 + Math.floor(Math.random() * 30000);"), "split across lines").toHaveLength(1);
+    expect(randomPorts("let httpPort = Math.floor(Math.random() * 1e4) + 40000;"), "a camelCase port name").toHaveLength(1);
+    expect(randomPorts('env: { RELAY_TRANSPORT: "http", RELAY_HTTP_PORT: String(20000 + Math.floor(Math.random() * 30000)) },'), "an env key").toHaveLength(1);
+    expect(randomPorts('srv.listen(20000 + Math.floor(Math.random() * 30000), "127.0.0.1");'), "a listen() argument").toHaveLength(1);
+    // Not a port: a JSON-RPC id, a unique name, a non-port name that contains "port", a comment.
+    expect(randomPorts("body: JSON.stringify({ jsonrpc: \"2.0\", id: Math.floor(Math.random() * 1e9), method: \"tools/call\" }),"), "an rpc id").toEqual([]);
+    expect(randomPorts("const f = path.join(dir, `pid-${Math.random().toString(36).slice(2)}`);"), "a file name").toEqual([]);
+    expect(randomPorts("const report = Math.random();"), "a name that merely contains port").toEqual([]);
+    expect(randomPorts("// const port = 20000 + Math.floor(Math.random() * 30000);"), "a // line").toEqual([]);
+  });
+
+  it("no file under tests/ takes a port from Math.random(): use spawnDaemonReady (a fresh port only on the daemon's own EADDRINUSE)", () => {
+    const users = walk(path.join(REPO_ROOT, "tests"))
+      .map((f) => path.relative(REPO_ROOT, f).split(path.sep).join("/"))
+      .filter((rel) => !EXEMPT.has(rel))
+      .map((rel) => ({ rel, found: randomPorts(fs.readFileSync(path.join(REPO_ROOT, rel), "utf-8")) }))
+      .filter((x) => x.found.length > 0);
+    expect(users, "a port made with Math.random(): a stranger listening on it answers in place of the daemon").toEqual([]);
   });
 
   // Review R1 (#525), nit: the count alone missed a newline before `(`, an aliased call, and a dead-port call swapped for

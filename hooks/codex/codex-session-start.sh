@@ -492,7 +492,17 @@ HTTP_STATUS:000"
   # is told as that fact: it may have been made.
   # PR-D: a register the relay REFUSED is not health. Before, any non-empty reply upgraded to HEALTHY, so a new name
   # refused for the registration secret (or a live same-name holder) read as connected while every send would fail.
-  if [ "$CODEX_REG_FINAL_NO_ANSWER" -eq 1 ]; then
+  if [ "${CODEX_REG_NOT_SENT:-0}" -eq 1 ] && [ -z "${RELAY_AGENT_TOKEN:-}" ]; then
+    # No request was sent (its body could not be put in curl's config): a first mint holds nothing to send with.
+    command -v relay_verdict_set >/dev/null 2>&1 \
+      && relay_verdict_set "REGISTER_FAILED" "the registration was not sent" " agent=\"$AGENT_NAME\""
+    RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. The registration request could not be put in curl's config, so none was sent; register through your MCP connection. "
+  elif [ "${CODEX_REG_NOT_SENT:-0}" -eq 1 ]; then
+    # A token is held: it is kept, and this agent can still send with it (never "NOT REGISTERED").
+    command -v relay_verdict_set >/dev/null 2>&1 \
+      && relay_verdict_set "DEGRADED" "the registration was not sent; the token is kept" " agent=\"$AGENT_NAME\""
+    RELAY_CTX_WARNING="Your re-registration was not sent; your token is kept. "
+  elif [ "$CODEX_REG_FINAL_NO_ANSWER" -eq 1 ]; then
     # Sent, no answer, no retry left: the relay may have made the row (a token nobody holds).
     command -v relay_verdict_set >/dev/null 2>&1 \
       && relay_verdict_set "REGISTER_FAILED" "the registration got no answer; it may have been made (if no other window runs as $AGENT_NAME: relay recover)" " agent=\"$AGENT_NAME\""
@@ -546,6 +556,14 @@ HTTP_STATUS:000"
       relay_say "[relay] the relay refused the registration (HTTP $CODEX_REFUSED_STATUS)." stderr
       RELAY_CTX_WARNING="NOT REGISTERED: for \"${AGENT_NAME}\", the relay refused the registration (HTTP ${CODEX_REFUSED_STATUS}). You can read mail but CANNOT SEND: tell the operator. "
     fi
+  elif [ "$CODEX_REG_DECIDED" -eq 1 ] && [ -n "${RELAY_AGENT_TOKEN:-}" ] && [[ "$REG_BODY" =~ $CODEX_STATUS_4XX_RE ]]; then
+    # A token holder's re-registration refused with an HTTP 4xx, whatever the body (as the Claude hook says it): the
+    # token is kept, and this agent can still send with it.
+    CODEX_REFUSED_STATUS="${BASH_REMATCH[2]}"
+    command -v relay_verdict_set >/dev/null 2>&1 \
+      && relay_verdict_set "DEGRADED" "the relay refused the registration (HTTP $(relay_verdict_value "$CODEX_REFUSED_STATUS")); the token is kept" " agent=\"$AGENT_NAME\""
+    relay_say "[relay] the relay refused the registration (HTTP $CODEX_REFUSED_STATUS); the token is kept." stderr
+    RELAY_CTX_WARNING="Your re-registration was refused by the relay (HTTP ${CODEX_REFUSED_STATUS}); your token is kept. "
   elif [ "$CODEX_REG_DECIDED" -eq 1 ] && printf '%s' "$REG_BODY" | grep -qE '"isError":[[:space:]]*true'; then
     if [ -n "$CODEX_REG_RETRY_REFUSED" ] && [ "$CODEX_REG_SENT_NO_ANSWER" -eq 1 ]; then
       command -v relay_verdict_set >/dev/null 2>&1 \

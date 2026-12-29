@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### The SessionStart verdict: an answer on /health proves nothing without a route to this DB's relay
+
+- **Fixed:** on a local DB with no credential route (no owner record, or an owner door that failed), the Claude
+  SessionStart hook took any answer on the configured port's `/health` as its relay. A LIVE row then ended `HEALTHY`
+  whatever answered (`curl -f` also accepts a redirect; it need not be a relay). Now such an answer is unproven, and
+  the verdict is `DEGRADED` "something answered /health, but it is not proven to be this DB's relay: WHY", with the
+  port. On a declared remote (the bearer route) an answer is proof, as before.
+- **Fixed:** a registration skipped because the owner door failed, there was no time left to check it, or the DB's
+  verdict has no door, is named: `DEGRADED` "registration skipped: WHY", said once, also when the mail read only
+  knows that the agent is not registered. The texts for no owner record and for an unreachable daemon are unchanged.
+- **Fixed:** the closing rule: in the Claude hook, a local DB with no credential route whose verdict is still `HEALTHY`
+  after these checks (e.g. a resolver that found no DB while its file existed by the time it was read) is `DEGRADED`
+  "nothing proved this DB's relay: WHY". Without a route to this DB's relay nothing proves it.
+- **Changed:** the Claude hook on a local DB whose daemon writes no owner record (one too old to write it) says
+  `DEGRADED` until that daemon is updated and restarted.
+- **Fixed:** a token holder's re-register refused with an HTTP 4xx (e.g. 401, 409, 429) is `DEGRADED` "the relay
+  refused the registration (HTTP nnn); the token is kept". The Claude hook ended `HEALTHY` (a verdict already
+  `CANNOT-JUDGE` there stays so). The Codex hook ended `CANNOT-JUDGE`, or `REGISTER_FAILED` for an error body; it now
+  says so whatever the body, and its context says the token is kept.
+- **Fixed:** a recovery whose reply says it completed and holds no token ended with the old, dead token and no fault;
+  it is `AUTH_FAILED` "recovery completed but its reply held no token (relay recover)".
+- **Fixed:** a register that was never sent (its body could not be put in curl's config) ended `HEALTHY` in the
+  Claude hook and `CANNOT-JUDGE` in the Codex hook. Both now say `REGISTER_FAILED` "the registration was not sent", and
+  CANNOT SEND; holding a token, `DEGRADED` "the registration was not sent; the token is kept", and the Codex hook's
+  context says the token is kept (never "NOT REGISTERED").
+
 ### A checkpoint worker's late "open" and "beat" are ignored once it is condemned, stopped or ended
 
 - **Fixed:** a message a checkpoint worker had already queued could be read after the controller was done with that
