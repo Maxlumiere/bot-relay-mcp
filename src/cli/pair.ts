@@ -36,6 +36,7 @@
  */
 import * as readline from "readline/promises";
 import fs from "fs";
+import crypto from "crypto";
 import path from "path";
 import { withDeadline } from "../http-deadline.js";
 import { restrictToOwnerWindows } from "../fs-perms.js";
@@ -450,6 +451,10 @@ export async function run(argv: string[]): Promise<number> {
     "  Ask the hub's operator for it (the hub keeps it at <relay instance dir>/secrets/mint.secret and never\n" +
     "  prints it), save it to a file readable only by you, then re-run with --secret-file PATH.\n";
 
+  // The keyed mint (as ruled): this first mint carries a registration key, kept in this process's memory only (never
+  // a file, never argv). A register that got no decision is sent again with the SAME key (registerWithRetry), so the
+  // hub re-issues the never-used token of the row a lost reply made, instead of refusing the name.
+  const registrationKey = crypto.randomBytes(32).toString("base64url");
   const attemptRegister = async (): Promise<{
     status: number;
     body: any;
@@ -477,6 +482,7 @@ export async function run(argv: string[]): Promise<number> {
               name: agentName!,
               role: args.role,
               capabilities: args.capabilities,
+              registration_recovery: registrationKey,
             },
           },
         }),
@@ -496,14 +502,51 @@ export async function run(argv: string[]): Promise<number> {
     });
   };
 
+  /**
+   * One register, sent again (at most twice, the same key) while it got NO decision: the request failed or timed out
+   * (no answer), an HTTP 5xx, CONCURRENT_UPDATE, or a 2xx body holding neither a token, an error nor a success. Any
+   * other answer is a decision, any HTTP 4xx included (as in the shell clients). A request that failed with no retry
+   * left throws its failure.
+   */
+  let retriesLeft = 2; // per process, across the 401 prompt's second register too
+  // The facts the texts below state: a register was SENT and got no answer (a failure after the request may have been
+  // written; one refused before it was is not), or got an answer that decided nothing.
+  let sentNoAnswer = false;
+  let sentNoDecision = false;
+  const registerWithRetry = async (): Promise<{ status: number; body: any }> => {
+    for (;;) {
+      let r: { status: number; body: any };
+      try {
+        r = await attemptRegister();
+      } catch (err) {
+        if ((err as { phase?: string }).phase !== "unsent") sentNoAnswer = true;
+        if (retriesLeft-- > 0) continue;
+        throw err;
+      }
+      const b = r.body ?? {};
+      const decided =
+        (r.status >= 400 && r.status < 500) ||
+        (r.status < 500 &&
+          b.error_code !== "CONCURRENT_UPDATE" &&
+          (typeof b.agent_token === "string" || typeof b.success === "boolean" || typeof b.error_code === "string" || b.auth_error === true));
+      if (decided) return r;
+      sentNoDecision = true;
+      if (retriesLeft-- <= 0) return r;
+    }
+  };
+  /** The operator's way out when a lost reply may have made the row: on the hub, never here. */
+  const recoverHint = (): string => `If no other window runs as ${agentName}, ask the hub's operator to run 'relay recover ${agentName}' on the hub, then pair again.\n`;
+  const lostReplyText = (): string => `relay pair: the registration got no answer; it may have been made. ${recoverHint()}`;
+
   // --- Step 4: register (handle 401 → prompt for secret → retry once) ---
   let result: { status: number; body: any };
   try {
-    result = await attemptRegister();
+    result = await registerWithRetry();
   } catch (err) {
     process.stderr.write(
       `relay pair: register_agent request failed: ${err instanceof Error ? err.message : String(err)}\n`
     );
+    if (sentNoAnswer) process.stderr.write(lostReplyText());
     return 1;
   }
 
@@ -519,11 +562,12 @@ export async function run(argv: string[]): Promise<number> {
       return 1;
     }
     try {
-      result = await attemptRegister();
+      result = await registerWithRetry();
     } catch (err) {
       process.stderr.write(
         `relay pair: retry after secret failed: ${err instanceof Error ? err.message : String(err)}\n`
       );
+      if (sentNoAnswer) process.stderr.write(lostReplyText());
       return 1;
     }
   }
@@ -538,6 +582,19 @@ export async function run(argv: string[]): Promise<number> {
   }
 
   if (result.body?.success !== true || typeof result.body?.agent_token !== "string") {
+    // Only a code from the relay's own closed list is printed (as the hooks do); any other is "unknown-error".
+    const { ERROR_CODES } = await import("../error-codes.js");
+    const raw = result.body?.error_code;
+    const code = typeof raw === "string" ? ((Object.values(ERROR_CODES) as string[]).includes(raw) ? raw : "unknown-error") : null;
+    // The two facts, as the hooks say them: the first attempt's (no answer, or no decision) and the last one's.
+    if ((sentNoAnswer || sentNoDecision) && code !== null && code !== "CONCURRENT_UPDATE") {
+      process.stderr.write(`relay pair: the first registration got ${sentNoAnswer ? "no answer" : "no decision"} and the retry was refused (${code}). ${recoverHint()}`);
+      return 2;
+    }
+    if (sentNoAnswer) {
+      process.stderr.write(lostReplyText());
+      return 2;
+    }
     process.stderr.write(
       `relay pair: register_agent failed — ${
         result.body?.error || `unexpected response (status ${result.status})`

@@ -760,7 +760,7 @@ describe.skipIf(!V6_LOOPBACK)("#434 R1 P1: an IPv6 tunnel: EVERY pair request go
     const secret = "pr4-v6-hub-secret-aaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const r = await relayAsync(c, ["pair", `http://[::1]:${v6!.port}`, "--name", "pr4-v6-pair", "--yes", "--output", path.join(c.home, "o.json"), "--secret-stdin"], { RELAY_HTTP_TRUSTED_TUNNEL_PORT: String(v6!.port) }, `${secret}\n`);
     expect(v4!.reqs, `the IPv4 listener received nothing\n${r.stderr}`).toEqual([]);
-    expect(v6!.reqs.map((q) => `${q.method} ${q.url}`), `::1 got the probe and the register\n${r.stderr}`).toEqual(["GET /health", "POST /mcp"]);
+    expect(v6!.reqs.map((q) => `${q.method} ${q.url}`), `::1 got the probe and the register (a reply of {} decides nothing: the same register twice more, as ruled)\n${r.stderr}`).toEqual(["GET /health", "POST /mcp", "POST /mcp", "POST /mcp"]);
     for (const q of v6!.reqs) expect(q.headers.host, "an IPv6 literal is bracketed in Host").toBe(`[::1]:${v6!.port}`);
   }, 120_000);
 });
@@ -976,7 +976,7 @@ describe.skipIf(!V6_LOOPBACK)("#434 R2 P2-4: the self-pair guard compares the ch
     const secret = "pr4-v6-hub-secret-bbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
     const go = await relayAsync(c, ["pair", `http://[::1]:${P}`, "--name", "pr4-v6-self", "--yes", "--output", path.join(c.home, "v6.json"), "--secret-stdin"], env, secret);
     expect(go.stderr, "the ::1 tunnel is not this machine's own relay").not.toMatch(/this machine's own relay/);
-    expect(v6!.reqs.map((q) => `${q.method} ${q.url}`), `the ::1 tunnel was paired\n${go.stderr}`).toEqual(["GET /health", "POST /mcp"]);
+    expect(v6!.reqs.map((q) => `${q.method} ${q.url}`), `the ::1 tunnel was paired (a reply of {} decides nothing: the same register twice more, as ruled)\n${go.stderr}`).toEqual(["GET /health", "POST /mcp", "POST /mcp", "POST /mcp"]);
     const self = await relayAsync(c, ["pair", `http://127.0.0.1:${P}`, "--name", "pr4-v4-self", "--yes", "--output", path.join(c.home, "v4.json"), "--secret-stdin"], env, secret);
     expect(self.stderr).toMatch(new RegExp(`127\\.0\\.0\\.1:${P} is this machine's own relay, not a hub`));
     await stopDaemon(d.child);
