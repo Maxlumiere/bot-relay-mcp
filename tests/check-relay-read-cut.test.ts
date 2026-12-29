@@ -561,15 +561,57 @@ describe("SessionStart: after a CUT liveness read, the register result still dec
       }
     });
   }, 120_000);
-  it("R4-2. a malformed result ({\"result\":[]}, {\"result\":{}}, content not an array, isError not a boolean) → REGISTER_FAILED, never read as success", async () => {
+  // G-c1a (as ruled, 28 Dec, ruling 787c7683): THE PIN CHANGED. R4-2 read REGISTER_FAILED "could not be
+  // decoded" for a hook that HOLDS a token. Nothing in such a reply says the relay refused anything, and a re-register
+  // with a token never changes the token: the answer decided nothing, so the token is kept (rule 3), DEGRADED, still
+  // never health. R4-2's harm ("never read as success") stays asserted here, and moves to two rows: a first mint
+  // (R4-2a: REGISTER_FAILED) and a token holder with no cut (R4-2b: DEGRADED, never HEALTHY). R4-1, R5-2 and R5-3 stay
+  // REGISTER_FAILED: those replies carry an error that cannot be tied to this call (fail closed).
+  const MALFORMED: unknown[] = [[], {}, { content: "text" }, { content: [{ type: "text", text: "{}" }], isError: "true" }];
+  const KEPT_UNDECODABLE = "the relay did not decide the registration (an undecodable reply); the token is kept";
+  it("R4-2. (the pin changed, G-c1a rule 3) a token holder, a cut liveness read, a malformed result ({\"result\":[]}, {\"result\":{}}, content not an array, isError not a boolean) → DEGRADED naming BOTH reasons; never read as success, never REGISTER_FAILED", async () => {
     await withDaemon((d, env) => {
-      for (const result of [[], {}, { content: "text" }, { content: [{ type: "text", text: "{}" }], isError: "true" }]) {
+      for (const result of MALFORMED) {
         seedStale(d, "stale");
         writeStub("liveness", { kind: "slow" });
         fakeRegisterBody(JSON.stringify({ jsonrpc: "2.0", id: 1, result }) + "\nHTTP_STATUS:200\n");
         const r = runHook(env);
         expect(fakeHits(), r.out).toBe(1);
-        expect(oneVerdict(r.stdout), `${JSON.stringify(result)}: ${r.out}`).toMatch(/VERDICT=REGISTER_FAILED\b.*could not be decoded/);
+        const v = oneVerdict(r.stdout);
+        expect(v, `${JSON.stringify(result)}: ${r.out}`).toMatch(/VERDICT=DEGRADED\b/);
+        expect(v, r.out).toContain("the liveness read did not finish");
+        expect(v, r.out).toContain(KEPT_UNDECODABLE);
+        expect(r.out, r.out).not.toContain("CANNOT SEND");
+        expect(r.out, r.out).not.toContain("relay recover");
+      }
+    });
+  }, 180_000);
+  it("R4-2a. a FIRST mint (no token; no liveness read runs), HTTP 200 and a malformed result to the end → REGISTER_FAILED \"did not decide (an undecodable reply); no retry is left\" + \"it may have been made\", CANNOT SEND", async () => {
+    await withDaemon((d, env) => {
+      for (const result of MALFORMED) {
+        writeStub(null, null);
+        fakeRegisterBody(JSON.stringify({ jsonrpc: "2.0", id: 1, result }) + "\nHTTP_STATUS:200\n");
+        const r = runHook({ ...env, RELAY_AGENT_NAME: "first-mint", RELAY_AGENT_TOKEN: "" });
+        expect(fakeHits(), `${JSON.stringify(result)}: a register and two retries: ${r.out}`).toBe(3);
+        const v = oneVerdict(r.stdout);
+        expect(v, `${JSON.stringify(result)}: ${r.out}`).toMatch(/VERDICT=REGISTER_FAILED reason="the relay did not decide the registration \(an undecodable reply\); no retry is left; it may have been made/);
+        expect(r.out, r.out).toContain("CANNOT SEND");
+        expect(r.out, r.out).toContain("relay recover first-mint");
+      }
+    });
+  }, 180_000);
+  it("R4-2b. a token holder, NO cut, a malformed result → DEGRADED \"did not decide (an undecodable reply); the token is kept\", never HEALTHY, never REGISTER_FAILED", async () => {
+    await withDaemon((d, env) => {
+      for (const result of MALFORMED) {
+        seedStale(d, "stale");
+        writeStub(null, null);
+        fakeRegisterBody(JSON.stringify({ jsonrpc: "2.0", id: 1, result }) + "\nHTTP_STATUS:200\n");
+        const r = runHook(env);
+        expect(fakeHits(), r.out).toBe(1);
+        expect(r.out).not.toMatch(/did not finish/);
+        expect(oneVerdict(r.stdout), `${JSON.stringify(result)}: ${r.out}`).toContain(`VERDICT=DEGRADED reason="${KEPT_UNDECODABLE}"`);
+        expect(r.out, r.out).not.toContain("CANNOT SEND");
+        expect(r.out, r.out).not.toContain("relay recover");
       }
     });
   }, 180_000);

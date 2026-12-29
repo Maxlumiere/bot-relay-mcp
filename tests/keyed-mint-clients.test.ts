@@ -55,7 +55,7 @@ for (const k of ["RELAY_AGENT_TOKEN", "RELAY_AGENT_NAME", "RELAY_ALLOW_LEGACY", 
 process.env.RELAY_WAKE_COVERAGE_STATUS_PATH = path.join(TEST_DIR, "wake-coverage-status.json");
 
 const { startHttpServer } = await import("../src/transport/http.js");
-const { closeDb, getDb, registerAgent: dbRegister, resolveAgentByToken } = await import("../src/db.js");
+const { closeDb, getDb, registerAgent: dbRegister, resolveAgentByToken, revokeAgentToken } = await import("../src/db.js");
 const OE = await import("../src/owner-endpoint.js");
 const { writeRemoteMintSecret, remoteScope } = await import("../src/cli/remote.js");
 const { readMintSecret } = await import("../src/mint-secret.js");
@@ -889,8 +889,10 @@ describe("check-relay.sh: the retry's budget, a slow daemon, a second window, an
     expect(await live(name, issued!)).toBe(true);
     const out = r.stdout + r.stderr;
     expect(out).toContain("registered after the mail read; the token is saved");
-    // True: the relay needed more than the register's 4 s (as ruled: a late success keeps the DEGRADED).
-    expect(out).toMatch(/VERDICT=DEGRADED reason="the relay did not answer the registration in 4s; it may have been made; one retry follows the mail read/);
+    // True: the relay needed more than the register's 4 s (as ruled: a late success keeps the DEGRADED). Ruling
+    // 5d081dc8 E: the reason says how it ended, never a retry still to come.
+    expect(out).toMatch(/VERDICT=DEGRADED reason="the relay did not answer the registration in 4s; registered after the mail read/);
+    expect(lastVerdict(out)).not.toContain("one retry follows");
   });
 
   it("a mail read that CANNOT judge, then a REFUSED retry after it: the verdict ends REGISTER_FAILED (the refusal is raised, no mail verdict hides it)", async () => {
@@ -1198,6 +1200,88 @@ describe("relay pair: a register with no answer is retried once, in process, wit
     expect(r.code).not.toBe(0);
     expect(fs.existsSync(out)).toBe(false);
   });
+
+  // G-c1a: SAVE_NOT_CONFIRMED is no decision; and the final answer that decided nothing is said as such (as the hooks).
+  it("SAVE_NOT_CONFIRMED, then an answer: retried with the SAME key; the config holds the re-issued token", async () => {
+    const name = "kc-pair-snc";
+    const h = home("pair-snc");
+    const out = path.join(h, "pair-config.json");
+    policy = (n) => (n === 0 ? { force: forcedError("SAVE_NOT_CONFIRMED") } : "pass");
+    const r = await pair(h, name, out);
+    expect(regs.length, `retried. stderr: ${r.stderr}`).toBe(2);
+    expect(keyOf(regs[1])).toBe(keyOf(regs[0]));
+    expect(r.code, `stderr: ${r.stderr}`).toBe(0);
+    expect(tokenIn(out)).toBe(mintedIn(regs[1].real));
+  });
+
+  it("SAVE_NOT_CONFIRMED to the end: \"the relay did not decide the registration (SAVE_NOT_CONFIRMED); no retry is left\", it may have been made, relay recover on the hub; exit 2, no config", async () => {
+    const name = "kc-pair-snc3";
+    const h = home("pair-snc3");
+    const out = path.join(h, "pair-config.json");
+    policy = () => ({ force: forcedError("SAVE_NOT_CONFIRMED") });
+    const r = await pair(h, name, out);
+    expect(regs.length, `stderr: ${r.stderr}`).toBe(3);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain("the relay did not decide the registration (SAVE_NOT_CONFIRMED); no retry is left");
+    expect(r.stderr).toContain("may have been made");
+    expect(r.stderr).toContain(`'relay recover ${name}' on the hub`);
+    expect(r.stderr).not.toContain("retry was refused");
+    expect(fs.existsSync(out)).toBe(false);
+  });
+
+  it("CONCURRENT_UPDATE to the end: \"the relay did not decide the registration (CONCURRENT_UPDATE); no retry is left\"; nothing was written, so no relay recover", async () => {
+    const name = "kc-pair-cu3";
+    const h = home("pair-cu3");
+    const out = path.join(h, "pair-config.json");
+    policy = () => ({ force: forcedError("CONCURRENT_UPDATE") });
+    const r = await pair(h, name, out);
+    expect(regs.length, `stderr: ${r.stderr}`).toBe(3);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain("the relay did not decide the registration (CONCURRENT_UPDATE); no retry is left");
+    expect(r.stderr).not.toContain("may have been made");
+    expect(r.stderr).not.toContain("relay recover");
+  });
+  // G-c1a review M6: the two authentication exits keep the earlier attempts' facts. The interactive prompt (a TTY) is
+  // not run by any row: --yes (and a run without a TTY) takes the first exit.
+  it("M6: no answer, then HTTP 401 (the exit without a TTY): the secret text AND \"it may have been made\" + relay recover on the hub; exit 2", async () => {
+    const name = "kc-pair-m6-401";
+    const h = home("pair-m6-401");
+    const out = path.join(h, "pair-config.json");
+    policy = (n) => (n === 0 ? "cut" : { force: "{}", status: 401 });
+    const r = await pair(h, name, out);
+    expect(regs.length, `stderr: ${r.stderr}`).toBe(2);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/secret/i);
+    expect(r.stderr).toContain("an earlier registration got no answer; it may have been made");
+    expect(r.stderr).toContain(`'relay recover ${name}' on the hub`);
+    expect(fs.existsSync(out)).toBe(false);
+  });
+
+  it("M6: HTTP 503, then an auth_error answer (the hub rejected authentication): that text AND \"got no decision (HTTP 503); it may have been made\" + relay recover on the hub; exit 2", async () => {
+    const name = "kc-pair-m6-auth";
+    const h = home("pair-m6-auth");
+    const out = path.join(h, "pair-config.json");
+    const authError = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ success: false, error: "forced by the test", auth_error: true }) }], isError: true } });
+    policy = (n) => (n === 0 ? { force: "{}", status: 503 } : { force: authError });
+    const r = await pair(h, name, out);
+    expect(regs.length, `stderr: ${r.stderr}`).toBe(2);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain("hub rejected authentication");
+    expect(r.stderr).toContain("an earlier registration got no decision (HTTP 503); it may have been made");
+    expect(r.stderr).toContain(`'relay recover ${name}' on the hub`);
+  });
+
+  it("M6 KNOWN-GOOD: HTTP 401 on the first attempt: the secret text only, no relay recover", async () => {
+    const name = "kc-pair-m6-401-first";
+    const h = home("pair-m6-401-first");
+    const out = path.join(h, "pair-config.json");
+    policy = () => ({ force: "{}", status: 401 });
+    const r = await pair(h, name, out);
+    expect(regs.length, `stderr: ${r.stderr}`).toBe(1);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/secret/i);
+    expect(r.stderr).not.toContain("relay recover");
+  });
 });
 
 // ---------------------------------------------------------------- (d) a failed vault write is told
@@ -1357,7 +1441,8 @@ describe("no pre-mail time left: the text says what came back (V3), and promises
     expect(vaulted(name)).toBe(mintedIn(regs[1].real));
     expect(out).not.toContain("REGISTRATION FAILED");
     expect(out).toContain("registered after the mail read; the token is saved");
-    expect(lastVerdict(out)).toMatch(/VERDICT=DEGRADED reason="the relay did not decide the registration \(CONCURRENT_UPDATE\); one retry follows the mail read"/);
+    // Ruling 5d081dc8 E: the cause kept, and how it ended.
+    expect(lastVerdict(out)).toMatch(/VERDICT=DEGRADED reason="the relay did not decide the registration \(CONCURRENT_UPDATE\); registered after the mail read"/);
   });
 
   it("CONCURRENT_UPDATE with no pre-mail time, and NO time for the retry after the mail read: the skip is named, and no verdict promises that retry", async () => {
@@ -1528,5 +1613,594 @@ describe("the Codex hook's small points (S4, S6, S7)", SLOW, () => {
     expect(r.stderr).toMatch(/RELAY_AGENT_CAPABILITIES/);
     expect(r.stderr).toMatch(/256/);
     expect(r.stdout + r.stderr).not.toContain("alpha");
+  });
+});
+
+// ---------------------------------------------------------------- G-c1a: the final answer decided nothing (as ruled, 28 Dec 18:13)
+
+/** The Codex hook's context: the additionalContext of its one stdout JSON object ("" when there is none). */
+function codexContext(stdout: string): string {
+  try {
+    return (JSON.parse(stdout) as { hookSpecificOutput?: { additionalContext?: string } }).hookSpecificOutput?.additionalContext ?? "";
+  } catch {
+    return "";
+  }
+}
+/** A row for `name` that is not LIVE (no session), and its token: a hook holding it re-registers (no key, no retry). */
+function heldToken(name: string, role: string): string {
+  const token = dbRegister(name, role, []).plaintext_token as string;
+  getDb().prepare("UPDATE agents SET session_id = NULL WHERE name = ?").run(name);
+  return token;
+}
+const UNDECIDED = (what: string) => `the relay did not decide the registration (${what}); no retry is left`;
+const KEPT = (what: string) => `the relay did not decide the registration (${what}); the token is kept`;
+
+describe("the final register answer decided nothing: one rule for both hooks (G-c1a's first commit)", SLOW, () => {
+  it("codex-session-start.sh, first mint, CONCURRENT_UPDATE 3 times: REGISTER_FAILED \"did not decide … no retry is left\", the context says CANNOT SEND; nothing \"may have been made\" (nothing was written)", async () => {
+    const name = "kc-nd-cx-cu";
+    policy = () => ({ force: forcedError("CONCURRENT_UPDATE") });
+    const r = await run([CODEX_HOOK], { ...localEnv(name, home("nd-cx-cu")), RELAY_AGENT_ROLE: "auditor" }, CODEX_STDIN);
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: two retries. ${out.slice(-1500)}`).toBe(3);
+    expect(lastVerdict(r.stderr)).toContain(`VERDICT=REGISTER_FAILED reason="${UNDECIDED("CONCURRENT_UPDATE")}`);
+    expect(codexContext(r.stdout)).toContain("CANNOT SEND");
+    expect(codexContext(r.stdout)).toContain(UNDECIDED("CONCURRENT_UPDATE"));
+    expect(out).not.toContain("may have been made");
+    expect(out).not.toContain("relay recover");
+  });
+
+  it("codex-session-start.sh, first mint, HTTP 503 3 times: REGISTER_FAILED \"did not decide (HTTP 503) … no retry is left\" + \"it may have been made\" + relay recover, the context says CANNOT SEND", async () => {
+    const name = "kc-nd-cx-503";
+    const root = remoteTree("pinned");
+    policy = () => ({ force: "{}", status: 503 });
+    const r = await run([path.join(root, "hooks", "codex", "codex-session-start.sh")], { ...remoteEnv(name, home("nd-cx-503")), RELAY_AGENT_ROLE: "auditor" }, CODEX_STDIN);
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: two retries. ${out.slice(-1500)}`).toBe(3);
+    expect(lastVerdict(r.stderr)).toContain(`VERDICT=REGISTER_FAILED reason="${UNDECIDED("HTTP 503")}`);
+    expect(lastVerdict(r.stderr)).toContain("it may have been made");
+    const ctx = codexContext(r.stdout);
+    expect(ctx).toContain("CANNOT SEND");
+    expect(ctx).toContain("it may have been made");
+    expect(ctx).toContain(`relay recover ${name}`);
+  });
+
+  it("codex-session-start.sh, a token held, CONCURRENT_UPDATE once: DEGRADED \"did not decide … the token is kept\"; never CANNOT SEND, never relay recover", async () => {
+    const name = "kc-nd-cx-held";
+    const token = heldToken(name, "auditor");
+    policy = () => ({ force: forcedError("CONCURRENT_UPDATE") });
+    const r = await run([CODEX_HOOK], { ...localEnv(name, home("nd-cx-held")), RELAY_AGENT_ROLE: "auditor", RELAY_AGENT_TOKEN: token }, CODEX_STDIN);
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: no key, no retry. ${out.slice(-1500)}`).toBe(1);
+    expect(keyOf(regs[0]), "precondition: a re-register").toBeUndefined();
+    expect(lastVerdict(r.stderr)).toContain(`VERDICT=DEGRADED reason="${KEPT("CONCURRENT_UPDATE")}"`);
+    expect(out).not.toContain("CANNOT SEND");
+    expect(out).not.toContain("relay recover");
+  });
+
+  it("codex-session-start.sh, S6 (first mint, HTTP 403): the verdict stays CANNOT-JUDGE, and the context says it is NOT REGISTERED and cannot send", async () => {
+    const name = "kc-nd-cx-403";
+    const root = remoteTree("pinned");
+    policy = () => ({ force: "{}", status: 403 });
+    const r = await run([path.join(root, "hooks", "codex", "codex-session-start.sh")], { ...remoteEnv(name, home("nd-cx-403")), RELAY_AGENT_ROLE: "auditor" }, CODEX_STDIN);
+    const out = r.stdout + r.stderr;
+    expect(regs.length, out.slice(-1500)).toBe(1);
+    expect(lastVerdict(r.stderr)).toMatch(/VERDICT=CANNOT-JUDGE/);
+    const ctx = codexContext(r.stdout);
+    expect(ctx).toContain("NOT REGISTERED");
+    expect(ctx).toContain("the relay refused the registration (HTTP 403)");
+    expect(ctx).toContain("CANNOT SEND");
+  });
+
+  it("KNOWN-GOOD codex-session-start.sh, NAME_COLLISION_ACTIVE: today's REGISTER_FAILED and CANNOT SEND", async () => {
+    const name = "kc-nd-cx-coll";
+    policy = () => ({ force: forcedError("NAME_COLLISION_ACTIVE") });
+    const r = await run([CODEX_HOOK], { ...localEnv(name, home("nd-cx-coll")), RELAY_AGENT_ROLE: "auditor" }, CODEX_STDIN);
+    const out = r.stdout + r.stderr;
+    expect(regs.length, out.slice(-1500)).toBe(1);
+    expect(lastVerdict(r.stderr)).toContain('VERDICT=REGISTER_FAILED reason="register_agent returned an error (for example the name is held by another live agent)"');
+    expect(codexContext(r.stdout)).toContain("CANNOT SEND");
+  });
+
+  it("check-relay.sh, first mint, CONCURRENT_UPDATE 3 times: REGISTER_FAILED \"did not decide … no retry is left\", CANNOT SEND; never \"Most likely: the name is already held\", nothing \"may have been made\"", async () => {
+    const name = "kc-nd-cr-cu";
+    policy = () => ({ force: forcedError("CONCURRENT_UPDATE") });
+    const r = await run([CHECK_RELAY], localEnv(name, home("nd-cr-cu")));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: two retries. ${out.slice(-1500)}`).toBe(3);
+    expect(lastVerdict(out)).toContain(`VERDICT=REGISTER_FAILED reason="${UNDECIDED("CONCURRENT_UPDATE")}`);
+    expect(out).toContain("CANNOT SEND");
+    expect(out).not.toContain("Most likely");
+    expect(out).not.toContain("may have been made");
+    expect(out).not.toContain("relay recover");
+  });
+
+  it("check-relay.sh, first mint, HTTP 503 3 times: never HEALTHY; REGISTER_FAILED \"did not decide (HTTP 503) … no retry is left\" + \"it may have been made\" + relay recover, CANNOT SEND", async () => {
+    const name = "kc-nd-cr-503";
+    const root = remoteTree("pinned");
+    policy = () => ({ force: "{}", status: 503 });
+    const r = await run([path.join(root, "hooks", "check-relay.sh")], remoteEnv(name, home("nd-cr-503")));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: two retries. ${out.slice(-1500)}`).toBe(3);
+    expect(lastVerdict(out)).toContain(`VERDICT=REGISTER_FAILED reason="${UNDECIDED("HTTP 503")}`);
+    expect(lastVerdict(out)).toContain("it may have been made");
+    expect(out).toContain("CANNOT SEND");
+    expect(out).toContain(`relay recover ${name}`);
+    expect(out).not.toContain("Most likely");
+  });
+
+  it("check-relay.sh, first mint, HTTP 403: never HEALTHY; REGISTER_FAILED \"the relay refused the registration (HTTP 403)\", CANNOT SEND", async () => {
+    const name = "kc-nd-cr-403";
+    const root = remoteTree("pinned");
+    policy = () => ({ force: "{}", status: 403 });
+    const r = await run([path.join(root, "hooks", "check-relay.sh")], remoteEnv(name, home("nd-cr-403")));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `a decision: no retry. ${out.slice(-1500)}`).toBe(1);
+    expect(lastVerdict(out)).toContain('VERDICT=REGISTER_FAILED reason="the relay refused the registration (HTTP 403)"');
+    expect(out).toContain("CANNOT SEND");
+    expect(out).not.toContain("Most likely");
+  });
+
+  it("check-relay.sh, a token held, CONCURRENT_UPDATE once: DEGRADED \"did not decide … the token is kept\"; never CANNOT SEND, never relay recover", async () => {
+    const name = "kc-nd-cr-held";
+    const token = heldToken(name, "tester");
+    policy = () => ({ force: forcedError("CONCURRENT_UPDATE") });
+    const r = await run([CHECK_RELAY], localEnv(name, home("nd-cr-held"), { RELAY_AGENT_TOKEN: token }));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: no key, no retry. ${out.slice(-1500)}`).toBe(1);
+    expect(keyOf(regs[0]), "precondition: a re-register").toBeUndefined();
+    expect(lastVerdict(out)).toContain(`VERDICT=DEGRADED reason="${KEPT("CONCURRENT_UPDATE")}"`);
+    expect(out).not.toContain("CANNOT SEND");
+    expect(out).not.toContain("relay recover");
+    expect(out).not.toContain("Most likely");
+  });
+
+  it("check-relay.sh, CONCURRENT_UPDATE with no pre-mail time, and again on the retry after the mail read: REGISTER_FAILED \"did not decide … no retry is left\", CANNOT SEND, never \"Most likely\"", async () => {
+    const name = "kc-nd-cr-late-cu";
+    policy = () => ({ force: forcedError("CONCURRENT_UPDATE") });
+    const r = await run([CHECK_RELAY], localEnv(name, home("nd-cr-late-cu"), { RELAY_TEST_ELAPSED_AT: RETRY_STEPS, RELAY_TEST_ELAPSED: "5" }));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one retry, after the mail read. ${out.slice(-1500)}`).toBe(2);
+    expect(lastVerdict(out)).toContain(`VERDICT=REGISTER_FAILED reason="${UNDECIDED("CONCURRENT_UPDATE")}`);
+    expect(out).toContain("CANNOT SEND");
+    expect(out).not.toContain("Most likely");
+    expect(out).not.toContain("may have been made");
+  });
+
+  it("check-relay.sh, the retry after the mail read minted, and the vault write failed: it says so (relay recover), never \"returned no token after the mail read\"", async () => {
+    const name = "kc-nd-cr-late-vw";
+    policy = (n) => (n === 0 ? { force: forcedError("CONCURRENT_UPDATE") } : "pass");
+    const dir = path.join(TEST_DIR, "agents");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.chmodSync(dir, 0o500);
+    let r: RunResult;
+    try {
+      r = await run([CHECK_RELAY], localEnv(name, home("nd-cr-late-vw"), { RELAY_TEST_ELAPSED_AT: RETRY_STEPS, RELAY_TEST_ELAPSED: "5" }));
+    } finally {
+      fs.chmodSync(dir, 0o700);
+    }
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one retry, after the mail read. ${out.slice(-1500)}`).toBe(2);
+    expect(mintedIn(regs[1].real), "precondition: the late retry minted").not.toBeNull();
+    expect(vaulted(name), "precondition: nothing was stored").toBeNull();
+    expect(lastVerdict(out)).toContain("VERDICT=REGISTER_FAILED");
+    expect(lastVerdict(out)).toContain("vault write failed");
+    expect(out).toContain(`relay recover ${name}`);
+    expect(out).not.toContain("returned no token after the mail read");
+  });
+
+  it("KNOWN-GOOD check-relay.sh, NAME_COLLISION_ACTIVE: today's texts (\"Most likely: the name … is already held\", CANNOT SEND, REGISTER_FAILED)", async () => {
+    const name = "kc-nd-cr-coll";
+    policy = () => ({ force: forcedError("NAME_COLLISION_ACTIVE") });
+    const r = await run([CHECK_RELAY], localEnv(name, home("nd-cr-coll")));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, out.slice(-1500)).toBe(1);
+    expect(out).toContain(`Most likely: the name "${name}" is already held by another ACTIVE agent.`);
+    expect(out).toContain("CANNOT SEND");
+    expect(lastVerdict(out)).toContain('VERDICT=REGISTER_FAILED reason="register_agent returned an error (for example the name is held by another live agent)"');
+  });
+});
+
+// ---------------------------------------------------------------- G-c1a: SAVE_NOT_CONFIRMED in every client
+
+describe("SAVE_NOT_CONFIRMED (the relay made the change and could not confirm it was saved) is NO decision, in every shell client (G-c1a)", SLOW, () => {
+  const HOOKS_SNC = [
+    { tag: "cr", entry: CHECK_RELAY, file: "hooks/check-relay.sh", extra: {} as Record<string, string>, stdin: "" },
+    { tag: "cx", entry: CODEX_HOOK, file: "hooks/codex/codex-session-start.sh", extra: { RELAY_AGENT_ROLE: "auditor" } as Record<string, string>, stdin: CODEX_STDIN },
+  ];
+
+  it.each(HOOKS_SNC)("$file, door route, SAVE_NOT_CONFIRMED 3 times: retried with the SAME key; REGISTER_FAILED \"did not decide (SAVE_NOT_CONFIRMED); no retry is left\" + \"it may have been made\" + relay recover; CANNOT SEND", async ({ tag, entry, extra, stdin }) => {
+    const name = `kc-snc-${tag}`;
+    policy = () => ({ force: forcedError("SAVE_NOT_CONFIRMED") });
+    const r = await run([entry], { ...localEnv(name, home(`snc-${tag}`)), ...extra }, stdin);
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `retried twice. ${out.slice(-1500)}`).toBe(3);
+    expect(keyOf(regs[0])).toEqual(expect.stringMatching(KEY_RE));
+    expect(new Set(regs.map(keyOf)).size, "the SAME key every time").toBe(1);
+    expect(lastVerdict(tag === "cx" ? r.stderr : out)).toContain(`VERDICT=REGISTER_FAILED reason="${UNDECIDED("SAVE_NOT_CONFIRMED")}; it may have been made`);
+    expect(tag === "cx" ? codexContext(r.stdout) : out).toContain("CANNOT SEND");
+    expect(out).toContain(`relay recover ${name}`);
+    expect(out).not.toContain("Most likely");
+  });
+
+  it.each(HOOKS_SNC)("$file, curl route, SAVE_NOT_CONFIRMED then an answer: retried with the SAME key; the re-issued token is stored", async ({ tag, file, extra, stdin }) => {
+    const name = `kc-snc-curl-${tag}`;
+    const root = remoteTree("pinned");
+    policy = (n) => (n === 0 ? { force: forcedError("SAVE_NOT_CONFIRMED") } : "pass");
+    const r = await run([path.join(root, file)], { ...remoteEnv(name, home(`snc-curl-${tag}`)), ...extra }, stdin);
+    expect(regs.length, `retried. stderr: ${r.stderr}`).toBe(2);
+    expect(keyOf(regs[1])).toBe(keyOf(regs[0]));
+    const second = mintedIn(regs[1].real);
+    expect(second, "the retry re-issued").not.toBeNull();
+    expect(vaultedRemote(name)).toBe(second);
+  });
+
+  it("bin/codex-relay, SAVE_NOT_CONFIRMED: the launcher does not retry, and exports its key to Codex as RELAY_LAUNCH_REGISTRATION", async () => {
+    const name = "kc-snc-lx";
+    const h = home("snc-lx");
+    const { stub, envFile } = stubCodex(h);
+    policy = () => ({ force: forcedError("SAVE_NOT_CONFIRMED") });
+    const r = await run([CODEX_RELAY, name], launcherEnv(name, h, stub));
+    expect(regs.length, `the launcher registers once. stderr: ${r.stderr}`).toBe(1);
+    const key = keyOf(regs[0]);
+    expect(key).toEqual(expect.stringMatching(KEY_RE));
+    expect(envVar(envFile, "RELAY_LAUNCH_REGISTRATION")).toBe(key);
+  });
+});
+
+// ---------------------------------------------------------------- G-c1a review r1 (28 Dec): M2, M3, M4
+
+/** Register `name`, then revoke it with a recovery ticket: health_check now says recovery_pending. */
+function revokedWithTicket(name: string): { token: string; ticket: string } {
+  const token = dbRegister(name, "tester", []).plaintext_token as string;
+  const ticket = revokeAgentToken(name, { issueRecovery: true }).recoveryToken as string;
+  expect(ticket).toMatch(/^[A-Za-z0-9_=.-]{8,128}$/);
+  return { token, ticket };
+}
+/** A wrong recovery ticket: the relay refuses it and changes nothing. */
+const wrongTicket = () => "zq" + Math.random().toString(36).slice(2).padEnd(16, "x");
+
+describe("G-c1a review M2: the recovery register in check-relay.sh says an answer that decided nothing as such", SLOW, () => {
+  it("SAVE_NOT_CONFIRMED (the relay completed the recovery): AUTH_FAILED \"the recovery got no decision (SAVE_NOT_CONFIRMED); it may have completed (relay recover)\"; never \"Recovery attempt failed\"", async () => {
+    const name = "kc-m2-snc";
+    const { token, ticket } = revokedWithTicket(name);
+    policy = () => ({ force: forcedError("SAVE_NOT_CONFIRMED") });
+    const r = await run([CHECK_RELAY], localEnv(name, home("m2-snc"), { RELAY_AGENT_TOKEN: token, RELAY_RECOVERY_TOKEN: ticket }));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one recovery register, never repeated. ${out.slice(-1500)}`).toBe(1);
+    expect(regs[0].real, "precondition: the relay really completed it (the fact the text must allow)").toMatch(/recovery_completed\\*"\s*:\s*true/);
+    expect(lastVerdict(out)).toContain('VERDICT=AUTH_FAILED reason="the recovery got no decision (SAVE_NOT_CONFIRMED); it may have completed (relay recover)"');
+    expect(out).toContain(`relay recover ${name}`);
+    expect(out).not.toContain("Recovery attempt failed");
+  });
+
+  it("HTTP 503 (curl route): AUTH_FAILED \"the recovery got no decision (HTTP 503); it may have completed (relay recover)\"", async () => {
+    const name = "kc-m2-503";
+    const { token, ticket } = revokedWithTicket(name);
+    const root = remoteTree("pinned");
+    policy = () => ({ force: "{}", status: 503 });
+    const r = await run([path.join(root, "hooks", "check-relay.sh")], remoteEnv(name, home("m2-503"), { RELAY_AGENT_TOKEN: token, RELAY_RECOVERY_TOKEN: ticket }));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one recovery register, never repeated. ${out.slice(-1500)}`).toBe(1);
+    expect(lastVerdict(out)).toContain('VERDICT=AUTH_FAILED reason="the recovery got no decision (HTTP 503); it may have completed (relay recover)"');
+    expect(out).toContain(`relay recover ${name}`);
+    expect(out).not.toContain("Recovery attempt failed");
+  });
+
+  it("CONCURRENT_UPDATE (a refused ticket underneath: nothing was written): AUTH_FAILED \"… nothing was written: restart this terminal\"; never relay recover", async () => {
+    const name = "kc-m2-cu";
+    const { token } = revokedWithTicket(name);
+    policy = () => ({ force: forcedError("CONCURRENT_UPDATE") });
+    const r = await run([CHECK_RELAY], localEnv(name, home("m2-cu"), { RELAY_AGENT_TOKEN: token, RELAY_RECOVERY_TOKEN: wrongTicket() }));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one recovery register. ${out.slice(-1500)}`).toBe(1);
+    expect(lastVerdict(out)).toContain('VERDICT=AUTH_FAILED reason="the recovery got no decision (CONCURRENT_UPDATE); nothing was written: restart this terminal"');
+    expect(out).not.toContain("relay recover");
+    expect(out).not.toContain("Recovery attempt failed");
+  });
+
+  it("KNOWN-GOOD: a real refusal (a wrong ticket) keeps today's text and reason", async () => {
+    const name = "kc-m2-refused";
+    const { token } = revokedWithTicket(name);
+    const r = await run([CHECK_RELAY], localEnv(name, home("m2-refused"), { RELAY_AGENT_TOKEN: token, RELAY_RECOVERY_TOKEN: wrongTicket() }));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one recovery register. ${out.slice(-1500)}`).toBe(1);
+    expect(out).toContain(`Recovery attempt failed for "${name}"`);
+    expect(lastVerdict(out)).toContain('VERDICT=AUTH_FAILED reason="recovery with RELAY_RECOVERY_TOKEN failed"');
+  });
+});
+
+describe("G-c1a review M3: a first mint whose vault write failed is REGISTER_FAILED in the Claude hook, as in the Codex hook", SLOW, () => {
+  const VAULT_FAILED = 'VERDICT=REGISTER_FAILED reason="register_agent succeeded but vault write failed (relay recover)"';
+  /** Run with the vault directory read-only, so the write of a minted token fails. */
+  async function withVaultReadOnly(fn: () => Promise<RunResult>): Promise<RunResult> {
+    const dir = path.join(TEST_DIR, "agents");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.chmodSync(dir, 0o500);
+    try {
+      return await fn();
+    } finally {
+      fs.chmodSync(dir, 0o700);
+    }
+  }
+
+  it("check-relay.sh: never HEALTHY; REGISTER_FAILED \"register_agent succeeded but vault write failed (relay recover)\"", async () => {
+    const name = "kc-m3-cr";
+    const r = await withVaultReadOnly(() => run([CHECK_RELAY], localEnv(name, home("m3-cr"))));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, out.slice(-1500)).toBe(1);
+    expect(mintedIn(regs[0].real), "precondition: the relay minted").not.toBeNull();
+    expect(vaulted(name), "precondition: nothing was stored").toBeNull();
+    expect(out, "precondition: the vault write failed").toContain("vault write failed");
+    expect(lastVerdict(out)).toContain(VAULT_FAILED);
+  });
+
+  it("KNOWN-GOOD codex-session-start.sh: the same verdict, as today", async () => {
+    const name = "kc-m3-cx";
+    const r = await withVaultReadOnly(() => run([CODEX_HOOK], { ...localEnv(name, home("m3-cx")), RELAY_AGENT_ROLE: "auditor" }, CODEX_STDIN));
+    expect(regs.length, (r.stdout + r.stderr).slice(-1500)).toBe(1);
+    expect(mintedIn(regs[0].real), "precondition: the relay minted").not.toBeNull();
+    expect(lastVerdict(r.stderr)).toContain(VAULT_FAILED);
+  });
+});
+
+describe("G-c1a review M4: a retry REFUSED with an HTTP 4xx is said by rule 5, before and after the mail read, and keeps the earlier attempt's fact", SLOW, () => {
+  const MADE = (name: string) => `; it may have been made (if no other window runs as ${name}: relay recover)`;
+  const LATE = { RELAY_TEST_ELAPSED_AT: RETRY_STEPS, RELAY_TEST_ELAPSED: "5" };
+
+  it("after the mail read: no answer, then HTTP 403 with no body: \"the relay refused the registration (HTTP 403) after a first attempt that got no answer\" + may have been made + relay recover; never \"returned no token after the mail read\"", async () => {
+    const name = "kc-m4-late-cut-403";
+    const root = remoteTree("pinned");
+    policy = (n) => (n === 0 ? "cut" : { force: "{}", status: 403 });
+    const r = await run([path.join(root, "hooks", "check-relay.sh")], remoteEnv(name, home("m4-late-cut-403"), LATE));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one retry, after the mail read. ${out.slice(-1500)}`).toBe(2);
+    expect(lastVerdict(out)).toContain(`VERDICT=REGISTER_FAILED reason="the relay refused the registration (HTTP 403) after a first attempt that got no answer${MADE(name)}"`);
+    expect(out).toContain(`relay recover ${name}`);
+    expect(out).not.toContain("returned no token after the mail read");
+  });
+
+  it("after the mail read: HTTP 503, then HTTP 403 with an error body: \"… (HTTP 403) after a first attempt that got no decision (HTTP 503)\" + may have been made; never the generic retry-refused text", async () => {
+    const name = "kc-m4-late-503-403";
+    const root = remoteTree("pinned");
+    policy = (n) => (n === 0 ? { force: "{}", status: 503 } : { force: forcedError("NAME_COLLISION_ACTIVE"), status: 403 });
+    const r = await run([path.join(root, "hooks", "check-relay.sh")], remoteEnv(name, home("m4-late-503-403"), LATE));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one retry, after the mail read. ${out.slice(-1500)}`).toBe(2);
+    expect(lastVerdict(out)).toContain(`VERDICT=REGISTER_FAILED reason="the relay refused the registration (HTTP 403) after a first attempt that got no decision (HTTP 503)${MADE(name)}"`);
+    expect(out).not.toContain("the retry was refused");
+  });
+
+  it("after the mail read: CONCURRENT_UPDATE, then HTTP 403: the fact without \"may have been made\", and never relay recover (nothing was written)", async () => {
+    const name = "kc-m4-late-cu-403";
+    const root = remoteTree("pinned");
+    policy = (n) => (n === 0 ? { force: forcedError("CONCURRENT_UPDATE") } : { force: "{}", status: 403 });
+    const r = await run([path.join(root, "hooks", "check-relay.sh")], remoteEnv(name, home("m4-late-cu-403"), LATE));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one retry, after the mail read. ${out.slice(-1500)}`).toBe(2);
+    expect(lastVerdict(out)).toContain('VERDICT=REGISTER_FAILED reason="the relay refused the registration (HTTP 403) after a first attempt that got no decision (CONCURRENT_UPDATE)"');
+    expect(out).not.toContain("relay recover");
+  });
+
+  it("before the mail read: no answer, then HTTP 403: the same text (rule 5 holds before the mail read too), never the bare refusal", async () => {
+    const name = "kc-m4-pre-cut-403";
+    const root = remoteTree("pinned");
+    policy = (n) => (n === 0 ? "cut" : { force: "{}", status: 403 });
+    const r = await run([path.join(root, "hooks", "check-relay.sh")], remoteEnv(name, home("m4-pre-cut-403")));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one retry, before the mail read. ${out.slice(-1500)}`).toBe(2);
+    expect(lastVerdict(out)).toContain(`VERDICT=REGISTER_FAILED reason="the relay refused the registration (HTTP 403) after a first attempt that got no answer${MADE(name)}"`);
+    expect(out).toContain(`relay recover ${name}`);
+  });
+});
+
+// ---------------------------------------------------------------- G-c1a, the last commit (ruling 5d081dc8, 28 Dec 2026)
+
+/** A forced tool reply that says success and carries no token (the relay still ran the call: it minted). */
+const forcedSuccessNoToken = () =>
+  JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ success: true, note: "forced by the test" }) }] } });
+/** Run with the vault directory read-only, so the write of a minted token fails. */
+async function withAgentsReadOnly(fn: () => Promise<RunResult>): Promise<RunResult> {
+  const dir = path.join(TEST_DIR, "agents");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.chmodSync(dir, 0o500);
+  try {
+    return await fn();
+  } finally {
+    fs.chmodSync(dir, 0o700);
+  }
+}
+const RECOVERY_DONE = /recovery_completed\\*"\s*:\s*true/;
+
+describe("G-c1a last commit A: a recovery that COMPLETED while the vault write failed is AUTH_FAILED in check-relay.sh", SLOW, () => {
+  it("never HEALTHY: AUTH_FAILED \"recovery completed but the vault write failed (relay recover)\"; today's stderr text stays", async () => {
+    const name = "kc-a-novault";
+    const { token, ticket } = revokedWithTicket(name);
+    const r = await withAgentsReadOnly(() => run([CHECK_RELAY], localEnv(name, home("a-novault"), { RELAY_AGENT_TOKEN: token, RELAY_RECOVERY_TOKEN: ticket })));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one recovery register. ${out.slice(-1500)}`).toBe(1);
+    expect(regs[0].real, "precondition: the relay completed the recovery").toMatch(RECOVERY_DONE);
+    expect(out, "today's stderr text stays").toContain(`Recovery completed for "${name}" but the vault write failed`);
+    expect(lastVerdict(out)).toContain('VERDICT=AUTH_FAILED reason="recovery completed but the vault write failed (relay recover)"');
+  });
+
+  it("KNOWN-GOOD: a normal recovery stays HEALTHY and stores the fresh token", async () => {
+    const name = "kc-a-ok";
+    const { token, ticket } = revokedWithTicket(name);
+    const r = await run([CHECK_RELAY], localEnv(name, home("a-ok"), { RELAY_AGENT_TOKEN: token, RELAY_RECOVERY_TOKEN: ticket }));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one recovery register. ${out.slice(-1500)}`).toBe(1);
+    expect(regs[0].real, "precondition: the relay completed the recovery").toMatch(RECOVERY_DONE);
+    expect(vaulted(name)).toBe(mintedIn(regs[0].real));
+    expect(lastVerdict(out)).toMatch(/VERDICT=HEALTHY/);
+  });
+});
+
+describe("G-c1a last commit B: a first mint answered success WITHOUT a token is REGISTER_FAILED and CANNOT SEND, in both hooks", SLOW, () => {
+  const NO_TOKEN = 'VERDICT=REGISTER_FAILED reason="the relay answered success without a token (relay recover)"';
+
+  it("check-relay.sh: never HEALTHY; REGISTER_FAILED, CANNOT SEND, relay recover", async () => {
+    const name = "kc-b-cr";
+    policy = () => ({ force: forcedSuccessNoToken() });
+    const r = await run([CHECK_RELAY], localEnv(name, home("b-cr")));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `a decision: no retry. ${out.slice(-1500)}`).toBe(1);
+    expect(mintedIn(regs[0].real), "precondition: the relay minted (the client got no token)").not.toBeNull();
+    expect(vaulted(name), "precondition: nothing was stored").toBeNull();
+    expect(lastVerdict(out)).toContain(NO_TOKEN);
+    expect(out).toContain("CANNOT SEND");
+    expect(out).toContain(`relay recover ${name}`);
+  });
+
+  it("codex-session-start.sh: never HEALTHY; REGISTER_FAILED, and the context says CANNOT SEND", async () => {
+    const name = "kc-b-cx";
+    policy = () => ({ force: forcedSuccessNoToken() });
+    const r = await run([CODEX_HOOK], { ...localEnv(name, home("b-cx")), RELAY_AGENT_ROLE: "auditor" }, CODEX_STDIN);
+    expect(regs.length, `a decision: no retry. ${(r.stdout + r.stderr).slice(-1500)}`).toBe(1);
+    expect(mintedIn(regs[0].real), "precondition: the relay minted (the client got no token)").not.toBeNull();
+    expect(lastVerdict(r.stderr)).toContain(NO_TOKEN);
+    expect(codexContext(r.stdout)).toContain("CANNOT SEND");
+    expect(codexContext(r.stdout)).toContain("the relay answered success without a token");
+    expect(codexContext(r.stdout)).toContain(`relay recover ${name}`);
+  });
+
+  it("KNOWN-GOOD codex-session-start.sh: a normal first mint stays HEALTHY", async () => {
+    const name = "kc-b-cx-ok";
+    const r = await run([CODEX_HOOK], { ...localEnv(name, home("b-cx-ok")), RELAY_AGENT_ROLE: "auditor" }, CODEX_STDIN);
+    expect(regs.length, (r.stdout + r.stderr).slice(-1500)).toBe(1);
+    expect(lastVerdict(r.stderr)).toMatch(/VERDICT=HEALTHY/);
+    expect(codexContext(r.stdout)).not.toContain("CANNOT SEND");
+  });
+});
+
+describe("G-c1a last commit C: an earlier, unrelated DEGRADED never hides a failed registration or recovery (check-relay.sh)", SLOW, () => {
+  // The payload read skipped for want of time: an unrelated DEGRADED, set before the register runs.
+  const STARVED = { RELAY_TEST_STARVE: "the hook payload read" };
+  const PAYLOAD_SKIPPED = "no time budget left for the hook payload read";
+
+  it("a name collision: REGISTER_FAILED, never the earlier DEGRADED", async () => {
+    const name = "kc-c-coll";
+    policy = () => ({ force: forcedError("NAME_COLLISION_ACTIVE") });
+    const r = await run([CHECK_RELAY], localEnv(name, home("c-coll"), STARVED));
+    const out = r.stdout + r.stderr;
+    expect(out, "precondition: the payload read was skipped").toContain(PAYLOAD_SKIPPED);
+    expect(regs.length, out.slice(-1500)).toBe(1);
+    expect(lastVerdict(out)).toContain('VERDICT=REGISTER_FAILED reason="register_agent returned an error (for example the name is held by another live agent)"');
+  });
+
+  it("SAVE_NOT_CONFIRMED 3 times: REGISTER_FAILED \"did not decide … no retry is left\", never the earlier DEGRADED", async () => {
+    const name = "kc-c-snc";
+    policy = () => ({ force: forcedError("SAVE_NOT_CONFIRMED") });
+    const r = await run([CHECK_RELAY], localEnv(name, home("c-snc"), STARVED));
+    const out = r.stdout + r.stderr;
+    expect(out, "precondition: the payload read was skipped").toContain(PAYLOAD_SKIPPED);
+    expect(regs.length, out.slice(-1500)).toBe(3);
+    expect(lastVerdict(out)).toContain(`VERDICT=REGISTER_FAILED reason="${UNDECIDED("SAVE_NOT_CONFIRMED")}`);
+  });
+
+  it("a refused recovery: AUTH_FAILED, never the earlier DEGRADED", async () => {
+    const name = "kc-c-rec";
+    const { token } = revokedWithTicket(name);
+    const r = await run([CHECK_RELAY], localEnv(name, home("c-rec"), { ...STARVED, RELAY_AGENT_TOKEN: token, RELAY_RECOVERY_TOKEN: wrongTicket() }));
+    const out = r.stdout + r.stderr;
+    expect(out, "precondition: the payload read was skipped").toContain(PAYLOAD_SKIPPED);
+    expect(regs.length, out.slice(-1500)).toBe(1);
+    expect(lastVerdict(out)).toContain('VERDICT=AUTH_FAILED reason="recovery with RELAY_RECOVERY_TOKEN failed"');
+  });
+
+  it("a revoked token with no recovery ticket: AUTH_FAILED, never the earlier DEGRADED", async () => {
+    const name = "kc-c-revoked";
+    const token = dbRegister(name, "tester", []).plaintext_token as string;
+    revokeAgentToken(name, { issueRecovery: false });
+    const r = await run([CHECK_RELAY], localEnv(name, home("c-revoked"), { ...STARVED, RELAY_AGENT_TOKEN: token }));
+    const out = r.stdout + r.stderr;
+    expect(out, "precondition: the payload read was skipped").toContain(PAYLOAD_SKIPPED);
+    expect(lastVerdict(out)).toContain('VERDICT=AUTH_FAILED reason="stale or revoked token (health_check returned auth_error)"');
+  });
+
+  it("KNOWN-GOOD: the same skip with a normal first mint keeps its DEGRADED (never HEALTHY, never a failure)", async () => {
+    const name = "kc-c-ok";
+    const r = await run([CHECK_RELAY], localEnv(name, home("c-ok"), STARVED));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, out.slice(-1500)).toBe(1);
+    expect(vaulted(name)).toBe(mintedIn(regs[0].real));
+    expect(lastVerdict(out)).toContain(`VERDICT=DEGRADED reason="${PAYLOAD_SKIPPED}`);
+  });
+});
+
+describe("G-c1a last commit D: a recovery answered by an undecodable 2xx may have completed (check-relay.sh, curl route)", SLOW, () => {
+  const UNDECODABLE = 'VERDICT=AUTH_FAILED reason="the recovery got no decision (an undecodable reply); it may have completed (relay recover)"';
+
+  it("HTTP 200 with \"{}\": AUTH_FAILED \"… (an undecodable reply); it may have completed (relay recover)\"; never \"Recovery attempt failed\"", async () => {
+    const name = "kc-d-empty";
+    const { token, ticket } = revokedWithTicket(name);
+    const root = remoteTree("pinned");
+    policy = () => ({ force: "{}", status: 200 });
+    const r = await run([path.join(root, "hooks", "check-relay.sh")], remoteEnv(name, home("d-empty"), { RELAY_AGENT_TOKEN: token, RELAY_RECOVERY_TOKEN: ticket }));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one recovery register, never repeated. ${out.slice(-1500)}`).toBe(1);
+    expect(regs[0].real, "precondition: the relay completed the recovery").toMatch(RECOVERY_DONE);
+    expect(lastVerdict(out)).toContain(UNDECODABLE);
+    expect(out).toContain(`relay recover ${name}`);
+    expect(out).not.toContain("Recovery attempt failed");
+  });
+
+  it("the reply cut right AFTER the whole token (the relay completed it): the same; the token is never printed", async () => {
+    const name = "kc-d-cut";
+    const { token, ticket } = revokedWithTicket(name);
+    const root = remoteTree("pinned");
+    policy = () => ({ cutBody: "afterToken" });
+    const r = await run([path.join(root, "hooks", "check-relay.sh")], remoteEnv(name, home("d-cut"), { RELAY_AGENT_TOKEN: token, RELAY_RECOVERY_TOKEN: ticket }));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one recovery register, never repeated. ${out.slice(-1500)}`).toBe(1);
+    expect(regs[0].real, "precondition: the relay completed the recovery").toMatch(RECOVERY_DONE);
+    expect(regs[0].part, "precondition: the client got the whole token, then the cut").toMatch(/\\"agent_token\\":\s*\\"[A-Za-z0-9_=.-]{8,128}\\"/);
+    expect(regs[0].part, "precondition: the cut came before recovery_completed").not.toMatch(RECOVERY_DONE);
+    expect(lastVerdict(out)).toContain(UNDECODABLE);
+    expect(out).not.toContain("Recovery attempt failed");
+    expect(out).not.toContain(mintedIn(regs[0].real)!);
+  });
+});
+
+describe("G-c1a last commit F: the Codex hook says a retry refused with an HTTP 4xx as the Claude hook does", SLOW, () => {
+  it("no answer, then HTTP 403: the first attempt's fact, \"it may have been made\" and relay recover, in the context and on stderr; the verdict stays CANNOT-JUDGE", async () => {
+    const name = "kc-f-cx";
+    const root = remoteTree("pinned");
+    policy = (n) => (n === 0 ? "cut" : { force: "{}", status: 403 });
+    const r = await run([path.join(root, "hooks", "codex", "codex-session-start.sh")], { ...remoteEnv(name, home("f-cx")), RELAY_AGENT_ROLE: "auditor" }, CODEX_STDIN);
+    expect(regs.length, `precondition: one retry. ${(r.stdout + r.stderr).slice(-1500)}`).toBe(2);
+    const fact = `the relay refused the registration (HTTP 403) after a first attempt that got no answer; it may have been made (if no other window runs as ${name}: relay recover)`;
+    expect(codexContext(r.stdout)).toContain(fact);
+    expect(codexContext(r.stdout)).toContain(`relay recover ${name}`);
+    expect(codexContext(r.stdout)).toContain("CANNOT SEND");
+    expect(r.stderr).toContain(fact);
+    expect(r.stderr).toContain(`relay recover ${name}`);
+    expect(lastVerdict(r.stderr)).toMatch(/VERDICT=CANNOT-JUDGE/);
+  });
+});
+
+describe("G-c1a last commit G: relay recover only when an earlier attempt may have made the row", SLOW, () => {
+  const BOTH = [
+    { tag: "cr", entry: CHECK_RELAY, extra: {} as Record<string, string>, stdin: "" },
+    { tag: "cx", entry: CODEX_HOOK, extra: { RELAY_AGENT_ROLE: "auditor" } as Record<string, string>, stdin: CODEX_STDIN },
+  ];
+
+  it.each(BOTH)("$tag: CONCURRENT_UPDATE (nothing was written), then NAME_COLLISION_ACTIVE: the facts, never relay recover", async ({ tag, entry, extra, stdin }) => {
+    const name = `kc-g-cu-${tag}`;
+    policy = (n) => ({ force: forcedError(n === 0 ? "CONCURRENT_UPDATE" : "NAME_COLLISION_ACTIVE") });
+    const r = await run([entry], { ...localEnv(name, home(`g-cu-${tag}`)), ...extra }, stdin);
+    const out = r.stdout + r.stderr;
+    expect(regs.length, out.slice(-1500)).toBe(2);
+    expect(out).toContain("the first registration got no decision and the retry was refused (NAME_COLLISION_ACTIVE)");
+    expect(out).not.toContain("relay recover");
+  });
+
+  it.each(BOTH)("KNOWN-GOOD $tag: SAVE_NOT_CONFIRMED (the row may exist), then NAME_COLLISION_ACTIVE: relay recover stays", async ({ tag, entry, extra, stdin }) => {
+    const name = `kc-g-snc-${tag}`;
+    policy = (n) => ({ force: forcedError(n === 0 ? "SAVE_NOT_CONFIRMED" : "NAME_COLLISION_ACTIVE") });
+    const r = await run([entry], { ...localEnv(name, home(`g-snc-${tag}`)), ...extra }, stdin);
+    const out = r.stdout + r.stderr;
+    expect(regs.length, out.slice(-1500)).toBe(2);
+    expect(out).toContain("the first registration got no decision and the retry was refused (NAME_COLLISION_ACTIVE)");
+    expect(out).toContain(`relay recover ${name}`);
   });
 });

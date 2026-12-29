@@ -786,9 +786,10 @@ relay_new_registration_key() {
 
 # relay_register_no_decision REPLY — 0 when a register's REPLY (its trailing HTTP_STATUS:<code> line included) carries
 # NO decision, so the same request may be sent again with the same key: HTTP 000 (no answer: a timeout, a cut, a
-# refused connection), HTTP 5xx, CONCURRENT_UPDATE, or a 2xx body that is empty or that holds neither a token, an
-# error nor a success envelope (undecodable). Any other reply is a decision (1): a token, a success, any other error
-# code, an HTTP 4xx. As ruled: only an answer that decided nothing is ever retried.
+# refused connection), HTTP 5xx, CONCURRENT_UPDATE, SAVE_NOT_CONFIRMED (G-c1a: the relay made it and could not confirm
+# the save), or a 2xx body that is empty or that holds neither a token, an error nor a success envelope (undecodable).
+# Any other reply is a decision (1): a token, a success, any other error code, an HTTP 4xx. As ruled: only an answer
+# that decided nothing is ever retried.
 relay_register_no_decision() {
   local reply="$1" status
   status=$(printf '%s\n' "$reply" | grep -E '^HTTP_STATUS:[0-9]{3}$' | tail -n 1)
@@ -798,7 +799,7 @@ relay_register_no_decision() {
     4??) return 1 ;;
   esac
   printf '%s\n' "$reply" | grep -qE '\\"agent_token\\":[[:space:]]*\\"[A-Za-z0-9_=.-]{8,128}\\"' && return 1
-  printf '%s' "$reply" | grep -qE 'error_code\\?"[[:space:]]*:[[:space:]]*\\?"CONCURRENT_UPDATE\\?"' && return 0
+  printf '%s' "$reply" | grep -qE 'error_code\\?"[[:space:]]*:[[:space:]]*\\?"(CONCURRENT_UPDATE|SAVE_NOT_CONFIRMED)\\?"' && return 0
   printf '%s' "$reply" | grep -qE '"isError":[[:space:]]*true|\\?"success\\?":[[:space:]]*(true|false)' && return 1
   return 0
 }
@@ -809,6 +810,18 @@ relay_register_no_decision() {
 relay_register_holds_token() {
   local re='\\"agent_token\\":[[:space:]]*\\"[A-Za-z0-9_=.-]{8,128}\\"'
   [[ "$1" =~ $re ]]
+}
+
+# relay_register_success_without_token REPLY — 0 when REPLY is an answer that DECIDED (relay_register_no_decision says
+# 1), is no refusal (no HTTP 4xx, no "isError": true) and holds no whole minted token: success without a token (ruling
+# 5d081dc8 B). A first mint that gets it holds nothing to send with.
+relay_register_success_without_token() {
+  local re='"isError":[[:space:]]*true'
+  relay_register_no_decision "$1" && return 1
+  relay_register_holds_token "$1" && return 1
+  case "$(relay_register_status "$1")" in 4??) return 1 ;; esac
+  [[ "$1" =~ $re ]] && return 1
+  return 0
 }
 
 # relay_register_no_answer REPLY — 0 when the register got NO ANSWER at all (HTTP 000: a timeout, a cut; or nothing
@@ -829,9 +842,39 @@ relay_register_error_code() {
   relay_known_error_code "$c"
 }
 
+# relay_register_status REPLY — the HTTP status of REPLY's LAST HTTP_STATUS line (three digits), or nothing.
+relay_register_status() {
+  local s
+  s=$(printf '%s\n' "$1" | grep -E '^HTTP_STATUS:[0-9]{3}$' | tail -n 1)
+  printf '%s' "${s#HTTP_STATUS:}"
+}
+
+# relay_register_what REPLY — what an answer that decided nothing was, for the texts (as ruled): its error code (from
+# the closed list), else "HTTP nnn" for a 5xx, else "an undecodable reply".
+relay_register_what() {
+  local c s
+  c=$(relay_register_error_code "$1")
+  if [ "$c" != "unknown-error" ]; then
+    printf '%s' "$c"
+    return 0
+  fi
+  s=$(relay_register_status "$1")
+  case "$s" in 5??) printf 'HTTP %s' "$s" ;; *) printf 'an undecodable reply' ;; esac
+}
+
+# relay_register_maybe_made REPLY — 0 when REPLY is an answer that decided nothing AFTER WHICH the row may exist (as
+# ruled): a 5xx, SAVE_NOT_CONFIRMED or an undecodable reply. Never after CONCURRENT_UPDATE alone (that transaction wrote nothing), and
+# never for no answer at all (its own fact: relay_register_no_answer).
+relay_register_maybe_made() {
+  relay_register_no_decision "$1" || return 1
+  relay_register_no_answer "$1" && return 1
+  printf '%s' "$1" | grep -qE 'error_code\\?"[[:space:]]*:[[:space:]]*\\?"CONCURRENT_UPDATE\\?"' && return 1
+  return 0
+}
+
 # RELAY_REPLY_ERROR_CODES — the relay's error codes (src/error-codes.ts ERROR_CODES, pinned EQUAL by
 # tests/hook-token-argv.test.ts). The ONLY reply-derived words relay_reply_summary may print.
-RELAY_REPLY_ERROR_CODES="AUTH_FAILED CAP_DENIED NAME_COLLISION NAME_COLLISION_ACTIVE MINT_SECRET_REQUIRED SENDER_NOT_REGISTERED REDUCTION_NOT_ALLOWED NO_OP_EXPANSION NOT_FOUND ALREADY_EXISTS NOT_PARTY NOT_MEMBER VALIDATION PAYLOAD_TOO_LARGE BODY_STRUCTURE_LIMIT CONCURRENT_UPDATE FORCE_PRECONDITION_FAILED INVALID_STATE RATE_LIMITED SSRF_REFUSED SCHEMA_MISMATCH RESULT_SCHEMA_VIOLATION DAEMON_RUNNING TOOL_NOT_AVAILABLE INTERNAL IDEMPOTENCY_CONFLICT"
+RELAY_REPLY_ERROR_CODES="AUTH_FAILED CAP_DENIED NAME_COLLISION NAME_COLLISION_ACTIVE MINT_SECRET_REQUIRED SENDER_NOT_REGISTERED REDUCTION_NOT_ALLOWED NO_OP_EXPANSION NOT_FOUND ALREADY_EXISTS NOT_PARTY NOT_MEMBER VALIDATION PAYLOAD_TOO_LARGE BODY_STRUCTURE_LIMIT CONCURRENT_UPDATE SAVE_NOT_CONFIRMED FORCE_PRECONDITION_FAILED INVALID_STATE RATE_LIMITED SSRF_REFUSED SCHEMA_MISMATCH RESULT_SCHEMA_VIOLATION DAEMON_RUNNING TOOL_NOT_AVAILABLE INTERNAL IDEMPOTENCY_CONFLICT"
 
 # The reply is parsed (plain JSON, or SSE `data:` lines) and walked for `error_code`, including inside a tool's
 # stringified content. Nothing it reads is printed except a code found in the allowlist.

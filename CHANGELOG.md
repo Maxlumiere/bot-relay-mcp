@@ -32,7 +32,8 @@
   follows the mail read", or for an answer that decided nothing "the relay did not decide the registration (CODE or
   HTTP nnn); one retry follows the mail read", with no failure printed before that retry), and one retry runs right
   after the mail read: a refusal then makes the verdict `REGISTER_FAILED`, and a success says "registered after the
-  mail read; the token is saved" (the verdict stays `DEGRADED`). With no time left for that retry either, the skip is
+  mail read; the token is saved" (the verdict stays `DEGRADED`, with its cause, and its reason now ends "registered
+  after the mail read" instead of promising the retry). With no time left for that retry either, the skip is
   named and the verdict states the final fact, never a retry to come. A register that met only refused connections
   keeps today's text, and no retry follows the mail read.
 - **Changed:** the texts state facts. A refused retry says "the first registration got no answer and the retry was
@@ -62,6 +63,75 @@
 - **Fixed:** the Codex hook and `bin/codex-relay` said nothing when a minted token could not be stored in the vault.
   They now say so, with `relay recover NAME`, as the Claude hook does.
 - **Limits:** a window closed before its retry, and a stall longer than the hook's budget, still need `relay recover`.
+
+### A register whose final answer decided nothing is said as such, in both SessionStart hooks
+
+- **Fixed:** when the last register answer decided nothing (`CONCURRENT_UPDATE`, an HTTP 5xx, an undecodable reply)
+  and none went unanswered, the Codex hook ended `CANNOT-JUDGE` with nothing in its agent's context, and the Claude
+  hook read `HEALTHY` with no token after HTTP 503s. Both now say, on a first mint, `REGISTER_FAILED` "the relay did
+  not decide the registration (WHAT); no retry is left", and the agent is told it cannot send. After a 5xx or an
+  undecodable reply the text adds "it may have been made" and `relay recover NAME`; after `CONCURRENT_UPDATE` alone
+  nothing was written, and the text says to restart. A hook that holds a token keeps it: `DEGRADED` "the relay did not
+  decide the registration (WHAT); the token is kept", never "cannot send", never `relay recover`.
+- **Fixed:** the Claude hook read `HEALTHY` after a first mint refused with an HTTP 4xx and no token. It now says
+  `REGISTER_FAILED` "the relay refused the registration (HTTP nnn)". The Codex hook's verdict for it stays
+  `CANNOT-JUDGE`; its context now says the agent is not registered and cannot send.
+- **Changed:** "Most likely: the name is already held by another ACTIVE agent" is printed only for `NAME_COLLISION`
+  and `NAME_COLLISION_ACTIVE`; in the Claude hook, any other refusal is named by its code.
+- **Fixed:** a register retried after the mail read that minted a token it could not store said "register_agent
+  returned no token after the mail read"; it now says the vault write failed, with `relay recover`.
+- **Fixed:** the Claude hook read `HEALTHY` when its first register minted a token that the vault could not store. It
+  is now `REGISTER_FAILED` "register_agent succeeded but vault write failed (relay recover)", as in the Codex hook.
+- **Fixed:** in the Claude hook, a retry refused with an HTTP 4xx (before or after the mail read) said "register_agent
+  returned no token after the mail read", the bare refusal, or the generic retry-refused text, and lost what the first
+  attempt got. It now says "the relay refused the registration (HTTP nnn) after a first attempt that got no answer" (or
+  "got no decision (WHAT)"), with "it may have been made" and `relay recover NAME` unless that answer was
+  `CONCURRENT_UPDATE` alone.
+- **Fixed:** the Claude hook's recovery register (`RELAY_RECOVERY_TOKEN`) said "Recovery attempt failed" after any
+  answer. After no answer at all, an HTTP 5xx or `SAVE_NOT_CONFIRMED` it now says the recovery got no decision and
+  may have completed (its recovery token is then spent), with `relay recover NAME`; after `CONCURRENT_UPDATE`, that
+  nothing was written. The hook never repeats the recovery itself. A real refusal keeps its text; the verdict stays
+  `AUTH_FAILED`, with the new reason. A 2xx it cannot read (an empty object, or a reply cut right after the new token)
+  is said the same way: "the recovery got no decision (an undecodable reply); it may have completed (relay recover)";
+  the reply is never printed.
+- **Fixed:** the Claude hook read `HEALTHY` when a recovery completed and the vault could not store the fresh token,
+  while the window still held the old, dead one. It is now `AUTH_FAILED` "recovery completed but the vault write failed
+  (relay recover)"; the stderr text is unchanged.
+- **Fixed:** both hooks read `HEALTHY` when a first mint was answered success without a token. They now say
+  `REGISTER_FAILED` "the relay answered success without a token (relay recover)", and that the agent cannot send (the
+  Codex hook: in its context too).
+- **Fixed:** in the Claude hook an earlier, unrelated `DEGRADED` (for example a step skipped for want of time) hid a
+  failed registration or recovery: a name collision, a final answer that decided nothing, a refused recovery and a
+  revoked token all ended `DEGRADED`. Those verdicts are now raised over it. A `DEGRADED` from the registration never
+  replaces a `CANNOT-JUDGE` (no config, an unparseable config), and the bind's "schema not migrated" joins an earlier
+  `DEGRADED` reason instead of replacing it.
+- **Fixed:** the Codex hook said only "the relay refused the registration (HTTP nnn)" when a retry was refused with an
+  HTTP 4xx. It now says what the first attempt got, with "it may have been made" and `relay recover NAME`, as the
+  Claude hook; its verdict stays `CANNOT-JUDGE`.
+- **Fixed:** after `CONCURRENT_UPDATE` and then a refused retry, both hooks advised `relay recover`, though nothing was
+  written. They now advise it only when an earlier answer may have made the row.
+
+### Every client knows `SAVE_NOT_CONFIRMED`
+
+- **Added:** the error code `SAVE_NOT_CONFIRMED` (ADR-0056): the relay made the change and could not confirm its
+  database saved it. The change may be in place. The relay does not answer it yet (G-c1, the server, follows in the
+  same release); the clients know it first.
+- **Changed:** the SessionStart hooks, `bin/codex-relay` and `relay pair` read it as no decision, like
+  `CONCURRENT_UPDATE`: a first mint sends the register again with the same key, and the launcher hands its key on. When
+  it is the final answer, the texts say "the relay did not decide the registration (SAVE_NOT_CONFIRMED); no retry is
+  left", that it may have been made, and `relay recover NAME`. `relay pair` now says the same for any final answer that
+  decided nothing (before, "register_agent failed").
+- **Changed:** `relay send` reads it as "may be stored": it retries with the same key, and when the attempts run out it
+  ends `unknown` (exit 3) naming the key, never "refused" and never "nothing was stored". A later busy answer no longer
+  says "nothing was stored" after an attempt that may have been.
+- **Changed:** `relay resolve` says the relay could not confirm the change was saved and that resolving the same ids
+  again is safe, never "refused" (exit 1).
+- **Changed:** `relay whoami` and `relay owner liveness` say the relay (or the owner) answered but could not confirm
+  its save, and that asking again is safe, never "refused"; their exit codes are unchanged. The shared texts say
+  "asking again is safe" only for a call that is.
+- **Fixed:** `relay pair`'s two authentication exits (the hub needs its secret; the hub rejected authentication) no
+  longer drop what an earlier attempt got: after no answer, or an answer after which the row may exist, they add that
+  it may have been made and `relay recover NAME` on the hub.
 
 ### BREAKING: a managed rotation's grace window is 0 or at least 60 s, and its push message commits with it
 
@@ -95,6 +165,15 @@
   shows a WARN row, with advice for its code, when the file is there, also with the daemon down. `relay doctor --remote`
   judges a hub's `durability` and `checkpoints` the same way (before, a hub saying `failed` was reported healthy).
 - **Fixed:** a WAL sync that the relay's own shutdown ended no longer logs a warning that it "will be retried".
+- **Fixed:** through a symlinked database FILE, the WAL sync and the durability file used the link's path: the sync
+  found no `-wal` there, and the file could be written under one name and missed under the other. The relay (at its
+  start) and `relay doctor` now use the database file's real path for both. A database with several hard links still
+  has one durability file per link name (see `docs/deployment.md`).
+- **Fixed:** through a symlinked database FILE, the checkpoint worker looked for the `-wal` under the link's name,
+  found none, and never checkpointed. It now reads the `-wal` beside the database file's real path. The doorbell, its
+  `relay doorbell status` and `relay watch --until-wake` waited for a writer forever there, for the same reason: they
+  now look for the WAL files beside the real file, and a path that resolves to another file after the open closes it
+  and waits.
 
 ### BREAKING: the webhook tools name a webhook by its host
 

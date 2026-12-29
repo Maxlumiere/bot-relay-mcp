@@ -86,6 +86,8 @@ interface RunOpts {
   port: number;
   name?: string;
   input: string;
+  /** Extra environment for the hook (a budget seam). */
+  env?: Record<string, string>;
 }
 
 function runHook(o: RunOpts): { stdout: string; stderr: string; status: number } {
@@ -106,6 +108,7 @@ function runHook(o: RunOpts): { stdout: string; stderr: string; status: number }
       RELAY_HTTP_PORT: String(o.port),
       CLAUDE_PID: String(ANCHOR_PID),
       RELAY_TEST_CLOCK: "0",
+      ...(o.env ?? {}),
     },
   });
   return { stdout: r.stdout ?? "", stderr: r.stderr ?? "", status: r.status ?? -1 };
@@ -310,6 +313,29 @@ describe("ADR-0036 S1 — the SessionStart hook records the binding and announce
     expect(r.stdout, "the verdict must name the bind failure, not just degrade").toMatch(
       /VERDICT=DEGRADED reason="[^"]*bind[^"]*"/i,
     );
+    expect((r.stdout.match(/VERDICT=/g) ?? []).length, "exactly one verdict").toBe(1);
+  }, 25_000);
+
+  it("agent_bindings ABSENT: the bind failure is RAISED onto the verdict, so the earlier DEGRADED reason stays beside it (ruling 5d081dc8 C)", async () => {
+    const port = await getFreePort();
+    const { resolveWindowAnchor } = await import("../src/binding.js");
+    const { getOwnHostId } = await import("../src/liveness.js");
+    const anchorOk = resolveWindowAnchor({ claudePid: ANCHOR_PID, detected: DETECTED });
+    expect(anchorOk.ok, `this fixture cannot reach the schema branch: the window anchor did not resolve (${anchorOk.ok ? "" : anchorOk.reason})`).toBe(true);
+    expect(getOwnHostId(), "this fixture needs a resolvable own-host id to reach the schema branch").toBeTruthy();
+
+    await downgradeToV24();
+
+    // An earlier, unrelated DEGRADED: the liveness read (it runs for a hook holding a token) skipped for want of time
+    // (the budget seam). The token is never checked here: no daemon answers.
+    const r = runHook({ port, input: sessionStart("startup"), env: { RELAY_AGENT_TOKEN: "tok_" + "b".repeat(20), RELAY_TEST_STARVE: "the liveness read" } });
+    expect(r.stdout + r.stderr, "precondition: the earlier DEGRADED was raised").toContain("no time budget left for the liveness read");
+    expect(r.stdout + r.stderr, "precondition: the schema branch ran").toMatch(/schema not migrated/i);
+    const verdict = (r.stdout.match(/^\[RELAY\] VERDICT=.*$/m) ?? [""])[0];
+    expect(verdict, r.stdout + r.stderr).toMatch(/^\[RELAY\] VERDICT=DEGRADED /);
+    // The bind's reason joins the earlier one, never replaces it.
+    expect(verdict, "the earlier reason stays").toContain("no time budget left for the liveness read");
+    expect(verdict, "the bind failure is named").toContain("bind failed: schema not migrated");
     expect((r.stdout.match(/VERDICT=/g) ?? []).length, "exactly one verdict").toBe(1);
   }, 25_000);
 });

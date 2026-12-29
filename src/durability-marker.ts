@@ -24,8 +24,10 @@
  *   marker (its boot WARN on the next start, and `relay doctor`).
  * - LIMITS of the write: best effort (a process that exits before the rename leaves the older marker or none, and may
  *   leave its temp: nothing reads or removes a dead process's temp); two processes failing together: the LAST rename
- *   wins, not necessarily the newest failure; an operator's removal can race a new write. The name follows the DB path
- *   as configured: two spellings of one DB give two names.
+ *   wins, not necessarily the newest failure; an operator's removal can race a new write.
+ * - THE DB PATH every caller passes is the DB FILE's real path (src/db-real-path.ts: the boot and `relay doctor`), so
+ *   every spelling of one DB (a symlinked file or directory, `..`, a case variant where the volume folds case) gives
+ *   ONE marker. LIMIT: a hard-linked DB file has one real path per link, so one marker per link.
  * - The record's text is foreign by the time it is read (anything can write the file): it reaches a terminal only
  *   without control characters and capped (terminalSafe).
  */

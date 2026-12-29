@@ -155,6 +155,15 @@ export async function run(argv: string[]): Promise<number> {
   }
   const res = { ok: status >= 200 && status < 300, status };
 
+  if ((envelope as { error_code?: unknown } | null)?.error_code === "SAVE_NOT_CONFIRMED") {
+    // G-c1a: the relay made the change and could not confirm it was saved: it MAY be in place. Never "refused"; a resolve
+    // of the same ids again is safe (resolving is idempotent).
+    process.stderr.write(
+      "relay resolve: the relay could not confirm the change was saved (SAVE_NOT_CONFIRMED): the messages may be resolved or not. " +
+        "Resolving the same ids again is safe.\n"
+    );
+    return 1;
+  }
   if (!res.ok || envelope?.success === false) {
     process.stderr.write(route.kind === "remote" ? `relay resolve: ${remoteRefusal(res.status, envelope)}\n` : `relay resolve: ${envelope?.error ?? `daemon returned ${res.status}`}\n`);
     return 1;

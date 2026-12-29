@@ -513,9 +513,19 @@ export async function run(argv: string[]): Promise<number> {
   // written; one refused before it was is not), or got an answer that decided nothing.
   let sentNoAnswer = false;
   let sentNoDecision = false;
+  // G-c1a (as the hooks): the FINAL answer decided nothing (no retry left), what it was (a code from the closed list,
+  // HTTP nnn for a 5xx, or "an undecodable reply"), and whether an answer after which the row may exist came back (a
+  // 5xx, SAVE_NOT_CONFIRMED, an undecodable reply; never CONCURRENT_UPDATE alone: that wrote nothing).
+  let finalUndecided = false;
+  let undecidedWhat = "";
+  let maybeMade = false;
+  const { ERROR_CODES } = await import("../error-codes.js");
+  const knownCode = (raw: unknown): string | null =>
+    typeof raw === "string" ? ((Object.values(ERROR_CODES) as string[]).includes(raw) ? raw : "unknown-error") : null;
   const registerWithRetry = async (): Promise<{ status: number; body: any }> => {
     for (;;) {
       let r: { status: number; body: any };
+      finalUndecided = false;
       try {
         r = await attemptRegister();
       } catch (err) {
@@ -528,15 +538,33 @@ export async function run(argv: string[]): Promise<number> {
         (r.status >= 400 && r.status < 500) ||
         (r.status < 500 &&
           b.error_code !== "CONCURRENT_UPDATE" &&
+          b.error_code !== "SAVE_NOT_CONFIRMED" &&
           (typeof b.agent_token === "string" || typeof b.success === "boolean" || typeof b.error_code === "string" || b.auth_error === true));
       if (decided) return r;
       sentNoDecision = true;
-      if (retriesLeft-- <= 0) return r;
+      const code = knownCode(b.error_code);
+      undecidedWhat = code !== null && code !== "unknown-error" ? code : r.status >= 500 ? `HTTP ${r.status}` : "an undecodable reply";
+      if (b.error_code !== "CONCURRENT_UPDATE") maybeMade = true;
+      if (retriesLeft-- <= 0) {
+        finalUndecided = true;
+        return r;
+      }
     }
   };
   /** The operator's way out when a lost reply may have made the row: on the hub, never here. */
   const recoverHint = (): string => `If no other window runs as ${agentName}, ask the hub's operator to run 'relay recover ${agentName}' on the hub, then pair again.\n`;
   const lostReplyText = (): string => `relay pair: the registration got no answer; it may have been made. ${recoverHint()}`;
+  /**
+   * G-c1a review M6: an exit for another cause (authentication) keeps what an EARLIER attempt left: one that got no
+   * answer, or an answer after which the row may exist (never CONCURRENT_UPDATE alone), may have made the row: said,
+   * with the recover hint. Empty otherwise.
+   */
+  const earlierFacts = (): string =>
+    sentNoAnswer
+      ? `relay pair: an earlier registration got no answer; it may have been made. ${recoverHint()}`
+      : maybeMade
+        ? `relay pair: an earlier registration got no decision (${undecidedWhat}); it may have been made. ${recoverHint()}`
+        : "";
 
   // --- Step 4: register (handle 401 → prompt for secret → retry once) ---
   let result: { status: number; body: any };
@@ -552,7 +580,7 @@ export async function run(argv: string[]): Promise<number> {
 
   if (result.status === 401 || (result.body?.auth_error === true && !secret)) {
     if (args.yes || !process.stdin.isTTY) {
-      process.stderr.write(NEEDS_SECRET);
+      process.stderr.write(NEEDS_SECRET + earlierFacts());
       return 2;
     }
     process.stdout.write("The hub requires its secret.\n");
@@ -578,21 +606,28 @@ export async function run(argv: string[]): Promise<number> {
         ? `relay pair: the hub rejected the secret.\n${NEEDS_SECRET}`
         : `relay pair: hub rejected authentication. Check the --secret-file / RELAY_HTTP_SECRET value.\n`
     );
+    process.stderr.write(earlierFacts());
     return 2;
   }
 
   if (result.body?.success !== true || typeof result.body?.agent_token !== "string") {
     // Only a code from the relay's own closed list is printed (as the hooks do); any other is "unknown-error".
-    const { ERROR_CODES } = await import("../error-codes.js");
-    const raw = result.body?.error_code;
-    const code = typeof raw === "string" ? ((Object.values(ERROR_CODES) as string[]).includes(raw) ? raw : "unknown-error") : null;
+    const code = knownCode(result.body?.error_code);
     // The two facts, as the hooks say them: the first attempt's (no answer, or no decision) and the last one's.
-    if ((sentNoAnswer || sentNoDecision) && code !== null && code !== "CONCURRENT_UPDATE") {
+    if ((sentNoAnswer || sentNoDecision) && code !== null && !finalUndecided) {
       process.stderr.write(`relay pair: the first registration got ${sentNoAnswer ? "no answer" : "no decision"} and the retry was refused (${code}). ${recoverHint()}`);
       return 2;
     }
     if (sentNoAnswer) {
       process.stderr.write(lostReplyText());
+      return 2;
+    }
+    if (finalUndecided) {
+      // G-c1a (as the hooks): the final answer decided nothing and none went unanswered.
+      process.stderr.write(
+        `relay pair: the relay did not decide the registration (${undecidedWhat}); no retry is left. ` +
+          (maybeMade ? `It may have been made. ${recoverHint()}` : "Nothing was written: pair again.\n"),
+      );
       return 2;
     }
     process.stderr.write(

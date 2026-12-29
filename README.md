@@ -705,7 +705,7 @@ Caps are locked at first mint (caps are immutable after first registration); `--
 | 0 | stored (stdout is the `message_id`) |
 | 1 | the relay refused, or answered with an error (for example `IDEMPOTENCY_CONFLICT`: the key was used with a different message) |
 | 2 | a local refusal (no token, bad arguments), or the relay could not be reached before the request was written |
-| 3 | unknown: the request was written but no answer came, so the message may or may not be stored. stderr names the key; re-run with `--idempotency-key` and that key to retry safely |
+| 3 | unknown: the request was written but no answer came, or the relay could not confirm it was saved (`SAVE_NOT_CONFIRMED`), so the message may or may not be stored. stderr names the key; re-run with `--idempotency-key` and that key to retry safely |
 
 ## Cross-Platform Spawn (v1.9)
 

@@ -17,6 +17,7 @@ import { jsonReadFault } from "../read-fault.js";
 import { resolveInstance, configPathFor } from "../instance.js";
 import { withDeadline } from "../http-deadline.js";
 import { durabilityAdvice, durabilityMarkerPath, readDurabilityMarker } from "../durability-marker.js";
+import { realDbPath } from "../db-real-path.js";
 import { RelayClientError as RelayClientErrorClass } from "./relay-client.js";
 
 type Status = "PASS" | "WARN" | "FAIL";
@@ -415,12 +416,14 @@ export function durabilityVerdict(v: unknown): { status: Status; note: string } 
 /**
  * PR-G follow-up d (ruling aaddeb4d 2 e, f): the durability marker beside the DB, read from the FILE (never through a
  * link), so this works with the daemon down. Absent: PASS. Present: WARN, with advice by its code and the file to
- * remove; a malformed or unreadable marker is present too.
+ * remove; a malformed or unreadable marker is present too. Named after the DB file's REAL path, as the daemon's boot
+ * names it (src/db-real-path.ts), so any spelling of the configured path finds the same marker.
  */
 export function checkDurabilityMarker(dbPath: string): CheckResult {
   const name = "durability marker";
-  const file = durabilityMarkerPath(dbPath);
-  const m = readDurabilityMarker(dbPath);
+  const real = realDbPath(dbPath);
+  const file = durabilityMarkerPath(real);
+  const m = readDurabilityMarker(real);
   if (!m.present) return { name, status: "PASS", detail: "no earlier durability failure recorded beside the DB" };
   const what = m.record
     ? `a server process's durability barrier FAILED at ${m.record.at} (${m.record.code}: ${m.record.message}); commits it had not yet synced may be lost`

@@ -46,7 +46,13 @@ import { openNativeDb } from "./sqlite-compat.js";
 import type { DriverHeader } from "./db-header.js";
 
 export interface WorkerConfig {
+  /** The name the worker OPENS: the daemon connection's own (better-sqlite3's `name`), as configured. */
   dbPath: string;
+  /**
+   * The -wal the ticks stat: beside the database file's REAL path (src/db-real-path.ts), resolved once by the controller.
+   * SQLite keeps the -wal there, so through a symlinked database FILE `<dbPath>-wal` never exists (G-c1a review M1).
+   */
+  walPath: string;
   header: DriverHeader;
   /** The main thread's own better-sqlite3 binary (null: let better-sqlite3 resolve it, which the controller refuses). */
   nativeBinding: string | null;
@@ -176,7 +182,7 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
     const read = (p: string) => Number(db.pragma(p, { simple: true }));
     post({ type: "open", pragmas: { checkpoint_fullfsync: read("checkpoint_fullfsync"), fullfsync: read("fullfsync"), busy_timeout: read("busy_timeout"), wal_autocheckpoint: read("wal_autocheckpoint") } });
     const pageSize = read("page_size");
-    const wal = `${cfg.dbPath}-wal`;
+    const wal = cfg.walPath;
     /** One report per distinct code per REPORT_WINDOW_MS (ruling 11e9fcb4 (4)): every occurrence still counts. */
     const reportedAt = new Map<string, number>();
     const report = (code: string, why: string) => {

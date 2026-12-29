@@ -838,7 +838,7 @@ const STAYS = new Map<string, Stays>([
   [
     "tests/adr-0036-s1-hook-bind-announce.test.ts",
     {
-      calls: 7,
+      calls: 8,
       sites: [
         {
           test: "records a row and announces it WITHOUT a daemon (§2.2: DB-direct, never via the daemon)",
@@ -872,6 +872,11 @@ const STAYS = new Map<string, Stays>([
         },
         {
           test: "agent_bindings ABSENT (mid-rollout v24 DB) is SYSTEMIC → written into the verdict (RULING 1)",
+          call: "const port = await getFreePort();",
+          next: "const { resolveWindowAnchor } = await import(\"../src/binding.js\");",
+        },
+        {
+          test: "agent_bindings ABSENT: the bind failure is RAISED onto the verdict, so the earlier DEGRADED reason stays beside it (ruling 5d081dc8 C)",
           call: "const port = await getFreePort();",
           next: "const { resolveWindowAnchor } = await import(\"../src/binding.js\");",
         },

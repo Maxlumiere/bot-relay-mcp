@@ -1238,6 +1238,72 @@ describe("REVIEW R2 (ruling 11e9fcb4): ONE SQLite in the process, proved before 
   });
 });
 
+/**
+ * G-c1a review M1 (28 Dec 2026): SQLite keeps the -wal beside the database file's REAL path. Through a symlinked
+ * database FILE, `<configured>-wal` does not exist, so a worker that stats it reads an EMPTY WAL (ENOENT) on every tick
+ * and never checkpoints. The thread's -wal path is the real one (src/db-real-path.ts); what it OPENS stays the configured
+ * name. Symlinks need privileges on Windows: these rows run on Linux and macOS.
+ */
+describe("G-c1a M1: the worker stats the -wal beside the database file's REAL path", { timeout: 60_000 }, () => {
+  const UNIX = process.platform !== "win32";
+  /** A WAL-mode database at its real path, with a WAL past T left in place, reached through `alias(real)`. */
+  function linkedDb(alias: (dir: string, real: string) => string): { db: CompatDatabase; real: string; configured: string } {
+    const dir = fs.realpathSync(tempDir("ckpt-linked-"));
+    const real = path.join(dir, "real", "relay.db");
+    fs.mkdirSync(path.dirname(real));
+    const first = openNativeDb(real, {}, readDriverHeader(real)) as unknown as CompatDatabase;
+    first.pragma("journal_mode = WAL");
+    first.close();
+    const configured = alias(dir, real);
+    const db = openNativeDb(configured, {}, readDriverHeader(configured)) as unknown as CompatDatabase;
+    cleanups.push(() => {
+      if ((db as unknown as { open: boolean }).open) db.close();
+    });
+    db.pragma("wal_autocheckpoint = 0"); // the frames stay in the WAL
+    db.exec("CREATE TABLE t (x)");
+    write(db, 300);
+    return { db, real, configured };
+  }
+  /** Up to `ms` for a backfill; the stats either way, so a RED names what the worker saw. */
+  async function backfillsWithin(w: CheckpointWorker, ms: number): Promise<{ backfills: number; stats: string }> {
+    const end = Date.now() + ms;
+    let s = await w.stats();
+    while ((s?.backfills ?? 0) < 1 && Date.now() < end) {
+      await sleep(25);
+      s = await w.stats();
+    }
+    return { backfills: s?.backfills ?? 0, stats: JSON.stringify(s) };
+  }
+
+  it.runIf(UNIX)("a symlinked database FILE with a WAL past T → the worker checkpoints it (base: the -wal under the link's name is absent, read as empty: never)", async () => {
+    const { db, real, configured } = linkedDb((dir, real) => {
+      const link = path.join(dir, "alias", "relay.db");
+      fs.mkdirSync(path.dirname(link));
+      fs.symlinkSync(real, link);
+      return link;
+    });
+    // The premise, MEASURED in the row: the WAL lives beside the real file only.
+    expect([fs.existsSync(`${configured}-wal`), fs.statSync(`${real}-wal`).size > 8 * 4096]).toEqual([false, true]);
+    const w = started(db);
+    await until(() => w.state() === "running");
+    const r = await backfillsWithin(w, 5_000);
+    expect(r.backfills, `a WAL past T through a symlinked file was never checkpointed: ${r.stats}`).toBeGreaterThanOrEqual(1);
+  });
+
+  it.runIf(UNIX)("KNOWN-GOOD: a symlinked DIRECTORY (both names reach the same -wal) → the worker checkpoints it", async () => {
+    const { db, configured } = linkedDb((dir, real) => {
+      const link = path.join(dir, "dirlink");
+      fs.symlinkSync(path.dirname(real), link);
+      return path.join(link, "relay.db");
+    });
+    expect(fs.existsSync(`${configured}-wal`)).toBe(true);
+    const w = started(db);
+    await until(() => w.state() === "running");
+    const r = await backfillsWithin(w, 5_000);
+    expect(r.backfills, r.stats).toBeGreaterThanOrEqual(1);
+  });
+});
+
 describe("REVIEW R2: the defaults are pinned, and the thread reads the database exactly once at open", () => {
   it("the defaults (rulings afb2520b, 764022c2): T 1000 pages, 10 attempts, a 1 s backoff capped at 60 s; and they are what a worker started without options runs with", async () => {
     expect(CHECKPOINT_WORKER_DEFAULTS).toEqual({ tickMs: 250, thresholdPages: 1_000, starveBytes: 16 * 1024 * 1024, starveAttempts: 10, backoffMs: 1_000, backoffCapMs: 60_000, hangMs: 10_000, syncStopMs: 2_000 });
