@@ -31,9 +31,29 @@
  *     high-water size.
  *   - BUSY is a SKIP, whether SQLite raises it or the PRAGMA reports it (its `busy` column): never an error and never
  *     starvation (ruling afb2520b (1)).
+ * - THE RESTART (ruling a0db6719): a WRITER starts the WAL again from its beginning only when it finds every frame
+ *   written back as it begins. Under a steady writer a commit lands during each checkpoint, so that never happens and
+ *   the -wal grows until the writer pauses (MEASURED: 94 MB after 1500 serial sends). So a PASSIVE that wrote
+ *   everything back (checkpointed == log) OWES a RESTART when the WAL it wrote back holds `starveBytes` or more, a size
+ *   taken from the PASSIVE's own row (log frames of pageSize + 24 bytes: the same moment as "all written back", no
+ *   second stat) and only on a tick whose stat was KNOWN (ruling aa9325a7 (a)). The worker then runs
+ *   wal_checkpoint(RESTART) at once, with busy_timeout 0. The RESTART does not start the WAL again itself: it lets the
+ *   NEXT writer do that.
+ *   - BUSY (a reader still on the WAL, or a held write lock) is a skip, counted on its own and never starvation. The debt
+ *     stays, and is tried again on the next tick whose -wal is unchanged (an unchanged file needs no other size check).
+ *   - A tick that sees the -wal changed and below T clears the debt (ruling aa9325a7 (b)): the WAL it was owed for has
+ *     gone. A later PASSIVE decides it again.
+ *   - A SLOW DISK (ruling aa9325a7 (c), (d)): when the PASSIVE itself took over `SLOW_PASSIVE_MS` (1000 ms), no RESTART
+ *     on that tick; the debt stays and is counted (restartsDeferred), and the next unchanged tick runs it with nothing
+ *     left to sync. A WAL that grows for a while is the smaller harm than a daemon write that waits for seconds and then
+ *     fails. LIMIT: a disk that turns slow between the PASSIVE and the RESTART is not covered.
+ *   - THE COST: "busy_timeout 0" means the RESTART never waits for a LOCK; it can still sync, and it holds the write
+ *     lock while it does, so a daemon write waits for that. `starveBytes` (16 MB) is the size from which a RESTART is
+ *     tried, not a promise of at most one per 16 MB written: busy and failed tries come on top.
  * - STARVATION: frames left unbackfilled because a READER pins them (`log - checkpointed` above `starveBytes`) for
  *   `starveAttempts` completed checkpoints in a row → ONE report, and a RESTART checkpoint with busy_timeout 0 whose own
- *   busy result is reported. It never blocks the daemon.
+ *   busy result is reported. It does not wait for a lock, but it can sync while it holds the write lock, and a daemon
+ *   write waits for that.
  * - ONE READ at open: without it the connection holds no db SHARED lock and no -shm reference (ruling d3c4beb2 (a)).
  * - STOP: "closed" is sent (and the shared closed flag set) only once db.close() succeeded; a close that fails sends "close-failed" and the thread ends
  *   (its exit closes the connection), so the controller never takes a failed close for a closed one (review R1 A3).
@@ -69,6 +89,8 @@ export interface WorkerConfig {
   periodMsForTests?: number;
   /** TESTS ONLY: every stat of the -wal fails with this error code (the stat rows of ruling 11e9fcb4 (4)). */
   walStatFaultForTests?: string;
+  /** TESTS ONLY: a PASSIVE that took longer than this many ms defers its RESTART (default SLOW_PASSIVE_MS; -1: every one). */
+  slowPassiveMsForTests?: number;
 }
 /** The -wal's state as a tick reads it: `unknown` when its stat failed with anything but ENOENT. */
 interface WalState {
@@ -111,6 +133,19 @@ export interface WorkerStats {
   skippedBusy: number;
   errors: number;
   starved: number;
+  /**
+   * Ruling a0db6719: RESTART checkpoints that returned not busy, owed by a PASSIVE that wrote everything back of a WAL of
+   * `starveBytes` or more (a return that had nothing left to do counts too).
+   */
+  restarts: number;
+  /** Those RESTART tries that were BUSY (a reader still on the WAL, or a held write lock): skipped, tried again on an unchanged tick. Never starvation. */
+  restartsBusy: number;
+  /** Ruling aa9325a7 (d): owed RESTARTs not run on their tick because the PASSIVE took over SLOW_PASSIVE_MS (the debt stays). */
+  restartsDeferred: number;
+  /** Ticks whose only work was trying an owed RESTART again (the -wal unchanged since the PASSIVE that owed it). */
+  retried: number;
+  /** Whether a RESTART is owed now (busy, failed or deferred, and not cleared by a -wal below T). */
+  restartOwed: boolean;
 }
 
 const isBusy = (err: unknown): boolean => {
@@ -121,10 +156,12 @@ type Row = { busy: number; log: number; checkpointed: number };
 
 /** How long one report per distinct error code stands before the same code is reported again (ruling 11e9fcb4 (4)). */
 export const REPORT_WINDOW_MS = 10 * 60_000;
+/** Ruling aa9325a7 (c): a PASSIVE that took longer than this defers the RESTART it owes to the next unchanged tick. */
+export const SLOW_PASSIVE_MS = 1_000;
 
 function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
   const post = (m: WorkerMessage) => port.postMessage(m);
-  const stats: WorkerStats = { ticks: 0, idle: 0, belowT: 0, checkpoints: 0, backfills: 0, emptied: 0, skippedBusy: 0, errors: 0, starved: 0 };
+  const stats: WorkerStats = { ticks: 0, idle: 0, belowT: 0, checkpoints: 0, backfills: 0, emptied: 0, skippedBusy: 0, errors: 0, starved: 0, restarts: 0, restartsBusy: 0, restartsDeferred: 0, retried: 0, restartOwed: false };
   const flag = new Int32Array(cfg.closedFlag);
   const closed = () => {
     Atomics.store(flag, 0, 1);
@@ -231,6 +268,7 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
     /** A checkpoint. `last` moves ONLY when one RAN (not busy, not thrown): after a skip or an error, the next tick retries. */
     const checkpoint = (now: WalState): void => {
       let row: Row | undefined;
+      const t0 = performance.now();
       try {
         row = (db.pragma("wal_checkpoint(PASSIVE)") as Row[])[0];
       } catch (err) {
@@ -246,6 +284,7 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
         busy(); // another checkpointer holds the lock: a skip, never starvation
         return;
       }
+      const passiveMs = performance.now() - t0;
       busyRun = 0;
       last = { at: Date.now(), ...now };
       stats.checkpoints++;
@@ -275,18 +314,62 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
         }
         post({ type: "starved", unbackfilledBytes: left, attempts: cfg.starveAttempts, restart });
       }
+      // THE RESTART (ruling a0db6719): everything written back, of a WAL of starveBytes or more. Its size is the
+      // PASSIVE's own row (ruling aa9325a7 (a)): log frames of pageSize + 24 bytes, from the same moment as "all written
+      // back", and only on a tick whose stat was known. Owed until one runs; the last PASSIVE that ran decides it, so a
+      // later one that left frames behind takes it back.
+      stats.restartOwed = row.log > 0 && row.checkpointed === row.log && !now.unknown && row.log * (pageSize + 24) >= cfg.starveBytes;
+      if (!stats.restartOwed) return;
+      // A SLOW DISK (ruling aa9325a7 (c)): a PASSIVE that took over the limit runs no RESTART on this tick; the debt stays
+      // for the next unchanged tick, which has nothing left to sync. Not covered: a disk that turns slow between the two.
+      if (passiveMs > slowPassiveMs) stats.restartsDeferred++;
+      else restart();
+    };
+    const slowPassiveMs = cfg.slowPassiveMsForTests ?? SLOW_PASSIVE_MS;
+    /**
+     * wal_checkpoint(RESTART), busy_timeout 0 (this connection's own): it never waits for a lock, but it can sync, holding
+     * the write lock. It lets the next writer start the WAL again. BUSY is a skip, tried again on the next unchanged tick;
+     * never starvation.
+     */
+    const restart = (): void => {
+      let r: Row | undefined;
+      try {
+        r = (db.pragma("wal_checkpoint(RESTART)") as Row[])[0];
+      } catch (err) {
+        if (isBusy(err)) stats.restartsBusy++;
+        else report(`restart:${(err as { code?: string }).code ?? (err instanceof Error ? err.message : String(err))}`, `a RESTART checkpoint failed (tried again on the next unchanged tick): ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+      if (!r) {
+        report("restart:no-row", "a RESTART checkpoint returned no row (tried again on the next unchanged tick)");
+        return;
+      }
+      if (r.busy === 1) {
+        stats.restartsBusy++;
+        return;
+      }
+      stats.restarts++;
+      stats.restartOwed = false;
     };
     const timer = setInterval(() => {
       stats.ticks++;
       post({ type: "beat" });
       const now = walState();
       if (!now.unknown && now.size === last.size && now.mtime === last.mtime) {
+        if (stats.restartOwed) {
+          stats.retried++; // nothing written since: only the owed RESTART is tried again
+          restart();
+          return;
+        }
         stats.idle++; // nothing written since the last checkpoint that ran: no PASSIVE, no sync
         return;
       }
       const period = cfg.periodMsForTests !== undefined && Date.now() - last.at >= cfg.periodMsForTests;
       if (now.size >= threshold || period) checkpoint(now);
-      else stats.belowT++; // changed, but under T: nothing run (no PASSIVE, no sync)
+      else {
+        stats.belowT++; // changed, but under T: nothing run (no PASSIVE, no sync)
+        stats.restartOwed = false; // ruling aa9325a7 (b): the WAL the debt was for has gone
+      }
     }, cfg.tickMs);
     return {
       stop: () => {

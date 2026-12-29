@@ -368,6 +368,10 @@ export function countVerdict(measured: Record<string, Counts>, baseline: Baselin
  *   2. Per window, complete + partial checkpoints at most ceil(seconds / tick) + 1, the tick the worker's own.
  *   3. Over the whole run, complete checkpoints at least floor(frames / 1000).
  * A window with no length has no ceiling, and is red.
+ * THE WORKER'S RESTART (ruling aa9325a7, 4: a comment only): the worker tries a RESTART only once the WAL it wrote back
+ * holds its starveBytes (16 MB), and this bar's windows stay under that, so no RESTART runs in them and rule 2's "one
+ * per tick" holds. If a window ever passes 16 MB, the bar must learn the RESTART first: one tick can then hold a
+ * PASSIVE and a RESTART, each of which may write frames back.
  */
 export function cadenceVerdict(measured: Record<string, Counts>, windowSecs: Record<string, number>, cfg: { tickMs: number; thresholdPages: number } = CHECKPOINT_WORKER_DEFAULTS): string[] {
   const out: string[] = [];
