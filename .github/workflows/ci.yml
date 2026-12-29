@@ -554,6 +554,16 @@ jobs:
       - name: Registration secret + owner-only ACLs + the operator tripwire (Windows parity)
         run: npx vitest run tests/instance-sqlite-driver.test.ts tests/db-driver-header.test.ts tests/inv-db-01-header-no-fs.test.ts tests/wasm-persist-no-loss.test.ts tests/sec-23-backup-secrets.test.ts tests/pr-d-stdio-perms.test.ts tests/pr-d-mint-gate.test.ts tests/pr-d-init-mint.test.ts tests/pr-d-no-open-mint-in-tests.test.ts tests/pr-d-pair-private-write.test.ts tests/operator-tripwire.test.ts tests/operator-path-scan.test.ts tests/vitest-configs-extend-base.test.ts tests/sec-22-system-binaries.test.ts tests/sec-22-clean-env.test.ts tests/backup-archive.test.ts tests/path-walk.test.ts tests/path-walk-verdict-scan.test.ts tests/db-file-link-privacy.test.ts --reporter=verbose
 
+      # A database FILE reached through a file link: SQLite on Windows resolves no link, so its -wal and -shm lie beside
+      # the LINK. Where the relay looks for them is pinned to SQLite's own name for the file, and the WAL sync, the
+      # doorbell and the checkpoint worker are run through a link. ONE command per step (pwsh reports only the last one).
+      - name: A database file link, its side files where SQLite keeps them (Windows)
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/sqlite-side-file-base.test.ts tests/durable-real-db-path.test.ts --reporter=verbose
+      - name: A database file link, the checkpoint worker (Windows)
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/checkpoint-worker.test.ts -t "Windows. a database FILE link" --reporter=verbose
+
       # SEC-24 (the HTTP request body's structural bound), Windows parity: its black-box test runs the built daemon in a
       # child process, and a child's ESM import of an absolute path needs a file:// URL on Windows. Seen in the release
       # gate's windows-2022 in-process run (ERR_UNSUPPORTED_ESM_URL_SCHEME), which judges only the registered tests.

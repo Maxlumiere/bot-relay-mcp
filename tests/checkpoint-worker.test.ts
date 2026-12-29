@@ -21,6 +21,7 @@ import { CHECKPOINT_WORKER_DEFAULTS, checkpointHealth, loadedSqliteBinary, setPr
 import { checkpointsVerdict } from "../src/cli/doctor.js";
 import { publicHealthFields } from "../src/public-health.js";
 import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
+import { reportCoverageGap } from "./_helpers/coverage-gap.js";
 import { log } from "../src/logger.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1333,10 +1334,12 @@ describe("REVIEW R2 (ruling 11e9fcb4): ONE SQLite in the process, proved before 
 });
 
 /**
- * G-c1a review M1 (28 Dec 2026): SQLite keeps the -wal beside the database file's REAL path. Through a symlinked
- * database FILE, `<configured>-wal` does not exist, so a worker that stats it reads an EMPTY WAL (ENOENT) on every tick
- * and never checkpoints. The thread's -wal path is the real one (src/db-real-path.ts); what it OPENS stays the configured
- * name. Symlinks need privileges on Windows: these rows run on Linux and macOS.
+ * G-c1a review M1 (28 Dec 2026): on Linux and macOS SQLite keeps the -wal beside the database file's REAL path.
+ * Through a symlinked database FILE, `<configured>-wal` does not exist there, so a worker that stats it reads an EMPTY
+ * WAL (ENOENT) on every tick and never checkpoints. On Windows SQLite resolves no link and keeps it beside the LINK.
+ * The thread's -wal path is where SQLite keeps it (src/db-real-path.ts sqliteSideFileBase); what it OPENS stays the
+ * configured name. The POSIX rows run on Linux and macOS; the Windows row needs a runner that can make a file link
+ * (else a coverage gap, skipped).
  */
 describe("G-c1a M1: the worker stats the -wal beside the database file's REAL path", { timeout: 60_000 }, () => {
   const UNIX = process.platform !== "win32";
@@ -1382,6 +1385,29 @@ describe("G-c1a M1: the worker stats the -wal beside the database file's REAL pa
     await until(() => w.state() === "running");
     const r = await backfillsWithin(w, 5_000);
     expect(r.backfills, `a WAL past T through a symlinked file was never checkpointed: ${r.stats}`).toBeGreaterThanOrEqual(1);
+  });
+
+  it.runIf(!UNIX)("Windows: a database FILE link with a WAL past T → the worker checkpoints it (the -wal is beside the LINK there; base: it looked beside the real file and read an empty WAL)", async (ctx) => {
+    let linked = true;
+    const { db, real, configured } = linkedDb((dir, real) => {
+      const link = path.join(dir, "alias", "relay.db");
+      fs.mkdirSync(path.dirname(link));
+      try {
+        fs.symlinkSync(real, link, "file");
+      } catch (err) {
+        reportCoverageGap("checkpoint-worker (Windows file link)", `this runner cannot make a file link: ${(err as NodeJS.ErrnoException).code}`, "a runner with the symlink privilege or developer mode");
+        linked = false;
+        return real;
+      }
+      return link;
+    });
+    if (!linked) return ctx.skip();
+    // The premise, MEASURED in the row: SQLite resolves no link on Windows, so the WAL lives beside the link only.
+    expect([fs.existsSync(`${real}-wal`), fs.statSync(`${configured}-wal`).size > 8 * 4096]).toEqual([false, true]);
+    const w = started(db);
+    await until(() => w.state() === "running");
+    const r = await backfillsWithin(w, 5_000);
+    expect(r.backfills, `a WAL past T through a file link was never checkpointed: ${r.stats}`).toBeGreaterThanOrEqual(1);
   });
 
   it.runIf(UNIX)("KNOWN-GOOD: a symlinked DIRECTORY (both names reach the same -wal) → the worker checkpoints it", async () => {

@@ -7,18 +7,21 @@
  * ADR-0056 PR-G, G-c1's first commit (the ruling of 28 Dec 2026, 00:17 SGT): the DB FILE's real path for the
  * barrier's -wal and for the durability marker's name, in the boot and in `relay doctor` (src/db-real-path.ts).
  *
- * SQLite keeps the -wal beside the REAL file. With a symlinked DB FILE the configured name has no -wal, so a barrier
- * looking there ends every sync "wal-absent" and nothing ever becomes durable; and a marker named after one spelling
- * lives in another directory than one named after the other.
+ * On Linux and macOS SQLite keeps the -wal beside the REAL file. With a symlinked DB FILE the configured name has no
+ * -wal there, so a barrier looking there ends every sync "wal-absent" and nothing ever becomes durable; and a marker
+ * named after one spelling lives in another directory than one named after the other.
  * - RED: a DB reached through a symlinked file becomes durable; a marker beside the real file is seen through the link,
  *   by the boot and by doctor; a latch under the link's spelling writes its marker beside the real file.
  * - KNOWN-GOOD: a plain path; a symlinked directory (both names already reach the same -wal and the same marker).
- * Symlinks need privileges on Windows: these rows run on Linux and macOS.
+ * The rows above the Windows section run on Linux and macOS, where SQLite keeps the -wal beside the REAL file. On
+ * Windows SQLite resolves no link and keeps it beside the LINK (src/db-real-path.ts sqliteSideFileBase): the Windows
+ * section's rows run through a file link there (a runner that cannot make one reports a coverage gap and skips).
  */
 import { describe, it, expect, afterEach, afterAll, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { reportCoverageGap } from "./_helpers/coverage-gap.js";
 
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "durable-real-db-path-")));
 const REAL_DIR = path.join(ROOT, "real");
@@ -191,4 +194,52 @@ describe.skipIf(!UNIX)("the doorbell's open looks for the WAL sidecars beside th
     });
     expect(r).toMatch(/^waiting: the relay DB path now resolves to another file/);
   });
+});
+
+/**
+ * Windows: SQLite resolves no link, so through a file link the -wal and -shm lie beside the LINK (the configured name),
+ * never beside the real file. The barrier and the doorbell must look there. The real DB is made through its real
+ * path and closed (its side files go with the close); everything after is through the link, as a configured daemon
+ * would.
+ */
+describe.runIf(process.platform === "win32")("Windows: through a FILE link the side files are beside the link", () => {
+  /** The real DB, then FILE_LINK as a file link to it; false (a coverage gap) when this runner cannot make one. */
+  function winLayout(what: string): boolean {
+    fs.mkdirSync(REAL_DIR, { recursive: true });
+    fs.mkdirSync(path.dirname(FILE_LINK), { recursive: true });
+    process.env.RELAY_DB_PATH = REAL;
+    dbm.getDb();
+    dbm.closeDb();
+    try {
+      fs.symlinkSync(REAL, FILE_LINK, "file");
+    } catch (err) {
+      reportCoverageGap(`durable-real-db-path (${what})`, `this runner cannot make a file link: ${(err as NodeJS.ErrnoException).code}`, "a runner with the symlink privilege or developer mode");
+      return false;
+    }
+    return true;
+  }
+
+  it("RED: a commit through the link becomes durable (before: the barrier looked beside the real file: 'wal-absent')", async (ctx) => {
+    if (!winLayout("durable")) return ctx.skip();
+    const { d, seq } = bootAndCommit(FILE_LINK);
+    expect([fs.existsSync(`${FILE_LINK}-wal`), fs.existsSync(`${REAL}-wal`)], "where SQLite put the -wal: [beside the link, beside the real file]").toEqual([true, false]);
+    const r = await Promise.race([
+      d.barrier.durable(seq).then(
+        () => "durable",
+        (e: { code?: string }) => `refused: ${e.code}`,
+      ),
+      sleep(10_000).then(() => "not durable within 10 s"),
+    ]);
+    expect(r).toBe("durable");
+  }, 30_000);
+
+  it("RED: the doorbell, with a writer holding the DB through the link, opens it (before: 'no -wal and -shm yet', forever)", async (ctx) => {
+    if (!winLayout("doorbell")) return ctx.skip();
+    process.env.RELAY_DB_PATH = FILE_LINK;
+    dbm.getDb();
+    expect([fs.existsSync(`${FILE_LINK}-wal`), fs.existsSync(`${FILE_LINK}-shm`), fs.existsSync(`${REAL}-wal`)], "where SQLite put the side files").toEqual([true, true, false]);
+    const r = await openRelayDbIfWritten(FILE_LINK);
+    if ("db" in r) r.db.close();
+    expect("db" in r ? "opened" : `waiting: ${r.waiting}`).toBe("opened");
+  }, 30_000);
 });

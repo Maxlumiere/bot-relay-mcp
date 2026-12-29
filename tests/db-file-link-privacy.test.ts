@@ -4,21 +4,23 @@
 // See LICENSE for full terms.
 
 /**
- * A database FILE reached through a symlink into another folder: SQLite keeps its -wal and -shm beside the REAL file.
- * On a fresh boot the schema setup makes them; on a restart after an unclean stop they can exist before it, with
- * whatever mode they were left at. A new side file takes the DB file's mode on POSIX and its folder's ACL on Windows,
- * so in the normal layout the boot's narrowing covers them; through a link the real folder was never narrowed or
- * reported.
+ * A database FILE reached through a symlink into another folder. On POSIX SQLite keeps its -wal and -shm beside the
+ * REAL file; on Windows beside the link (src/db-real-path.ts sqliteSideFileBase). On a fresh boot the schema setup
+ * makes them; on a restart after an unclean stop they can exist before it, with whatever mode they were left at. A new
+ * side file takes the DB file's mode on POSIX and its folder's ACL on Windows, so in the normal layout the boot's
+ * narrowing covers them; through a link on POSIX the real folder was never narrowed or reported.
  *   - Both init paths (initializeDb and getDb's native fallback): after the schema setup and the stamp, once per boot,
- *     the real -wal and -shm that exist then are set to 0600 and restricted to the owner (an ACL on Windows), and the
- *     privacy report covers them and the real file's folder. That folder is the user's: never chmod'ed or
- *     restricted, only reported (DEGRADED).
+ *     the -wal and -shm that exist then, where SQLite keeps them, are set to 0600 and restricted to the owner (an ACL
+ *     on Windows), and the privacy report covers them and the real file's folder. That folder is the user's: never
+ *     chmod'ed or restricted, only reported (DEGRADED).
  *   - POSIX: the real folder at 0755 is reported and keeps its mode; at 0700 nothing is said. A restart with the
  *     side files left at 0644: both are 0600 after the boot, and nothing is said.
  *   - The normal layout, and a linked FOLDER (the file's folder is the configured folder's real path): the same calls
  *     as before, counted.
- *   - Windows: through a file link, the -wal and -shm are owner-only after the boot. A runner that cannot make a file
- *     link, or whose folder is already owner-only, is NOT_EVALUATED (a visible gap), never a pass.
+ *   - Windows: through a file link, the -wal and -shm are beside the link and owner-only after the boot, and the real
+ *     file's folder is reported; with the restriction taken away (KNOWN-BAD) a side file is not owner-only. A runner
+ *     that cannot make a file link, or whose folder is already owner-only, is NOT_EVALUATED (a visible gap), never a
+ *     pass.
  */
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
 import fs from "fs";
@@ -28,7 +30,7 @@ import { spawnSync } from "child_process";
 import { reportCoverageGap } from "./_helpers/coverage-gap.js";
 
 /** Every call the boot makes to the restriction and the privacy check, with whether the path existed at that call. */
-const seen = vi.hoisted(() => ({ restrict: [] as { p: string; existed: boolean }[], privacy: [] as string[], chmodDir: [] as string[] }));
+const seen = vi.hoisted(() => ({ restrict: [] as { p: string; existed: boolean }[], privacy: [] as string[], chmodDir: [] as string[], noRestrict: false }));
 
 vi.mock("../src/fs-perms.js", async (importOriginal) => {
   const orig = await importOriginal<typeof import("../src/fs-perms.js")>();
@@ -37,6 +39,7 @@ vi.mock("../src/fs-perms.js", async (importOriginal) => {
     ...orig,
     restrictToOwnerWindows: (p: string, isDir: boolean) => {
       seen.restrict.push({ p, existed: nodeFs.existsSync(p) });
+      if (seen.noRestrict) return; // a KNOWN-BAD row: the restriction taken away
       return orig.restrictToOwnerWindows(p, isDir);
     },
     privacyFaults: (p: string, maxMode: number) => {
@@ -86,6 +89,7 @@ beforeEach(() => {
   seen.restrict.length = 0;
   seen.privacy.length = 0;
   seen.chmodDir.length = 0;
+  seen.noRestrict = false;
   errors = [];
   vi.spyOn(log, "error").mockImplementation((...a: unknown[]) => {
     errors.push(a.map(String).join(" "));
@@ -214,32 +218,64 @@ describe("the normal layout: the same calls as before, counted", () => {
   }
 });
 
+/**
+ * Windows: SQLite's winFullPathname resolves no link (GetFullPathNameW only; link-following is Cygwin-only), and the
+ * pager names the -wal from that path, so the side files lie beside the LINK, in the configured folder (READ in SQLite
+ * 3.53.4's source; the first CI run through a link found none beside the real file). The rows record where they are
+ * and print it, then hold every one that exists to owner-only, wherever it is. That folder is narrowed by the boot in
+ * every layout, so this row is green before the per-system path too; its KNOWN-BAD shows it can go red.
+ */
+function sideFilesWhere(): { found: string[]; where: string } {
+  const at = (base: string) => ["-wal", "-shm"].map((s) => base + s).filter((f) => fs.existsSync(f));
+  const byLink = at(linkPath);
+  const byReal = at(realPath);
+  const where = byLink.length > 0 && byReal.length > 0 ? "both" : byLink.length > 0 ? "beside the link" : byReal.length > 0 ? "beside the real file" : "none";
+  return { found: [...byLink, ...byReal], where };
+}
+
+/** The real folder must not be owner-only (else the rows prove nothing), and the runner must make a file link. */
+function windowsLinkOrSkip(ctx: { skip: () => void }, name: string): void {
+  const probe = path.join(realDir, "probe.txt");
+  fs.writeFileSync(probe, "x");
+  if (privacyFaults(probe, 0o600).length === 0) {
+    reportCoverageGap(`db-file-link-privacy (${name})`, "the real folder is already owner-only, so a new file there is too", "a runner whose temp folder grants another SID");
+    ctx.skip();
+  }
+  fs.writeFileSync(realPath, "");
+  try {
+    fs.symlinkSync(realPath, linkPath, "file");
+  } catch (err) {
+    reportCoverageGap(`db-file-link-privacy (${name})`, `this runner cannot make a file link: ${(err as NodeJS.ErrnoException).code}`, "a runner with the symlink privilege or developer mode");
+    ctx.skip();
+  }
+}
+
 describe.runIf(WIN)("Windows: a DB file linked into another folder", () => {
   for (const [name, init] of INITS) {
-    it(`RED (${name}): the real -wal and -shm are owner-only after the boot`, async (ctx) => {
-      const probe = path.join(realDir, "probe.txt");
-      fs.writeFileSync(probe, "x");
-      if (privacyFaults(probe, 0o600).length === 0) {
-        reportCoverageGap(`db-file-link-privacy (${name})`, "the real folder is already owner-only, so a new file there is too", "a runner whose temp folder grants another SID");
-        ctx.skip();
-      }
-      fs.writeFileSync(realPath, "");
-      try {
-        fs.symlinkSync(realPath, linkPath, "file");
-      } catch (err) {
-        reportCoverageGap(`db-file-link-privacy (${name})`, `this runner cannot make a file link: ${(err as NodeJS.ErrnoException).code}`, "a runner with the symlink privilege or developer mode");
-        ctx.skip();
-      }
+    it(`(${name}): every -wal and -shm, wherever SQLite put it, is owner-only after the boot; the real folder is reported`, async (ctx) => {
+      windowsLinkOrSkip(ctx, name);
       process.env.RELAY_DB_PATH = linkPath;
       await init();
-      for (const s of ["-wal", "-shm"]) {
-        expect(fs.existsSync(realPath + s), `${s} beside the real file`).toBe(true);
-        expect(privacyFaults(realPath + s, 0o600), `${s} is owner-only`).toEqual([]);
-      }
+      const { found, where } = sideFilesWhere();
+      process.stderr.write(`[db-file-link-privacy] (${name}) Windows side files: ${where}: ${found.join(", ")}\n`);
+      // Where SQLite keeps them on Windows: beside the link (pinned to SQLite by tests/sqlite-side-file-base.test.ts).
+      for (const s of ["-wal", "-shm"]) expect(fs.existsSync(path.resolve(linkPath) + s), `${s} beside the link (${where})`).toBe(true);
+      for (const f of found) expect(privacyFaults(f, 0o600), `${f} is owner-only`).toEqual([]);
+      expect(degraded().some((e) => e.includes(realDir)), "the real file's folder, not private, is reported").toBe(true);
       expect(seen.restrict.map((c) => c.p), "the real folder is never restricted").not.toContain(realDir);
       const after = path.join(realDir, "probe-after.txt");
       fs.writeFileSync(after, "x");
       expect(privacyFaults(after, 0o600).length, "the real folder's ACL is unchanged: a new file there still inherits it").toBeGreaterThan(0);
+    }, WINDOWS_ACL_BUDGET_MS);
+
+    it(`KNOWN-BAD (${name}): with the restriction taken away, a side file is NOT owner-only (the row above can go red)`, async (ctx) => {
+      windowsLinkOrSkip(ctx, name);
+      seen.noRestrict = true;
+      process.env.RELAY_DB_PATH = linkPath;
+      await init();
+      const { found, where } = sideFilesWhere();
+      expect(found.length, `side files after the boot (${where})`).toBeGreaterThan(0);
+      expect(found.flatMap((f) => privacyFaults(f, 0o600)).length, `a side file not owner-only (${where})`).toBeGreaterThan(0);
     }, WINDOWS_ACL_BUDGET_MS);
   }
 });
