@@ -86,7 +86,7 @@ const INVENTORY: Record<string, Entry> = {
   "src/filesystem-marker.ts::touchMarker::fs.mkdirSync": { count: 1, label: "hint", why: "the wake marker's mtime (the READ \u00a76)" },
   "src/filesystem-marker.ts::touchMarker::fs.openSync": { count: 1, label: "hint", why: "the wake marker's mtime (the READ \u00a76)" },
   "src/filesystem-marker.ts::touchMarker::fs.utimesSync": { count: 1, label: "hint", why: "the wake marker's mtime (the READ \u00a76)" },
-  "src/focus/dispatcher.ts::runCommand::spawn.spawn": { count: 1, label: "not-gated-yet", why: "/api/focus-terminal raises a window from a read, before the answer (the READ \u00a75g): named, no refusal takes it back" },
+  "src/focus/dispatcher.ts::runCommand::spawn.spawn": { count: 1, label: "gated", why: "/api/focus-terminal raises a window from a read: it waits for the save first (ruling ff85f056 point 12); refused = a 503 and no window", row: "tests/adr-0056-gc2b-focus.test.ts > no window while the save is held; once it is saved, the raise, then the 200" },
   "src/fs-perms.ts::ensureSecureDir::fs.chmodSync": { count: 1, label: "no-db", why: "process setup: locks, the instance record, permissions, secrets made in process, the exit line; nothing read from the database" },
   "src/fs-perms.ts::ensureSecureDir::fs.mkdirSync": { count: 1, label: "no-db", why: "process setup: locks, the instance record, permissions, secrets made in process, the exit line; nothing read from the database" },
   "src/fs-perms.ts::ensureSecureFile::fs.chmodSync": { count: 1, label: "no-db", why: "process setup: locks, the instance record, permissions, secrets made in process, the exit line; nothing read from the database" },
@@ -111,7 +111,7 @@ const INVENTORY: Record<string, Entry> = {
   "src/instance.ts::writeInstanceRecord::fs.openSync": { count: 1, label: "no-db", why: "process setup: locks, the instance record, permissions, secrets made in process, the exit line; nothing read from the database" },
   "src/instance.ts::writeInstanceRecord::fs.renameSync": { count: 1, label: "no-db", why: "process setup: locks, the instance record, permissions, secrets made in process, the exit line; nothing read from the database" },
   "src/instance.ts::writeInstanceRecord::fs.writeSync": { count: 1, label: "no-db", why: "process setup: locks, the instance record, permissions, secrets made in process, the exit line; nothing read from the database" },
-  "src/mcp-subscriptions.ts::broadcastInboxChange::mcp.sendResourceUpdated": { count: 1, label: "not-gated-yet", why: "the resource-updated push (URI-only): G-c2 declares it" },
+  "src/mcp-subscriptions.ts::broadcastInboxChange::mcp.sendResourceUpdated": { count: 1, label: "hint", why: "the resource-updated push, bus and tail: params exactly { uri }, a look-again hint whose read is gated (ruling ff85f056 point 8); tests/adr-0056-gc2b-resource-push.test.ts pins that it never waits" },
   "src/mint-secret.ts::ensureMintSecret::fs.linkSync": { count: 1, label: "no-db", why: "process setup: locks, the instance record, permissions, secrets made in process, the exit line; nothing read from the database" },
   "src/mint-secret.ts::ensureMintSecret::fs.openSync": { count: 1, label: "no-db", why: "process setup: locks, the instance record, permissions, secrets made in process, the exit line; nothing read from the database" },
   "src/mint-secret.ts::ensureMintSecret::fs.rmSync": { count: 1, label: "no-db", why: "process setup: locks, the instance record, permissions, secrets made in process, the exit line; nothing read from the database" },
@@ -204,17 +204,17 @@ const INVENTORY: Record<string, Entry> = {
   "src/transport/traffic-recorder.ts::recordCall::fs.writeSync": { count: 1, label: "gated", why: "the traffic record: callTool writes it after its wait, with the answer it returns", row: "tests/adr-0056-gc1-traffic-recorder.test.ts > while the save is held, no line is written; once saved, the line holds the answer callTool returned" },
   "src/transport/websocket.ts::_resetDashboardWsForTests::ws.terminate": { count: 1, label: "no-db", why: "ends a dashboard socket: carries nothing" },
   "src/transport/websocket.ts::attachDashboardWs::socket.destroy": { count: 2, label: "no-db", why: "closes an upgrade socket after an error or a throw: it can follow a statement; it carries nothing" },
-  "src/transport/websocket.ts::attachDashboardWs::ws.send": { count: 1, label: "not-gated-yet", why: "dashboard frames (the hello, the broadcast): G-c2" },
-  "src/transport/websocket.ts::broadcastDashboardEvent::ws.send": { count: 1, label: "not-gated-yet", why: "dashboard frames (the hello, the broadcast): G-c2" },
+  "src/transport/websocket.ts::attachDashboardWs::ws.send": { count: 1, label: "no-db", why: "the hello frame: its event name and a timestamp, nothing from the database" },
+  "src/transport/websocket.ts::sendToOpenClients::ws.send": { count: 1, label: "gated", why: "dashboard frames: an edge frame waits for the save in broadcastDashboardEdge (ruling ff85f056 point 9); the state tick waits itself, then sends synchronously (point 10: 'nothing is sent and nothing committed while the save is held; once it is saved, the state goes out')", row: "tests/adr-0056-gc2b-frames.test.ts > no frame while the save is held; once it is saved, the frame goes out" },
   "src/transport/websocket.ts::dropClient::ws.terminate": { count: 1, label: "no-db", why: "ends a dashboard socket: carries nothing" },
   "src/transport/websocket.ts::onUpgrade::handoff.emit": { count: 1, label: "no-db", why: "the dashboard socket's handshake: its frames are declared where they are sent (ws.send)" },
   "src/transport/websocket.ts::onUpgrade::handoff.handleUpgrade": { count: 1, label: "no-db", why: "the dashboard socket's handshake: its frames are declared where they are sent (ws.send)" },
   "src/transport/websocket.ts::onUpgrade::socket.destroy": { count: 1, label: "pre-db", why: "an upgrade socket closed (refused, or another path): before any statement" },
   "src/transport/websocket.ts::refuseUpgrade::socket.destroy": { count: 1, label: "pre-db", why: "an upgrade socket closed (refused, or another path): before any statement" },
   "src/transport/websocket.ts::refuseUpgrade::socket.end": { count: 1, label: "pre-db", why: "a refused upgrade: a whole HTTP answer on the Duplex socket, before any statement" },
-  "src/wake-coverage-status.ts::writeWakeCoverageStatus::fs.mkdirSync": { count: 1, label: "not-gated-yet", why: "a status file derived from DB reads: G-c2" },
-  "src/wake-coverage-status.ts::writeWakeCoverageStatus::fs.renameSync": { count: 1, label: "not-gated-yet", why: "a status file derived from DB reads: G-c2" },
-  "src/wake-coverage-status.ts::writeWakeCoverageStatus::fs.writeFileSync": { count: 1, label: "not-gated-yet", why: "a status file derived from DB reads: G-c2" },
+  "src/wake-coverage-status.ts::writeWakeCoverageStatus::fs.mkdirSync": { count: 1, label: "gated", why: "the wake-coverage status file, derived from the sweep's reads: written after the save (ruling ff85f056 point 11)", row: "tests/adr-0056-gc2b-status-file.test.ts > no file while the save is held, the stderr line at once; once it is saved, the file" },
+  "src/wake-coverage-status.ts::writeWakeCoverageStatus::fs.renameSync": { count: 1, label: "gated", why: "the wake-coverage status file, derived from the sweep's reads: written after the save (ruling ff85f056 point 11)", row: "tests/adr-0056-gc2b-status-file.test.ts > no file while the save is held, the stderr line at once; once it is saved, the file" },
+  "src/wake-coverage-status.ts::writeWakeCoverageStatus::fs.writeFileSync": { count: 1, label: "gated", why: "the wake-coverage status file, derived from the sweep's reads: written after the save (ruling ff85f056 point 11)", row: "tests/adr-0056-gc2b-status-file.test.ts > no file while the save is held, the stderr line at once; once it is saved, the file" },
   "src/webhook-delivery.ts::sendOnce::net.request": { count: 2, label: "gated", why: "a webhook POST (first send, retry) or the board push: each waits for the save first (ruling ff85f056 points 1, 2)", row: "tests/adr-0056-gc2a-webhooks.test.ts > a slow save, then the POST with its FULL time: nothing arrives while the save is held; then it is delivered" },
   "src/webhook-delivery.ts::sendOnce::res.end": { count: 1, label: "gated", why: "a webhook POST or the board push, after the save (ruling ff85f056 points 1, 2)", row: "tests/adr-0056-gc2a-webhooks.test.ts > a slow save, then the POST with its FULL time: nothing arrives while the save is held; then it is delivered" },
   "src/webhook-delivery.ts::sendOnce::res.write": { count: 1, label: "gated", why: "a webhook POST or the board push, after the save (ruling ff85f056 points 1, 2)", row: "tests/adr-0056-gc2a-webhooks.test.ts > a slow save, then the POST with its FULL time: nothing arrives while the save is held; then it is delivered" },
@@ -259,6 +259,10 @@ describe("ADR-0056 G-c1: every effect site of the server process, declared (the 
   it("the /api routes, the owner door and the dashboard's API hold NO res.* site, whatever its label: they answer through reply / replyRaw / replySealed (ruling adcc0f46)", () => {
     // A new res.json in a route could otherwise be declared "pre-db" with a fine reason and pass.
     expect(Object.keys(INVENTORY).filter(mustAnswerThroughReply), "answer through reply / replyRaw / replySealed").toEqual([]);
+  });
+
+  it("G-c2 is done: the list ends with no site left `not-gated-yet` (ruling ff85f056)", () => {
+    expect(Object.entries(INVENTORY).filter(([, e]) => e.label === "not-gated-yet").map(([k]) => k)).toEqual([]);
   });
 
   it("db-write is the wasm owner's persistence in src/sqlite-compat.ts, and nowhere else", () => {

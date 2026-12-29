@@ -157,8 +157,9 @@
   `SAVE_NOT_CONFIRMED`. A statement a request starts without awaiting it (such as registration's CLI-profile probe) can
   commit after the answer and is not covered. An answer that ran no statement does not wait. A thrown answer waits too.
   A call the client cancels while it waits, or by the time the wait is over, gets no answer. Webhook sends, the board
-  push and the agent token files are covered by the next section. Not covered yet: the MCP resource-updated pushes,
-  the dashboard's websocket frames and the wake-coverage status file.
+  push and the agent token files are covered by a later section, and so are the dashboard's websocket frames, the
+  wake-coverage status file and `/api/focus-terminal`'s window raise. The MCP resource-updated push does not wait: it
+  carries only the inbox's URI, and the read it prompts waits for its save.
 - **Changed:** the same holds for every `/api` route (the dashboard's actions, `/api/snapshot` with its `304`,
   `/api/keyring`) and for the owner door's own reads (`/owner/v1/peek`, `/owner/v1/session`). A caller that goes away
   while its answer waits gets nothing written.
@@ -251,6 +252,39 @@
   across relay processes: if another process registers the name again just before the revoke is committed, its new
   file (whose token that revoke also revokes) is left in place until a repeated revoke removes it; and another
   process that replaces the file between the check and the removal is not seen.
+
+### The dashboard's frames, the wake-coverage status file and the focus raise wait for their save
+
+- **Changed:** on a daemon with a durability barrier, a dashboard websocket frame for a change (a message, a task, a
+  channel post, a registration, a status or theme change, an agent's signal) goes out only after everything committed
+  up to its check is on disk, and then to the dashboards connected at that moment. The 500 ms limit per event and
+  entity comes first, so frames dropped by it never wait; it bounds the frames per event and entity, not their total.
+  No connected dashboard: nothing waits. If the save cannot be confirmed the frame is dropped and gives back its own
+  place in that limit (a newer frame's stays), so the next frame for that entity is not dropped by the limit; the page
+  catches up through its own refresh, as it does after any dropped frame.
+- **Changed:** the dashboard's agent-state tick reads the agents, waits for the save, then sends the states that
+  changed. One tick runs at a time: a tick that comes due while one waits (`RELAY_DECAY_TICK_MS` can be shorter than
+  the wait) is skipped. Each tick sends the states it read itself. A tick whose save is not confirmed sends nothing, and
+  the next tick sends the states it reads then. A tick stopped while it waits sends nothing.
+- **Changed:** the wake-coverage status file is written only after the save of what the sweep read; the stderr lines
+  are not held back. A daemon's sweeps run one at a time, and a sweep stopped while it waits writes nothing. If the
+  save cannot be confirmed the old file stays. Both of its readers, the SessionStart line and `relay doorbell`, judge
+  its age the same way: a file older than 3 hours, more than 60 seconds in the future or with an unparseable time is
+  unknown, never an alert. `relay doorbell status` then reports `wake_coverage` as
+  `{"state": "unknown", "generated_at": ...}` with no findings (before, it reported an old file's findings as alarms).
+- **Changed:** `/api/focus-terminal` raises the agent's window only after the save of what it read; if the save cannot
+  be confirmed it answers `503 SAVE_NOT_CONFIRMED` and raises nothing. Once the window is raised, the answer waits
+  only for what the route itself does after the raise, so a commit by another process during the raise cannot turn a
+  raised window into a `503`.
+- **Unchanged, now stated:** the MCP resource-updated push (`notifications/resources/updated`) and the wake marker do
+  not wait for the save. The push carries only the inbox's URI, and the read it prompts waits for its save. A wake
+  never waits for this save.
+- A frame, tick or status file skipped because its save was not confirmed is counted per kind (dashboard frame,
+  dashboard tick, wake-coverage file), with one warning per outage. Each waits for its save at most 5 seconds (the
+  barrier's deadline; the file write after it is not covered by that bound) and covers commits up to its check, not
+  ones made during the wait. An error after the save (in a frame, a tick or the status write) is one log line, and the
+  next one runs. A process without a server boot (`relay test`, a relay run inside another program) has no barrier:
+  these go out at once, as before.
 
 ### BREAKING: a managed rotation's grace window is 0 or at least 60 s, and its push message commits with it
 

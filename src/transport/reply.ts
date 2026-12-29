@@ -107,6 +107,28 @@ function sendNotConfirmed(res: Response, e: SaveNotConfirmedError): void {
   res.status(503).json(saveNotConfirmedBody(e));
 }
 
+/**
+ * Ruling ff85f056 point 12: a route's own effect that no refusal can take back (focus-terminal's window raise) waits for
+ * this response's save BEFORE it runs. true: the save is confirmed; run the effect, then answer with reply(). false:
+ * run nothing; the refusal (503 SAVE_NOT_CONFIRMED) is already answered, or the caller is gone.
+ * Ruling fd9c222c A: once confirmed, everything this request ran so far is saved, so its store is marked untouched. The
+ * reply() after the effect then waits only for a statement the route runs AFTER this point; a commit by another
+ * process during the effect no longer turns a done effect into a 503. A caller who has gone still gets nothing.
+ */
+export async function savedBeforeEffect(res: Response): Promise<boolean> {
+  const k = kept.get(res);
+  const v = await saved(res, k);
+  if (v === "ok") {
+    if (k) k.store.touched = false;
+    return true;
+  }
+  if (v !== "gone") {
+    if (k) k.answered = true;
+    sendNotConfirmed(res, v);
+  }
+  return false;
+}
+
 /** A JSON answer, after the save. */
 export async function reply(res: Response, status: number, body: unknown): Promise<void> {
   const k = kept.get(res);

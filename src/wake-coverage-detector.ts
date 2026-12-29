@@ -135,6 +135,7 @@ import type { CompatDatabase } from "./sqlite-compat.js";
 import { pendingGlobalClause, getDbPath, listAgentBindings } from "./db.js";
 import fs from "fs";
 import { log } from "./logger.js";
+import { logAfterSaveError, pushWaitsForSave, saveBeforePush } from "./push-gate.js";
 // ADR-0026 item 1 — the durable status sink's pure I/O + staleness-enforcing reader live in a
 // db-free module (wake-coverage-status.ts) so the SessionStart hook can import them WITHOUT
 // pulling this file's native-sqlite graph (db.js) in. This file remains the single WRITER
@@ -353,7 +354,8 @@ export function formatWakeCoverageFindings(findings: readonly WakeCoverageFindin
 /**
  * Sweep runner: classify, then emit each finding to the stderr logger (REPORT-FIRST
  * — the daemon makes drift loud and a human decides; ADR-0007/ADR-0005). Returns the
- * findings for callers/tests. Never mutates the DB. The daemon calls this on a
+ * findings for callers/tests at once; the status file follows once the save is confirmed
+ * (sweepThenWrite; that write never rejects, so nothing is left unhandled). Never mutates the DB. The daemon calls this on a
  * periodic tick — the integration point (cadence, enable flag, where the timer
  * lives) is proposed to the architect before it is wired near the running daemon.
  */
@@ -361,8 +363,33 @@ export function runWakeCoverageSweep(
   db: CompatDatabase,
   opts: WakeCoverageOptions,
 ): WakeCoverageFinding[] {
+  return sweepThenWrite(db, opts).findings;
+}
+
+/**
+ * The sweep: classify, the stderr lines at once (they never wait), then the status file. The file is derived from the
+ * sweep's reads, so it is written only after the save of every commit so far (ruling ff85f056 point 11). `written`
+ * settles once that is done (null: written at once, no barrier in this process). A failed save writes nothing: the old
+ * file stays and ages, and its reader turns a stale file into UNKNOWN, never a live alert.
+ * `live`: false once the sweep was stopped during its wait; it then writes nothing (ruling fd9c222c D). `written` never
+ * rejects: an error after the save is one log line (ruling fd9c222c C).
+ */
+function sweepThenWrite(db: CompatDatabase, opts: WakeCoverageOptions, live: () => boolean = () => true): { findings: WakeCoverageFinding[]; written: Promise<void> | null } {
   const findings = classifyWakeCoverage(db, opts);
   for (const line of formatWakeCoverageFindings(findings)) log.warn(line); // stderr TRACE — never the sink
+  if (!pushWaitsForSave()) {
+    writeSweepStatus(opts, findings);
+    return { findings, written: null };
+  }
+  const written = saveBeforePush("wake-coverage file")
+    .then((gate) => {
+      if (gate.ok && live()) writeSweepStatus(opts, findings);
+    })
+    .catch((err: unknown) => logAfterSaveError("wake-coverage file", err));
+  return { findings, written };
+}
+
+function writeSweepStatus(opts: WakeCoverageOptions, findings: WakeCoverageFinding[]): void {
   // ADR-0026 item 1: the DURABLE sink. Independent of the stderr trace above (silence-the-sink
   // test proves it) and of the wake path it watches. Non-fatal on FS error — a lost status write
   // must not take down the daemon, but it degrades to trace-only, which the reader reports as stale.
@@ -381,7 +408,6 @@ export function runWakeCoverageSweep(
   } catch (err) {
     log.warn("[wake-coverage] status-file write failed (non-fatal, degraded to trace-only): " + String(err));
   }
-  return findings;
 }
 
 /** Injectable timer seam (matches src/dashboard-state-broadcaster.ts). */
@@ -448,21 +474,39 @@ export function startWakeCoverageSweep(
   const now = deps.now ?? (() => Date.now());
   const scheduler = deps.scheduler ?? realWakeScheduler();
   const dbPath = deps.dbPath ?? getDbPath();
+  // One sweep at a time (ruling ff85f056 point 11): a sweep that comes due while one waits for its save does nothing.
+  // The flag is held only across saveBeforePush, which never throws and whose wait the barrier bounds.
+  // Stopped (ruling fd9c222c D, as the tick): a sweep waiting for its save writes nothing, and no later tick runs.
+  let waiting = false;
+  let stopped = false;
   const tick = (): void => {
+    if (waiting || stopped) return;
     try {
       const nowMs = now();
-      runWakeCoverageSweep(db, {
+      const { written } = sweepThenWrite(db, {
         nowMs,
         boundMs: cfg.boundMs,
         antiFlapMarginMs: cfg.antiFlapMarginMs,
         watchClass: watchClassForDaemon(db, dbPath),
-      });
+      }, () => !stopped);
+      if (written) {
+        waiting = true;
+        void written.finally(() => {
+          waiting = false;
+        });
+      }
     } catch (err) {
       log.debug("[wake-coverage] sweep failed (non-fatal): " + String(err));
     }
   };
   tick(); // fire once at startup
-  return scheduler.setInterval(tick, cfg.intervalMs);
+  const timer = scheduler.setInterval(tick, cfg.intervalMs);
+  return {
+    stop: () => {
+      stopped = true;
+      timer.stop();
+    },
+  };
 }
 
 /**

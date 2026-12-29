@@ -53,7 +53,7 @@ import { authorizeAgentToken } from "../authorize-token.js";
 import { revalidate } from "../auth-verdict.js";
 import { startWakeCoverageSweep } from "../wake-coverage-detector.js";
 import { fireWebhooks } from "../webhooks.js";
-import { broadcastDashboardEvent, dashboardBaselineGeneration } from "./websocket.js";
+import { broadcastDashboardEdge, broadcastDashboardEvent, dashboardBaselineGeneration } from "./websocket.js";
 import { attachDashboardWs } from "./websocket.js";
 import { readRequestCookie } from "./request-cookies.js";
 import { isModernMcpRequest, serveModernMcp } from "./modern-door.js";
@@ -69,7 +69,7 @@ import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { loadConfig, resolveDashboardSecret, getConfigPath } from "../config.js";
 import { log } from "../logger.js";
 import { errorMessageOf, internalErrorMessage, publicError } from "../public-error.js";
-import { answerGoneSignal, markFixedAnswer, reply, replyRaw, replySealed, requestStore } from "./reply.js";
+import { answerGoneSignal, markFixedAnswer, reply, replyRaw, replySealed, requestStore, savedBeforeEffect } from "./reply.js";
 import { ERROR_CODES } from "../error-codes.js";
 import { mintMode, prepareMintSecret } from "../mint-gate.js";
 import { withSystemSpawnDeadline } from "../fs-perms.js";
@@ -1449,6 +1449,9 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
           `or re-register with the terminal_title_ref field to enable focus.`,
       });
     }
+    // Ruling ff85f056 point 12: the raise comes from what was read, and no refusal can take a raised window back, so it
+    // waits for the save first. Refused: the 503 is answered and no window is raised.
+    if (!(await savedBeforeEffect(res))) return;
     const result = await focusTerminal(row.terminal_title_ref);
     return reply(res, result.raised ? 200 : 409, result);
   });
@@ -2037,7 +2040,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       // dashboards. Pre-L1 the endpoint skipped this, leaving the UI
       // up to 10s stale until the safety-net /api/snapshot poll. Mirrors
       // the MCP set_status handler's direct broadcast path.
-      broadcastDashboardEvent({
+      broadcastDashboardEdge({
         event: "agent.state_changed",
         entity_id: parsed.data.agent_name,
         ts: new Date().toISOString(),
@@ -2112,7 +2115,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         null,
         { mode: parsed.data.mode, has_custom: parsed.data.mode === "custom" }
       );
-      broadcastDashboardEvent({
+      broadcastDashboardEdge({
         event: "dashboard.theme_changed",
         entity_id: parsed.data.mode,
         ts: new Date().toISOString(),
@@ -2707,6 +2710,8 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     const thresholds = resolveThresholdsFromEnv();
     const broadcaster = new DashboardStateBroadcaster({
       getAgents: () => getDashboardAgentSnapshots(thresholds.pendingWindowMs),
+      // The SYNCHRONOUS send: the tick waits for the save itself, then commits its baseline on this answer (ruling
+      // ff85f056 point 10). Every other frame goes through broadcastDashboardEdge.
       broadcast: broadcastDashboardEvent,
       baselineGeneration: dashboardBaselineGeneration,
       tickIntervalMs: resolveTickIntervalMs(),

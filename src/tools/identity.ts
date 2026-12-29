@@ -30,7 +30,7 @@ import {
 import { getOwnHostId, isStdioObserver, probeAgentProfile, probeOwnAncestryProfile, trackProfileProbe } from "../liveness.js";
 import { fireWebhooks } from "../webhooks.js";
 import { RELAY_MAIL_NOTICE } from "../relay-mail-notice.js";
-import { broadcastDashboardEvent } from "../transport/websocket.js";
+import { broadcastDashboardEdge } from "../transport/websocket.js";
 import { log } from "../logger.js";
 import { currentContext } from "../request-context.js";
 import { checkMintGate } from "../mint-gate.js";
@@ -543,7 +543,7 @@ export function handleRegisterAgent(input: RegisterAgentInput) {
   // dashboard reacts in real-time. Metadata-only per the v2.2.0 H4
   // contract — no token, no caps payload.
   try {
-    broadcastDashboardEvent({
+    broadcastDashboardEdge({
       event: "agent.state_changed",
       entity_id: agent.name,
       ts: new Date().toISOString(),

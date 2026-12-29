@@ -18,7 +18,7 @@ import { publicHealthFields } from "../public-health.js";
 import { loadConfig } from "../config.js";
 import { authorizeAgentToken } from "../authorize-token.js";
 import { revalidate } from "../auth-verdict.js";
-import { broadcastDashboardEvent } from "../transport/websocket.js";
+import { broadcastDashboardEdge } from "../transport/websocket.js";
 import { getWebhookPrelogFailures } from "../webhooks.js";
 
 /** Process-start wall clock — captured at module load so health_check can report uptime. */
@@ -101,7 +101,7 @@ export function handleSetStatus(input: SetStatusInput) {
     // v2.2.0 Codex audit H4: metadata-only — no status body. Clients
     // refetch /api/snapshot to get the new agent_status; this push is
     // just the "something changed" signal.
-    broadcastDashboardEvent({
+    broadcastDashboardEdge({
       event: "agent.state_changed",
       entity_id: input.agent_name,
       ts: new Date().toISOString(),

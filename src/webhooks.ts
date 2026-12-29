@@ -20,7 +20,7 @@ import type { WebhookEvent } from "./types.js";
 import { VERSION } from "./version.js";
 import { validateWebhookUrl } from "./url-safety.js";
 import { hostOnly } from "./url-host.js";
-import { broadcastDashboardEvent, type DashboardEvent } from "./transport/websocket.js";
+import { broadcastDashboardEdge, type DashboardEvent } from "./transport/websocket.js";
 import { deliverPinnedPost } from "./webhook-delivery.js";
 import { countDroppedAfterSave, saveBeforePush, type PushSite } from "./push-gate.js";
 
@@ -120,7 +120,7 @@ export function deriveIdempotencyKey(
  * underlying webhook event name for clients that want to render a
  * one-word activity tag without looking up details.
  *
- * Fire-and-forget. broadcastDashboardEvent rate-limits + swallows errors.
+ * Fire-and-forget. broadcastDashboardEdge rate-limits, waits for the save (ruling ff85f056 point 9) + swallows errors.
  */
 function emitDashboardBroadcast(
   event: WebhookEvent,
@@ -151,7 +151,7 @@ function emitDashboardBroadcast(
     return;
   }
 
-  broadcastDashboardEvent({
+  broadcastDashboardEdge({
     event: dashEvent,
     entity_id: entityId,
     ts: new Date().toISOString(),
@@ -196,7 +196,8 @@ export function fireWebhooks(
   // event taxonomy — five task.* webhook events collapse to one
   // task.transitioned dashboard event so the frontend renders a single
   // lifecycle stream per task. Broadcast is rate-limited + never-throw
-  // inside broadcastDashboardEvent; safe to call unconditionally.
+  // inside broadcastDashboardEdge, which sends only after the save (ruling ff85f056 point 9); safe to call
+  // unconditionally.
   emitDashboardBroadcast(event, fromAgent, toAgent, data);
 
   const webhooks = getWebhooksForEvent(event, fromAgent, toAgent);
