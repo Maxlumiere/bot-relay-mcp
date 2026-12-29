@@ -233,6 +233,11 @@ async function checkMessages() {
   const result = await rpc("get_messages", { agent_name: NAME, status: "pending", limit: 20 });
   const messages = result.messages || [];
   for (const m of messages) {
+    // A message the relay cannot open comes back with content null and a content_error that names the way out.
+    if (m.content === null) {
+      console.error(`[${NAME}] Mail ${m.id} from ${m.from_agent} could not be opened: ${m.content_error}`);
+      continue;
+    }
     // v2.1 Phase 4b.2: intercept protocol envelopes BEFORE surfacing to
     // human-readable logging. Protocol messages are system events (token
     // rotation, etc.), not peer traffic.

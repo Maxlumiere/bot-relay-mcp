@@ -275,6 +275,16 @@ def check_messages():
         content = m.get("content", "")
         prio = m.get("priority", "normal")
 
+        # A message the relay cannot open comes back with content None and a
+        # content_error that names the way out.
+        if content is None:
+            print(
+                f"[{NAME}] Mail {m.get('id')} from {frm} could not be opened: "
+                f"{m.get('content_error')}",
+                file=sys.stderr,
+            )
+            continue
+
         # v2.1 Phase 4b.2: intercept protocol envelopes first. The fenced
         # JSON block is parsed; if protocol matches, dispatch to the
         # matching handler BEFORE printing the raw message. Protocol

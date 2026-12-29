@@ -23,7 +23,6 @@
  */
 import { getDb, pendingGlobalClause, pendingSinceClause } from "../db.js";
 import { log } from "../logger.js";
-import type { MessageRecord } from "../types.js";
 
 let callCounter = 0;
 let divergenceCount = 0;
@@ -69,7 +68,7 @@ export function sampleGetMessagesConsistency(args: {
   status: string;
   limit: number;
   peek: boolean;
-  mcpResult: MessageRecord[];
+  mcpResult: ReadonlyArray<{ id: string }>;
   /**
    * v2.7.0: the same `since` bound the MCP path applied. Pre-v2.7.0 the
    * filter ran in JS after the SQL fetch, so the probe's SUPERSET
