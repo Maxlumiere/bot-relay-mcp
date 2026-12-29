@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Under a steady writer, the checkpoint worker lets the WAL start again
+
+- **Fixed:** with the checkpoint worker (Linux and macOS; on Windows checkpoints stay on the main thread in this
+  version), a WAL starts again from its beginning only when a writer finds every frame
+  written back as it begins. Under a steady stream of writes a commit lands during each checkpoint, so that never
+  happened, and the `-wal` file grew until the writes paused (94 MB after 1500 sends in a row, where SQLite's own
+  checkpoints kept it near 4 MB). Now, after a checkpoint that wrote everything back of a WAL of 16 MB or more (the
+  size that checkpoint itself reports), the worker runs a RESTART checkpoint. The RESTART does not start the WAL again
+  itself: it lets the next writer do that.
+  - It does not wait for a lock: if a reader or a writer holds the WAL, it is skipped and tried again on the next tick
+    that finds the `-wal` unchanged. A `-wal` that has fallen below the checkpoint threshold by then is owed nothing.
+  - When the checkpoint before it took over a second (a slow disk), the RESTART waits for the next unchanged tick,
+    when nothing is left to sync. A disk that turns slow between the two is not covered.
+  - The cost: a RESTART still syncs while it holds the write lock, so a write waits for it. 16 MB is the size from
+    which a RESTART is tried, not a promise of at most one per 16 MB written: busy tries come on top.
+  - When the `-wal` file's size cannot be read, no RESTART runs (the checkpoints still do).
+  - The stop line counts these RESTARTs, the busy ones and the ones put off after a slow checkpoint; none of them is
+    starvation. The starvation path's own RESTART likewise does not wait for a lock but can make a write wait.
+
 ### The SessionStart verdict: an answer on /health proves nothing without a route to this DB's relay
 
 - **Fixed:** on a local DB with no credential route (no owner record, or an owner door that failed), the Claude

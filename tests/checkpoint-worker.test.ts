@@ -264,10 +264,11 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     // THE ACCOUNTING (ruling fd2f1ff6; review R1, ruling 025a3ad2): every tick from S0 says what it did. A tick ends as
     // IDLE (the -wal unchanged since the last checkpoint that ran), BELOW T (changed, under the threshold: MEASURED in a
     // full-suite run, the commit after an emptying checkpoint truncates the -wal, so later ticks see it changed and
-    // small), a checkpoint, a busy skip or an error; the rule above demands no skip and no error. None unaccounted.
+    // small), a checkpoint, a busy skip or an error; the rule above demands no skip and no error. A tick that only
+    // tried an owed RESTART again (ruling a0db6719) is RETRIED. None unaccounted.
     const ticks = s2.ticks - s0.ticks;
-    const accounted = s2.idle - s0.idle + (s2.belowT - s0.belowT) + (s2.checkpoints - s0.checkpoints);
-    if (accounted !== ticks) faults.push(`EVERY TICK FROM S0 ACCOUNTED (idle + below T + checkpoints): ${accounted} of ${ticks}`);
+    const accounted = s2.idle - s0.idle + (s2.belowT - s0.belowT) + (s2.checkpoints - s0.checkpoints) + (s2.retried - s0.retried);
+    if (accounted !== ticks) faults.push(`EVERY TICK FROM S0 ACCOUNTED (idle + below T + checkpoints + retried): ${accounted} of ${ticks}`);
     if (s2.errors !== 0 || s2.starved !== 0) faults.push(`NO ERROR, NO STARVATION: errors ${s2.errors}, starved ${s2.starved}`);
     return { extra, faults };
   }

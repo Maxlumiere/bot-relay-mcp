@@ -283,7 +283,8 @@ async function main(): Promise<void> {
   // if not; it never refuses to start).
   probeMarkerDir();
   // ADR-0056 §2.4 (rulings afb2520b): every native server process runs its WAL checkpoints on a worker thread, so a
-  // checkpoint's fsyncs never stall this loop. Refused (SQLite's own autocheckpoint stays) on wasm. It stops BEFORE the
+  // checkpoint's fsyncs do not run on this loop. A RESTART there holds the write lock while it syncs, so a write here
+  // waits for it (ruling aa9325a7). Refused (SQLite's own autocheckpoint stays) on wasm. It stops BEFORE the
   // database closes, so the daemon's close stays the last connection's close (the WAL's final checkpoint and removal).
   const checkpointWorker = startCheckpointWorker(getDb());
   setProcessCheckpointWorker(checkpointWorker);
