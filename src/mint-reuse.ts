@@ -32,7 +32,8 @@
  */
 import { authorizeAgentToken } from "./authorize-token.js";
 import { revokedStateOf } from "./auth-verdict.js";
-import { mintAgentToken, getAgentAuthData } from "./db.js";
+import { mintAgentToken, getAgentAuthData, getDb } from "./db.js";
+import { withDurableCommit } from "./durable-cli-commit.js";
 import { defaultTokenStore } from "./token-store.js";
 
 export type MintReuseResult =
@@ -62,7 +63,9 @@ export async function stableMintOrReuse(
     // Genuinely absent identity → mint + write the vault atomically-enough
     // (DB row first, then the vault so a live agent's next hook run + Tether
     // both see the same current token).
-    const minted = mintAgentToken(name, role, capabilities, { description: opts.description });
+    // ADR-0056 G-c2a (ruling ff85f056 point 3): the mint is on disk before the token file is written (the CLI has no
+    // barrier): FULL + fullfsync, read back, else a refusal before the mint.
+    const minted = withDurableCommit(getDb(), "relay mint-token", () => mintAgentToken(name, role, capabilities, { description: opts.description }));
     await defaultTokenStore().write(name, minted.plaintext_token);
     return { status: "created", token: minted.plaintext_token };
   }
@@ -90,7 +93,9 @@ export async function forceRotateAndVault(
   capabilities: string[],
   opts: { description?: string | null } = {},
 ): Promise<{ token: string; created: boolean }> {
-  const minted = mintAgentToken(name, role, capabilities, { description: opts.description, force: true });
+  const minted = withDurableCommit(getDb(), "relay mint-token --force", () =>
+    mintAgentToken(name, role, capabilities, { description: opts.description, force: true }),
+  );
   await defaultTokenStore().write(name, minted.plaintext_token);
   return { token: minted.plaintext_token, created: minted.created };
 }

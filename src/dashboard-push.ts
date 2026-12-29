@@ -7,6 +7,7 @@ import crypto from "crypto";
 import { getAgents, getHumanPendingObligations } from "./db.js";
 import { validateWebhookUrl } from "./url-safety.js";
 import { deliverPinnedPost } from "./webhook-delivery.js";
+import { saveBeforePush } from "./push-gate.js";
 import { loadConfig } from "./config.js";
 import { log } from "./logger.js";
 import { VERSION } from "./version.js";
@@ -81,6 +82,23 @@ function sign(body: string, secret: string): string {
 export async function pushKanbanSnapshotOnce(opts?: {
   nowIso?: string;
 }): Promise<{ pushed: boolean; reason?: string }> {
+  // ADR-0056 G-c2a (ruling ff85f056 point 2): one at a time. The interval is configurable
+  // (RELAY_DASHBOARD_PUSH_INTERVAL_MS) and a push may wait up to the barrier's deadline for its save, so a push that
+  // comes due while one is still running is skipped: the next one carries a fresher snapshot anyway.
+  if (boardPushRunning) return { pushed: false, reason: "skipped: the previous push is still running" };
+  boardPushRunning = true;
+  try {
+    return await pushOnce(opts);
+  } finally {
+    boardPushRunning = false;
+  }
+}
+
+let boardPushRunning = false;
+/** The board URL's DNS lookup deadline (ruling e799d2f3 A2): 5 s, as the POST's own timeout. */
+const BOARD_LOOKUP_DEADLINE_MS = 5000;
+
+async function pushOnce(opts?: { nowIso?: string }): Promise<{ pushed: boolean; reason?: string }> {
   const cfg = loadConfig() as unknown as {
     dashboard_push_url?: string | null;
     dashboard_push_secret?: string | null;
@@ -116,8 +134,20 @@ export async function pushKanbanSnapshotOnce(opts?: {
     return { pushed: false, reason: "snapshot build failed" };
   }
 
+  // ADR-0056 G-c2a (ruling ff85f056 point 2): the snapshot carries data (pending_on_human, with content previews) to an
+  // external URL, so it waits for the save of what it read, after the build and before the DNS step. A failed save
+  // skips this push; the next one carries a fresh snapshot.
+  if (!(await saveBeforePush("board push")).ok) return { pushed: false, reason: "the save was not confirmed: push skipped" };
+
   // Re-validate + pin at push time (DNS can flip between config-set and push).
-  const safety = await validateWebhookUrl(url);
+  // ADR-0056 G-c2a (ruling e799d2f3 A2): the lookup has its own deadline, counted from the confirmed save. Without one,
+  // a lookup that never settles would hold the one-at-a-time flag and stop every later board push until a restart. The
+  // POST keeps deliverPinnedPost's own absolute limit.
+  const safety = await validateWebhookUrl(url, { deadlineAt: Date.now() + BOARD_LOOKUP_DEADLINE_MS });
+  if (safety.timedOut) {
+    log.warn(`[dashboard-push] the board URL's DNS lookup did not finish in ${BOARD_LOOKUP_DEADLINE_MS} ms: push skipped`);
+    return { pushed: false, reason: "DNS lookup timed out" };
+  }
   if (!safety.ok) {
     log.warn(`[dashboard-push] refusing push — URL failed SSRF validation (${safety.reason})`);
     return { pushed: false, reason: `ssrf refusal: ${safety.reason}` };

@@ -16,7 +16,7 @@ import {
   UnsubscribeRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { guarded } from "./public-error.js";
-import { answerAfterSave, NothingLaunchedError, nothingLaunchedResult, runRefused, SaveNotConfirmedError, saveNotConfirmedMcpError, saveNotConfirmedResult } from "./answer-after-save.js";
+import { answerAfterSave, NothingLaunchedError, nothingLaunchedResult, runConfirmed, runRefused, SaveNotConfirmedError, saveNotConfirmedMcpError, saveNotConfirmedResult } from "./answer-after-save.js";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import {
   RegisterAgentSchema,
@@ -1603,6 +1603,8 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     const callStore = ownStore();
     // The caller's cancel, for a wait inside a handler (spawn's before its vault write). The call's own store only.
     if (extra?.signal) callStore.signal = extra.signal;
+    // ADR-0056 G-c2a (ruling ff85f056 point 6): what runs only once this call's save is confirmed (revoke's vault scrub).
+    callStore.onConfirmed = [];
     try {
       // ADR-0056 G-c1 (i) (ruling 1edfabe5): the answer, returned or THROWN (Q4), leaves only after the save of what this
       // call's statements did, in the call's OWN store (the request's store is never marked by a tool call). The wait
@@ -1632,6 +1634,9 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
           }
           throw e;
         }
+        // ADR-0056 G-c2a (ruling ff85f056 point 6): the save is confirmed, so the steps that waited for it run, also when
+        // the caller has left (the answer reaches nobody, but what it did is saved).
+        runConfirmed(callStore);
         // Ruling 7c99584c B1: the wait succeeded, but the HTTP response it was for has closed (a dropped session POST,
         // the owner door's caller gone): nobody receives this answer. What the handler registered (the drain's restore)
         // runs, nothing is recorded, and the outcome is returned to no one. On these two roads a disconnect is no cancel:

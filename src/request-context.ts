@@ -104,6 +104,12 @@ export interface RequestContext {
    */
   onRefused?: (() => void)[];
   /**
+   * ADR-0056 G-c2a (ruling ff85f056 point 6): what a handler registered to run only once this call's save is confirmed
+   * (revoke's vault scrub). Opened by callTool on its OWN store, which runs it after every wait that succeeded; absent
+   * elsewhere, so a step registered outside a tools/call runs at once.
+   */
+  onConfirmed?: { where: string; fn: () => void }[];
+  /**
    * ADR-0056 G-c1 (ruling 1edfabe5): the traffic recorder's entry for this call (RELAY_RECORD_TRAFFIC), left by the
    * dispatch when it answered; callTool writes it after its wait, with the answer it returns.
    */
