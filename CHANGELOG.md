@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### An open event stream no longer holds a place in the limit of requests at once
+
+- **Fixed:** each open event stream (`GET /mcp` for a session) held one of the 10 places an address may use at once
+  (`RELAY_HTTP_MAX_CONCURRENT_PER_IP`) for as long as it stayed open. With 10 sessions listening, an 11th client could
+  not even initialize, and every other request that counts in this limit from that address was refused (429). A stream
+  for a known session now gives its place back as soon as the session is known, before the stream itself is checked (a
+  stream refused there is answered at once). Open streams are bounded by `RELAY_HTTP_MAX_SESSIONS` (64) instead, one
+  per session, and a stream now ends with its session even when its client has stopped reading: the relay closes it 2 s
+  after the session ends. One address can now hold all 64 sessions with a stream open, where 10 open streams were the
+  most before.
+
 ### Under a steady writer, the checkpoint worker lets the WAL start again
 
 - **Fixed:** with the checkpoint worker (Linux and macOS; on Windows checkpoints stay on the main thread in this
