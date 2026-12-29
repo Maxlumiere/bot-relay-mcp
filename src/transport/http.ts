@@ -80,7 +80,7 @@ import { publicHealthFields } from "../public-health.js";
 import { PROTOCOL_VERSION } from "../protocol.js";
 import { pushKanbanSnapshotOnce } from "../dashboard-push.js";
 import { hasForwardingHeader, isPureLoopback, remotePrivilegeOptIn, REMOTE_PRIVILEGE_OPT_IN } from "../remote-privilege.js";
-import { requestContext, withPlaceGiveBack } from "../request-context.js";
+import { requestContext, withPlaceGiveBack, giveBackPlace } from "../request-context.js";
 import { canonicalCidr, canonicalIp, cidrContains, formatIp, isLoopbackPeer, type CanonicalCidr } from "../cidr.js";
 import type { Server } from "http";
 import { structuralBoundMiddleware } from "../structural-bound.js";
@@ -850,7 +850,8 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     activeByIp.set(ip, active + 1);
     // Decrement on response finish or client abort, or (ADR-0056 G-c1, ruling b5f4bad1 (c)) for good when the request
     // starts to wait for its save (answerAfterSave): a request waiting for its save no longer holds a place, so a
-    // burst of callers is not refused while saves are slow. Whichever comes first counts; the others count nothing.
+    // burst of callers is not refused while saves are slow. An event stream for a known session (GET /mcp) gives
+    // it back too, as soon as the session is known. Whichever comes first counts; the others count nothing.
     let decremented = false;
     const decrement = () => {
       if (decremented) return;
@@ -2173,6 +2174,8 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
      * stream, no recent POST).
      */
     openGetStreams: number;
+    /** The GET /mcp responses still open for this session (see transport.onclose). */
+    openGetResponses: Set<Response>;
   }
   const sessions = new Map<string, HttpSession>();
   const HTTP_MAX_SESSIONS = Math.max(
@@ -2307,7 +2310,17 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     });
     transport.onclose = () => {
       const id = transport.sessionId;
+      const closing = id ? sessions.get(id) : undefined;
       if (id) sessions.delete(id);
+      // The library has ended this session's event streams. A client that reads gets that end at once; one that stopped
+      // reading never does (the end waits behind its unread bytes), and its response would stay open with no session left
+      // to bound it. So whatever is still open 2 s later is destroyed.
+      if (closing && closing.openGetResponses.size > 0) {
+        const open = closing.openGetResponses;
+        setTimeout(() => {
+          for (const r of open) r.destroy();
+        }, 2000).unref();
+      }
       // v2.9.1 — do NOT call server.close() here. server.close() inherits
       // from Protocol.close (node_modules/@modelcontextprotocol/sdk/dist/
       // esm/shared/protocol.js:500-502) which does
@@ -2341,6 +2354,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         lastSeen: Date.now(),
         sourceIp,
         openGetStreams: 0,
+        openGetResponses: new Set(),
       });
       log.debug(`[http] new MCP session ${newId} (active=${sessions.size})`);
     } else {
@@ -2461,7 +2475,18 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
           };
           if (trackedSession) {
             trackedSession.openGetStreams += 1;
-            res.once("close", decrementOnce);
+            trackedSession.openGetResponses.add(res);
+            res.once("close", () => {
+              decrementOnce();
+              trackedSession.openGetResponses.delete(res);
+            });
+            // An event stream for a known session gives its place in the per-address limit of requests at once back,
+            // for good, as soon as the session is known: it stays open as long as the session listens, and 10 of them
+            // filled the 10 places, so the address could not even initialize. This is before the library's own checks:
+            // a stream it refuses there (406, 400, 409) is answered at once. Open streams are bounded by
+            // RELAY_HTTP_MAX_SESSIONS instead, and end with their session (transport.onclose). An unknown session (404)
+            // keeps its place until its answer, as any other request.
+            giveBackPlace();
           }
           // v2.7 Tether Phase 5 — SSE keepalive comment frames. The fix
           // for Electron-based clients (VS Code Tether extension) whose
@@ -2470,10 +2495,8 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
           // the runtime that bytes are still flowing. See the helper at
           // module scope for the contract + the standard-SSE-comment
           // rationale. Wired BEFORE handleRequest so the timer is set
-          // up while res is alive. cleanup is wired both via the
-          // helper's internal res.once("close", ...) and via the
-          // openGetStreams decrement's close handler, but the helper's
-          // cleared flag makes both safe.
+          // up while res is alive. Only the helper's own
+          // res.once("close", ...) clears the timer.
           setupSseKeepalive(res, HTTP_SSE_KEEPALIVE_MS);
           // GET has no body — handleRequest receives undefined.
           await handleSessionRequest(req, res, headerSession, false);
