@@ -67,7 +67,7 @@ import {
   applyConnectionPragmas,
 } from "./sqlite-compat.js";
 import { stampNativeHeader } from "./db-header.js";
-import { realDbPath } from "./db-real-path.js";
+import { realDbPath, sqliteSideFileBase } from "./db-real-path.js";
 import { log } from "./logger.js";
 import { ensureSecureDir, ensureSecureFile, privacyFaults, restrictToOwnerWindows } from "./fs-perms.js";
 import { resolveInstance, assertInstanceProvisionedAtOpen } from "./instance.js";
@@ -421,21 +421,24 @@ function reportDbPrivacy(dbPath: string): void {
 }
 
 /**
- * A database FILE linked into another folder: SQLite keeps its -wal and -shm beside the REAL file. On a fresh boot the
- * schema setup makes them; on a restart after an unclean stop they can exist before it, at whatever mode they were
- * left. A new side file takes the DB file's mode on POSIX and its folder's ACL on Windows, so in the normal layout the
- * boot's narrowing covers them; through a link the real folder was never narrowed. So, ONLY when the real file's
- * folder differs from the configured folder's real path, after the schema setup and the stamp, once per boot and for
- * the side files that exist then: set each to 0600 (POSIX), restrict it to the owner (an ACL on Windows), then report
- * them and the real file's folder. That folder is the user's: it is never chmod'ed or restricted, only reported
- * (DEGRADED). The normal layout and a linked FOLDER return here after two path look-ups: no extra restriction or
- * privacy check (no extra icacls on a Windows start).
+ * A database FILE linked into another folder. SQLite keeps its -wal and -shm where src/db-real-path.ts
+ * sqliteSideFileBase says: beside the REAL file on POSIX, beside the configured name (the link) on Windows, where it
+ * resolves no link. On a fresh boot the schema setup makes them; on a restart after an unclean stop they can exist
+ * before it, at whatever mode they were left. A new side file takes the DB file's mode on POSIX and its folder's ACL on
+ * Windows, so in the normal layout the boot's narrowing covers them; through a link on POSIX the real folder was never
+ * narrowed. So, ONLY when the real file's folder differs from the configured folder's real path, after the schema setup
+ * and the stamp, once per boot and for the side files that exist then: set each to 0600 (POSIX), restrict it to the
+ * owner (an ACL on Windows), then report them and the real file's folder, which holds the database's main file on
+ * every system. That folder is the user's: it is never chmod'ed or restricted, only reported (DEGRADED). The normal
+ * layout and a linked FOLDER return here after two path look-ups: no extra restriction or privacy check (no extra
+ * icacls on a Windows start).
  */
 function secureLinkedSideFiles(dbPath: string): void {
   const real = realDbPath(dbPath);
   const realDir = path.dirname(real);
   if (realDir === realDbPath(path.dirname(dbPath))) return;
-  const sides = [`${real}-wal`, `${real}-shm`].filter((f) => fs.existsSync(f));
+  const base = sqliteSideFileBase(dbPath);
+  const sides = [`${base}-wal`, `${base}-shm`].filter((f) => fs.existsSync(f));
   for (const f of sides) {
     ensureSecureFile(f, 0o600);
     restrictToOwnerWindows(f, false);
@@ -443,8 +446,8 @@ function secureLinkedSideFiles(dbPath: string): void {
   const faults = [...privacyFaults(realDir, 0o700), ...sides.flatMap((f) => privacyFaults(f, 0o600))];
   if (faults.length > 0) {
     log.error(
-      `[fs-perms] DEGRADED: the relay's database file is a link into '${realDir}', where SQLite keeps its -wal and ` +
-        `-shm. Not private to this user: ${faults.join("; ")}. The relay does not change that folder.`
+      `[fs-perms] DEGRADED: the relay's database file is a link into '${realDir}' (its -wal and -shm are beside ` +
+        `'${base}'). Not private to this user: ${faults.join("; ")}. The relay does not change that folder.`
     );
   }
 }

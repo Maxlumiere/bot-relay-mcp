@@ -41,7 +41,7 @@
  * (EXIT_ALREADY_RUNNING; the instance lock, F5).
  */
 import { fileIdentityKey } from "./file-identity.js";
-import { realDbPath } from "./db-real-path.js";
+import { realDbPath, sqliteSideFileBase } from "./db-real-path.js";
 import fs from "fs";
 import path from "path";
 import { randomUUID } from "crypto";
@@ -163,11 +163,14 @@ function sidecarIds(dbPath: string): { wal: string | null; shm: string | null } 
  * the job and by `relay doorbell status` (its live pending counts, PR 6), so both open it one way.
  */
 export async function openRelayDbIfWritten(dbPath: string, afterFirstRead?: () => void): Promise<{ db: import("./sqlite-compat.js").CompatDatabase } | { waiting: string }> {
-  // G-c1a review (the M1 sweep): SQLite keeps the sidecars beside the DB file's REAL path, so through a symlinked DB FILE
-  // `<dbPath>-wal` never exists and this would wait for a writer forever. Resolved ONCE: both reads of the sidecars below
-  // use this same name, and a path that resolves to another file after the open is closed at once (it waits).
+  // G-c1a review (the M1 sweep): the sidecars are looked for where SQLite keeps them (src/db-real-path.ts
+  // sqliteSideFileBase): beside the DB file's REAL path on POSIX, where through a symlinked DB FILE `<dbPath>-wal` never
+  // exists and this would wait for a writer forever; beside the configured name on Windows, where SQLite resolves no
+  // link. Resolved ONCE: both reads of the sidecars below use this same name. The real path is resolved once too, and a
+  // path that resolves to another file after the open is closed at once (it waits).
   const real = realDbPath(dbPath);
-  const before = sidecarIds(real);
+  const sides = sqliteSideFileBase(dbPath);
+  const before = sidecarIds(sides);
   if (!before.wal || !before.shm) {
     const missing = [!before.wal && "-wal", !before.shm && "-shm"].filter(Boolean).join(" and ");
     return { waiting: `the relay DB has no ${missing} yet: waiting for a writer (the doorbell creates no sidecar)` };
@@ -187,7 +190,7 @@ export async function openRelayDbIfWritten(dbPath: string, afterFirstRead?: () =
     h.close();
     return { waiting: "the relay DB path now resolves to another file than the one whose sidecars were checked: closed at once, waiting for a writer" };
   }
-  const after = sidecarIds(real);
+  const after = sidecarIds(sides);
   if (after.wal !== before.wal || after.shm !== before.shm) {
     h.close();
     return { waiting: "a WAL sidecar changed while the relay DB was being opened: closed at once, waiting for a writer" };

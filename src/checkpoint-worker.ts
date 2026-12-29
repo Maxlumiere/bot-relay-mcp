@@ -36,7 +36,7 @@ import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import { noteNativeHandleClosed, noteNativeHandleOpened, readDriverHeader, type HandleToken } from "./db-header.js";
 import { ownerLockHeldElsewhere } from "./db-owner-lock.js";
-import { realDbPath } from "./db-real-path.js";
+import { sqliteSideFileBase } from "./db-real-path.js";
 import { isOpenNative, type CompatDatabase } from "./sqlite-compat.js";
 import { shuttingDown } from "./shutdown.js";
 import type { WorkerConfig, WorkerMessage, WorkerStats } from "./checkpoint-worker-thread.js";
@@ -245,10 +245,11 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
   // The file the DAEMON CONNECTION has open (better-sqlite3's own name for it), never a path resolved again here.
   const dbPath = (daemonDb as unknown as { name?: unknown }).name;
   if (typeof dbPath !== "string" || dbPath === "" || dbPath === ":memory:") return refuse("the daemon connection names no database file", "warn");
-  // The -wal beside the REAL file (G-c1a review M1): SQLite keeps it there, so through a symlinked database FILE the
-  // configured name's -wal never exists and every tick would read an empty WAL. Resolved ONCE here, at the start, and kept
-  // across restarts; what the worker opens and the handle ledger's key stay the configured name.
-  const walPath = `${realDbPath(dbPath)}-wal`;
+  // The -wal where SQLite keeps it (G-c1a review M1; src/db-real-path.ts sqliteSideFileBase): beside the REAL file on
+  // POSIX, so through a symlinked database FILE the configured name's -wal never exists there and every tick would read
+  // an empty WAL; beside the configured name on Windows, where SQLite resolves no link. Resolved ONCE here, at the start,
+  // and kept across restarts; what the worker opens and the handle ledger's key stay the configured name.
+  const walPath = `${sqliteSideFileBase(dbPath)}-wal`;
   let header: ReturnType<typeof readDriverHeader>;
   try {
     header = readDriverHeader(dbPath); // the daemon holds the file natively: answered by its PRAGMA, never an fs read

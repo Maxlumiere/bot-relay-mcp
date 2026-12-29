@@ -22,7 +22,7 @@
  * wasm: nothing here applies (its write-back is its own durability, rev 3 §2.1): the process barrier resolves at once.
  */
 import { getDbPath, registerBeforeCloseDb } from "./db.js";
-import { realDbPath } from "./db-real-path.js";
+import { realDbPath, sqliteSideFileBase } from "./db-real-path.js";
 import { driverOf, type CompatDatabase } from "./sqlite-compat.js";
 import { installCommitAccounting, type CommitAccounting } from "./commit-accounting.js";
 import { DurabilityBarrier, getProcessBarrier, setProcessBarrier, walSyncPrimitive, type WalPrimitiveOptions } from "./durable-barrier.js";
@@ -47,9 +47,12 @@ const readPragma = (db: CompatDatabase, name: "synchronous" | "fullfsync" | "che
 export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean; primitive?: WalPrimitiveOptions } = {}): DaemonDurability {
   // PR-G follow-up d: a latch a previous run (of any server process on this DB) left is read once, here; the daemon
   // starts anyway, and only the operator removes the marker.
-  // G-c1 (ruling 28 Dec 00:17): the DB file's REAL path, resolved once, here: SQLite keeps the -wal beside the real file,
-  // so the barrier syncs that one, and the marker is named after it whatever spelling the configuration uses.
-  const dbPath = realDbPath(getDbPath());
+  // G-c1 (ruling 28 Dec 00:17): resolved once, here. The marker is named after the DB file's REAL path, whatever
+  // spelling the configuration uses. The barrier syncs the -wal where SQLite keeps it (sqliteSideFileBase): beside the
+  // real file on POSIX, beside the configured name on Windows (no link resolves there).
+  const configured = getDbPath();
+  const dbPath = realDbPath(configured);
+  const walBase = sqliteSideFileBase(configured);
   readDurabilityMarkerAtBoot(dbPath);
   if (driverOf(db) !== "native") {
     const barrier = new DurabilityBarrier({ commitSeq: () => 0, inTransaction: () => false, primitive: null });
@@ -76,7 +79,7 @@ export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean
     commitSeq: accounting.commitSeq,
     refresh: accounting.checkForeign,
     inTransaction: () => native.inTransaction,
-    primitive: walSyncPrimitive(dbPath, opts.primitive),
+    primitive: walSyncPrimitive(walBase, opts.primitive),
     // Ruling aaddeb4d 2 a: ASYNC, and nothing waits for it (a write or fsync to a dying disk must not freeze the loop).
     // Its last .catch: the write never rejects by design; this sink keeps any surprise from becoming unhandled.
     onLatch: (err) => void writeDurabilityMarker(dbPath, { code: err.code, message: latchMessage(err.code) }).catch(() => undefined),

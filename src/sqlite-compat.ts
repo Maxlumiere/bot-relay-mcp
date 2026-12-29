@@ -1677,8 +1677,10 @@ export function fileSha256(p: string): string {
  * another process may have it open or commits may sit outside the main file (MEASURED: the wasm read silently missed
  * them); a -journal means a rollback may be pending. Each is refused by name. The WAL header alone is NOT (ruled): a
  * native DB whose last connection closed cleanly holds every commit in its main file (MEASURED).
- * SQLite keeps its side files beside the REAL file: with a symlinked DB FILE they are not beside the configured name.
- * So both names are looked at (the configured one and realDbPath), as restore and convert do. lstat, not existsSync:
+ * Where SQLite keeps its side files depends on the system (src/db-real-path.ts sqliteSideFileBase): beside the REAL
+ * file on POSIX, so with a symlinked DB FILE not beside the configured name; beside the configured name on Windows,
+ * where it resolves no link. And another program may have opened the DB by the other name. So both names are looked at
+ * (the configured one and realDbPath), as restore and convert do. lstat, not existsSync:
  * a side file that cannot be checked (any error but ENOENT) refuses too, naming its code.
  */
 export function assertWasmSourceReadable(dbPath: string, what = "backup refused (wasm driver)"): void {

@@ -18,9 +18,10 @@
  * SQLite holds none on the -wal (MEASURED; a CI row pins it on Linux and macOS: tests/durable-barrier-handle.test.ts).
  * - Opened ONCE, read-only and never following a link (O_RDONLY|O_NOFOLLOW; libuv adds O_CLOEXEC to every open; O_RDWR on
  *   Windows only, where a read-only handle cannot be flushed: MEASURED, WAL_OPEN_FLAGS), at the
- *   realpath of `${dbPath}-wal`, where the boot passes the DB FILE's real path (src/db-real-path.ts): SQLite keeps the
- *   -wal beside the real file, so a symlinked DB file's configured name has none. Never created: an absent -wal defers
- *   the open. This module issues no write of any kind
+ *   realpath of `${dbPath}-wal`, where the boot passes the path SQLite keeps its side files beside
+ *   (src/db-real-path.ts sqliteSideFileBase): on POSIX the DB FILE's real path (a symlinked DB file's configured name has
+ *   no -wal), on Windows the configured name (SQLite resolves no link there). Never created: an absent -wal defers the
+ *   open. This module issues no write of any kind
  *   (a static row pins it).
  * - Identity: the handle's (dev, ino) must equal the path's before and after every sync. A mismatch FAILS CLOSED: nothing
  *   is marked durable by a sync of another inode, and the barrier LATCHES (below): the daemon's connection still writes to
