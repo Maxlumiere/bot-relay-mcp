@@ -95,6 +95,7 @@ const INVENTORY: Record<string, Entry> = {
   "src/token-store.ts::<module>::readFileSync": { n: 1, source: "the token vault file for an agent (pathFor)" },
   "src/token-store.ts::<module>::open": { n: 1, source: "a temp file beside the token vault file, created exclusively (O_CREAT|O_EXCL|O_NOFOLLOW, 0600)" },
   "src/token-store.ts::<module>::writeFile": { n: 1, source: "the exclusively created temp file's own handle (beside the token vault file)" },
+  "src/token-store.ts::syncFolder::open": { n: 1, source: "the token vault's own folder, opened read-only to sync it after a rename (ruling ff85f056 point 4)" },
   "src/mint-secret.ts::ensureMintSecret::openSync": { n: 1, source: "a temp file beside the mint secret" },
   "src/mint-secret.ts::readMintSecret::openSync": { n: 1, source: "the mint secret file" },
   "src/mint-secret.ts::readMintSecret::readFileSync": { n: 1, source: "the same descriptor" },

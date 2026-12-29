@@ -83,9 +83,57 @@ export interface RequestContext {
   touchedSeq?: number;
   /** ADR-0056 (ruling 8bf44f52 (2)): whether this request ran ANY statement on the daemon connection. */
   touched?: boolean;
+  /**
+   * ADR-0056 G-c1 (ruling 1edfabe5 Q3): the caller's cancel signal, set on a tools/call's OWN store only (never copied
+   * from the request's). A wait inside a handler (spawn's, before its vault write) reads it: cancelled = rolled back.
+   */
+  signal?: AbortSignal;
+  /**
+   * ADR-0056 G-c1 (ruling 7c99584c B1): a request INPUT, aborted once the HTTP response closed before it finished (set
+   * by POST /mcp and the owner door). callTool reads it after a wait that SUCCEEDED: aborted = nobody receives the
+   * answer, so what the handler registered (the drain's restore) runs. It never cuts the wait, never reaches `signal`,
+   * never rolls back a spawn. Ruling ae878117 A1: "a disconnect is no cancel" holds on the session road and through the
+   * owner door only. On the stateless and the modern /mcp road the library itself cancels a call whose caller dropped
+   * (`signal`): a spawn in its wait is then rolled back and launches nothing.
+   */
+  answerGone?: AbortSignal;
+  /**
+   * ADR-0056 G-c1 (ruling 1edfabe5 Q2 (b)): what a handler registered to run when this call's answer is refused (the
+   * save not confirmed, or the caller cancelled): the restore after a refused drain. On a tools/call's OWN store;
+   * callTool runs it before the refusal goes out.
+   */
+  onRefused?: (() => void)[];
+  /**
+   * ADR-0056 G-c2a (ruling ff85f056 point 6): what a handler registered to run only once this call's save is confirmed
+   * (revoke's vault scrub). Opened by callTool on its OWN store, which runs it after every wait that succeeded; absent
+   * elsewhere, so a step registered outside a tools/call runs at once.
+   */
+  onConfirmed?: { where: string; fn: () => void }[];
+  /**
+   * ADR-0056 G-c1 (ruling 1edfabe5): the traffic recorder's entry for this call (RELAY_RECORD_TRAFFIC), left by the
+   * dispatch when it answered; callTool writes it after its wait, with the answer it returns.
+   */
+  traffic?: { tool: string; args: unknown };
 }
 
 export const requestContext = new AsyncLocalStorage<RequestContext>();
+
+/**
+ * ADR-0056 G-c1 (ruling b5f4bad1 (c)): the HTTP limiter's "give this request's place back" (src/transport/http.ts,
+ * RELAY_HTTP_MAX_CONCURRENT_PER_IP). The limiter runs the rest of the request inside it; answerAfterSave gives the
+ * place back, for good, when the request starts to wait for its save. The function runs at most once per request:
+ * the response's finish and close then count nothing a second time.
+ */
+const placeGiveBack = new AsyncLocalStorage<() => void>();
+
+/** Run `fn` (the rest of the request) with its place's give-back function. */
+export function withPlaceGiveBack<T>(giveBack: () => void, fn: () => T): T {
+  return placeGiveBack.run(giveBack, fn);
+}
+
+/** Give the current HTTP request's place in the limit back. Outside an HTTP request (stdio) it does nothing. */
+export function giveBackPlace(): void {
+  placeGiveBack.getStore()?.();}
 
 /** Returns the current request context, or a stdio default if none is set. */
 export function currentContext(): RequestContext {

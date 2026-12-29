@@ -175,6 +175,109 @@
   longer drop what an earlier attempt got: after no answer, or an answer after which the row may exist, they add that
   it may have been made and `relay recover NAME` on the hub.
 
+### An answer leaves only after its save
+
+- **Changed:** on a daemon with a durability barrier, an MCP answer goes out only after what its request did before
+  the answer is on disk: `tools/call` on every door (stdio, `/mcp`, the modern door, the owner door's tools), and the
+  other MCP requests (the tool and prompt lists, `resources/read`, subscribe). It waits at most 5 seconds, then answers
+  `SAVE_NOT_CONFIRMED`. A statement a request starts without awaiting it (such as registration's CLI-profile probe) can
+  commit after the answer and is not covered. An answer that ran no statement does not wait. A thrown answer waits too.
+  A call the client cancels while it waits, or by the time the wait is over, gets no answer. Webhook sends, the board
+  push and the agent token files are covered by the next section. Not covered yet: the MCP resource-updated pushes,
+  the dashboard's websocket frames and the wake-coverage status file.
+- **Changed:** the same holds for every `/api` route (the dashboard's actions, `/api/snapshot` with its `304`,
+  `/api/keyring`) and for the owner door's own reads (`/owner/v1/peek`, `/owner/v1/session`). A caller that goes away
+  while its answer waits gets nothing written.
+- **Changed:** an HTTP request that waits for its save gives its place in the per-address limit of requests at once
+  (`RELAY_HTTP_MAX_CONCURRENT_PER_IP`, 10) back when the wait starts, so callers arriving while saves are slow are not
+  refused with `429`; the limit still counts requests whose body is arriving and requests at work.
+- **Added:** when the save cannot be confirmed, the answer is `SAVE_NOT_CONFIRMED` with a `ref`: a tool result with
+  `isError: true` for `tools/call`, an MCP error carrying `error_code` and `ref` for the other requests, HTTP `503`
+  with `{success: false, error, error_code, ref}` on `/api` (with no `Retry-After`), and a sealed `503` for the owner
+  door's own reads and `/owner/v1/session`; a tool called through `/owner/v1/tool` (or `/register`, `/health`,
+  `/liveness`) gets its tool result, `SAVE_NOT_CONFIRMED` included, inside a sealed `200`. Any error inside the wait,
+  not only a failed save, is answered this way (the daemon logs the real error under the `ref`); the owner door never
+  answers it in plaintext. The operation MAY have taken effect: check before you retry. If it repeats, look at
+  `durability` in the relay's `/health`. The dashboard shows that text and keeps its last board. For `tools/call` the
+  text gives the tool's own next step: a read says it is safe to retry (`get_tasks` also says it may have requeued a
+  task); `get_messages` says where to find the mail; `send_message` names its `idempotency_key`; `rotate_token` says
+  where the new token is; other writes say how to check before a retry.
+- **Changed:** `spawn_agent` waits for the save of the child's registration before it writes the child's token file,
+  so before it launches anything. If that save cannot be confirmed (or the caller cancels), `spawn_agent` tries to roll
+  the child back and answers `SAVE_NOT_CONFIRMED` with `launched: false`: nothing was launched. `rolled_back` says
+  whether the rollback happened; when it did not, the text says to unregister the agent before a retry (this holds for
+  every `spawn_agent` refusal that rolls back). What a dropped connection does depends on the road: on the stateless
+  and the modern `/mcp` road the MCP library cancels the call, so a spawn in that wait is refused the same way and
+  launches nothing; on a `/mcp` session request and through the owner door a drop is no cancel, and the spawn goes on.
+- **Changed:** `spawn_agent` checks, after each wait, that the child is still the one it registered: the same session,
+  the same token, and that token neither revoked nor in a rotation. If the name was unregistered or registered again,
+  or the child's token was rotated or revoked meanwhile, it answers `CONCURRENT_UPDATE` with `launched: false` and
+  `rolled_back: false` ("the name X was changed or registered again while this spawn waited; nothing was launched"),
+  and leaves that registration alone. It also checks right before it puts the child's token file in place, so in this
+  daemon a registration that replaced the child while the file was being written keeps its own token file.
+- **Fixed:** `spawn_agent` deletes a child's token file only while that file still holds the token it wrote, so in this
+  daemon a rollback never removes the token of an agent registered under the same name since.
+- **Changed:** when a `get_messages` answer is refused with `SAVE_NOT_CONFIRMED` (or the caller cancels while it
+  waits, or by the time the wait is over), the read marks that drain made are put back before the refusal goes out,
+  and with `ack: true` its resolve too, so the next drain should return the same mail. The same happens when the save
+  is confirmed but the caller's HTTP connection closed before the answer (a dropped `/mcp` session request, the owner
+  door's caller gone): nobody received it. A mark another session made is restored as it was, and a mark a later drain
+  made is kept. A later read by the same session with `status: 'all'` keeps the same mark, so the restore takes that
+  mark back too and the mail can come twice. `read_at` goes back to empty where that drain set it; `last_drain_at`
+  stays. A waiting watch is told that the mail is back (`message_received`). The restore can fail (one log line, not
+  retried), and the daemon can stop while the answer waits: the mail then shows as read (as resolved, if the drain
+  used `ack: true`), and `get_messages` with `status: 'read'` (`status: 'resolved'` after an ack) and `since: 'all'`
+  finds it.
+- **Changed:** in the relay server (not `relay test`, not a server built in process), an answer that finds no
+  durability barrier is `SAVE_NOT_CONFIRMED`, never sent unwaited: before the barrier started, and after the shutdown
+  stopped it.
+- **Changed:** the traffic recorder (`RELAY_RECORD_TRAFFIC`) writes a call's line only after that wait, with the answer
+  the relay returned: `SAVE_NOT_CONFIRMED` when the save was not confirmed. A call the client cancelled while it
+  waited, or whose connection closed before the answer (a result or a `SAVE_NOT_CONFIRMED` that nobody received),
+  gets no line.
+- **Fixed:** a stdio request the client cancels no longer holds the exit at end of input for up to 5 seconds: the
+  relay no longer waits for an answer it will never send. A cancel the MCP library ignores (a `requestId` of `0` or
+  an empty string) leaves its request running, so the exit still waits for that answer.
+- **Added:** the daemon logs one error line per method and route when an `/api` or owner-door answer went out after a
+  statement without waiting for its save: `[durable] <METHOD> <route>: a statement ran in a request whose answer did
+  not wait for its save`.
+
+### Webhooks, the board push and the agent token files wait for their save
+
+- **Changed:** on a daemon with a durability barrier, a webhook POST goes out only after everything committed up to its
+  check, just before the DNS step, is on disk: the event and the delivery's own log row (written before the first
+  attempt, as before) on a first send; the row and its claim on a retry, including a row another relay process wrote.
+  A commit made later, during the lookup or the POST, is not covered. The wait is at most 5 seconds and does not count
+  against `webhook_timeout_ms`: once the save is confirmed, the attempt gets its whole timeout. If the save cannot be
+  confirmed, nothing is posted and nothing is recorded: the delivery stays scheduled and is retried after its lease (at
+  least 60 seconds), by the next retry scan. Retry scans run with traffic, so on an idle relay the retry waits for the
+  next call. A save confirmed too late to keep the attempt inside its lease also sends nothing. The lease assumes a
+  wall clock that does not jump: a clock stepped forward while an attempt is out can let another relay process claim
+  the row and post it too. Receivers still dedupe on `delivery_id`: delivery stays at-least-once.
+- **Changed:** the board push (`dashboard_push_url`) waits for the save of what its snapshot read, after the snapshot
+  is built; if the save cannot be confirmed that push is skipped and the next one carries a fresh snapshot. One push
+  runs at a time: a push that comes due while one is still running is skipped. The board URL's DNS lookup now has its
+  own 5-second limit, so a lookup that never ends no longer stops every later push.
+- **Changed:** a push skipped because its save was not confirmed is counted per kind (webhook delivery, webhook retry,
+  board push), with one warning per outage, not one per push.
+- **Changed:** `relay mint-token` (with and without `--force`), `relay send`'s mint of a missing sender, and
+  `relay recover` commit their change with `synchronous = FULL` and `fullfsync = 1` (read back, then restored)
+  before they write or delete the agent's token file, so the database change is on disk first. When the connection
+  does not show both settings, they refuse before changing anything, with an error that names the two values. With the
+  wasm driver (`RELAY_SQLITE_DRIVER=wasm`) these commands commit as before: the two settings are the native driver's.
+- **Changed:** the agent token file's folder is synced after the file is put in place (not on Windows), and a folder
+  the write creates is synced into the folder above it, so the new file survives a power cut along with the change it
+  belongs to. A failed folder sync is one warning; the file stays in place. A power cut between a commit and its file
+  can still leave the two apart; nothing reported the operation done by then.
+- **Changed:** `revoke_token` removes the agent's token file only after the revoke's save is confirmed, and only while
+  the file still holds the token it held before the revoke was committed, so a name registered again meanwhile keeps
+  its new file. A refused revoke leaves the file, and so does a cancelled one on a daemon with a durability barrier. A
+  repeated revoke that changes nothing still removes a left-over file that holds a readable token. Before, the file
+  was removed before the save, and a power cut could bring the revoked token back with its file gone. There is no lock
+  across relay processes: if another process registers the name again just before the revoke is committed, its new
+  file (whose token that revoke also revokes) is left in place until a repeated revoke removes it; and another
+  process that replaces the file between the check and the removal is not seen.
+
 ### BREAKING: a managed rotation's grace window is 0 or at least 60 s, and its push message commits with it
 
 - **Changed (BREAKING):** `rotate_token` and `rotate_token_admin` refuse a `grace_seconds` from 1 to 59 with

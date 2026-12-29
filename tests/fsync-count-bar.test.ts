@@ -24,6 +24,9 @@ import {
   AUTOCHECKPOINT_FRAMES,
   countLine,
   countVerdict,
+  cadenceVerdict,
+  walSizes,
+  walHeaderPageSize,
   countWindow,
   decodeStracePath,
   decodeXx,
@@ -35,6 +38,10 @@ import {
   cadenceReasons,
   checkpointOwed,
   barrierVerdict,
+  barrierKind,
+  answerVerdict,
+  answerLine,
+  HELD_WORKLOADS,
   antiSpinVerdict,
   liveRun,
   parseStraceLine,
@@ -46,7 +53,11 @@ import {
   type Baseline,
   type Counts,
   type FsEvent,
+  type LiveRun,
+  type Workload,
+  type WalSize,
 } from "./_helpers/fsync-count.js";
+import { CHECKPOINT_WORKER_DEFAULTS } from "../src/checkpoint-worker.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DB = "/tmp/fsync-count-x/relay.db";
@@ -176,11 +187,9 @@ describe("the fsync-count rule (pure; always runs): two-sided against the baseli
     c.fsyncs.nonCheckpoint = 1;
     expect(countVerdict({ w: c }, base).join()).toMatch(/1 non-checkpoint fsync\(s\), must be exactly 0/);
   });
-  it("checkpoints inconsistent with frames/1000 (more than one off): red", () => {
-    const many = { ...ok(), frames: 103, checkpoints: 2 };
-    expect(countVerdict({ w: many }, base).join()).toMatch(/2 checkpoint\(s\) for 103 WAL frames, inconsistent/);
-    expect(countVerdict({ w: { ...ok(), checkpoints: 1 } }, base), "one checkpoint for 103 frames is within 1").toEqual([]);
-    expect(AUTOCHECKPOINT_FRAMES).toBe(1000);
+  it("the checkpoint cadence is not this rule's (ruling a0db6719: cadenceVerdict judges it): 4 complete and 2 partial for 103 frames give no count reason", () => {
+    const many: Counts = { ...ok(), checkpoints: 4, fsyncs: { ...emptyCounts().fsyncs, partialCheckpoint: 2 } };
+    expect(countVerdict({ w: many }, base)).toEqual([]);
   });
   it("the set is exact: a workload missing from either side is red", () => {
     expect(countVerdict({}, base).join()).toMatch(/w: in the baseline but not measured/);
@@ -252,32 +261,100 @@ describe("THE PARTIAL CHECKPOINT (ruling b23e8ac3; pure; always runs)", () => {
     const c = countWindow(ev, labelEvents(ev), 0, Number.MAX_SAFE_INTEGER);
     expect([c.fsyncs.partialCheckpoint, c.fsyncs.nonCheckpoint]).toEqual([0, 2]);
   });
-  it("THE CADENCE RULES, EACH ON ITS OWN (ruling c6883a9c): the bound (3 partials vs 1 complete) and consistency (2 checkpoints for 103 frames) each fire, each has a known-good, and each is named by cadenceReasons", () => {
-    const base3: Baseline = { workloads: { w: { commits: 0, frames: { min: 0, max: 2000 } }, v: { commits: 0, frames: { min: 0, max: 2000 } } } };
-    const c = (o: { partial?: number; checkpoints?: number; frames?: number }): Counts => ({ ...emptyCounts(), checkpoints: o.checkpoints ?? 0, frames: o.frames ?? 0, fsyncs: { ...emptyCounts().fsyncs, partialCheckpoint: o.partial ?? 0 } });
-    const rules = (counts: Counts, second?: Counts) => cadenceReasons(countVerdict(second ? { w: counts, v: second } : { w: counts }, base3)).map((x) => x.rule);
-    expect(rules(c({ partial: 3, checkpoints: 1, frames: 1000 })), "the bound fires alone").toEqual(["the partial-checkpoint bound"]);
-    expect(rules(c({ partial: 2, checkpoints: 1, frames: 1000 })), "the bound's known-good").toEqual([]);
-    expect(rules(c({ checkpoints: 2, frames: 103 }), c({ frames: 1000 })), "consistency fires alone: the second window keeps the total right").toEqual(["checkpoint consistency"]);
-    expect(rules(c({ checkpoints: 0, frames: 103 })), "consistency's known-good").toEqual([]);
-    expect(cadenceReasons(["control x20 serial: 20 commits, the baseline is exactly 21 (FEWER)"]), "a commits reason is no cadence rule").toEqual([]);
+});
+
+describe("THE CADENCE RULES (ruling a0db6719, in place of one checkpoint per 1000 frames; pure; always runs)", () => {
+  const PS = 4096;
+  const T = CHECKPOINT_WORKER_DEFAULTS.thresholdPages * PS;
+  const size = (walBytes: number): WalSize => ({ walBytes, pageSize: PS });
+  const c = (o: { checkpoints?: number; partial?: number; frames?: number; starts?: Array<WalSize | null> }): Counts => ({
+    ...emptyCounts(),
+    checkpoints: o.checkpoints ?? 0,
+    frames: o.frames ?? 0,
+    fsyncs: { ...emptyCounts().fsyncs, partialCheckpoint: o.partial ?? 0 },
+    checkpointStarts: o.starts ?? Array.from({ length: (o.checkpoints ?? 0) + (o.partial ?? 0) }, () => size(T)),
   });
-  it("THE WHOLE RUN: one checkpoint too many in EACH window is red by the total only; a total within 1 of frames/1000 passes", () => {
-    const frames = [67, 67, 67, 67, 1000]; // 1268 in all: 1 or 2 checkpoints are right
-    const five: Baseline = { workloads: Object.fromEntries(frames.map((f, i) => [`w${i}`, { commits: 0, frames: { min: f, max: f } }])) };
-    const verdict = (completes: number[]) => countVerdict(Object.fromEntries(frames.map((f, i) => [`w${i}`, { ...emptyCounts(), frames: f, checkpoints: completes[i] }])), five);
-    const bad = verdict([1, 1, 1, 1, 2]);
-    expect(bad, bad.join("\n")).toHaveLength(1);
-    expect(cadenceReasons(bad).map((x) => x.rule)).toEqual(["the whole run's checkpoint total"]);
-    expect(verdict([0, 0, 0, 0, 1]), "a total of 1").toEqual([]);
-    expect(verdict([1, 0, 0, 0, 1]), "a total of 2").toEqual([]);
+  const rules = (reasons: string[]) => cadenceReasons(reasons).map((x) => x.rule);
+  it("the worker's own numbers: a 250 ms tick, a threshold of 1000 pages, and 1000 frames per complete checkpoint over the run", () => {
+    expect([CHECKPOINT_WORKER_DEFAULTS.tickMs, CHECKPOINT_WORKER_DEFAULTS.thresholdPages, AUTOCHECKPOINT_FRAMES]).toEqual([250, 1000, 1000]);
   });
-  it("THE BOUND: partials <= completes + 1 per window; one more is red", () => {
-    const base2: Baseline = { workloads: { w: { commits: 0, frames: { min: 0, max: 10 } } } };
-    const w = (partial: number, checkpoints: number): Counts => ({ ...emptyCounts(), checkpoints, fsyncs: { ...emptyCounts().fsyncs, partialCheckpoint: partial } });
-    expect(countVerdict({ w: w(2, 1) }, base2).filter((x) => /partial/.test(x))).toEqual([]);
-    expect(countVerdict({ w: w(1, 0) }, base2).filter((x) => /partial/.test(x))).toEqual([]);
-    expect(countVerdict({ w: w(3, 1) }, base2).join()).toMatch(/w: 3 partial checkpoint\(s\), more than the 1 complete one\(s\) \+ 1/);
+  it("KNOWN-GOOD, CI run 52543451655's io-pressure x200 (its sizes are not in that log: here at and past the threshold): 4 complete and 2 partial for 1053 frames in 29.70 s pass every rule", () => {
+    const x200 = c({ checkpoints: 4, partial: 2, frames: 1053, starts: [size(T), size(T + 4120), size(T + 8240), size(2 * T), size(T), size(T + 4120)] });
+    expect(cadenceVerdict({ "control x200 serial": x200, "control x20 serial": c({ frames: 103 }) }, { "control x200 serial": 29.7, "control x20 serial": 2.2 })).toEqual([]);
+  });
+  it("RULE 1, KNOWN-BAD: a checkpoint, complete or partial, that starts one page under the threshold is red by name with the smallest size; at the threshold: PASS", () => {
+    const one = cadenceVerdict({ w: c({ checkpoints: 1, starts: [size(T - PS)] }) }, { w: 1 });
+    expect(one.join("\n")).toMatch(new RegExp(`^w: 1 checkpoint\\(s\\) started with the -wal under the threshold \\(smallest ${T - PS} bytes; the threshold is 1000 pages = ${T} bytes\\)$`));
+    expect(rules(one)).toEqual(["the threshold"]);
+    expect(cadenceVerdict({ w: c({ partial: 1, starts: [size(T - PS)] }) }, { w: 1 }).join()).toMatch(/w: 1 checkpoint\(s\) started with the -wal under/);
+    expect(cadenceVerdict({ w: c({ checkpoints: 2, partial: 1, starts: [size(T), size(5000), size(T - PS)] }) }, { w: 1 }).join()).toMatch(/w: 2 checkpoint\(s\) started .*\(smallest 5000 bytes;/);
+    expect(cadenceVerdict({ w: c({ checkpoints: 1, partial: 1, starts: [size(T), size(T)] }) }, { w: 1 })).toEqual([]);
+  });
+  it("RULE 1, KNOWN-BAD: a start whose size the trace cannot give is red, never a pass", () => {
+    expect(cadenceVerdict({ w: c({ checkpoints: 1, starts: [null] }) }, { w: 1 }).join()).toMatch(/w: 1 checkpoint start\(s\) whose -wal size the trace cannot give/);
+  });
+  it("RULE 2, KNOWN-BAD: one checkpoint over ceil(seconds / tick) + 1 in a window is red, partials counted; at the ceiling: PASS", () => {
+    // 2.0 s at a 250 ms tick: ceil(8) + 1 = 9.
+    const over = cadenceVerdict({ w: c({ checkpoints: 6, partial: 4 }) }, { w: 2 });
+    expect(over.join()).toMatch(/^w: 10 checkpoints \(6 complete \+ 4 partial\) in 2\.00 s, over the ceiling 9 \(one per 250 ms tick \+ 1\)$/);
+    expect(rules(over)).toEqual(["the ceiling per window"]);
+    expect(cadenceVerdict({ w: c({ checkpoints: 5, partial: 4 }) }, { w: 2 })).toEqual([]);
+    expect(cadenceVerdict({ w: c({ partial: 2 }) }, { w: 0.1 }), "0.1 s: ceil(0.4) + 1 = 2").toEqual([]);
+    expect(cadenceVerdict({ w: c({ partial: 3 }) }, { w: 0.1 }).join()).toMatch(/over the ceiling 2/);
+  });
+  it("RULE 2: a window with no length has no ceiling, and is red", () => {
+    expect(cadenceVerdict({ w: c({}) }, {}).join()).toMatch(/w: no window length, so no checkpoint ceiling/);
+  });
+  it("RULE 3, KNOWN-BAD: no complete checkpoint in a run of 1000 frames or more is red; partials do not count; one is enough; 999 frames owe none", () => {
+    const none = cadenceVerdict({ a: c({ frames: 600, partial: 1 }), b: c({ frames: 400 }) }, { a: 10, b: 10 });
+    expect(none.join()).toMatch(/^whole run: 0 complete checkpoint\(s\) for 1000 WAL frames, fewer than floor\(1000 \/ 1000\) = 1$/);
+    expect(rules(none)).toEqual(["the whole run's floor"]);
+    expect(cadenceVerdict({ a: c({ frames: 600 }), b: c({ frames: 400, checkpoints: 1 }) }, { a: 10, b: 10 })).toEqual([]);
+    expect(cadenceVerdict({ a: c({ frames: 999 }) }, { a: 10 })).toEqual([]);
+    expect(cadenceVerdict({ a: c({ frames: 2100, checkpoints: 1 }) }, { a: 10 }).join()).toMatch(/whole run: 1 complete checkpoint\(s\) for 2100 WAL frames, fewer than floor\(2100 \/ 1000\) = 2/);
+  });
+  it("each rule is named by cadenceReasons, and a commits reason is no cadence rule", () => {
+    expect(cadenceReasons(["control x20 serial: 20 commits, the baseline is exactly 21 (FEWER)"])).toEqual([]);
+  });
+
+  // The size, from the trace: the furthest end of a WAL write since the last WAL header write (walSizes).
+  const walHeader4k = () => `4321  ${at()} pwrite64(23<${DB}-wal>, "${hex([0x37, 0x7f, 0x06, 0x82, 0x00, 0x2d, 0xe2, 0x18, 0x00, 0x00, 0x10, 0x00, ...Array(20).fill(0)])}", 32, 0) = 32`;
+  const frameAt = (i: number, commit = 0) => `4321  ${at()} pwrite64(23<${DB}-wal>, "${hex(frameHeader((i % 255) + 1, commit))}", 24, ${32 + i * (24 + PS)}) = 24`; // the header's page number is one byte here
+  const pageAt = (i: number) => `4321  ${at()} pwrite64(23<${DB}-wal>, "${hex(Array(32).fill(0))}"..., ${PS}, ${32 + i * (24 + PS) + 24}) = ${PS}`;
+  const worker = (l: string) => l.replace(/^4321 /, "777 ");
+  const checkpoint = () => [worker(L.fsyncWal()), worker(L.dbWrite()), worker(L.fsyncDb())];
+  const startsOf = (lines: string[]) => {
+    const ev = parse(lines);
+    return countWindow(ev, labelEvents(ev, 4321), 0, Number.MAX_SAFE_INTEGER, 4321).checkpointStarts;
+  };
+  it("the page size is the WAL header's bytes 8-11 (big-endian); anything that is no page size reads null", () => {
+    expect(walHeaderPageSize(Buffer.from([0x37, 0x7f, 0x06, 0x82, 0, 0x2d, 0xe2, 0x18, 0, 0, 0x10, 0]))).toBe(4096);
+    expect(walHeaderPageSize(Buffer.from([0x37, 0x7f, 0x06, 0x82, 0, 0x2d, 0xe2, 0x18, 0, 0, 0x10, 1]))).toBeNull();
+    expect(walHeaderPageSize(Buffer.from([0x37, 0x7f, 0x06, 0x82]))).toBeNull();
+    expect(walHeaderPageSize(undefined)).toBeNull();
+  });
+  it("CONTROL: a checkpoint, and a partial one, after 1000 frames start at the furthest end written since the header: past the threshold", () => {
+    const starts = startsOf([walHeader4k(), frameAt(0), pageAt(0), frameAt(999, 1), pageAt(999), worker(L.fsyncWal()), worker(L.dbWrite()), ...checkpoint()]);
+    expect(starts).toEqual([size(32 + 1000 * (24 + PS)), size(32 + 1000 * (24 + PS))]);
+    expect(cadenceVerdict({ w: c({ checkpoints: 1, partial: 1, starts }) }, { w: 1 })).toEqual([]);
+  });
+  it("KNOWN-BAD: a WAL restarted and then checkpointed small is red by rule 1, with its size", () => {
+    const starts = startsOf([walHeader4k(), frameAt(999, 1), pageAt(999), ...checkpoint(), walHeader4k(), L.fsyncWal(), frameAt(0, 1), pageAt(0), ...checkpoint()]);
+    expect(starts).toEqual([size(32 + 1000 * (24 + PS)), size(32 + 24 + PS)]);
+    expect(cadenceVerdict({ w: c({ checkpoints: 2, starts }) }, { w: 1 }).join()).toMatch(new RegExp(`^w: 1 checkpoint\\(s\\) started with the -wal under the threshold \\(smallest ${32 + 24 + PS} bytes;`));
+  });
+  it("no WAL header write before a checkpoint, or a WAL write with no offset since the last one: its size is unknown (null), never guessed", () => {
+    expect(startsOf([frameAt(999, 1), pageAt(999), ...checkpoint()])).toEqual([null]);
+    const noOffset = `4321  ${at()} write(23<${DB}-wal>, "${hex(frameHeader(1, 1))}", 24) = 24`;
+    expect(startsOf([walHeader4k(), frameAt(999, 1), noOffset, ...checkpoint(), walHeader4k(), frameAt(999, 1), pageAt(999), ...checkpoint()])).toEqual([null, size(32 + 1000 * (24 + PS))]);
+  });
+  it("the size before a window counts: a window's first checkpoint takes the frames written before the window opened", () => {
+    const lines = [walHeader4k(), frameAt(999, 1), pageAt(999)];
+    const from = t + 0.0005;
+    lines.push(...checkpoint());
+    const ev = parse(lines);
+    expect(countWindow(ev, labelEvents(ev, 4321), from, Number.MAX_SAFE_INTEGER, 4321).checkpointStarts).toEqual([size(32 + 1000 * (24 + PS))]);
+    expect(walSizes(ev, labelEvents(ev, 4321))[0], "before the header: unknown").toBeNull();
   });
 });
 
@@ -350,18 +427,66 @@ describe("THE ANTI-SPIN ROW (ruling 1a9ce28a; pure; always runs)", () => {
   });
 });
 
-describe("THE BARRIER ROW (ADR-0056 PR-A: off the main thread, at most 1/s + 1; pure; always runs)", () => {
-  const b = (n: number, main = 0): Counts => ({ ...emptyCounts(), fsyncs: { ...emptyCounts().fsyncs, barrier: n }, mainThread: { ...emptyCounts().mainThread, barrier: main, total: main } });
-  it("CONTROL: at the ceiling (ceil(seconds) + 1), off the main thread: PASS", () => {
-    expect(barrierVerdict({ w: b(4) }, { w: 2.2 })).toEqual([]);
-    expect(barrierVerdict({ w: b(0) }, { w: 2.0 })).toEqual([]);
+describe("THE BARRIER ROW (ADR-0056 PR-A, G-c1's rules per kind, ruling b5f4bad1 (a) 1; off the main thread; pure; always runs)", () => {
+  const b = (n: number, commits: number, main = 0): Counts => ({ ...emptyCounts(), commits, fsyncs: { ...emptyCounts().fsyncs, barrier: n }, mainThread: { ...emptyCounts().mainThread, barrier: main, total: main } });
+  const serial: Workload = { name: "s", n: 20, tool: "register_agent", args: {} };
+  const burst: Workload = { name: "u", n: 20, tool: "register_agent", args: {}, burst: true };
+  const bursts: Workload = { name: "x", n: 200, tool: "register_agent", args: {}, burstsOf: 20 };
+  const wrong: Workload = { name: "c", n: 20, tool: "get_messages", args: {}, wrongToken: true, burst: true };
+  const ws = [serial, burst, bursts, wrong];
+  it("each window's kind: the wrong-token windows only catch up; a burst or bursts one after another is a burst; the rest is serial", () => {
+    expect(ws.map(barrierKind)).toEqual(["serial", "burst", "burst", "catch-up"]);
+    expect(WORKLOADS.map((w) => [w.name, barrierKind(w)])).toEqual([
+      ["control x20 serial", "serial"],
+      ["control x20 burst", "burst"],
+      ["(b) wrong token, register_agent x20", "catch-up"],
+      ["(c) wrong token, get_messages x20", "catch-up"],
+      ["control x200 serial", "serial"],
+    ]);
+    expect(barrierKind(HELD_WORKLOADS.find((w) => w.name === "control x200 serial")!), "the held row's x200: 10 bursts of 20").toBe("burst");
+    expect(HELD_WORKLOADS.map((w) => [w.name, w.n]), "the held row: the same windows and calls").toEqual(WORKLOADS.map((w) => [w.name, w.n]));
   });
-  it("KNOWN-BAD: one sync over the ceiling is red", () => {
-    expect(barrierVerdict({ w: b(5) }, { w: 2.2 }).join()).toMatch(/5 barrier syncs in 2\.20 s, over the catch-up ceiling 4/);
+  it("CONTROL: each kind at its floor and at its ceiling (commits + ceil(seconds) + 1; catch-up ceil(seconds) + 1), off the main thread: PASS", () => {
+    const secs = { s: 2.2, u: 2.2, x: 2.2, c: 2.2 };
+    expect(barrierVerdict({ s: b(20, 20), u: b(1, 20), x: b(1, 200), c: b(0, 1) }, secs, ws), "the floors").toEqual([]);
+    expect(barrierVerdict({ s: b(24, 20), u: b(24, 20), x: b(204, 200), c: b(4, 1) }, secs, ws), "the ceilings").toEqual([]);
   });
-  it("KNOWN-BAD: a barrier sync on the main thread is red; a window with no length is red", () => {
-    expect(barrierVerdict({ w: b(1, 1) }, { w: 2.0 }).join()).toMatch(/1 barrier sync\(s\) on the MAIN thread/);
-    expect(barrierVerdict({ w: b(0) }, {}).join()).toMatch(/w: no window length/);
+  it("KNOWN-BAD: serial with one sync too few (an answer that did not wait for its own) is red", () => {
+    expect(barrierVerdict({ s: b(19, 20) }, { s: 2.2 }, ws).join()).toMatch(/s: 19 barrier syncs for 20 serial calls, at least 20 \(one per call/);
+  });
+  it("KNOWN-BAD: a burst with no sync at all is red", () => {
+    expect(barrierVerdict({ u: b(0, 20) }, { u: 2.2 }, ws).join()).toMatch(/u: 0 barrier syncs for 20 burst calls, at least 1/);
+    expect(barrierVerdict({ x: b(0, 200) }, { x: 2.2 }, ws).join()).toMatch(/x: 0 barrier syncs for 200 burst calls, at least 1/);
+  });
+  it("KNOWN-BAD: each kind one over its ceiling is red", () => {
+    expect(barrierVerdict({ s: b(25, 20) }, { s: 2.2 }, ws).join()).toMatch(/s: 25 barrier syncs in 2\.20 s, over the serial ceiling 24 \(20 commits \+ 4/);
+    expect(barrierVerdict({ u: b(25, 20) }, { u: 2.2 }, ws).join()).toMatch(/u: 25 barrier syncs in 2\.20 s, over the burst ceiling 24/);
+    expect(barrierVerdict({ x: b(205, 200) }, { x: 2.2 }, ws).join()).toMatch(/x: 205 barrier syncs in 2\.20 s, over the burst ceiling 204/);
+    expect(barrierVerdict({ c: b(5, 1) }, { c: 2.2 }, ws).join()).toMatch(/c: 5 barrier syncs in 2\.20 s, over the catch-up ceiling 4 \(1\/s \+ 1\)/);
+  });
+  it("KNOWN-BAD: a barrier sync on the main thread is red; a window with no length, or no workload of its name, is red", () => {
+    expect(barrierVerdict({ s: b(20, 20, 1) }, { s: 2.0 }, ws).join()).toMatch(/1 barrier sync\(s\) on the MAIN thread/);
+    expect(barrierVerdict({ s: b(20, 20) }, {}, ws).join()).toMatch(/s: no window length/);
+    expect(barrierVerdict({ q: b(0, 0) }, { q: 2.0 }, ws).join()).toMatch(/q: no workload of that name, so no barrier rule/);
+  });
+});
+
+describe("THE ANSWER ROW (ruling b5f4bad1 (a) 0: every answer is looked at; pure; always runs)", () => {
+  const tally = (statuses: Record<string, number>, saveNotConfirmed = 0) => ({ total: Object.values(statuses).reduce((a, n) => a + n, 0), statuses, saveNotConfirmed });
+  it("CONTROL: every answer HTTP 200, none SAVE_NOT_CONFIRMED: PASS", () => {
+    expect(answerVerdict({ w: tally({ "200": 20 }), v: tally({ "200": 1 }) })).toEqual([]);
+  });
+  it("KNOWN-BAD: refused calls (HTTP 429) are red by name with their count, never only fewer commits", () => {
+    expect(answerVerdict({ w: tally({ "200": 10, "429": 10 }) })).toEqual(["w: 10 of 20 answer(s) HTTP 429, every answer must be HTTP 200"]);
+  });
+  it("KNOWN-BAD: a SAVE_NOT_CONFIRMED is red by name with its count, also inside an HTTP 200", () => {
+    expect(answerVerdict({ w: tally({ "200": 20 }, 2) })).toEqual(["w: 2 of 20 answer(s) SAVE_NOT_CONFIRMED, every save must be confirmed"]);
+  });
+  it("KNOWN-BAD: a call with no answer at all is red by its error's name", () => {
+    expect(answerVerdict({ w: tally({ "200": 19, "no answer (TimeoutError)": 1 }) }).join()).toMatch(/w: 1 of 20 answer\(s\) no answer \(TimeoutError\), every answer must be HTTP 200/);
+  });
+  it("the answers line names each status with its count", () => {
+    expect(answerLine("w", tally({ "200": 10, "429": 10 }, 1))).toBe("FSYNC-COUNT answers w | 20 answer(s): 200 x10, 429 x10 | SAVE_NOT_CONFIRMED 1");
   });
 });
 
@@ -482,9 +607,25 @@ const needInstrument = () => {
   const why = straceUnavailable();
   if (why !== null) throw new Error(`COUNT BAR NOT RUN: ${why}. RELAY_FSYNC_COUNT=1 requires the instrument; the bar never passes unmeasured.`);
 };
-const report = (counts: Record<string, Counts>) => {
-  for (const [name, c] of Object.entries(counts)) console.log(countLine(name, c));
+/** Each window's counts, then each window's answers (ruling b5f4bad1 (a) 0: a red bar names the statuses). */
+const report = (r: Pick<LiveRun, "counts" | "answers">) => {
+  for (const [name, c] of Object.entries(r.counts)) console.log(countLine(name, c));
+  for (const [name, a] of Object.entries(r.answers)) console.log(answerLine(name, a));
 };
+/**
+ * A judged run's five rules: every answer HTTP 200 with its save confirmed (first, so a refused call is named before
+ * the fewer commits it causes), the counts against the baseline, the checkpoint cadence (ruling a0db6719), the main
+ * thread's fsyncs, the barrier's syncs per kind.
+ */
+const judged = (r: LiveRun, workloads: readonly Workload[] = WORKLOADS): string[] => [
+  ...answerVerdict(r.answers),
+  ...countVerdict(r.counts, baseline()),
+  ...cadenceVerdict(r.counts, r.windowSecs),
+  ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid),
+  ...barrierVerdict(r.counts, r.windowSecs, workloads),
+];
+/** A known-bad row's precondition: its workloads ran in full (a refused call would change the counts it is judged by). */
+const allAnswered = (r: LiveRun) => expect(answerVerdict(r.answers), "every answer of this run is HTTP 200 with its save confirmed").toEqual([]);
 const LIVE_TIMEOUT = 180_000;
 /** The hold on each fsync: a checkpoint does two, and must end well inside the worker's 10 s hang limit. */
 const FSYNC_DELAY_MS = 1_500;
@@ -500,7 +641,7 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
       await pressure?.stop();
     }
     if (pressure) console.log(`FSYNC-COUNT io pressure: some avg10 max ${pressure.maxAvg10().toFixed(2)} over ${pressure.samples()} readings`);
-    report(r.counts);
+    report(r);
     console.log(countLine("(idle)", r.idleCounts));
     console.log(`FSYNC-COUNT stop: ${r.stop}; strace lines ${r.straceLines}; the database written: ${r.dbFile}`);
   }, LIVE_TIMEOUT);
@@ -510,11 +651,12 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     let reasons: string[] = ["not measured"];
     try {
       const r = await liveRun();
-      report(r.counts);
+      report(r);
       expect(r.idleCounts, "an idle daemon writes nothing").toEqual(emptyCounts());
-      // The three rules (rulings df893e97, b23e8ac3, and PR-A's barrier ceiling): the counts against the baseline, the
-      // main thread's fsyncs, the barrier's syncs.
-      reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid), ...barrierVerdict(r.counts, r.windowSecs)];
+      // The five rules (rulings df893e97, b23e8ac3, PR-A's barrier ceiling with G-c1's rules per kind, b5f4bad1 (a) 0 and
+      // a0db6719): every answer, the counts against the baseline, the checkpoint cadence, the main thread's fsyncs, the
+      // barrier's syncs.
+      reasons = judged(r);
       expect(reasons, reasons.join("\n")).toEqual([]);
     } finally {
       const out = process.env.RELAY_FSYNC_COUNT_VERDICT;
@@ -526,7 +668,8 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
   it.runIf(LIVE)("COUNT BAR KNOWN-BAD: one extra commit per operation is red on any disk", async () => {
     needInstrument();
     const r = await liveRun({ knownBad: "extra-commit" });
-    report(r.counts);
+    report(r);
+    allAnswered(r);
     const reasons = countVerdict(r.counts, baseline());
     expect(reasons.join("\n"), "the extra commit must be seen as MORE commits on the control windows").toMatch(/control x20 serial: \d+ commits, the baseline is exactly \d+ \(MORE\)/);
   }, LIVE_TIMEOUT);
@@ -534,41 +677,43 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
   it.runIf(LIVE)("COUNT BAR KNOWN-BAD: synchronous=FULL (an fsync per commit) is red", async () => {
     needInstrument();
     const r = await liveRun({ knownBad: "full" });
-    report(r.counts);
+    report(r);
+    allAnswered(r);
     expect(countVerdict(r.counts, baseline()).join("\n")).toMatch(/control x20 serial: \d+ non-checkpoint fsync\(s\), must be exactly 0/);
   }, LIVE_TIMEOUT);
 
   it.runIf(LIVE)("COUNT BAR KNOWN-BAD: wal_autocheckpoint lowered to 100 is red", async () => {
     needInstrument();
     const r = await liveRun({ knownBad: "autocheckpoint-100" });
-    report(r.counts);
-    expect(countVerdict(r.counts, baseline()).join("\n")).toMatch(/control x200 serial: \d+ checkpoint\(s\) for \d+ WAL frames, inconsistent/);
+    report(r);
+    allAnswered(r);
+    // Ruling a0db6719: red by rule 1, the threshold (SQLite's own checkpoint at 100 frames starts far under 1000 pages).
+    expect(cadenceVerdict(r.counts, r.windowSecs).join("\n")).toMatch(/control x200 serial: \d+ checkpoint\(s\) started with the -wal under the threshold/);
   }, LIVE_TIMEOUT);
 
-  // MEASURED: the period-50 known-bad was caught by THE BOUND ALONE (partials <= completes + 1) in probe job
-  // 156271795616, and by the bound AND the checkpoint-consistency rule (x20 serial: 2 checkpoints for 103 frames) in job
-  // 156274011340; the restart rows missed it both times. The bound is load-bearing: never relax it without a ruling
-  // (ruling 1a9ce28a).
+  // Ruling a0db6719: a period trigger checkpoints a WAL under the threshold (CI run 52543451655: 2 checkpoints for the
+  // 103 frames of x20 serial), so it must be red by rule 1, the threshold, whatever else catches it.
   it.runIf(LIVE)("COUNT BAR KNOWN-BAD: a 50 ms PERIOD trigger restored on the checkpoint worker is red (ruling b23e8ac3; the rule that catches it is printed)", async () => {
     needInstrument();
     const r = await liveRun({ knownBad: "period-50" });
-    report(r.counts);
+    report(r);
+    allAnswered(r);
     expect(r.daemonStderr, "the injection landed on the worker's thread").toContain("KNOWN-BAD period-50 APPLIED to the checkpoint worker's thread");
-    const all = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid), ...barrierVerdict(r.counts, r.windowSecs)];
+    const all = judged(r);
     const cadence = cadenceReasons(all);
     console.log(`FSYNC-COUNT period-50 caught by:\n${all.join("\n") || "(nothing)"}\nFSYNC-COUNT period-50 cadence rule(s): ${cadence.map((c) => c.rule).join(", ") || "(none)"}`);
-    // Ruling 11e9fcb4 (amended d54b3dad): at least ONE of the cadence rules, never only a commits/frames reason.
-    expect(cadence, `a period trigger must be caught by a CADENCE rule; the verdict was:\n${all.join("\n")}`).not.toEqual([]);
+    expect(cadence.map((c) => c.rule), `a period trigger must be red by rule 1, the threshold; the verdict was:\n${all.join("\n")}`).toContain("the threshold");
   }, LIVE_TIMEOUT);
 
   // The disk is slow by injection, not by luck: strace holds every fsync, so the checkpoint the last calls trigger is
   // still running when the fixed settle ends. Ordinary commits do no fsync, so only checkpoints slow down.
   it.runIf(LIVE)("COUNT BAR KNOWN-GOOD: every fsync held back gives the baseline's counts (a window waits for a checkpoint it is still owed)", async () => {
     needInstrument();
-    const r = await liveRun({ fsyncDelayMs: FSYNC_DELAY_MS });
-    report(r.counts);
+    // Ruling b5f4bad1 (a) 2: here x200 runs as 10 bursts of 20 (HELD_WORKLOADS): serial, each answer would wait 1.5 s.
+    const r = await liveRun({ fsyncDelayMs: FSYNC_DELAY_MS, workloads: HELD_WORKLOADS });
+    report(r);
     expect(r.idleCounts, "the start-up's own writes are over before the first window").toEqual(emptyCounts());
-    const reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid), ...barrierVerdict(r.counts, r.windowSecs)];
+    const reasons = judged(r, HELD_WORKLOADS);
     expect(reasons, reasons.join("\n")).toEqual([]);
   }, LIVE_TIMEOUT);
 
@@ -599,10 +744,10 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     } finally {
       await p.stop();
     }
-    report(r.counts);
+    report(r);
     console.log(`FSYNC-COUNT io pressure: some avg10 max ${p.maxAvg10().toFixed(2)} over ${p.samples()} readings`);
     if (p.maxAvg10() < IO_PRESSURE_LANDED) throw new Error(`FIXTURE_FAULT (io pressure): the injected writer never raised io "some avg10" to ${IO_PRESSURE_LANDED} (max ${p.maxAvg10().toFixed(2)}): the known-good was not under pressure, so it shows nothing`);
-    const reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid), ...barrierVerdict(r.counts, r.windowSecs)];
+    const reasons = judged(r);
     expect(reasons, reasons.join("\n")).toEqual([]);
   }, LIVE_TIMEOUT);
 });

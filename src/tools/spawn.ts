@@ -12,6 +12,8 @@ import { validateBriefPath, validateSpawnCwd } from "../spawn/validation.js";
 import { defaultTokenStore } from "../token-store.js";
 import { recheckAuthorization } from "../authorization-scope.js";
 import { ERROR_CODES } from "../error-codes.js";
+import { answerAfterSave, NothingLaunchedError, SaveNotConfirmedError } from "../answer-after-save.js";
+import { requestContext } from "../request-context.js";
 
 /**
  * v2.1 Phase 4j: pre-register the child agent PARENT-SIDE and persist the
@@ -38,34 +40,106 @@ import { ERROR_CODES } from "../error-codes.js";
 /**
  * Undo the child's pre-registration (and its vault entry, when one was written): the reviewed launch-failure
  * rollback, shared by every path that refuses to launch after registering (v2.1 Phase 4j 3/3, v2.6.1, SEC-20).
+ * Returns what happened (ruling 7c99584c E): true only when the row was removed and the vault step did not fail.
+ *
+ * Ruling 7c99584c C: the row goes only while it carries the session this spawn registered (never the unconditional
+ * unregister: with no session, nothing is removed, one log line), and the token file only while it still holds OUR
+ * token (`token`): the vault is keyed by name, so a plain delete would remove a later registration's token.
  */
-async function rollbackChild(name: string, sessionId: string | null, opts: { vault: boolean }): Promise<void> {
-  try {
-    if (sessionId) {
-      unregisterAgent(name, sessionId);
-    } else {
-      unregisterAgent(name);
+function rollbackChild(name: string, sessionId: string | null, opts: { vault: string | null }): boolean {
+  let rolledBack = false;
+  if (sessionId) {
+    try {
+      rolledBack = unregisterAgent(name, sessionId);
+    } catch (rollbackErr) {
+      // If rollback itself fails, log but still surface the original error to the caller.
+      log.warn(`[spawn] rollback unregister failed for "${name}":`, rollbackErr);
     }
-  } catch (rollbackErr) {
-    // If rollback itself fails, log but still surface the original error to the caller.
-    log.warn(`[spawn] rollback unregister failed for "${name}":`, rollbackErr);
+  } else {
+    log.warn(`[spawn] no session was registered for "${name}": its row is not rolled back (never an unconditional unregister)`);
   }
-  if (!opts.vault) return;
+  if (opts.vault === null) return rolledBack;
   try {
-    await defaultTokenStore().delete(name);
+    defaultTokenStore().deleteIfHoldsSync(name, opts.vault);
   } catch (vaultErr) {
     log.warn(`[spawn] rollback vault delete failed for "${name}":`, vaultErr);
+    rolledBack = false;
   }
+  return rolledBack;
 }
 
+/** The text every refusal after a rollback ends with when the rollback did not happen (ruling 7c99584c E). */
+const NOT_ROLLED_BACK = " The agent's registration could not be rolled back: unregister it before you retry.";
+
 /** The recheck refused the spawner: roll the child back (nothing is launched) and say why. */
-async function refuseAndRollBack(name: string, sessionId: string | null, vaultWritten: boolean, reason: string, code: "AUTH_FAILED" | "CAP_DENIED") {
-  await rollbackChild(name, sessionId, { vault: vaultWritten });
+function refuseAndRollBack(name: string, sessionId: string | null, ourToken: string | null, reason: string, code: "AUTH_FAILED" | "CAP_DENIED") {
+  const rolledBack = rollbackChild(name, sessionId, { vault: ourToken });
   return {
     content: [
       {
         type: "text" as const,
-        text: JSON.stringify({ success: false, error: reason, error_code: code === "CAP_DENIED" ? ERROR_CODES.CAP_DENIED : ERROR_CODES.AUTH_FAILED, rolled_back: true }, null, 2),
+        text: JSON.stringify(
+          { success: false, error: rolledBack ? reason : reason + NOT_ROLLED_BACK, error_code: code === "CAP_DENIED" ? ERROR_CODES.CAP_DENIED : ERROR_CODES.AUTH_FAILED, rolled_back: rolledBack },
+          null,
+          2,
+        ),
+      },
+    ],
+    isError: true,
+  };
+}
+
+/** What this spawn registered for its child, read from the row synchronously right after registerAgent. */
+interface Registered {
+  sessionId: string | null;
+  tokenHash: string | null;
+}
+
+/**
+ * Ruling 7c99584c C, widened by ruling ae878117 A2: the child is still the one this spawn registered only while its row
+ * has the same session_id, the same token_hash AND auth_state 'active'. Not: another request unregistered or registered
+ * the name again; an admin rotated the child's token (a rotation KEEPS the session: our token is dead, or in its grace);
+ * the child was revoked (it keeps its session too). Synchronous: the vault write asks it right before its rename.
+ */
+function childStillOurs(name: string, reg: Registered): boolean {
+  const row = getAgentAuthData(name);
+  return !!row && (row.session_id ?? null) === reg.sessionId && (row.token_hash ?? null) === reg.tokenHash && row.auth_state === "active";
+}
+
+/**
+ * After each await: null while the child is still ours (childStillOurs); else the refusal (replacedRefusal).
+ */
+function childReplaced(name: string, reg: Registered, ourTokenWritten: string | null) {
+  return childStillOurs(name, reg) ? null : replacedRefusal(name, ourTokenWritten);
+}
+
+/**
+ * The child is no longer ours: refused, no rollback (that row is not ours to remove: it is left alone), nothing
+ * launched; our token file, when written, is removed only while it still holds our token.
+ */
+function replacedRefusal(name: string, ourTokenWritten: string | null) {
+  if (ourTokenWritten !== null) {
+    try {
+      defaultTokenStore().deleteIfHoldsSync(name, ourTokenWritten);
+    } catch (vaultErr) {
+      log.warn(`[spawn] removing our token file for the replaced "${name}" failed:`, vaultErr);
+    }
+  }
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(
+          {
+            success: false,
+            error: `the name ${name} was changed or registered again while this spawn waited; nothing was launched`,
+            error_code: ERROR_CODES.CONCURRENT_UPDATE,
+            launched: false,
+            rolled_back: false,
+          },
+          null,
+          2,
+        ),
       },
     ],
     isError: true,
@@ -135,12 +209,18 @@ export async function handleSpawnAgent(input: SpawnAgentInput) {
   // a clean error and exit.
   let plaintextToken: string | null = null;
   let registeredSessionId: string | null = null;
+  const registered: Registered = { sessionId: null, tokenHash: null };
   try {
     const reg = registerAgent(input.name, input.role, input.capabilities);
     plaintextToken = reg.plaintext_token;
     registeredSessionId = reg.agent.session_id ?? null;
+    registered.sessionId = registeredSessionId;
+    // Ruling ae878117 A2: the token hash this spawn registered, from the row right after registerAgent, synchronously.
+    registered.tokenHash = getAgentAuthData(input.name)?.token_hash ?? null;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    // The register succeeded and the read of its row failed: undo the register (the reviewed rollback).
+    const rolledBack = plaintextToken !== null ? rollbackChild(input.name, registeredSessionId, { vault: null }) : null;
     return {
       content: [
         {
@@ -148,8 +228,9 @@ export async function handleSpawnAgent(input: SpawnAgentInput) {
           text: JSON.stringify(
             {
               success: false,
-              error: `Pre-register failed for spawn_agent: ${msg}`,
+              error: `Pre-register failed for spawn_agent: ${msg}` + (rolledBack === false ? NOT_ROLLED_BACK : ""),
               error_code: ERROR_CODES.INTERNAL,
+              ...(rolledBack !== null ? { rolled_back: rolledBack } : {}),
             },
             null,
             2
@@ -180,6 +261,26 @@ export async function handleSpawnAgent(input: SpawnAgentInput) {
     }
   }
 
+  // ADR-0056 G-c1 (ruling 1edfabe5 Q3): the child's registration (and its initial message) is saved BEFORE the vault
+  // write, so before the launch: a token file never names a row that is not yet durable, and no window opens for one.
+  // Not confirmed (or the caller cancelled): roll the child back and refuse, finally ("nothing was launched").
+  {
+    const store = requestContext.getStore();
+    try {
+      await answerAfterSave(store, { where: "spawn_agent: before the vault write", signal: store?.signal });
+    } catch (e) {
+      if (!(e instanceof SaveNotConfirmedError)) throw e;
+      throw new NothingLaunchedError(e.ref, e.code, rollbackChild(input.name, registeredSessionId, { vault: null }));
+    }
+  }
+  // Ruling 7c99584c C / ae878117 A2: the child may have been replaced, rotated or revoked during that wait.
+  const replacedAfterSave = childReplaced(input.name, registered, null);
+  if (replacedAfterSave) return replacedAfterSave;
+  // SEC-20: that wait AWAITED. A spawner revoked (or stripped of "spawn") during it gets no token written for its child:
+  // re-derive the caller here, before the vault write (the recheck before the launch below stays).
+  const afterSave = recheckAuthorization();
+  if (!afterSave.ok) return refuseAndRollBack(input.name, registeredSessionId, null, afterSave.reason, afterSave.code);
+
   // v2.6.1: persist the plaintext token to the per-instance file vault so
   // the spawned terminal's SessionStart hook resolves identity from disk
   // without an env-var passthrough. Vault writes are atomic (tmp + rename)
@@ -188,11 +289,13 @@ export async function handleSpawnAgent(input: SpawnAgentInput) {
   // the token would leave the row registered without a way for the child
   // to authenticate.
   if (plaintextToken) {
+    let placed: boolean | void;
     try {
-      await defaultTokenStore().write(input.name, plaintextToken);
+      // Ruling ae878117 A3: the child is asked to be still ours right before the rename, synchronously (in this daemon).
+      placed = await defaultTokenStore().write(input.name, plaintextToken, () => childStillOurs(input.name, registered));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      await rollbackChild(input.name, registeredSessionId, { vault: false });
+      const rolledBack = rollbackChild(input.name, registeredSessionId, { vault: null });
       return {
         content: [
           {
@@ -200,9 +303,9 @@ export async function handleSpawnAgent(input: SpawnAgentInput) {
             text: JSON.stringify(
               {
                 success: false,
-                error: `Token vault write failed for spawn_agent: ${msg}`,
+                error: `Token vault write failed for spawn_agent: ${msg}` + (rolledBack ? "" : NOT_ROLLED_BACK),
                 error_code: ERROR_CODES.INTERNAL,
-                rolled_back: true,
+                rolled_back: rolledBack,
               },
               null,
               2
@@ -212,13 +315,20 @@ export async function handleSpawnAgent(input: SpawnAgentInput) {
         isError: true,
       };
     }
+    // Not ours right before the rename: our temp file is gone, the vault file is untouched (not ours to remove). Only an
+    // explicit false says so (TokenStore.write may return nothing: placed).
+    if (placed === false) return replacedRefusal(input.name, null);
   }
 
   // SEC-20 (Codex #315 R1 P1): the vault write above AWAITED. A spawner revoked (or stripped of "spawn") during
   // it must not launch a child: re-derive the caller HERE, synchronously, before the launch, and on refusal take
   // the reviewed rollback (the child's row and its vault entry go; nothing is launched).
+  // Ruling 7c99584c C / ae878117 A2: the child may have been replaced, rotated or revoked after the rename too (kept as
+  // well as the check before it): our file then goes, if still ours.
+  const replacedAfterVault = childReplaced(input.name, registered, plaintextToken);
+  if (replacedAfterVault) return replacedAfterVault;
   const still = recheckAuthorization();
-  if (!still.ok) return refuseAndRollBack(input.name, registeredSessionId, plaintextToken !== null, still.reason, still.code);
+  if (!still.ok) return refuseAndRollBack(input.name, registeredSessionId, plaintextToken, still.reason, still.code);
 
   // v1.9: dispatch to the platform-appropriate driver. macOS still shells
   // out to bin/spawn-agent.sh (preserving v1.6.x hardening). Linux and
@@ -238,7 +348,7 @@ export async function handleSpawnAgent(input: SpawnAgentInput) {
     // v2.1 Phase 4j (3/3): rollback the pre-register — don't leak phantoms.
     // v2.6.1: ALSO scrub the vault entry so a future spawn can succeed
     // cleanly without operator intervention.
-    await rollbackChild(input.name, registeredSessionId, { vault: true });
+    const rolledBack = rollbackChild(input.name, registeredSessionId, { vault: plaintextToken });
     return {
       content: [
         {
@@ -246,11 +356,11 @@ export async function handleSpawnAgent(input: SpawnAgentInput) {
           text: JSON.stringify(
             {
               success: false,
-              error: `Failed to spawn agent: ${result.error}`,
+              error: `Failed to spawn agent: ${result.error}` + (rolledBack ? "" : NOT_ROLLED_BACK),
               error_code: ERROR_CODES.INTERNAL,
               platform: result.platform,
               driver: result.driverName,
-              rolled_back: true,
+              rolled_back: rolledBack,
               hint:
                 result.platform === "darwin"
                   ? "Ensure bin/spawn-agent.sh is executable and iTerm2 or Terminal.app is installed."

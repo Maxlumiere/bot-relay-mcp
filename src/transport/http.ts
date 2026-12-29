@@ -69,6 +69,8 @@ import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { loadConfig, resolveDashboardSecret, getConfigPath } from "../config.js";
 import { log } from "../logger.js";
 import { errorMessageOf, internalErrorMessage, publicError } from "../public-error.js";
+import { answerGoneSignal, markFixedAnswer, reply, replyRaw, replySealed, requestStore } from "./reply.js";
+import { ERROR_CODES } from "../error-codes.js";
 import { mintMode, prepareMintSecret } from "../mint-gate.js";
 import { withSystemSpawnDeadline } from "../fs-perms.js";
 
@@ -78,7 +80,7 @@ import { publicHealthFields } from "../public-health.js";
 import { PROTOCOL_VERSION } from "../protocol.js";
 import { pushKanbanSnapshotOnce } from "../dashboard-push.js";
 import { hasForwardingHeader, isPureLoopback, remotePrivilegeOptIn, REMOTE_PRIVILEGE_OPT_IN } from "../remote-privilege.js";
-import { requestContext } from "../request-context.js";
+import { requestContext, withPlaceGiveBack } from "../request-context.js";
 import { canonicalCidr, canonicalIp, cidrContains, formatIp, isLoopbackPeer, type CanonicalCidr } from "../cidr.js";
 import type { Server } from "http";
 import { structuralBoundMiddleware } from "../structural-bound.js";
@@ -614,32 +616,6 @@ let doorSealThrowForTests: (() => unknown) | null = null;
 export function _setDoorSealThrowForTests(make: (() => unknown) | null): void {
   doorSealThrowForTests = make;
 }
-/**
- * Send a sealed owner-door reply, or CUT the connection when sealing fails: an authenticated exchange is never
- * answered in plaintext (the app's last error handler would). A failed seal is its own fault: it is logged ONCE (a
- * ref, the sealing error described, no payload), even when another fault (already logged with its own ref) led here.
- * Never throws.
- */
-function sendSealedOrCut(res: Response, status: number, seal: () => string, where: string): void {
-  let sealedBody: string;
-  try {
-    sealedBody = seal();
-  } catch (sealErr) {
-    try {
-      internalErrorMessage(sealErr, `${where}: the ${status} reply could not be sealed; the connection is cut`, "http");
-    } catch {
-      /* the logger itself failed: the cut below is all that is left */
-    }
-    try {
-      res.destroy();
-    } catch {
-      /* nothing more can be done for this response */
-    }
-    return;
-  }
-  res.status(status).type("text/plain").send(sealedBody);
-}
-
 /** sealDoorResponse, through the test-only seal-failure seam. */
 function sealDoorReply(...a: Parameters<typeof sealDoorResponse>): string {
   if (doorSealThrowForTests) throw doorSealThrowForTests();
@@ -686,6 +662,7 @@ function errorStatusOf(err: unknown): number {
  * One fault is one log line: when the fault's ref line was already logged, the handler's own failure is not logged again.
  */
 function sendFixedInternalError(res: Response, handlerErr: unknown, refLogged: boolean): void {
+  markFixedAnswer(res);
   if (!refLogged) {
     try {
       log.warn(`[http] the last error handler failed; answered a fixed 500: ${errorMessageOf(handlerErr)}`);
@@ -713,6 +690,7 @@ function sendFixedInternalError(res: Response, handlerErr: unknown, refLogged: b
 
 /** A route failed after its reply started: one log line (a ref), then the connection is cut. Never throws. */
 function cutStartedReply(req: Request, res: Response, err: unknown): void {
+  markFixedAnswer(res);
   try {
     internalErrorMessage(err, `${req.method} ${req.path} -> the reply had already started`, "http");
   } catch {
@@ -815,7 +793,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // Implementation notes: fixed-window counter (cheaper than a sliding window
   // and sufficient for DoS-class flood rejection). Concurrent cap tracked via
   // per-IP active counter incremented on request, decremented on response
-  // finish/close. Keyed on the extracted source IP so trusted-proxy XFF rules
+  // finish/close, or earlier when the request starts to wait for its save. Keyed on the extracted source IP so trusted-proxy XFF rules
   // apply (v1.6 semantics preserved).
   const rateLimitPerMinute = Math.max(
     1,
@@ -870,8 +848,9 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       return;
     }
     activeByIp.set(ip, active + 1);
-    // Decrement on response finish or client abort. Both events always fire
-    // exactly once per request lifecycle.
+    // Decrement on response finish or client abort, or (ADR-0056 G-c1, ruling b5f4bad1 (c)) for good when the request
+    // starts to wait for its save (answerAfterSave): a request waiting for its save no longer holds a place, so a
+    // burst of callers is not refused while saves are slow. Whichever comes first counts; the others count nothing.
     let decremented = false;
     const decrement = () => {
       if (decremented) return;
@@ -890,7 +869,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       }
     }
 
-    next();
+    withPlaceGiveBack(decrement, next);
   };
   app.use(rateLimitCheck);
 
@@ -955,6 +934,9 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   if (!ownerPeek && resolveDashboardSecret(config)) {
     log.info(`[http] the dashboard secret is RELAY_DASHBOARD_SECRET, or else \`dashboard_secret\` in ${bootConfigPath}`);
   }
+  // ADR-0056 G-c1: one request store per /api and /owner response, the rest of the chain inside it; their answers go
+  // through reply / replyRaw / replySealed (src/transport/reply.ts), which wait for its save first.
+  app.use(["/api", "/owner"], requestStore((req) => extractSourceIp(req, config.trusted_proxies)));
 
   // Health check (auth-free)
   app.get("/health", (_req: Request, res: Response) => {
@@ -1053,9 +1035,10 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   });
   // Hook PR 1 (as ruled after Codex #418 R1): THE OWNER DOOR. No bearer credential: the request and the reply are
   // MAC'd with this owner's key (src/owner-endpoint.ts verifyDoorRequest / signDoorResponse), so a process on the port
-  // without the key learns nothing it can reuse and cannot forge a reply. Only a wasm OWNER answers (else 404). AFTER
-  // the Host check (a DNS-rebound page gets 421), before auth (it carries none). The body is read RAW (text/plain): the
-  // MAC covers its exact bytes.
+  // without the key learns nothing it can reuse and cannot forge a reply. Every daemon answers, a native one too
+  // (doorDbPath: the wasm DB it owns, else the DB it has open); 404 only when it serves none. AFTER the Host check (a
+  // DNS-rebound page gets 421), before auth (it carries none). The body is read RAW (text/plain): the MAC covers its
+  // exact bytes.
   //   /owner/v1/peek     = a PURE read: `relay pending`'s query (pendingMetadata), no seq/epoch stamp, no read mark.
   //   /owner/v1/liveness = the metadata-only anchor restamp (agent_pid, agent_pid_start; host_id when NULL).
   // #434 R1 P2-3: the sealed body must hold the LARGEST valid call: a payload field at RELAY_MAX_PAYLOAD_BYTES of
@@ -1071,7 +1054,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     "/owner/v1/health": "health_check",
     "/owner/v1/liveness": "report_liveness",
   };
-  const doorDispatch = async (req: Request, name: string, args: Record<string, unknown>, agentToken: string | undefined, mintSecret: string | undefined) => {
+  const doorDispatch = async (req: Request, res: Response, name: string, args: Record<string, unknown>, agentToken: string | undefined, mintSecret: string | undefined) => {
     const ctx = {
       sourceIp: extractSourceIp(req, config.trusted_proxies),
       authenticated: !!config.http_secret,
@@ -1081,6 +1064,10 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       pureLoopback: true,
       headerAgentToken: agentToken,
       presentedSecret: mintSecret,
+      // Ruling 7c99584c B1: the door's caller gone = nobody receives the inner call's answer (its drain is put back).
+      // Never passed to client.callTool as a cancel: through the owner door a disconnect is no cancel (ruling ae878117 A1:
+      // the session road too; the stateless and the modern /mcp road cancel the call on a drop).
+      answerGone: answerGoneSignal(res),
     };
     return requestContext.run(ctx, async () => {
       const server = createServer({ transport: "http" });
@@ -1096,27 +1083,25 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     });
   };
   const doorHandler = (doorPath: "/owner/v1/peek" | "/owner/v1/liveness" | "/owner/v1/register" | "/owner/v1/health" | "/owner/v1/session" | "/owner/v1/tool") => async (req: Request, res: Response) => {
-    if (doorDbPath() === null) {
-      res.status(404).json({ error: "this process serves no relay DB" });
-      return;
-    }
+    if (doorDbPath() === null) return reply(res, 404, { error: "this process serves no relay DB" });
     const v = openDoorRequest(doorPath, req.body);
     if (!v.ok) {
       // Before authentication (no ts/nonce to bind a reply to): unsealed. After it: sealed, like every reply.
       const { ts: rts, nonce: rnonce, status: rstatus, error: rerror } = v;
-      if (rts === undefined || rnonce === undefined) res.status(rstatus).type("text/plain").send(JSON.stringify({ ok: false, error: rerror }));
-      else sendSealedOrCut(res, rstatus, () => sealDoorReply(doorPath, rts, rnonce, rstatus, { ok: false, error: rerror }), `owner door ${doorPath}`);
-      return;
+      if (rts === undefined || rnonce === undefined) {
+        return replyRaw(res, rstatus, { headers: { "Content-Type": "text/plain; charset=utf-8" }, body: JSON.stringify({ ok: false, error: rerror }) });
+      }
+      return replySealed(res, rstatus, { ok: false, error: rerror }, (st, pl) => sealDoorReply(doorPath, rts, rnonce, st, pl), `owner door ${doorPath}`);
     }
     const { agent_name, args, ts, nonce } = v.req;
-    const reply = (status: number, payload: unknown) =>
-      sendSealedOrCut(res, status, () => sealDoorReply(doorPath, ts, nonce, status, payload), `owner door ${doorPath}`);
+    // Sealed, after the save of the door's own reads (the response's store), or the connection is cut (replySealed).
+    const sealed = (status: number, payload: unknown) =>
+      replySealed(res, status, payload, (st, pl) => sealDoorReply(doorPath, ts, nonce, st, pl), `owner door ${doorPath}`);
     try {
       if (doorPath === "/owner/v1/peek") {
         const n = args.with_content;
         if (Object.keys(args).some((k) => k !== "with_content") || (n !== undefined && (!Number.isInteger(n) || (n as number) < 0 || (n as number) > 50))) {
-          reply(400, { ok: false, error: "peek args: only with_content (an integer 0-50)" });
-          return;
+          return await sealed(400, { ok: false, error: "peek args: only with_content (an integer 0-50)" });
         }
         // #423 R1 P2-3 (as ruled): the reply carries the NAMED agent's stored anchor (one indexed read, no write: the peek
         // stays pure), under the same owner-key authority as its mail. Never another agent's. PostToolUse's wasm
@@ -1125,8 +1110,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
           | { agent_pid: number | null; agent_pid_start: string | null }
           | undefined;
         const anchor = anchorRow ? { agent_pid: anchorRow.agent_pid ?? null, agent_pid_start: anchorRow.agent_pid_start ?? null } : null;
-        reply(200, { ok: true, agent: agent_name, ...pendingMetadata(getDb(), agent_name, { contentFor: (n as number | undefined) ?? 0 }), anchor });
-        return;
+        return await sealed(200, { ok: true, agent: agent_name, ...pendingMetadata(getDb(), agent_name, { contentFor: (n as number | undefined) ?? 0 }), anchor });
       }
       if (doorPath === "/owner/v1/session") {
         // As ruled (PR 3): ONE agent's session_id, only for a token that authenticates THAT agent. The token is
@@ -1134,31 +1118,34 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         // read. No other field, no other name, no enumeration.
         const token = args.agent_token;
         if (Object.keys(args).some((k) => k !== "agent_token") || typeof token !== "string" || token.length === 0) {
-          reply(400, { ok: false, error: "session args: only agent_token (the agent's own token)" });
-          return;
+          return await sealed(400, { ok: false, error: "session args: only agent_token (the agent's own token)" });
         }
-        const who = (await doorDispatch(req, "whoami", {}, token, undefined)) as { isError?: boolean; content?: Array<{ text?: string }> };
+        const who = (await doorDispatch(req, res, "whoami", {}, token, undefined)) as { isError?: boolean; content?: Array<{ text?: string }> };
         let caller: string | null = null;
+        let notConfirmed: { error?: unknown; error_code?: unknown; ref?: unknown } | null = null;
         try {
-          const w = JSON.parse(String(who.content?.[0]?.text ?? "")) as { success?: boolean; agent_name?: string };
+          const w = JSON.parse(String(who.content?.[0]?.text ?? "")) as { success?: boolean; agent_name?: string; error?: unknown; error_code?: unknown; ref?: unknown };
           if (!who.isError && w.success === true && typeof w.agent_name === "string") caller = w.agent_name;
+          else if (who.isError && w.error_code === ERROR_CODES.SAVE_NOT_CONFIRMED) notConfirmed = w;
         } catch {
           caller = null;
         }
-        if (caller !== agent_name) {
-          reply(403, { ok: false, error: "the token does not authenticate that agent" });
-          return;
+        // ADR-0056 G-c1 (ruling 1edfabe5 addition 2): whoami's save not confirmed says nothing about the token. It is
+        // answered as what it is, a sealed 503 SAVE_NOT_CONFIRMED with whoami's own text and ref, never the 403 below.
+        if (notConfirmed) {
+          return await sealed(503, { ok: false, success: false, error: notConfirmed.error, error_code: ERROR_CODES.SAVE_NOT_CONFIRMED, ref: notConfirmed.ref });
         }
-        reply(200, { ok: true, session_id: getAgentAuthData(agent_name)?.session_id ?? null });
-        return;
+        if (caller !== agent_name) {
+          return await sealed(403, { ok: false, error: "the token does not authenticate that agent" });
+        }
+        return await sealed(200, { ok: true, session_id: getAgentAuthData(agent_name)?.session_id ?? null });
       }
       const call = args.rpc as { method?: unknown; params?: { name?: unknown; arguments?: unknown } } | undefined;
       // PR 4 (as ruled): /owner/v1/tool takes ONE tools/call of a tool on the allowlist; anything else is refused.
       if (doorPath === "/owner/v1/tool") {
         const name = call?.params?.name;
         if (typeof name !== "string" || !OWNER_DOOR_TOOL_ALLOWLIST.has(name)) {
-          reply(403, { ok: false, error: `this tool is not allowed through the owner door (allowed: ${[...OWNER_DOOR_TOOL_ALLOWLIST].join(", ")})` });
-          return;
+          return await sealed(403, { ok: false, error: `this tool is not allowed through the owner door (allowed: ${[...OWNER_DOOR_TOOL_ALLOWLIST].join(", ")})` });
         }
       }
       const tool = doorPath === "/owner/v1/tool" ? String(call?.params?.name) : DOOR_TOOLS[doorPath]!;
@@ -1170,11 +1157,10 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         call.params.arguments === null || typeof call.params.arguments !== "object" || Array.isArray(call.params.arguments) ||
         (token !== undefined && typeof token !== "string") || (secret !== undefined && typeof secret !== "string")
       ) {
-        reply(400, { ok: false, error: `this door path takes one tools/call of ${tool} (args: rpc, agent_token?, mint_secret?)` });
-        return;
+        return await sealed(400, { ok: false, error: `this door path takes one tools/call of ${tool} (args: rpc, agent_token?, mint_secret?)` });
       }
-      const result = await doorDispatch(req, tool, call.params.arguments as Record<string, unknown>, token as string | undefined, secret as string | undefined);
-      reply(200, { ok: true, result });
+      const result = await doorDispatch(req, res, tool, call.params.arguments as Record<string, unknown>, token as string | undefined, secret as string | undefined);
+      return await sealed(200, { ok: true, result });
     } catch (err) {
       // The door's OWN failure (building the in-process server, connecting the client) answers like an MCP handler: a
       // generic message and a ref, the detail in the daemon's log. A tool's failure arrives as an McpError, already
@@ -1187,7 +1173,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       } catch {
         /* the classification or its logging failed: the fixed message stands */
       }
-      reply(500, { ok: false, error }); // sealed, or the connection is cut (sendSealedOrCut): never plaintext
+      return await sealed(500, { ok: false, error }); // sealed, or the connection is cut (replySealed): never plaintext
     }
   };
   app.post("/owner/v1/peek", doorBody, doorHandler("/owner/v1/peek"));
@@ -1436,12 +1422,11 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   app.post("/api/focus-terminal", dashboardAuthCheck, operatorAuthCheck, originCheck, async (req: Request, res: Response) => {
     const parsed = FocusTerminalSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({
+      return reply(res, 400, {
         raised: false,
         error: "invalid request body",
         detail: parsed.error.issues.map((i) => i.message),
       });
-      return;
     }
     const { agent_name } = parsed.data;
     let row: { terminal_title_ref: string | null } | undefined;
@@ -1451,24 +1436,21 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         .get(agent_name) as { terminal_title_ref: string | null } | undefined;
     } catch (err) {
       log.error("[focus] DB lookup failed:", err);
-      res.status(500).json({ raised: false, reason: "internal error — see server log" });
-      return;
+      return reply(res, 500, { raised: false, reason: "internal error — see server log" });
     }
     if (!row) {
-      res.status(404).json({ raised: false, reason: `agent "${agent_name}" not registered` });
-      return;
+      return reply(res, 404, { raised: false, reason: `agent "${agent_name}" not registered` });
     }
     if (!row.terminal_title_ref) {
-      res.status(409).json({
+      return reply(res, 409, {
         raised: false,
         reason:
           `agent "${agent_name}" has no terminal_title_ref — spawn via bin/spawn-agent.sh ` +
           `or re-register with the terminal_title_ref field to enable focus.`,
       });
-      return;
     }
     const result = await focusTerminal(row.terminal_title_ref);
-    res.status(result.raised ? 200 : 409).json(result);
+    return reply(res, result.raised ? 200 : 409, result);
   });
 
   // v2.2.1 M1 (Codex audit) — shared audit-trail helper for the three
@@ -1545,7 +1527,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     const resolved = dashboardOperatorIdentity(req);
     const source: "cookie" | "env" | "default" =
       cookieVal && cookieVal.length > 0 ? "cookie" : env ? "env" : "default";
-    res.status(200).json({
+    return reply(res, 200, {
       identity: resolved,
       source,
       env_set: !!env,
@@ -1573,22 +1555,19 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         null,
         { cleared: true }
       );
-      res.status(200).json({ success: true, cleared: true, identity: dashboardOperatorIdentity(req) });
-      return;
+      return reply(res, 200, { success: true, cleared: true, identity: dashboardOperatorIdentity(req) });
     }
     if (typeof raw !== "string") {
-      res.status(400).json({ success: false, error: "identity must be a string (pass '' to clear)" });
-      return;
+      return reply(res, 400, { success: false, error: "identity must be a string (pass '' to clear)" });
     }
     const identity = raw.trim();
     // Allow a conservative identity charset: letters, digits, dot, dash,
     // underscore, space, @. Length capped at 64 (matches audit marker width).
     if (identity.length === 0 || identity.length > 64 || !/^[A-Za-z0-9._@ -]+$/.test(identity)) {
-      res.status(400).json({
+      return reply(res, 400, {
         success: false,
         error: "identity must be 1-64 chars of letters/digits/.-_@/space",
       });
-      return;
     }
     const secureFlag = process.env.RELAY_TLS_ENABLED === "1" ? "; Secure" : "";
     const ninetyDays = 60 * 60 * 24 * 90;
@@ -1612,7 +1591,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       null,
       { new_identity: identity }
     );
-    res.status(200).json({ success: true, identity });
+    return reply(res, 200, { success: true, identity });
   });
 
   // v2.2.1 P2: three inline-action endpoints the dashboard posts to. All
@@ -1635,12 +1614,11 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         "invalid request body",
         { event: "validation_failed" }
       );
-      res.status(400).json({
+      return reply(res, 400, {
         success: false,
         error: "invalid request body",
         detail: parsed.error.issues.map((i) => i.message),
       });
-      return;
     }
     // v2.7.1 [HIGH FIX] — dashboard send_message impersonation gate.
     //
@@ -1689,12 +1667,11 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
           "from_agent_token missing — dashboard send_message requires the from-agent's token when from names a registered agent (v2.7.1 impersonation gate)",
           { from_agent: parsed.data.from, to_agent: parsed.data.to, from_authenticated: false, error_code: "AUTH_FAILED" }
         );
-        res.status(403).json({
+        return reply(res, 403, {
           success: false,
           error: `Dashboard send_message requires from_agent_token when "from" names a registered agent. Pass it as the from_agent_token body field or the X-From-Agent-Token header.`,
           error_code: "AUTH_FAILED",
         });
-        return;
       }
       // SEC-20: the ONE authorizer (src/authorize-token.ts): the row's STATE decides first (a revoke keeps
       // the token hash, so a hash check alone let a revoked agent send), then the hash (PR-B: a known digest
@@ -1702,12 +1679,11 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       // the token is a 429, never 403.
       const fromAuth = await authorizeAgentToken(fromRow.name, fromAgentToken, extractSourceIp(req, config.trusted_proxies) ?? "http");
       if (!fromAuth.ok && (fromAuth.refusal === "throttled" || fromAuth.refusal === "busy")) {
-        res.status(429).json({
+        return reply(res, 429, {
           success: false,
           error: fromAuth.refusal === "throttled" ? "Too many failed token attempts from this source: wait and retry." : "The relay is busy verifying credentials: retry.",
           error_code: "RATE_LIMITED",
         });
-        return;
       }
       if (!fromAuth.ok) {
         logDashboardAudit(
@@ -1726,7 +1702,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
           `from_agent_token verification failed (${fromAuth.refusal})`,
           { from_agent: parsed.data.from, to_agent: parsed.data.to, from_authenticated: false, error_code: "AUTH_FAILED", refusal: fromAuth.refusal }
         );
-        res.status(403).json({
+        return reply(res, 403, {
           success: false,
           error:
             fromAuth.refusal === "revoked" || fromAuth.refusal === "recovery_pending"
@@ -1734,15 +1710,13 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
               : `from_agent_token does not match the stored token for "${parsed.data.from}".`,
           error_code: "AUTH_FAILED",
         });
-        return;
       }
       if (getAuthGeneration() !== fromGen) {
-        res.status(429).json({
+        return reply(res, 429, {
           success: false,
           error: "Auth state changed while from_agent_token was being verified: retry.",
           error_code: "RATE_LIMITED",
         });
-        return;
       }
       // SEC-20 + PR-B: the point of use. Re-derived synchronously from the FRESH row, with NO await between this
       // and the send below (an await separated the authorizer's own check from here).
@@ -1758,8 +1732,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
           `from_agent_token no longer authorizes at the point of use: ${stillFrom.reason}`,
           { from_agent: parsed.data.from, to_agent: parsed.data.to, from_authenticated: false, error_code: "AUTH_FAILED", refusal: "revalidate" }
         );
-        res.status(403).json({ success: false, error: stillFrom.reason, error_code: "AUTH_FAILED" });
-        return;
+        return reply(res, 403, { success: false, error: stillFrom.reason, error_code: "AUTH_FAILED" });
       }
       fromAuthenticated = true;
       stampEvidence = { basis: fromAuth.verdict.basis, hash: fromAuth.verdict.hash };
@@ -1778,12 +1751,11 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         "from_agent_token present but from-agent has no token_hash",
         { from_agent: parsed.data.from, to_agent: parsed.data.to, from_authenticated: false, error_code: "AUTH_FAILED" }
       );
-      res.status(403).json({
+      return reply(res, 403, {
         success: false,
         error: `Agent "${parsed.data.from}" has no token hash (legacy or unregistered). Cannot verify from_agent_token.`,
         error_code: "AUTH_FAILED",
       });
-      return;
     }
     try {
       // ADR-0005 (codex #115): a verified from_agent_token IS a successful token verification — stamp first_authed_at
@@ -1812,7 +1784,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         null,
         { from_agent: parsed.data.from, to_agent: parsed.data.to, message_id: msg.id, priority: parsed.data.priority, from_authenticated: fromAuthenticated }
       );
-      res.status(200).json({
+      return reply(res, 200, {
         success: true,
         message_id: msg.id,
         status: "stored",
@@ -1830,8 +1802,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         // ONLY REST route that emits CONCURRENT_UPDATE (a row pins it), and here it always means "nothing committed":
         // the keyed send's lock wait, or (any send) the first-auth stamp's, which runs before anything else.
         res.setHeader("Retry-After", "1");
-        res.status(503).json({ success: false, error: err.message, error_code: "CONCURRENT_UPDATE" });
-        return;
+        return reply(res, 503, { success: false, error: err.message, error_code: "CONCURRENT_UPDATE" });
       }
       if (err instanceof IdempotencyConflictError || err instanceof IdempotencyUnverifiableError) {
         const conflict = err instanceof IdempotencyConflictError;
@@ -1840,8 +1811,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
           to_agent: parsed.data.to,
           error_code: conflict ? "IDEMPOTENCY_CONFLICT" : "INTERNAL",
         });
-        res.status(conflict ? 409 : 500).json({ success: false, error: err.message, error_code: conflict ? "IDEMPOTENCY_CONFLICT" : "INTERNAL" });
-        return;
+        return reply(res, conflict ? 409 : 500, { success: false, error: err.message, error_code: conflict ? "IDEMPOTENCY_CONFLICT" : "INTERNAL" });
       }
       if (err instanceof SenderNotRegisteredError) {
         logDashboardAudit(
@@ -1853,8 +1823,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
           err.message,
           { from_agent: parsed.data.from, to_agent: parsed.data.to, error_code: "SENDER_NOT_REGISTERED" }
         );
-        res.status(400).json({ success: false, error: err.message, error_code: "SENDER_NOT_REGISTERED" });
-        return;
+        return reply(res, 400, { success: false, error: err.message, error_code: "SENDER_NOT_REGISTERED" });
       }
       log.error("[api/send-message]", err);
       logDashboardAudit(
@@ -1866,7 +1835,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         err instanceof Error ? err.message : String(err),
         { from_agent: parsed.data.from, to_agent: parsed.data.to, error_code: "INTERNAL" }
       );
-      res.status(500).json({ success: false, error: "internal error" });
+      return reply(res, 500, { success: false, error: "internal error" });
     }
   });
 
@@ -1886,12 +1855,11 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         "X-Relay-Confirm header missing",
         { event: "confirmation_required" }
       );
-      res.status(428).json({
+      return reply(res, 428, {
         success: false,
         error: "confirmation required",
         hint: 'POST again with `X-Relay-Confirm: yes` to proceed. This endpoint is destructive — the target agent row is removed.',
       });
-      return;
     }
     const parsed = ApiKillAgentSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1904,12 +1872,11 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         "invalid request body",
         { event: "validation_failed" }
       );
-      res.status(400).json({
+      return reply(res, 400, {
         success: false,
         error: "invalid request body",
         detail: parsed.error.issues.map((i) => i.message),
       });
-      return;
     }
     try {
       const removed = unregisterAgent(parsed.data.name);
@@ -1925,7 +1892,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         null,
         { target_agent_name: parsed.data.name, removed }
       );
-      res.status(200).json({
+      return reply(res, 200, {
         success: true,
         removed,
         agent_name: parsed.data.name,
@@ -1944,7 +1911,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         err instanceof Error ? err.message : String(err),
         { target_agent_name: parsed.data.name, error_code: "INTERNAL" }
       );
-      res.status(500).json({ success: false, error: "internal error" });
+      return reply(res, 500, { success: false, error: "internal error" });
     }
   });
 
@@ -1966,12 +1933,11 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         "invalid request body",
         { event: "validation_failed" },
       );
-      res.status(400).json({
+      return reply(res, 400, {
         success: false,
         error: "invalid request body",
         detail: parsed.error.issues.map((i) => i.message),
       });
-      return;
     }
     const enabled = markersEnabled();
     if (!enabled) {
@@ -1984,7 +1950,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         null,
         { target_agent_name: parsed.data.agent_name, markers_enabled: false },
       );
-      res.status(200).json({
+      return reply(res, 200, {
         success: true,
         agent_name: parsed.data.agent_name,
         markers_enabled: false,
@@ -1992,7 +1958,6 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
           "RELAY_FILESYSTEM_MARKERS is not set — wake is a no-op. " +
           "Set the env var and restart the daemon to enable the marker path.",
       });
-      return;
     }
     try {
       touchMarker(parsed.data.agent_name);
@@ -2010,7 +1975,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
           marker_path: path,
         },
       );
-      res.status(200).json({
+      return reply(res, 200, {
         success: true,
         agent_name: parsed.data.agent_name,
         markers_enabled: true,
@@ -2027,7 +1992,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         err instanceof Error ? err.message : String(err),
         { target_agent_name: parsed.data.agent_name, error_code: "INTERNAL" },
       );
-      res.status(500).json({ success: false, error: "internal error" });
+      return reply(res, 500, { success: false, error: "internal error" });
     }
   });
 
@@ -2045,12 +2010,11 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         "invalid request body",
         { event: "validation_failed" }
       );
-      res.status(400).json({
+      return reply(res, 400, {
         success: false,
         error: "invalid request body",
         detail: parsed.error.issues.map((i) => i.message),
       });
-      return;
     }
     try {
       const updated = setAgentStatus(parsed.data.agent_name, parsed.data.agent_status);
@@ -2064,11 +2028,10 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
           "agent not registered",
           { target_agent_name: parsed.data.agent_name, error_code: "NOT_FOUND" }
         );
-        res.status(404).json({
+        return reply(res, 404, {
           success: false,
           error: `Agent "${parsed.data.agent_name}" is not registered.`,
         });
-        return;
       }
       // v2.2.1 L1 (Codex audit): broadcast agent state-change to connected
       // dashboards. Pre-L1 the endpoint skipped this, leaving the UI
@@ -2089,7 +2052,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         null,
         { target_agent_name: parsed.data.agent_name, agent_status: parsed.data.agent_status }
       );
-      res.status(200).json({
+      return reply(res, 200, {
         success: true,
         agent_name: parsed.data.agent_name,
         agent_status: parsed.data.agent_status,
@@ -2105,7 +2068,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         err instanceof Error ? err.message : String(err),
         { target_agent_name: parsed.data.agent_name, error_code: "INTERNAL" }
       );
-      res.status(500).json({ success: false, error: "internal error" });
+      return reply(res, 500, { success: false, error: "internal error" });
     }
   });
 
@@ -2128,12 +2091,11 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         "invalid request body",
         { event: "validation_failed" }
       );
-      res.status(400).json({
+      return reply(res, 400, {
         success: false,
         error: "invalid request body",
         detail: parsed.error.issues.map((i) => i.message),
       });
-      return;
     }
     try {
       const customJson =
@@ -2156,7 +2118,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         ts: new Date().toISOString(),
         kind: "set_dashboard_theme",
       });
-      res.status(200).json({
+      return reply(res, 200, {
         success: true,
         theme: prefs.theme,
         updated_at: prefs.updated_at,
@@ -2172,7 +2134,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
         err instanceof Error ? err.message : String(err),
         { mode: parsed.data.mode, error_code: "INTERNAL" }
       );
-      res.status(500).json({ success: false, error: "internal error" });
+      return reply(res, 500, { success: false, error: "internal error" });
     }
   });
 
@@ -2414,8 +2376,12 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     const authenticated = !!config.http_secret; // authMiddleware already enforced if set
     const headerAgentToken = (req.headers["x-agent-token"] as string | undefined) || undefined;
     const presentedSecret = presentedSecretOf(req);
+    // Ruling 7c99584c B1: `answerGone`, aborted once this POST's response closed before it finished: a call whose wait
+    // then succeeds puts back what nobody received (the SDK does not cancel a session handler whose stream closed: there a
+    // disconnect is no cancel). Ruling ae878117 A1: the stateless and the modern road below are different: the library
+    // cancels the call on a drop (`signal`), so a spawn in its wait is rolled back and launches nothing.
     await requestContext.run(
-      { sourceIp, authenticated, transport: "http", headerAgentToken, presentedSecret, pureLoopback: pureLoopbackOf(req) },
+      { sourceIp, authenticated, transport: "http", headerAgentToken, presentedSecret, pureLoopback: pureLoopbackOf(req), answerGone: answerGoneSignal(res) },
       async () => {
         try {
           // The dual-era door (src/transport/modern-door.ts): a MODERN request is served by the v2 SDK; every legacy
@@ -2560,6 +2526,7 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   // describeError, errorMessageOf). If the handler still fails (its logging throws, or its reply cannot serialize), the
   // reply is a fixed JSON 500, written without res.json and without a ref (a ref the log never recorded would mislead).
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    markFixedAnswer(res); // a fixed text; it can follow a statement; it claims nothing (src/transport/reply.ts)
     void next; // never called (a thrown value is never handed on); the 4-argument signature is what makes this the error middleware
     // The reply has already started: it can no longer become an error reply. Log the fault once (a ref) and CUT the
     // connection. Never hand the thrown value to Express's finalhandler (it reads the value's properties, and it left a

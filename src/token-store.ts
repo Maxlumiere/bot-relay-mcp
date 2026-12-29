@@ -49,6 +49,41 @@ import path from "path";
 import { randomBytes } from "crypto";
 import { resolveInstanceDbPath, assertInstanceProvisionedAtOpen } from "./instance.js";
 import { DB_FILENAME } from "./resolve-instance.js";
+import { log } from "./logger.js";
+
+/**
+ * ADR-0056 G-c2a (ruling ff85f056 point 4): sync the vault's FOLDER after a rename, so the rename itself survives a
+ * power cut. Without it, a saved new hash (a mint at FULL) could meet a lost rename: the old token file, which no longer
+ * authenticates, and an agent locked out. POSIX only (a directory cannot be opened for a sync on Windows).
+ * A failed folder sync is ONE warning, never a throw: the file is in place, and a throw would make spawn roll back and
+ * leave it. Limit, named: a cut between a commit and its rename still leaves the two apart, but then nobody was told
+ * "done" yet.
+ * Ruling e799d2f3 A3: a folder the write CREATES (the instance's agents/, or each missing component outside an
+ * instance) is not in its parent on disk until the PARENT is synced, so its parent is synced right after it is made
+ * ("created"), with the same policy.
+ */
+async function syncFolder(dir: string, after: "rename" | "created"): Promise<void> {
+  if (process.platform === "win32") return;
+  try {
+    const fh = await fs.promises.open(dir, fs.constants.O_RDONLY);
+    try {
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? "error";
+    try {
+      log.warn(
+        after === "rename"
+          ? `[vault] the token folder could not be synced after the rename (${code}): the file is in place; a power cut could still lose the rename`
+          : `[vault] the folder above a token folder just created could not be synced (${code}): the new folder is made; a power cut could still lose it`,
+      );
+    } catch {
+      /* the logger failed: the file or folder is in place */
+    }
+  }
+}
 
 /** The temp file's name for a token write (random); TESTS ONLY can fix it (to plant something at it). */
 let tempNameForTests: ((agentName: string) => string) | null = null;
@@ -77,20 +112,25 @@ async function mkdirOneAtATime(dir: string): Promise<void> {
     }
   }
   for (const p of missing) {
+    let made = false;
     try {
       await fs.promises.mkdir(p, { mode: 0o700 });
+      made = true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
     }
     const st = await fs.promises.lstat(p);
     if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`the agent vault component ${path.basename(p)} is not a real directory (a link or another type): refusing to write through it`);
+    // ADR-0056 G-c2a (ruling e799d2f3 A3): a folder WE made is in its parent on disk only once the parent is synced.
+    if (made) await syncFolder(path.dirname(p), "created");
   }
 }
 
 /** Pluggable credential vault interface. v2.9+ may add Keychain / Vault impls. */
 export interface TokenStore {
   read(agentName: string): Promise<string | null>;
-  write(agentName: string, token: string): Promise<void>;
+  /** `stillOurs` (FileTokenStore: ruling ae878117 A3): asked right before the rename; an explicit false = not placed. */
+  write(agentName: string, token: string, stillOurs?: () => boolean): Promise<boolean | void>;
   delete(agentName: string): Promise<void>;
 }
 
@@ -202,8 +242,14 @@ export class FileTokenStore implements TokenStore {
    * no-op; the parent dir under `%USERPROFILE%` already inherits a user-
    * restricted ACL by default (documented in SECURITY.md). v2.9+ Windows
    * Credential Manager helper will move beyond profile-dir defaults.
+   *
+   * ADR-0056 G-c1 (ruling ae878117 A3): `stillOurs`, given (spawn_agent only), is asked synchronously once the temp file
+   * is written, synced and closed, and the rename follows synchronously, nothing awaited between: no other code of THIS
+   * daemon can register the name again and write its file in between. false = our temp file is removed, the target is
+   * untouched, and the write returns false. Throwing = a failed write (temp file removed). The limit left: a writer in
+   * ANOTHER process between the check and the rename. Without `stillOurs`, the write is as before. True: the file is placed.
    */
-  async write(agentName: string, token: string): Promise<void> {
+  async write(agentName: string, token: string, stillOurs?: () => boolean): Promise<boolean> {
     if (!TOKEN_SHAPE_RE.test(token)) {
       throw new Error(
         `TokenStore.write: token shape invalid for "${agentName}" — must match /^[A-Za-z0-9_=.-]{8,128}$/`
@@ -216,13 +262,18 @@ export class FileTokenStore implements TokenStore {
     // agents/ directory BELOW it is created, one component, never through a link: never `mkdir -p` from above.
     const instanceDir = assertInstanceProvisionedAtOpen(path.join(path.dirname(dir), DB_FILENAME));
     if (instanceDir !== null) {
+      let made = false;
       try {
         await fs.promises.mkdir(dir, { mode: 0o700 });
+        made = true;
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
       }
       const st = await fs.promises.lstat(dir);
       if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`the agent vault ${dir} is not a real directory (a link or another type): refusing to write through it`);
+      // ADR-0056 G-c2a (ruling e799d2f3 A3): agents/, made by this write, is in the instance folder on disk only once
+      // that folder is synced.
+      if (made) await syncFolder(path.dirname(dir), "created");
     } else {
       // Outside the instance layout (the legacy flat home, a test vault): the missing components are created ONE AT A
       // TIME from the nearest existing ancestor, each a real directory (never a recursive mkdir, never through a link).
@@ -247,7 +298,19 @@ export class FileTokenStore implements TokenStore {
       } finally {
         await fh.close();
       }
-      await fs.promises.rename(tmp, target);
+      if (stillOurs) {
+        if (!stillOurs()) {
+          fs.unlinkSync(tmp);
+          created = false;
+          return false;
+        }
+        fs.renameSync(tmp, target);
+      } else {
+        await fs.promises.rename(tmp, target);
+      }
+      created = false; // renamed: the temp name is gone, and the file in place is never removed below
+      await syncFolder(dir, "rename");
+      return true;
     } catch (err) {
       // Our own temp file only: never a name we did not create.
       if (created) {
@@ -270,6 +333,17 @@ export class FileTokenStore implements TokenStore {
       if (code === "ENOENT") return;
       throw err;
     }
+  }
+
+  /**
+   * ADR-0056 G-c1 (ruling 7c99584c C): delete the token file ONLY while it still holds `token`, read, compared and
+   * unlinked synchronously in one step (no other code of this process runs between). The vault is keyed by name: a plain
+   * delete would remove the token of another agent registered under the same name since. true: our file was deleted.
+   */
+  deleteIfHoldsSync(agentName: string, token: string): boolean {
+    if (this.readSync(agentName) !== token) return false;
+    this.deleteSync(agentName);
+    return true;
   }
 
   /**

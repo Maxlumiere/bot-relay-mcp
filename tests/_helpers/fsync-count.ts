@@ -24,9 +24,10 @@
  * Events are assigned to a workload's WINDOW by strace's wall-clock stamp (CLOCK_REALTIME, the clock Date.now() reads).
  *
  * THE RULE (pre-registered), two-sided against tests/fixtures/fsync-count-baseline.json: commits EXACTLY the baseline;
- * WAL frames inside the baseline's band; non-checkpoint fsyncs EXACTLY 0; |checkpoints - frames/1000| <= 1;
- * over the whole run, |total checkpoints - total frames/1000| <= 1. A decrease is red too. The baseline moves only in
- * its own commit, with a reason.
+ * WAL frames inside the baseline's band; non-checkpoint fsyncs EXACTLY 0. A decrease is red too. The baseline moves only
+ * in its own commit, with a reason. The checkpoint CADENCE (ruling a0db6719, in place of "one per 1000 frames") is
+ * cadenceVerdict's: no checkpoint starts with the -wal under the worker's threshold; per window at most one per tick + 1;
+ * over the whole run at least one complete checkpoint per 1000 frames.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -140,6 +141,16 @@ export interface Counts {
   fsyncs: { checkpointWal: number; checkpointDb: number; walRestart: number; nonCheckpoint: number; barrier: number; partialCheckpoint: number };
   /** The fsyncs (any label) the daemon's MAIN thread ran, by label (counted only when the main thread's tid is known). */
   mainThread: { total: number; checkpoint: number; walRestart: number; nonCheckpoint: number; barrier: number };
+  /**
+   * Ruling a0db6719 rule 1: each checkpoint that STARTS in the window (complete or partial: its -wal fsync), with the
+   * -wal's size at that point as the trace gives it (walSizeAt), or null when the trace cannot give it.
+   */
+  checkpointStarts: Array<WalSize | null>;
+}
+/** The -wal's size at a point of the trace: the furthest end of a WAL write since the last WAL header write, and the page size that header names. */
+export interface WalSize {
+  walBytes: number;
+  pageSize: number;
 }
 export type Label = "frame" | "commit-frame" | "wal-header" | "checkpoint-wal" | "checkpoint-db" | "wal-restart" | "non-checkpoint" | "barrier-sync" | "partial-checkpoint" | "write";
 
@@ -149,7 +160,40 @@ export const emptyCounts = (): Counts => ({
   checkpoints: 0,
   fsyncs: { checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0, barrier: 0, partialCheckpoint: 0 },
   mainThread: { total: 0, checkpoint: 0, walRestart: 0, nonCheckpoint: 0, barrier: 0 },
+  checkpointStarts: [],
 });
+
+/** The page size a WAL header names (bytes 8-11, big-endian; READ in wal.c's header layout), or null when it is not one. */
+export function walHeaderPageSize(head: Buffer | undefined): number | null {
+  if (head === undefined || head.length < 12) return null;
+  const n = head.readUInt32BE(8);
+  return n >= 512 && n <= 65_536 && (n & (n - 1)) === 0 ? n : null;
+}
+
+/**
+ * Ruling a0db6719 rule 1: the -wal's size before each event, read from the trace as the worker measures it. The worker
+ * stats the FILE; with journal_size_limit = 0 the first commit after a WAL header write cuts the file to the frames
+ * written since (READ, wal.c sqlite3WalFrames), so the size is the furthest end of a WAL write since the last header
+ * write. Null before any header write, and after a WAL write whose offset the trace does not give (until the next
+ * header): the size is then unknown, never guessed.
+ */
+export function walSizes(events: readonly FsEvent[], labels: readonly Label[]): Array<WalSize | null> {
+  const out: Array<WalSize | null> = [];
+  let end: number | null = null;
+  let pageSize: number | null = null;
+  events.forEach((e, i) => {
+    out.push(end !== null && pageSize !== null ? { walBytes: end, pageSize } : null);
+    if (e.file !== "wal" || e.barrier || SYNCS.has(e.call)) return;
+    if (labels[i] === "wal-header") {
+      end = WAL_HEADER;
+      pageSize = walHeaderPageSize(e.head);
+      return;
+    }
+    if (end === null) return;
+    end = e.off === undefined || e.len === undefined ? null : Math.max(end, e.off + e.len);
+  });
+  return out;
+}
 
 /**
  * Labels every event of the stream, in strace's order (the classification looks ahead to the next relay-file event,
@@ -242,8 +286,10 @@ function labelSequence(events: readonly FsEvent[], partials: boolean): Label[] {
 /** Counts the labelled events whose stamp is inside [from, to] (seconds). */
 export function countWindow(events: readonly FsEvent[], labels: readonly Label[], from: number, to: number, mainTid?: number): Counts {
   const c = emptyCounts();
+  const sizes = walSizes(events, labels); // over the WHOLE stream: a window's first checkpoint has its size from before it
   events.forEach((e, i) => {
     if (e.t < from || e.t > to) return;
+    if (labels[i] === "checkpoint-wal" || labels[i] === "partial-checkpoint") c.checkpointStarts.push(sizes[i]);
     if (mainTid !== undefined && e.pid === mainTid && SYNCS.has(e.call)) {
       c.mainThread.total++;
       const l = labels[i];
@@ -307,33 +353,56 @@ export function countVerdict(measured: Record<string, Counts>, baseline: Baselin
     }
     if (c.commits !== b.commits) out.push(`${name}: ${c.commits} commits, the baseline is exactly ${b.commits} (${c.commits > b.commits ? "MORE" : "FEWER"})`);
     if (c.frames < b.frames.min || c.frames > b.frames.max) out.push(`${name}: ${c.frames} WAL frames, outside the baseline band [${b.frames.min}, ${b.frames.max}] (${c.frames > b.frames.max ? "MORE" : "FEWER"})`);
-    // Ruling b23e8ac3: partial checkpoints (the worker's PASSIVE stopped short) at most one more than the complete ones.
-    if (c.fsyncs.partialCheckpoint > c.checkpoints + 1) out.push(`${name}: ${c.fsyncs.partialCheckpoint} partial checkpoint(s), more than the ${c.checkpoints} complete one(s) + 1`);
     if (c.fsyncs.nonCheckpoint !== 0) out.push(`${name}: ${c.fsyncs.nonCheckpoint} non-checkpoint fsync(s), must be exactly 0 (an fsync outside a checkpoint: e.g. synchronous=FULL)`);
-    if (Math.abs(c.checkpoints - c.frames / AUTOCHECKPOINT_FRAMES) > 1) {
-      out.push(`${name}: ${c.checkpoints} checkpoint(s) for ${c.frames} WAL frames, inconsistent with one per ${AUTOCHECKPOINT_FRAMES} frames (|${c.checkpoints} - ${(c.frames / AUTOCHECKPOINT_FRAMES).toFixed(2)}| > 1)`);
-    }
-  }
-  // Each window may be one off, so a trigger that adds one checkpoint to EVERY window shows in the total only.
-  const windows = Object.values(measured);
-  const checkpoints = windows.reduce((n, c) => n + c.checkpoints, 0);
-  const frames = windows.reduce((n, c) => n + c.frames, 0);
-  if (Math.abs(checkpoints - frames / AUTOCHECKPOINT_FRAMES) > 1) {
-    out.push(`whole run: ${checkpoints} checkpoint(s) in all for ${frames} WAL frames, not one per ${AUTOCHECKPOINT_FRAMES} frames (|${checkpoints} - ${(frames / AUTOCHECKPOINT_FRAMES).toFixed(2)}| > 1)`);
   }
   return out;
 }
 
 /**
- * The CADENCE rules of countVerdict (ruling 11e9fcb4, amended d54b3dad/c6883a9c): the partial-checkpoint bound, the
- * checkpoint-consistency rule and the whole run's total. A period trigger is caught by one or another, never reliably by the same one
- * (MEASURED over 4 live runs), so the period-50 known-bad requires at least ONE of them, never a commits/frames reason
- * alone. Each is guarded by its own unit rows, so the OR cannot hide a dead rule.
+ * THE CADENCE RULES (ruling a0db6719), pure. They replace "one checkpoint per 1000 frames" (per window and over the whole
+ * run) and the partial-checkpoint bound: past the threshold the worker checkpoints again on every tick until a writer
+ * restarts the WAL, and under steady load that restart may not come, so a long window can rightly hold many.
+ *   1. No checkpoint, complete or partial, STARTS with the -wal under the worker's threshold (thresholdPages pages of
+ *      the page size the WAL header names; the size: walSizes). Red by name with the smallest size seen; a start whose
+ *      size the trace cannot give is red too.
+ *   2. Per window, complete + partial checkpoints at most ceil(seconds / tick) + 1, the tick the worker's own.
+ *   3. Over the whole run, complete checkpoints at least floor(frames / 1000).
+ * A window with no length has no ceiling, and is red.
+ */
+export function cadenceVerdict(measured: Record<string, Counts>, windowSecs: Record<string, number>, cfg: { tickMs: number; thresholdPages: number } = CHECKPOINT_WORKER_DEFAULTS): string[] {
+  const out: string[] = [];
+  for (const [name, c] of Object.entries(measured)) {
+    const unknown = c.checkpointStarts.filter((s) => s === null).length;
+    if (unknown > 0) out.push(`${name}: ${unknown} checkpoint start(s) whose -wal size the trace cannot give (no WAL header write before it, or a WAL write with no offset)`);
+    const under = c.checkpointStarts.filter((s): s is WalSize => s !== null && s.walBytes < cfg.thresholdPages * s.pageSize);
+    if (under.length > 0) {
+      const least = under.reduce((a, b) => (b.walBytes < a.walBytes ? b : a));
+      out.push(`${name}: ${under.length} checkpoint(s) started with the -wal under the threshold (smallest ${least.walBytes} bytes; the threshold is ${cfg.thresholdPages} pages = ${cfg.thresholdPages * least.pageSize} bytes)`);
+    }
+    const secs = windowSecs[name];
+    const started = c.checkpoints + c.fsyncs.partialCheckpoint;
+    if (secs === undefined) out.push(`${name}: no window length, so no checkpoint ceiling`);
+    else {
+      const ceiling = Math.ceil((secs * 1000) / cfg.tickMs) + 1;
+      if (started > ceiling) out.push(`${name}: ${started} checkpoints (${c.checkpoints} complete + ${c.fsyncs.partialCheckpoint} partial) in ${secs.toFixed(2)} s, over the ceiling ${ceiling} (one per ${cfg.tickMs} ms tick + 1)`);
+    }
+  }
+  const windows = Object.values(measured);
+  const complete = windows.reduce((n, c) => n + c.checkpoints, 0);
+  const frames = windows.reduce((n, c) => n + c.frames, 0);
+  const floor = Math.floor(frames / AUTOCHECKPOINT_FRAMES);
+  if (complete < floor) out.push(`whole run: ${complete} complete checkpoint(s) for ${frames} WAL frames, fewer than floor(${frames} / ${AUTOCHECKPOINT_FRAMES}) = ${floor}`);
+  return out;
+}
+
+/**
+ * The CADENCE rules by name (ruling a0db6719): which of cadenceVerdict's rules a reason is. The period-50 and
+ * autocheckpoint-100 known-bads must be red by rule 1, the threshold; each rule has its own unit rows.
  */
 export const CADENCE_RULES: ReadonlyArray<{ name: string; re: RegExp }> = [
-  { name: "the partial-checkpoint bound", re: /: \d+ partial checkpoint\(s\), more than the \d+ complete one\(s\) \+ 1$/ },
-  { name: "checkpoint consistency", re: /: \d+ checkpoint\(s\) for \d+ WAL frames, inconsistent with one per \d+ frames/ },
-  { name: "the whole run's checkpoint total", re: /^whole run: \d+ checkpoint\(s\) in all for \d+ WAL frames, not one per \d+ frames/ },
+  { name: "the threshold", re: /: \d+ checkpoint\(s\) started with the -wal under the threshold \(smallest \d+ bytes/ },
+  { name: "the ceiling per window", re: /: \d+ checkpoints \(\d+ complete \+ \d+ partial\) in [\d.]+ s, over the ceiling \d+/ },
+  { name: "the whole run's floor", re: /^whole run: \d+ complete checkpoint\(s\) for \d+ WAL frames, fewer than floor/ },
 ];
 export function cadenceReasons(reasons: readonly string[]): Array<{ rule: string; reason: string }> {
   return reasons.flatMap((reason) => CADENCE_RULES.filter((r) => r.re.test(reason)).map((r) => ({ rule: r.name, reason })));
@@ -369,23 +438,78 @@ export function mainThreadVerdict(measured: Record<string, Counts>, workerEmptie
 }
 
 /**
- * THE BARRIER ROW (ADR-0056 PR-A; the spec's re-baseline: barrier syncs off the main thread, at most 1/s plus 1 per
- * coalesced batch), pure. The count bar's workloads make no effect wait on the barrier, so its only syncs are the
- * 1/s catch-up: per window at most ceil(seconds) + 1, and none on the main thread.
+ * How a window's barrier syncs are judged (ADR-0056 G-c1, ruling b5f4bad1 (a) 1):
+ * - "serial": calls one after another that each answer only after their save. Each answer needs a sync that began
+ *   after its commit, so at least one sync per call; at most commits + ceil(seconds) + 1.
+ * - "burst": calls at once (or bursts one after another) whose answers wait for their save. A sync covers every commit
+ *   before it began, so at least 1; at most commits + ceil(seconds) + 1.
+ * - "catch-up": the wrong-token windows (b) and (c): no answer of theirs waits, so only the 1/s catch-up syncs, at
+ *   most ceil(seconds) + 1 (unchanged).
  */
-export function barrierVerdict(measured: Record<string, Counts>, windowSecs: Record<string, number>): string[] {
+export type BarrierKind = "serial" | "burst" | "catch-up";
+export function barrierKind(w: Workload): BarrierKind {
+  if (w.wrongToken) return "catch-up";
+  return w.burst || w.burstsOf !== undefined ? "burst" : "serial";
+}
+
+/**
+ * THE BARRIER ROW (ADR-0056 PR-A; G-c1's rules per kind, ruling b5f4bad1 (a) 1), pure: each window's barrier syncs
+ * within its kind's floor and ceiling (barrierKind), and none on the main thread. A window with no length, or with no
+ * workload of its name, is red: its rule cannot be read.
+ */
+export function barrierVerdict(measured: Record<string, Counts>, windowSecs: Record<string, number>, workloads: readonly Workload[] = WORKLOADS): string[] {
   const out: string[] = [];
   for (const [name, c] of Object.entries(measured)) {
     const secs = windowSecs[name];
-    if (secs === undefined) {
-      out.push(`${name}: no window length`);
-      continue;
+    const w = workloads.find((x) => x.name === name);
+    if (secs === undefined) out.push(`${name}: no window length`);
+    else if (!w) out.push(`${name}: no workload of that name, so no barrier rule`);
+    else {
+      const syncs = c.fsyncs.barrier;
+      const catchUp = Math.ceil(secs) + 1;
+      const kind = barrierKind(w);
+      if (kind === "catch-up") {
+        if (syncs > catchUp) out.push(`${name}: ${syncs} barrier syncs in ${secs.toFixed(2)} s, over the catch-up ceiling ${catchUp} (1/s + 1)`);
+      } else {
+        const floor = kind === "serial" ? w.n : 1;
+        const ceiling = c.commits + catchUp;
+        if (syncs < floor) {
+          const why = kind === "serial" ? "one per call: each answer waits for a sync that began after its commit" : "the burst's answers wait for one";
+          out.push(`${name}: ${syncs} barrier syncs for ${w.n} ${kind} calls, at least ${floor} (${why})`);
+        }
+        if (syncs > ceiling) out.push(`${name}: ${syncs} barrier syncs in ${secs.toFixed(2)} s, over the ${kind} ceiling ${ceiling} (${c.commits} commits + ${catchUp}, 1/s + 1)`);
+      }
     }
-    const ceiling = Math.ceil(secs) + 1;
-    if (c.fsyncs.barrier > ceiling) out.push(`${name}: ${c.fsyncs.barrier} barrier syncs in ${secs.toFixed(2)} s, over the catch-up ceiling ${ceiling} (1/s + 1)`);
     if (c.mainThread.barrier !== 0) out.push(`${name}: ${c.mainThread.barrier} barrier sync(s) on the MAIN thread, must be 0`);
   }
   return out;
+}
+
+/** What one window's answers were: how many, each HTTP status (or "no answer (<error>)") with its count, and how many said SAVE_NOT_CONFIRMED. */
+export interface AnswerTally {
+  total: number;
+  statuses: Record<string, number>;
+  saveNotConfirmed: number;
+}
+/**
+ * THE ANSWER ROW (ruling b5f4bad1 (a) 0), pure: every answer of every window is HTTP 200 and none says
+ * SAVE_NOT_CONFIRMED. Each other status, and each SAVE_NOT_CONFIRMED, is red by name with its count: a refused call did
+ * nothing, so without this row it shows only as fewer commits.
+ */
+export function answerVerdict(answers: Record<string, AnswerTally>): string[] {
+  const out: string[] = [];
+  for (const [name, a] of Object.entries(answers)) {
+    for (const [status, count] of Object.entries(a.statuses)) {
+      if (status !== "200") out.push(`${name}: ${count} of ${a.total} answer(s) ${/^\d+$/.test(status) ? `HTTP ${status}` : status}, every answer must be HTTP 200`);
+    }
+    if (a.saveNotConfirmed !== 0) out.push(`${name}: ${a.saveNotConfirmed} of ${a.total} answer(s) SAVE_NOT_CONFIRMED, every save must be confirmed`);
+  }
+  return out;
+}
+/** One line per window: its answers' statuses (the CI log shows them, red or green). */
+export function answerLine(name: string, a: AnswerTally): string {
+  const statuses = Object.entries(a.statuses).map(([s, n]) => `${s} x${n}`).join(", ") || "none";
+  return `FSYNC-COUNT answers ${name} | ${a.total} answer(s): ${statuses} | SAVE_NOT_CONFIRMED ${a.saveNotConfirmed}`;
 }
 
 /**
@@ -416,7 +540,13 @@ export function frameBand(runs: readonly number[]): { min: number; max: number }
 }
 
 export function countLine(name: string, c: Counts): string {
-  return `FSYNC-COUNT ${name} | commits ${c.commits} | WAL frames ${c.frames} | checkpoints ${c.checkpoints} | fsyncs: checkpoint -wal ${c.fsyncs.checkpointWal}, checkpoint db ${c.fsyncs.checkpointDb}, WAL restart ${c.fsyncs.walRestart}, partial ${c.fsyncs.partialCheckpoint}, non-checkpoint ${c.fsyncs.nonCheckpoint}, barrier ${c.fsyncs.barrier} | main thread: ${c.mainThread.total} (checkpoint ${c.mainThread.checkpoint}, WAL restart ${c.mainThread.walRestart}, non-checkpoint ${c.mainThread.nonCheckpoint}, barrier ${c.mainThread.barrier})`;
+  return `FSYNC-COUNT ${name} | commits ${c.commits} | WAL frames ${c.frames} | checkpoints ${c.checkpoints} | fsyncs: checkpoint -wal ${c.fsyncs.checkpointWal}, checkpoint db ${c.fsyncs.checkpointDb}, WAL restart ${c.fsyncs.walRestart}, partial ${c.fsyncs.partialCheckpoint}, non-checkpoint ${c.fsyncs.nonCheckpoint}, barrier ${c.fsyncs.barrier} | main thread: ${c.mainThread.total} (checkpoint ${c.mainThread.checkpoint}, WAL restart ${c.mainThread.walRestart}, non-checkpoint ${c.mainThread.nonCheckpoint}, barrier ${c.mainThread.barrier}) | ${startsText(c.checkpointStarts)}`;
+}
+/** The checkpoint starts' -wal sizes for a count line (ruling a0db6719 rule 1): how many, the smallest, how many unknown. */
+function startsText(starts: ReadonlyArray<WalSize | null>): string {
+  const known = starts.filter((s): s is WalSize => s !== null).map((s) => s.walBytes);
+  const unknown = starts.length - known.length;
+  return `checkpoint starts ${starts.length}${known.length ? `, smallest -wal ${Math.min(...known)} bytes` : ""}${unknown ? `, ${unknown} of unknown size` : ""}`;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -431,6 +561,11 @@ export interface Workload {
   /** A fresh wrong token on every call. */
   wrongToken?: boolean;
   burst?: boolean;
+  /**
+   * The `n` calls as bursts of this many, one burst after another (ruling b5f4bad1 (a) 2: the every-fsync-held row's
+   * x200, whose serial calls would each wait 1.5 s). Judged by the burst rule (barrierKind).
+   */
+  burstsOf?: number;
 }
 /** The write-behind audit flushes AUTH_REJECTION_FLUSH_MS (1 s) after a refusal: the settle covers it with a margin. */
 export const SETTLE_MS = 2_000;
@@ -498,6 +633,12 @@ export const WORKLOADS: readonly Workload[] = [
   { name: "(c) wrong token, get_messages x20", n: 20, tool: "get_messages", args: { agent_name: "count-c" }, wrongToken: true, burst: true },
   { name: "control x200 serial", n: 200, tool: "register_agent", args: {} },
 ];
+/**
+ * Ruling b5f4bad1 (a) 2: the every-fsync-held row's workloads. With each fsync held 1.5 s, x200 serial would take 300 s
+ * and more (each answer waits for its own sync), so there it runs as 10 bursts of 20: still 200 commits, under the
+ * same window name and so the same baseline band, judged by the burst rule.
+ */
+export const HELD_WORKLOADS: readonly Workload[] = WORKLOADS.map((w) => (w.name === "control x200 serial" ? { ...w, burstsOf: 20 } : w));
 
 /** The known-bad injections (tests/_helpers/fsync-count-preload.mjs), into the daemon's OWN connection. */
 export type KnownBad = "extra-commit" | "full" | "autocheckpoint-100" | "period-50" | "barrier-spin";
@@ -522,6 +663,8 @@ export interface LiveRun {
   windowsAt: TraceWindow[];
   /** The daemon's stderr (its last STDERR_TAIL bytes): a known-bad row's proof that its injection landed. */
   daemonStderr: string;
+  /** Each workload window's answers (ruling b5f4bad1 (a) 0): judged by answerVerdict. */
+  answers: Record<string, AnswerTally>;
 }
 
 /** The distinct `-wal` paths written under `root` in a strace stream (writes only: any write call names it). */
@@ -595,13 +738,27 @@ async function liveRunIn(root: string, opts: LiveRunOptions): Promise<LiveRun> {
     env,
     wrapper: { program: "strace", args: ["-f", "-q", "-ttt", "-y", "-xx", "-s", "32", "--kill-on-exit", "-e", `trace=${TRACED_CALLS.join(",")}`, ...inject, "-o", trace] },
   });
-  const rpc = (tool: string, args: Record<string, unknown>, token?: string) =>
-    fetch(`${d.baseUrl}/mcp`, {
+  // Ruling b5f4bad1 (a) 0: every answer is looked at, its status and whether it says SAVE_NOT_CONFIRMED, counted in the
+  // window it belongs to. A call with no answer at all (a timeout, a reset) is counted by its error's name.
+  const answers: Record<string, AnswerTally> = {};
+  let tally: AnswerTally | null = null;
+  const count = (t: AnswerTally | null, status: string, text: string) => {
+    if (!t) return;
+    t.total++;
+    t.statuses[status] = (t.statuses[status] ?? 0) + 1;
+    if (text.includes("SAVE_NOT_CONFIRMED")) t.saveNotConfirmed++;
+  };
+  const rpc = (tool: string, args: Record<string, unknown>, token?: string): Promise<void> => {
+    const t = tally;
+    return fetch(`${d.baseUrl}/mcp`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(token ? { "X-Agent-Token": token } : {}) },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: args } }),
       signal: AbortSignal.timeout(10_000),
-    }).then((r) => r.text());
+    })
+      .then(async (r) => count(t, String(r.status), await r.text()))
+      .catch((e: unknown) => count(t, `no answer (${e instanceof Error ? e.name : "error"})`, ""));
+  };
   const windows: Array<{ name: string; from: number; to: number }> = [];
   let stop = "";
   const mainTid = tracedPid(d.child);
@@ -631,8 +788,12 @@ async function liveRunIn(root: string, opts: LiveRunOptions): Promise<LiveRun> {
       opts.onWindow?.(w.name);
       const from = Date.now() / 1000;
       const tok = (i: number) => (w.wrongToken ? `wrong-${i}-${Math.random().toString(36).slice(2)}` : undefined);
-      if (w.burst) await Promise.all(Array.from({ length: w.n }, (_, i) => rpc(w.tool, w.args, tok(i))));
+      tally = answers[w.name] = { total: 0, statuses: {}, saveNotConfirmed: 0 };
+      const burst = (from: number, k: number) => Promise.all(Array.from({ length: k }, (_, i) => rpc(w.tool, w.args, tok(from + i))));
+      if (w.burstsOf !== undefined) for (let i = 0; i < w.n; i += w.burstsOf) await burst(i, Math.min(w.burstsOf, w.n - i));
+      else if (w.burst) await burst(0, w.n);
       else for (let i = 0; i < w.n; i++) await rpc(w.tool, w.args, tok(i));
+      tally = null;
       windows.push({ name: w.name, from, to: await endWindow(w.name) });
     }
   } finally {
@@ -654,7 +815,7 @@ async function liveRunIn(root: string, opts: LiveRunOptions): Promise<LiveRun> {
   const lines = fs.readFileSync(trace, "utf8").split("\n");
   const analysed = analyzeTrace(lines, fs.realpathSync(root), windows, stop, dbPath, mainTid ?? undefined);
   const windowSecs = Object.fromEntries(windows.filter((w) => w.name !== "(idle)").map((w) => [w.name, w.to - w.from]));
-  return { ...analysed, stop, mainTid, workerEmptied: workerEmptiedFromLog(d.stderr()), windowSecs, windowsAt: windows, daemonStderr: d.stderr() };
+  return { ...analysed, stop, mainTid, workerEmptied: workerEmptiedFromLog(d.stderr()), windowSecs, windowsAt: windows, daemonStderr: d.stderr(), answers };
 }
 
 /** A workload's window on the trace's clock (seconds since the epoch). */
@@ -668,7 +829,7 @@ export interface TraceWindow {
  * The trace → each window's counts. Pure (a row feeds it lines). `stop` is how the traced daemon ended (liveRun's
  * reading); `configured` is RELAY_DB_PATH, named in a fault only.
  */
-export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid" | "workerEmptied" | "windowSecs" | "windowsAt" | "daemonStderr"> {
+export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid" | "workerEmptied" | "windowSecs" | "windowsAt" | "daemonStderr" | "answers"> {
   const fault = (why: string): never => {
     throw new Error(`INSTRUMENT FAULT (fsync-count): ${why}`);
   };
