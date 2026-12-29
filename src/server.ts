@@ -16,6 +16,7 @@ import {
   UnsubscribeRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { guarded } from "./public-error.js";
+import { answerAfterSave, NothingLaunchedError, nothingLaunchedResult, runRefused, SaveNotConfirmedError, saveNotConfirmedMcpError, saveNotConfirmedResult } from "./answer-after-save.js";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import {
   RegisterAgentSchema,
@@ -266,9 +267,10 @@ function schemaCallerKeys(schema: unknown): Set<string> {
  * drift between the two eras.
  */
 export interface ToolDispatch {
-  listTools(): Promise<{ tools: Array<{ name: string; [key: string]: unknown }> }>;
+  /** `extra.signal`: the SDK's cancel signal for this request (v1 `extra.signal`, v2 `ctx.mcpReq.signal`). */
+  listTools(request?: unknown, extra?: { signal?: AbortSignal }): Promise<{ tools: Array<{ name: string; [key: string]: unknown }> }>;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  callTool(request: { params: { name: string; arguments?: any } }): Promise<any>;
+  callTool(request: { params: { name: string; arguments?: any } }, extra?: { signal?: AbortSignal }): Promise<any>;
 }
 
 /**
@@ -330,35 +332,85 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     if (typeof priorOnClose === "function") priorOnClose();
   };
 
+  /**
+   * A call's OWN store (item 8 review R1 P2): only the REQUEST'S INPUTS are copied (an allowlist: a field added later is
+   * call-local unless listed here); everything a call records for itself starts empty. With no request store, the
+   * server's own transport (ruling 1edfabe5 addition 3: `opts.transport ?? "stdio"`, never a plain "stdio": an HTTP call
+   * that arrives without a context must not count as local; src/remote-privilege.ts fails closed on exactly this).
+   * One helper for callTool and answered(), so the two can never drift.
+   */
+  const ownStore = (): RequestContext => {
+    const existingStore = requestContext.getStore();
+    return existingStore
+      ? {
+          transport: existingStore.transport,
+          sourceIp: existingStore.sourceIp,
+          authenticated: existingStore.authenticated,
+          pureLoopback: existingStore.pureLoopback,
+          headerAgentToken: existingStore.headerAgentToken,
+          presentedSecret: existingStore.presentedSecret,
+          answerGone: existingStore.answerGone,
+        }
+      : { transport: opts.transport ?? ("stdio" as const) };
+  };
+
+  /**
+   * ADR-0056 G-c1 (ii) (ruling 1edfabe5): an MCP request handler other than tools/call. It runs in a store of its own
+   * (on stdio these handlers ran in none, so their statements were never marked), and its answer, returned or thrown,
+   * leaves only after its save (answerAfterSave). A save not confirmed: an McpError with SAVE_NOT_CONFIRMED and a ref.
+   * guarded() outside it: a non-client-facing fault is still one ref and one log line.
+   */
+  function answered<Req, R>(where: string, handler: (request: Req, extra?: { signal?: AbortSignal }) => R | Promise<R>) {
+    return guarded(where, async (request: Req, extra?: { signal?: AbortSignal }): Promise<R> => {
+      const store = ownStore();
+      return requestContext.run(store, async () => {
+        let outcome: { ok: true; value: R } | { ok: false; err: unknown };
+        try {
+          outcome = { ok: true, value: await handler(request, extra) };
+        } catch (err) {
+          outcome = { ok: false, err };
+        }
+        try {
+          await answerAfterSave(store, { where, signal: extra?.signal });
+        } catch (e) {
+          if (e instanceof SaveNotConfirmedError) throw saveNotConfirmedMcpError(e);
+          throw e;
+        }
+        if (!outcome.ok) throw outcome.err;
+        return outcome.value;
+      });
+    });
+  }
+
   // ADR-0052 PR2 (G2): the guard lives INSIDE listTools/callTool, because the dual-era door
-  // (src/transport/modern-door.ts) calls these two functions directly, not the registrations below. The registrations
-  // keep their own guarded(...) (the canary sweep's syntax pin); an McpError passes it unchanged, so one fault is still
-  // one ref and one log line.
-  const listTools = guarded("tools/list", async () => {
+  // (src/transport/modern-door.ts) calls these two functions directly, not the registrations below. ADR-0056 G-c1: so
+  // does the wait for the save (answered() here, (i) in callTool). An McpError passes guarded() unchanged, so one fault
+  // is still one ref and one log line.
+  const listTools = answered("tools/list", async () => {
     const { bundles, hidden } = resolveSurfaceShape();
     const all = ALL_TOOLS_DEFINITION;
     return {
       tools: all.filter((t) => isToolVisible(t.name, bundles, hidden)),
     };
   });
-  server.setRequestHandler(ListToolsRequestSchema, guarded("tools/list", () => listTools()));
+  server.setRequestHandler(ListToolsRequestSchema, guarded("tools/list", (request, extra) => listTools(request, { signal: extra.signal })));
 
   // v2.4.0 Part F.1 — MCP prompts. Pre-baked instruction templates
   // the client surfaces in a prompts menu. See src/mcp-prompts.ts.
-  server.setRequestHandler(ListPromptsRequestSchema, guarded("prompts/list", async () => {
+  server.setRequestHandler(ListPromptsRequestSchema, answered("prompts/list", async () => {
     return { prompts: listPrompts() };
   }));
-  server.setRequestHandler(GetPromptRequestSchema, guarded("prompts/get", async (request) => {
+  server.setRequestHandler(GetPromptRequestSchema, answered("prompts/get", async (request) => {
     const { name, arguments: args } = request.params;
     return getPrompt(name, args as Record<string, string> | undefined);
   }));
 
   // v2.4.0 Part F.2 — MCP resources. Read-only JSON data endpoints
   // the client can fetch via resources/read. See src/mcp-resources.ts.
-  server.setRequestHandler(ListResourcesRequestSchema, guarded("resources/list", async () => {
+  server.setRequestHandler(ListResourcesRequestSchema, answered("resources/list", async () => {
     return { resources: listResources() };
   }));
-  server.setRequestHandler(ReadResourceRequestSchema, guarded("resources/read", async (request) => {
+  server.setRequestHandler(ReadResourceRequestSchema, answered("resources/read", async (request) => {
     const { uri } = request.params;
     const content = readResource(uri);
     return {
@@ -377,7 +429,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
   // notifications/resources/updated for the given URI; unsubscribe drops
   // the binding. Server-instance is the unit of subscription because the
   // SDK scopes sendResourceUpdated to the transport bound to the Server.
-  server.setRequestHandler(SubscribeRequestSchema, guarded("resources/subscribe", async (request) => {
+  server.setRequestHandler(SubscribeRequestSchema, answered("resources/subscribe", async (request) => {
     const { uri } = request.params;
     // v2.7.0 — debug-level RPC-arrival trace. The semantic "subscriber
     // now registered" event surfaces at info via
@@ -387,7 +439,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     subscribeResource(uri, server);
     return {};
   }));
-  server.setRequestHandler(UnsubscribeRequestSchema, guarded("resources/unsubscribe", async (request) => {
+  server.setRequestHandler(UnsubscribeRequestSchema, answered("resources/unsubscribe", async (request) => {
     const { uri } = request.params;
     log.debug(`[broadcast-trace] resources/unsubscribe RPC arrived uri=${uri}`);
     unsubscribeResource(uri, server);
@@ -1518,8 +1570,24 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     return token ? "wrong_token" : "missing_token";
   }
 
+  /**
+   * v2.4.0 Part D.1 traffic capture, ADR-0056 G-c1 (ruling 1edfabe5): one line per answered dispatch, written only after
+   * the call's wait, with the answer callTool returns (the SAVE_NOT_CONFIRMED answer when its save was not confirmed; none for a cancelled call or one whose caller left). Off
+   * unless RELAY_RECORD_TRAFFIC is set. Never throws, so capture can't break a tool call.
+   */
+  const recordSent = (store: RequestContext, sent: unknown): void => {
+    const t = store.traffic;
+    if (!t) return;
+    store.traffic = undefined;
+    try {
+      recordCall({ tool: t.tool, args: t.args, response: sent, transport: store.transport, source_ip: store.sourceIp ?? null });
+    } catch {
+      /* already swallowed inside recordCall; belt-and-suspenders */
+    }
+  };
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const callTool = guarded("tools/call", async (request: { params: { name: string; arguments?: any } }): Promise<any> => {
+  const callTool = guarded("tools/call", async (request: { params: { name: string; arguments?: any } }, extra?: { signal?: AbortSignal }): Promise<any> => {
     // v2.1 Phase 4k: guarantee a per-call request-context store exists so
     // enforceAuth can record the resolved caller name and handlers that need
     // it for authz (e.g. handleGetTask's party-membership check) can read
@@ -1532,19 +1600,53 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     // them. So only the REQUEST'S INPUTS are copied (an allowlist: a field added later is call-local unless listed
     // here); everything a call records for itself (callerName, authVerdict, the verified hashes, the verified
     // health_check identity) starts empty, and no other call of the same request can read it.
-    const existingStore = requestContext.getStore();
-    const callStore: RequestContext = existingStore
-      ? {
-          transport: existingStore.transport,
-          sourceIp: existingStore.sourceIp,
-          authenticated: existingStore.authenticated,
-          pureLoopback: existingStore.pureLoopback,
-          headerAgentToken: existingStore.headerAgentToken,
-          presentedSecret: existingStore.presentedSecret,
-        }
-      : { transport: opts.transport ?? ("stdio" as const) };
+    const callStore = ownStore();
+    // The caller's cancel, for a wait inside a handler (spawn's before its vault write). The call's own store only.
+    if (extra?.signal) callStore.signal = extra.signal;
     try {
-      return await requestContext.run(callStore, () => runCall(request));
+      // ADR-0056 G-c1 (i) (ruling 1edfabe5): the answer, returned or THROWN (Q4), leaves only after the save of what this
+      // call's statements did, in the call's OWN store (the request's store is never marked by a tool call). The wait
+      // runs before the AuthStampBusy mapping below, so that answer waits too. A save not confirmed answers
+      // SAVE_NOT_CONFIRMED; a cancelled call's answer is one the SDK never sends.
+      return await requestContext.run(callStore, async () => {
+        let outcome: { ok: true; value: unknown } | { ok: false; err: unknown };
+        try {
+          outcome = { ok: true, value: await runCall(request) };
+        } catch (err) {
+          outcome = { ok: false, err };
+        }
+        // spawn's refusal before its launch is final (ruling 1edfabe5 Q3): answered as it is, never gated a second time.
+        if (!outcome.ok && outcome.err instanceof NothingLaunchedError) return nothingLaunchedResult(outcome.err);
+        try {
+          await answerAfterSave(callStore, { where: `tools/call ${String(request.params?.name)}`, signal: extra?.signal });
+        } catch (e) {
+          if (e instanceof SaveNotConfirmedError) {
+            // Q2 (b): nothing was delivered, so what the handler registered (the drain's restore) runs first.
+            runRefused(callStore, `tools/call ${String(request.params?.name)}`, `ref ${e.ref}`);
+            // Q1 (c): the tool's own next step, from the one table.
+            const refused = saveNotConfirmedResult(e, String(request.params?.name));
+            // A cancelled call's answer is never sent, and one whose caller has left (answerGone) is received by nobody:
+            // nothing to record (ruling ae878117 B).
+            if (e.code !== "cancelled" && !callStore.answerGone?.aborted) recordSent(callStore, refused);
+            return refused;
+          }
+          throw e;
+        }
+        // Ruling 7c99584c B1: the wait succeeded, but the HTTP response it was for has closed (a dropped session POST,
+        // the owner door's caller gone): nobody receives this answer. What the handler registered (the drain's restore)
+        // runs, nothing is recorded, and the outcome is returned to no one. On these two roads a disconnect is no cancel:
+        // nothing else is undone (a send stays sent, a spawn stays launched). The stateless and the modern /mcp road are
+        // different: there the library cancels the call itself on a drop (ruling ae878117 A1), and a spawn in its wait is
+        // rolled back.
+        if (callStore.answerGone?.aborted) {
+          runRefused(callStore, `tools/call ${String(request.params?.name)}`, "the caller left before the answer");
+          if (!outcome.ok) throw outcome.err;
+          return outcome.value;
+        }
+        if (!outcome.ok) throw outcome.err;
+        recordSent(callStore, outcome.value);
+        return outcome.value;
+      });
     } catch (err) {
       // Review round 1 (as ruled): the first-auth stamp stayed busy. It ran before any handler, in one transaction, so
       // nothing was done: the retryable CONCURRENT_UPDATE, for every tool. Classified by TYPE (only the stamp throws
@@ -1560,7 +1662,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
       throw err;
     }
   });
-  server.setRequestHandler(CallToolRequestSchema, guarded("tools/call", (request) => callTool(request)));
+  server.setRequestHandler(CallToolRequestSchema, guarded("tools/call", (request, extra) => callTool(request, { signal: extra.signal })));
 
   /**
    * PR-B (architect b11ef8ad, 6f35008c #5/#6): revalidate and the handler as ONE contiguous synchronous block.
@@ -1750,20 +1852,9 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
       const result = await authorizedDispatch(authVerdict!, name, args);
       const isError = (result as any).isError === true;
       logAudit(auditAgent(), name, summary, !isError, null, ctx.transport, { ...baseStructured, agent_name: auditAgent(), result: isError ? "error" : "success" });
-      // v2.4.0 Part D.1 — traffic capture. Off by default; enabled by
-      // RELAY_RECORD_TRAFFIC=<path>. Never throws; swallow failures so
-      // capture can't break a tool call.
-      try {
-        recordCall({
-          tool: name,
-          args,
-          response: result,
-          transport: ctx.transport,
-          source_ip: ctx.sourceIp ?? null,
-        });
-      } catch {
-        /* already swallowed inside recordCall; belt-and-suspenders */
-      }
+      // v2.4.0 Part D.1 — traffic capture (RELAY_RECORD_TRAFFIC). ADR-0056 G-c1: written by callTool AFTER its wait,
+      // with the answer it returns (ruling 1edfabe5); here only what to record is left on the call's own store.
+      ctx.traffic = { tool: name, args };
       return result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

@@ -90,7 +90,8 @@ async function mkdirOneAtATime(dir: string): Promise<void> {
 /** Pluggable credential vault interface. v2.9+ may add Keychain / Vault impls. */
 export interface TokenStore {
   read(agentName: string): Promise<string | null>;
-  write(agentName: string, token: string): Promise<void>;
+  /** `stillOurs` (FileTokenStore: ruling ae878117 A3): asked right before the rename; an explicit false = not placed. */
+  write(agentName: string, token: string, stillOurs?: () => boolean): Promise<boolean | void>;
   delete(agentName: string): Promise<void>;
 }
 
@@ -202,8 +203,14 @@ export class FileTokenStore implements TokenStore {
    * no-op; the parent dir under `%USERPROFILE%` already inherits a user-
    * restricted ACL by default (documented in SECURITY.md). v2.9+ Windows
    * Credential Manager helper will move beyond profile-dir defaults.
+   *
+   * ADR-0056 G-c1 (ruling ae878117 A3): `stillOurs`, given (spawn_agent only), is asked synchronously once the temp file
+   * is written, synced and closed, and the rename follows synchronously, nothing awaited between: no other code of THIS
+   * daemon can register the name again and write its file in between. false = our temp file is removed, the target is
+   * untouched, and the write returns false. Throwing = a failed write (temp file removed). The limit left: a writer in
+   * ANOTHER process between the check and the rename. Without `stillOurs`, the write is as before. True: the file is placed.
    */
-  async write(agentName: string, token: string): Promise<void> {
+  async write(agentName: string, token: string, stillOurs?: () => boolean): Promise<boolean> {
     if (!TOKEN_SHAPE_RE.test(token)) {
       throw new Error(
         `TokenStore.write: token shape invalid for "${agentName}" — must match /^[A-Za-z0-9_=.-]{8,128}$/`
@@ -247,7 +254,17 @@ export class FileTokenStore implements TokenStore {
       } finally {
         await fh.close();
       }
-      await fs.promises.rename(tmp, target);
+      if (stillOurs) {
+        if (!stillOurs()) {
+          fs.unlinkSync(tmp);
+          created = false;
+          return false;
+        }
+        fs.renameSync(tmp, target);
+      } else {
+        await fs.promises.rename(tmp, target);
+      }
+      return true;
     } catch (err) {
       // Our own temp file only: never a name we did not create.
       if (created) {
@@ -270,6 +287,17 @@ export class FileTokenStore implements TokenStore {
       if (code === "ENOENT") return;
       throw err;
     }
+  }
+
+  /**
+   * ADR-0056 G-c1 (ruling 7c99584c C): delete the token file ONLY while it still holds `token`, read, compared and
+   * unlinked synchronously in one step (no other code of this process runs between). The vault is keyed by name: a plain
+   * delete would remove the token of another agent registered under the same name since. true: our file was deleted.
+   */
+  deleteIfHoldsSync(agentName: string, token: string): boolean {
+    if (this.readSync(agentName) !== token) return false;
+    this.deleteSync(agentName);
+    return true;
   }
 
   /**

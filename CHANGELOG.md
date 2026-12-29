@@ -149,6 +149,70 @@
   longer drop what an earlier attempt got: after no answer, or an answer after which the row may exist, they add that
   it may have been made and `relay recover NAME` on the hub.
 
+### An answer leaves only after its save
+
+- **Changed:** on a daemon with a durability barrier, an MCP answer goes out only after what its request did before
+  the answer is on disk: `tools/call` on every door (stdio, `/mcp`, the modern door, the owner door's tools), and the
+  other MCP requests (the tool and prompt lists, `resources/read`, subscribe). It waits at most 5 seconds, then answers
+  `SAVE_NOT_CONFIRMED`. A statement a request starts without awaiting it (such as registration's CLI-profile probe) can
+  commit after the answer and is not covered. An answer that ran no statement does not wait. A thrown answer waits too.
+  A call the client cancels while it waits, or by the time the wait is over, gets no answer. Not covered yet (they
+  follow in a later release): the MCP resource-updated pushes, the dashboard's websocket frames, webhook sends, the
+  wake-coverage status file and the agent token files other than `spawn_agent`'s.
+- **Changed:** the same holds for every `/api` route (the dashboard's actions, `/api/snapshot` with its `304`,
+  `/api/keyring`) and for the owner door's own reads (`/owner/v1/peek`, `/owner/v1/session`). A caller that goes away
+  while its answer waits gets nothing written.
+- **Added:** when the save cannot be confirmed, the answer is `SAVE_NOT_CONFIRMED` with a `ref`: a tool result with
+  `isError: true` for `tools/call`, an MCP error carrying `error_code` and `ref` for the other requests, HTTP `503`
+  with `{success: false, error, error_code, ref}` on `/api` (with no `Retry-After`), and a sealed `503` for the owner
+  door's own reads and `/owner/v1/session`; a tool called through `/owner/v1/tool` (or `/register`, `/health`,
+  `/liveness`) gets its tool result, `SAVE_NOT_CONFIRMED` included, inside a sealed `200`. Any error inside the wait,
+  not only a failed save, is answered this way (the daemon logs the real error under the `ref`); the owner door never
+  answers it in plaintext. The operation MAY have taken effect: check before you retry. If it repeats, look at
+  `durability` in the relay's `/health`. The dashboard shows that text and keeps its last board. For `tools/call` the
+  text gives the tool's own next step: a read says it is safe to retry (`get_tasks` also says it may have requeued a
+  task); `get_messages` says where to find the mail; `send_message` names its `idempotency_key`; `rotate_token` says
+  where the new token is; other writes say how to check before a retry.
+- **Changed:** `spawn_agent` waits for the save of the child's registration before it writes the child's token file,
+  so before it launches anything. If that save cannot be confirmed (or the caller cancels), `spawn_agent` tries to roll
+  the child back and answers `SAVE_NOT_CONFIRMED` with `launched: false`: nothing was launched. `rolled_back` says
+  whether the rollback happened; when it did not, the text says to unregister the agent before a retry (this holds for
+  every `spawn_agent` refusal that rolls back). What a dropped connection does depends on the road: on the stateless
+  and the modern `/mcp` road the MCP library cancels the call, so a spawn in that wait is refused the same way and
+  launches nothing; on a `/mcp` session request and through the owner door a drop is no cancel, and the spawn goes on.
+- **Changed:** `spawn_agent` checks, after each wait, that the child is still the one it registered: the same session,
+  the same token, and that token neither revoked nor in a rotation. If the name was unregistered or registered again,
+  or the child's token was rotated or revoked meanwhile, it answers `CONCURRENT_UPDATE` with `launched: false` and
+  `rolled_back: false` ("the name X was changed or registered again while this spawn waited; nothing was launched"),
+  and leaves that registration alone. It also checks right before it puts the child's token file in place, so in this
+  daemon a registration that replaced the child while the file was being written keeps its own token file.
+- **Fixed:** `spawn_agent` deletes a child's token file only while that file still holds the token it wrote, so in this
+  daemon a rollback never removes the token of an agent registered under the same name since.
+- **Changed:** when a `get_messages` answer is refused with `SAVE_NOT_CONFIRMED` (or the caller cancels while it
+  waits, or by the time the wait is over), the read marks that drain made are put back before the refusal goes out,
+  and with `ack: true` its resolve too, so the next drain should return the same mail. The same happens when the save
+  is confirmed but the caller's HTTP connection closed before the answer (a dropped `/mcp` session request, the owner
+  door's caller gone): nobody received it. A mark another session made is restored as it was, and a mark a later drain
+  made is kept. A later read by the same session with `status: 'all'` keeps the same mark, so the restore takes that
+  mark back too and the mail can come twice. `read_at` goes back to empty where that drain set it; `last_drain_at`
+  stays. A waiting watch is told that the mail is back (`message_received`). The restore can fail (one log line, not
+  retried), and the daemon can stop while the answer waits: the mail then shows as read (as resolved, if the drain
+  used `ack: true`), and `get_messages` with `status: 'read'` (`status: 'resolved'` after an ack) and `since: 'all'`
+  finds it.
+- **Changed:** in the relay server (not `relay test`, not a server built in process), an answer that finds no
+  durability barrier is `SAVE_NOT_CONFIRMED`, never sent unwaited: before the barrier started, and after the shutdown
+  stopped it.
+- **Changed:** the traffic recorder (`RELAY_RECORD_TRAFFIC`) writes a call's line only after that wait, with the answer
+  the relay returned: `SAVE_NOT_CONFIRMED` when the save was not confirmed. A call the client cancelled while it
+  waited, or whose connection closed before the answer (a result or a `SAVE_NOT_CONFIRMED` that nobody received),
+  gets no line.
+- **Fixed:** a stdio request the client cancels no longer holds the exit at end of input for up to 5 seconds: the
+  relay no longer waits for an answer it will never send. A cancel the MCP library ignores (a `requestId` of `0` or
+  an empty string) leaves its request running, so the exit still waits for that answer.
+- **Added:** the daemon logs one error line per method and route when an `/api` or owner-door answer went out after a
+  statement without waiting for its save: `[durable] <METHOD> <route>: a statement ran in a request whose answer did
+  not wait for its save`.
+
 ### BREAKING: a managed rotation's grace window is 0 or at least 60 s, and its push message commits with it
 
 - **Changed (BREAKING):** `rotate_token` and `rotate_token_admin` refuse a `grace_seconds` from 1 to 59 with

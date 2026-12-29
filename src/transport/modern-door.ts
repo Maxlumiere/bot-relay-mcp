@@ -37,8 +37,9 @@ const modernHandler = createMcpHandler(
     // long-lived streams that the SDK serves outside the relay's dispatch, so without the agent-token check.
     const server = new ModernServer({ name: "bot-relay", version: VERSION }, { capabilities: { tools: {} } });
     // The relay's tool definitions are the same JSON Schema objects the v1 server lists; typed loosely in ToolDispatch.
-    server.setRequestHandler("tools/list", async () => (await tools.listTools()) as unknown as ListToolsResult);
-    server.setRequestHandler("tools/call", (request) => tools.callTool(request));
+    // The SDK's cancel signal reaches the wait for the save (ADR-0056 G-c1): a cancelled call's answer is never sent.
+    server.setRequestHandler("tools/list", async (request, ctx) => (await tools.listTools(request, { signal: ctx.mcpReq.signal })) as unknown as ListToolsResult);
+    server.setRequestHandler("tools/call", (request, ctx) => tools.callTool(request, { signal: ctx.mcpReq.signal }));
     return server;
   },
   {

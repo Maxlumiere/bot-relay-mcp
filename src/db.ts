@@ -7640,6 +7640,31 @@ export interface DrainEffect {
   resolved: number;
   /** Rows this call DELIVERED (a non-peek drain that returned them and stamped read_at / last_drain_at). 0 on a peek, a read-status browse, or an empty result. */
   delivered: number;
+  /** ADR-0056 G-c1 (Q2 (b)): what this call changed, for restoreRefusedDrain. Absent when it changed nothing. */
+  undo?: DrainUndo;
+}
+
+/**
+ * ADR-0056 G-c1 (ruling 1edfabe5 Q2 (b)): the rows one drain CHANGED, with their values before it, and the call's own
+ * session and stamps. Rows this session had already read are not in it.
+ */
+export interface DrainUndo {
+  agentName: string;
+  /** The session this call marked under; null when unbound (then read_by_session was not touched). */
+  session: string | null;
+  readStampedAt: string;
+  /** The stamp this call's resolve wrote; null when it resolved nothing. */
+  resolvedAt: string | null;
+  rows: {
+    id: string;
+    /** Before this call. */
+    read_by_session: string | null;
+    status: string;
+    /** Which of the three this call changed. */
+    mark: boolean;
+    readAt: boolean;
+    resolve: boolean;
+  }[];
 }
 
 /**
@@ -7906,6 +7931,7 @@ export function getMessagesWithEffect(
   let outboxId = 0;
   let resolveRan = false;
   let resolvedRows = 0;
+  let undo: DrainUndo | undefined;
   // ADR-0041 R2: this block used to be gated on `currentSession` as a WHOLE, so a
   // NULL agents.session_id (force-mint and rotate clear it by design) silently
   // skipped the resolve, read_at and last_drain_at too, and the handler still
@@ -7951,6 +7977,21 @@ export function getMessagesWithEffect(
     // sender must fall back to an explicit ack when the recipient is off that path.
     const readStampedAt = now();
     const tx = db.transaction(() => {
+      // ADR-0056 G-c1 (Q2 (b)): the values before THIS call, read inside its own transaction, for the restore after a
+      // refused answer. A row is in it only if this call changes something on it.
+      const before = db
+        .prepare(`SELECT id, read_by_session, status, read_at, resolved_at FROM messages WHERE id IN (${placeholders})`)
+        .all(...ids) as { id: string; read_by_session: string | null; status: string; read_at: string | null; resolved_at: string | null }[];
+      const undoRows: DrainUndo["rows"] = [];
+      for (const b of before) {
+        const mark = !!currentSession && b.read_by_session !== currentSession;
+        const readAt = b.read_at == null;
+        const resolve = doResolve && b.resolved_at == null;
+        if (mark || readAt || resolve) undoRows.push({ id: b.id, read_by_session: b.read_by_session, status: b.status, mark, readAt, resolve });
+      }
+      if (undoRows.length > 0) {
+        undo = { agentName, session: currentSession, readStampedAt, resolvedAt: doResolve ? resolvedAt : null, rows: undoRows };
+      }
       if (currentSession) {
         const r = db.prepare(
           `UPDATE messages SET status = 'read', read_by_session = ?, read_at = COALESCE(read_at, ?) WHERE id IN (${placeholders})`
@@ -8116,8 +8157,57 @@ export function getMessagesWithEffect(
       resolveRan,
       resolved: resolvedRows,
       delivered: !peek && status !== "read" ? rows.length : 0,
+      ...(undo ? { undo } : {}),
     },
   };
+}
+
+/**
+ * ADR-0056 G-c1 (ruling 1edfabe5 Q2 (b)): the restore after a refused drain. Its answer was refused (the save not
+ * confirmed, or the caller cancelled), so nothing was delivered: put back what that drain changed, so the next drain
+ * returns the same mail.
+ * - The values before, never a plain NULL (another session's mark may have been there). Per row, and only while the
+ *   row still carries the drain's own mark: read_by_session still its session (for an unbound drain: still what it was
+ *   before), resolved_at still its stamp. A later drain's marks are kept.
+ * - read_at goes back to NULL where the drain set it: it is the sender's delivery receipt, and nothing was delivered.
+ * - last_drain_at stays: the agent did ask (the wake alarm sees it as awake).
+ * - In the same transaction one inbox event `message_received`, then the in-process push, so a waiting watch learns
+ *   the mail is back.
+ * In-process truth only on a latched barrier: after a restart either state can surface (both at-least-once).
+ * Returns the rows it put back.
+ */
+export function restoreRefusedDrain(undo: DrainUndo): number {
+  const db = getDb();
+  let restored = 0;
+  let outboxId = 0;
+  const tx = db.transaction(() => {
+    // read_at first: its guard reads read_by_session as the drain left it, before the mark goes back.
+    const readAt = db.prepare("UPDATE messages SET read_at = NULL WHERE id = ? AND read_at = ? AND read_by_session IS ?");
+    const mark = db.prepare("UPDATE messages SET read_by_session = ?, status = ? WHERE id = ? AND read_by_session = ?");
+    const resolve = db.prepare("UPDATE messages SET resolved_at = NULL WHERE id = ? AND resolved_at = ?");
+    for (const r of undo.rows) {
+      const leftBy = r.mark ? undo.session : r.read_by_session;
+      let changed = 0;
+      if (r.readAt) changed += readAt.run(r.id, undo.readStampedAt, leftBy).changes;
+      if (r.mark && undo.session) changed += mark.run(r.read_by_session, r.status, r.id, undo.session).changes;
+      if (r.resolve && undo.resolvedAt) changed += resolve.run(r.id, undo.resolvedAt).changes;
+      if (changed > 0) restored++;
+    }
+    if (restored > 0) {
+      const ins = db
+        .prepare("INSERT INTO inbox_events (agent_name, reason, created_at, source_pid) VALUES (?, ?, ?, ?)")
+        .run(undo.agentName, "message_received", now(), process.pid);
+      outboxId = Number(ins.lastInsertRowid);
+    }
+  });
+  const immediateCaller = (tx as unknown as { immediate?: () => void }).immediate;
+  if (typeof immediateCaller === "function") {
+    (tx as unknown as { immediate: () => void }).immediate();
+  } else {
+    tx();
+  }
+  if (restored > 0) emitInboxChanged({ agent_name: undo.agentName, reason: "message_received", id: outboxId });
+  return restored;
 }
 
 /**

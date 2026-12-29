@@ -10,6 +10,7 @@ import {
   IdempotencyUnverifiableError,
   IdempotencyBusyError,
   getMessagesWithEffect,
+  restoreRefusedDrain,
   countMatchingMessages,
   pendingWindowReport,
   getMessagesSummary,
@@ -23,6 +24,7 @@ import {
 } from "../db.js";
 import { fireWebhooks } from "../webhooks.js";
 import { ERROR_CODES } from "../error-codes.js";
+import { onAnswerRefused } from "../answer-after-save.js";
 import { parseSince } from "./standup.js";
 import { sampleGetMessagesConsistency } from "../transport/consistency-probe.js";
 import { truncatedPreview } from "../preview.js";
@@ -278,6 +280,10 @@ export function handleGetMessages(input: GetMessagesInput) {
     // status='pending' + non-peek; passing the flag through is sufficient.
     input.ack ?? false,
   );
+  // ADR-0056 G-c1 (ruling 1edfabe5 Q2 (b)): if this call's answer is refused, nothing was delivered: callTool runs the
+  // restore of what this drain changed before the refusal goes out, so the next drain returns the same mail.
+  const undo = effect.undo;
+  if (undo) onAnswerRefused(() => void restoreRefusedDrain(undo));
   const messages = raw;
   const hasMore = totalMatching > messages.length;
   // v2.3.0 Part A.2 — live consistency probe. Off by default; when
