@@ -796,11 +796,15 @@ describe("check-relay.sh (SessionStart)", SLOW, () => {
       try {
         const r = await run([CHECK_RELAY], { ...localEnv(name, home(`cr-echo-${label.slice(0, 3)}`), token), RELAY_RECOVERY_TOKEN: wrong });
         expect(seen.some((x) => x.reply === echo(wrong)), "precondition: the proxy served the echoing reply").toBe(true);
-        const line = r.stderr.split("\n").find((l) => l.includes("Recovery attempt failed"));
-        expect(line, `precondition: the failed-recovery branch ran. stderr: ${r.stderr}`).toBeDefined();
+        // The RAW reply carries no isError: a 2xx this hook cannot read, which may have completed the recovery (ruling
+        // 5d081dc8 D): its own fixed line, which holds no byte of the reply. The others are refusals: the summary.
+        const raw = label.startsWith("RAW");
+        const line = r.stderr.split("\n").find((l) => l.includes(raw ? "got no decision (an undecodable reply)" : "Recovery attempt failed"));
+        expect(line, `precondition: the ${raw ? "undecodable-reply" : "failed-recovery"} branch ran. stderr: ${r.stderr}`).toBeDefined();
         expectNoFragment(r.stderr, wrong);
         expectNoFragment(r.stdout, wrong);
-        expect(line!.replace(`[relay] Recovery attempt failed for "${name}": `, "")).toMatch(SUMMARY);
+        if (raw) expect(line).toBe(`[relay] The recovery for "${name}" got no decision (an undecodable reply): it may have completed. Its recovery token is then spent and the new token never arrived. Run \`relay recover ${name}\`, then restart this terminal.`);
+        else expect(line!.replace(`[relay] Recovery attempt failed for "${name}": `, "")).toMatch(SUMMARY);
       } finally {
         rewrite = null;
       }

@@ -348,7 +348,13 @@ export async function run(argv: string[]): Promise<number> {
     }
     if (a.sub === "liveness") {
       const r = p.result as { isError?: boolean } | undefined;
-      if (r?.isError) return fail(`the owner refused the liveness report: ${JSON.stringify(r).slice(0, 300)}`);
+      if (r?.isError) {
+        // G-c1a review M5: SAVE_NOT_CONFIRMED is no refusal: the owner answered and could not confirm its save. A liveness
+        // report restamps the same anchor when sent again: asking again is safe. The exit code is unchanged.
+        const { isSaveNotConfirmed, saveNotConfirmedText, toolJson } = await import("./relay-client.js");
+        if (isSaveNotConfirmed(toolJson(r as { content?: Array<{ text?: string }> }))) return fail(`the liveness report: ${saveNotConfirmedText("the owner", { repeatSafe: true })}`);
+        return fail(`the owner refused the liveness report: ${JSON.stringify(r).slice(0, 300)}`);
+      }
       process.stdout.write(JSON.stringify({ ok: true, agent: a.target }) + "\n");
       return 0;
     }

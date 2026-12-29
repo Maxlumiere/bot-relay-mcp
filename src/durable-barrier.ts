@@ -18,7 +18,9 @@
  * SQLite holds none on the -wal (MEASURED; a CI row pins it on Linux and macOS: tests/durable-barrier-handle.test.ts).
  * - Opened ONCE, read-only and never following a link (O_RDONLY|O_NOFOLLOW; libuv adds O_CLOEXEC to every open; O_RDWR on
  *   Windows only, where a read-only handle cannot be flushed: MEASURED, WAL_OPEN_FLAGS), at the
- *   realpath of `${dbPath}-wal`. Never created: an absent -wal defers the open. This module issues no write of any kind
+ *   realpath of `${dbPath}-wal`, where the boot passes the DB FILE's real path (src/db-real-path.ts): SQLite keeps the
+ *   -wal beside the real file, so a symlinked DB file's configured name has none. Never created: an absent -wal defers
+ *   the open. This module issues no write of any kind
  *   (a static row pins it).
  * - Identity: the handle's (dev, ino) must equal the path's before and after every sync. A mismatch FAILS CLOSED: nothing
  *   is marked durable by a sync of another inode, and the barrier LATCHES (below): the daemon's connection still writes to
@@ -388,16 +390,19 @@ export class DurabilityBarrier {
       const named = err instanceof DurabilityError ? err : new DurabilityError("sync-failed", "the WAL sync failed");
       if (LATCHING.has(named.code)) this.latch(named);
       else {
-        // PR-G follow-up b: a sync our own close ended is no failure to retry (its waiters were already told "closed").
-        if (!(named.code === "closed" && this.closed)) this.warnRetried(named.code, err.message);
+        // G-c1 (ruling 28 Dec 00:17): the waiters are told BEFORE the log line, as at the latch: a logger that throws must
+        // not leave a waiter to its deadline, nor stop the pump and the catch-up below.
         for (const w of [...this.waiters]) if (w.seq <= f.startSeq) this.drop(w, named);
+        // PR-G follow-up b: a sync our own close ended is no failure to retry (its waiters were already told "closed").
+        if (!(named.code === "closed" && this.closed)) this.quietly(() => this.warnRetried(named.code, err.message));
       }
     } else if (!this.failed) {
       // Latched, a sync that was already queued certifies nothing: its success may cover pages the failed one lost.
       if (f.overdue) this.s.lateCompletions++;
       if (f.startSeq > this.durable_) this.durable_ = f.startSeq;
       for (const w of [...this.waiters]) if (w.seq <= this.durable_) this.drop(w, null);
-      this.noteRecovered();
+      // The same property: a waiter this sync did not cover needs the pump below, whatever the logger does.
+      this.quietly(() => this.noteRecovered());
     }
     this.pump();
     this.armCatchUp();
@@ -423,6 +428,15 @@ export class DurabilityBarrier {
       if (followUp !== null) log.warn(`[durable] the latch's follow-up step threw: ${followUp instanceof Error ? followUp.message : String(followUp)}`);
     } catch {
       /* the latch stands whether or not it could be logged */
+    }
+  }
+
+  /** A log step whose failure changes nothing: the barrier's state and its waiters never depend on the logger. */
+  private quietly(step: () => void): void {
+    try {
+      step();
+    } catch {
+      /* a logger that throws loses its line, nothing else */
     }
   }
 

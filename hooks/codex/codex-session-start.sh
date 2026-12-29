@@ -436,11 +436,24 @@ HTTP_STATUS:000"
   CODEX_REG_FINAL_NO_ANSWER=0
   CODEX_REG_RETRY_REFUSED=""
   CODEX_REG_DECIDED=0
+  # The final answer decided nothing, and none went unanswered (as ruled, one rule for both hooks): what came back, and
+  # whether the row may exist after it (a 5xx or an undecodable reply; never after CONCURRENT_UPDATE alone).
+  CODEX_REG_FINAL_NO_DECISION=0
+  CODEX_REG_NO_DECISION_WHAT=""
+  CODEX_REG_MAYBE_MADE=0
   CODEX_STATUS_2XX_RE=$'(^|\n)HTTP_STATUS:2[0-9][0-9](\n|$)' # an HTTP_STATUS line of a 2xx, as a whole line
+  CODEX_STATUS_4XX_RE=$'(^|\n)HTTP_STATUS:(4[0-9][0-9])(\n|$)' # an HTTP_STATUS line of a 4xx, as a whole line
   codex_register_note_attempt() {
     [ "$CODEX_REG_REFUSED_CONN" -eq 1 ] && return 0
     relay_register_no_decision "$REG_BODY" || return 0
-    if relay_register_no_answer "$REG_BODY"; then CODEX_REG_SENT_NO_ANSWER=1; else CODEX_REG_SENT_NO_DECISION=1; fi
+    if relay_register_no_answer "$REG_BODY"; then
+      CODEX_REG_SENT_NO_ANSWER=1
+    else
+      CODEX_REG_SENT_NO_DECISION=1
+      CODEX_REG_NO_DECISION_WHAT=$(relay_register_what "$REG_BODY")
+      relay_register_maybe_made "$REG_BODY" && CODEX_REG_MAYBE_MADE=1
+    fi
+    return 0
   }
   if [ "$CODEX_REG_RAN" -eq 1 ] && [ "$CODEX_REG_NOT_SENT" -eq 0 ] && command -v relay_register_no_decision >/dev/null 2>&1; then
     codex_register_note_attempt
@@ -452,8 +465,13 @@ HTTP_STATUS:000"
     done
     if [ "$CODEX_REG_NOT_SENT" -eq 0 ] && relay_register_no_decision "$REG_BODY"; then
       # Once a keyed first mint was SENT without an answer, that is the final fact, whatever a later retry met (a
-      # refused connection: the daemon restarting). Never for an answer that decided nothing.
-      [ -n "$CODEX_REG_KEY" ] && [ "$CODEX_REG_SENT_NO_ANSWER" -eq 1 ] && CODEX_REG_FINAL_NO_ANSWER=1
+      # refused connection: the daemon restarting). Never for an answer that decided nothing: that is its own fact,
+      # for a first mint and a re-register holding a token alike. Only refused connections: today's texts.
+      if [ -n "$CODEX_REG_KEY" ] && [ "$CODEX_REG_SENT_NO_ANSWER" -eq 1 ]; then
+        CODEX_REG_FINAL_NO_ANSWER=1
+      elif [ "$CODEX_REG_SENT_NO_DECISION" -eq 1 ]; then
+        CODEX_REG_FINAL_NO_DECISION=1
+      fi
     else
       CODEX_REG_DECIDED=1
       if { [ "$CODEX_REG_SENT_NO_ANSWER" -eq 1 ] || [ "$CODEX_REG_SENT_NO_DECISION" -eq 1 ]; } && printf '%s' "$REG_BODY" | grep -qE '"isError":[[:space:]]*true'; then
@@ -480,6 +498,54 @@ HTTP_STATUS:000"
       && relay_verdict_set "REGISTER_FAILED" "the registration got no answer; it may have been made (if no other window runs as $AGENT_NAME: relay recover)" " agent=\"$AGENT_NAME\""
     relay_say "[relay] the registration got no answer; it may have been made. If no other window runs as $AGENT_NAME: relay recover $AGENT_NAME" stderr
     RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. The registration of \"${AGENT_NAME}\" got no answer; it may have been made. If no other window runs as ${AGENT_NAME}, the operator runs: relay recover ${AGENT_NAME}. "
+  elif [ "$CODEX_REG_FINAL_NO_DECISION" -eq 1 ] && [ -n "${RELAY_AGENT_TOKEN:-}" ]; then
+    # A token is held (as ruled): it is kept. Never CANNOT SEND, never relay recover.
+    command -v relay_verdict_set >/dev/null 2>&1 \
+      && relay_verdict_set "DEGRADED" "the relay did not decide the registration ($(relay_verdict_value "$CODEX_REG_NO_DECISION_WHAT")); the token is kept" " agent=\"$AGENT_NAME\""
+    relay_say "[relay] the relay did not decide the registration ($CODEX_REG_NO_DECISION_WHAT); the token is kept." stderr
+  elif [ "$CODEX_REG_FINAL_NO_DECISION" -eq 1 ]; then
+    # A first mint (as ruled): no retry is left, and this agent CANNOT SEND. "It may have been made" and relay recover
+    # only after an answer that may have made the row; after CONCURRENT_UPDATE alone nothing was written.
+    CODEX_UNDECIDED="the relay did not decide the registration (${CODEX_REG_NO_DECISION_WHAT}); no retry is left"
+    if [ "$CODEX_REG_MAYBE_MADE" -eq 1 ]; then
+      command -v relay_verdict_set >/dev/null 2>&1 \
+        && relay_verdict_set "REGISTER_FAILED" "the relay did not decide the registration ($(relay_verdict_value "$CODEX_REG_NO_DECISION_WHAT")); no retry is left; it may have been made (if no other window runs as $(relay_verdict_value "$AGENT_NAME"): relay recover)" " agent=\"$AGENT_NAME\""
+      relay_say "[relay] ${CODEX_UNDECIDED}; it may have been made. If no other window runs as $AGENT_NAME: relay recover $AGENT_NAME" stderr
+      RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. For \"${AGENT_NAME}\", ${CODEX_UNDECIDED}; it may have been made. If no other window runs as ${AGENT_NAME}, the operator runs: relay recover ${AGENT_NAME}. "
+    else
+      command -v relay_verdict_set >/dev/null 2>&1 \
+        && relay_verdict_set "REGISTER_FAILED" "the relay did not decide the registration ($(relay_verdict_value "$CODEX_REG_NO_DECISION_WHAT")); no retry is left" " agent=\"$AGENT_NAME\""
+      relay_say "[relay] ${CODEX_UNDECIDED}; nothing was written: restart this session to register again." stderr
+      RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. For \"${AGENT_NAME}\", ${CODEX_UNDECIDED}; nothing was written: the operator restarts this session to register again. "
+    fi
+  elif [ "$CODEX_REG_DECIDED" -eq 1 ] && [ -z "${RELAY_AGENT_TOKEN:-}" ] && [[ "$REG_BODY" =~ $CODEX_STATUS_4XX_RE ]]; then
+    # S6 (as ruled): an HTTP 4xx is a decision but not health: the verdict stays CANNOT-JUDGE, and the context says this
+    # agent is not registered.
+    CODEX_REFUSED_STATUS="${BASH_REMATCH[2]}"
+    if [ -n "$CODEX_REG_KEY" ] && { [ "$CODEX_REG_SENT_NO_ANSWER" -eq 1 ] || [ "$CODEX_REG_SENT_NO_DECISION" -eq 1 ]; }; then
+      # Ruling 5d081dc8 F: a RETRY refused with an HTTP 4xx, said as the Claude hook says it: the first attempt's fact,
+      # and "it may have been made" with relay recover when that attempt got no answer or an answer after which the row
+      # may exist. The verdict stays CANNOT-JUDGE (S6).
+      CODEX_RETRY_4XX="the relay refused the registration (HTTP ${CODEX_REFUSED_STATUS}) after a first attempt that got "
+      if [ "$CODEX_REG_SENT_NO_ANSWER" -eq 1 ]; then
+        CODEX_RETRY_4XX="${CODEX_RETRY_4XX}no answer"
+      else
+        CODEX_RETRY_4XX="${CODEX_RETRY_4XX}no decision (${CODEX_REG_NO_DECISION_WHAT})"
+      fi
+      CODEX_RETRY_4XX_RECOVER=""
+      if [ "$CODEX_REG_SENT_NO_ANSWER" -eq 1 ] || [ "$CODEX_REG_MAYBE_MADE" -eq 1 ]; then
+        CODEX_RETRY_4XX="${CODEX_RETRY_4XX}; it may have been made (if no other window runs as ${AGENT_NAME}: relay recover)"
+        CODEX_RETRY_4XX_RECOVER=" If no other window runs as ${AGENT_NAME}, the operator runs: relay recover ${AGENT_NAME}."
+        relay_say "[relay] ${CODEX_RETRY_4XX}." stderr
+        relay_say "[relay] if no other window runs as $AGENT_NAME: relay recover $AGENT_NAME" stderr
+      else
+        relay_say "[relay] ${CODEX_RETRY_4XX}." stderr
+      fi
+      RELAY_CTX_WARNING="NOT REGISTERED: for \"${AGENT_NAME}\", ${CODEX_RETRY_4XX}.${CODEX_RETRY_4XX_RECOVER} You can read mail but CANNOT SEND: tell the operator. "
+    else
+      relay_say "[relay] the relay refused the registration (HTTP $CODEX_REFUSED_STATUS)." stderr
+      RELAY_CTX_WARNING="NOT REGISTERED: for \"${AGENT_NAME}\", the relay refused the registration (HTTP ${CODEX_REFUSED_STATUS}). You can read mail but CANNOT SEND: tell the operator. "
+    fi
   elif [ "$CODEX_REG_DECIDED" -eq 1 ] && printf '%s' "$REG_BODY" | grep -qE '"isError":[[:space:]]*true'; then
     if [ -n "$CODEX_REG_RETRY_REFUSED" ] && [ "$CODEX_REG_SENT_NO_ANSWER" -eq 1 ]; then
       command -v relay_verdict_set >/dev/null 2>&1 \
@@ -487,11 +553,17 @@ HTTP_STATUS:000"
       relay_say "[relay] the first registration got no answer and the retry was refused ($CODEX_REG_RETRY_REFUSED). If no other window runs as $AGENT_NAME: relay recover $AGENT_NAME" stderr
       RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. The first registration of \"${AGENT_NAME}\" got no answer and the retry was refused (${CODEX_REG_RETRY_REFUSED}). If no other window runs as ${AGENT_NAME}, the operator runs: relay recover ${AGENT_NAME}. "
     elif [ -n "$CODEX_REG_RETRY_REFUSED" ]; then
-      # The first answer decided nothing (5xx, CONCURRENT_UPDATE): that fact, not "no answer".
+      # The first answer decided nothing (5xx, CONCURRENT_UPDATE): that fact, not "no answer". Relay recover only when
+      # that answer may have made the row (ruling 5d081dc8 G): after CONCURRENT_UPDATE alone nothing was written.
       command -v relay_verdict_set >/dev/null 2>&1 \
         && relay_verdict_set "REGISTER_FAILED" "the first registration got no decision and the retry was refused ($(relay_verdict_value "$CODEX_REG_RETRY_REFUSED"))" " agent=\"$AGENT_NAME\""
-      relay_say "[relay] the first registration got no decision and the retry was refused ($CODEX_REG_RETRY_REFUSED). If no other window runs as $AGENT_NAME: relay recover $AGENT_NAME" stderr
-      RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. The first registration of \"${AGENT_NAME}\" got no decision and the retry was refused (${CODEX_REG_RETRY_REFUSED}). If no other window runs as ${AGENT_NAME}, the operator runs: relay recover ${AGENT_NAME}. "
+      if [ "$CODEX_REG_MAYBE_MADE" -eq 1 ]; then
+        relay_say "[relay] the first registration got no decision and the retry was refused ($CODEX_REG_RETRY_REFUSED). If no other window runs as $AGENT_NAME: relay recover $AGENT_NAME" stderr
+        RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. The first registration of \"${AGENT_NAME}\" got no decision and the retry was refused (${CODEX_REG_RETRY_REFUSED}). If no other window runs as ${AGENT_NAME}, the operator runs: relay recover ${AGENT_NAME}. "
+      else
+        relay_say "[relay] the first registration got no decision and the retry was refused ($CODEX_REG_RETRY_REFUSED)." stderr
+        RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. The first registration of \"${AGENT_NAME}\" got no decision and the retry was refused (${CODEX_REG_RETRY_REFUSED}): tell the operator. "
+      fi
     elif printf '%s' "$REG_BODY" | grep -qE 'error_code\\?"[[:space:]]*:[[:space:]]*\\?"MINT_SECRET_REQUIRED\\?"'; then
       RELAY_MINT_SECRET_FILE=$(relay_mint_secret_file 2>/dev/null) || RELAY_MINT_SECRET_FILE="<relay instance dir>/secrets/mint.secret"
       command -v relay_verdict_set >/dev/null 2>&1 \
@@ -504,6 +576,13 @@ HTTP_STATUS:000"
         && relay_verdict_set "REGISTER_FAILED" "register_agent returned an error (for example the name is held by another live agent)" " agent=\"$AGENT_NAME\""
       RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. register_agent for \"${AGENT_NAME}\" returned an error (for example the name is held by another live agent): tell the operator. "
     fi
+  elif [ "$CODEX_REG_DECIDED" -eq 1 ] && [ -z "${RELAY_AGENT_TOKEN:-}" ] && command -v relay_register_success_without_token >/dev/null 2>&1 && relay_register_success_without_token "$REG_BODY"; then
+    # Ruling 5d081dc8 B, the closing branch before health: a first mint answered success WITHOUT a token holds nothing
+    # to send with, and the relay may have made the row (a token nobody holds): relay recover.
+    command -v relay_verdict_set >/dev/null 2>&1 \
+      && relay_verdict_set "REGISTER_FAILED" "the relay answered success without a token (relay recover)" " agent=\"$AGENT_NAME\""
+    relay_say "[relay] the relay answered success without a token for \"$AGENT_NAME\". If no other window runs as $AGENT_NAME: relay recover $AGENT_NAME" stderr
+    RELAY_CTX_WARNING="REGISTRATION FAILED: you can read mail but CANNOT SEND. For \"${AGENT_NAME}\", the relay answered success without a token. If no other window runs as ${AGENT_NAME}, the operator runs: relay recover ${AGENT_NAME}. "
   elif [ "$CODEX_REG_DECIDED" -eq 1 ] && [[ "$REG_BODY" =~ $CODEX_STATUS_2XX_RE ]] && command -v relay_verdict_set >/dev/null 2>&1; then
     # Health only from an answer the relay gave with a 2xx: an HTTP 4xx is a decision (no retry), never health; it
     # leaves today's CANNOT-JUDGE.

@@ -13,7 +13,7 @@
  * tool's closed type); otherwise stdout is ONLY the agent name, the human line on stderr. --agent NAME that the token
  * does not belong to exits 1 with nothing on stdout. Never registers, never mints.
  */
-import { RelayClientError } from "./relay-client.js";
+import { isSaveNotConfirmed, RelayClientError, saveNotConfirmedText } from "./relay-client.js";
 
 /** The CLOSED identity surface (src/types.ts WhoamiResult), field by field: nothing else from a response is printed. */
 const IDENTITY_STRINGS = ["agent_name", "role", "instance_id", "db_path", "host_id", "edge_id"] as const;
@@ -44,8 +44,12 @@ export function closedIdentity(e: Record<string, unknown>): Record<string, unkno
   return out;
 }
 
-/** A refusal said WITHOUT the relay's own text (it may echo the token): only a well-formed error code. */
-export function safeRefusal(e: Record<string, unknown> | null): string {
+/**
+ * A refusal said WITHOUT the relay's own text (it may echo the token): only a well-formed error code. SAVE_NOT_CONFIRMED
+ * is no refusal (G-c1a review M5: relay-client.ts saveNotConfirmedText; `repeatSafe` as there).
+ */
+export function safeRefusal(e: Record<string, unknown> | null, opts: { repeatSafe?: boolean } = {}): string {
+  if (isSaveNotConfirmed(e)) return saveNotConfirmedText("the relay", opts);
   const code = e?.error_code;
   return typeof code === "string" && /^[A-Z][A-Z0-9_]{1,40}$/.test(code) ? `the relay refused (${code})` : "the relay refused";
 }
@@ -178,7 +182,8 @@ export async function run(argv: string[]): Promise<number> {
   }
   const identity = closedIdentity(envelope);
   if (identity === null) {
-    process.stderr.write(route.kind === "remote" ? `relay whoami: ${remoteRefusal(remoteStatus, envelope)}\n` : `relay whoami: ${safeRefusal(envelope)}\n`);
+    // whoami is a read: asking again is safe (G-c1a review M5).
+    process.stderr.write(route.kind === "remote" ? `relay whoami: ${remoteRefusal(remoteStatus, envelope, { repeatSafe: true })}\n` : `relay whoami: ${safeRefusal(envelope, { repeatSafe: true })}\n`);
     return 1;
   }
   const name = identity.agent_name as string;

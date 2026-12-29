@@ -25,6 +25,7 @@ import ts from "typescript-legacy";
 import type { AddressInfo } from "node:net";
 import net from "node:net";
 import { closedIdentity, safeRefusal, transportDiagnostic } from "../src/cli/whoami.js";
+import { remoteRefusal } from "../src/cli/relay-client.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DIST_INDEX = path.join(REPO, "dist", "index.js");
@@ -1268,8 +1269,37 @@ describe.skipIf(!REMOTE_IP)("#444 R1, black box against a FAKE REMOTE relay (sec
     }, 60_000);
   }
 
+  // G-c1a: SAVE_NOT_CONFIRMED on a resolve = the relay made the change and could not confirm it was saved: it MAY be in
+  // place. Said as such (resolving the same ids again is safe), never "refused".
+  it("G-c1a relay resolve: a tool result SAVE_NOT_CONFIRMED → exit 1, \"could not confirm\" + resolving again is safe; never \"refused\"", async () => {
+    const f = await fakeRemote(mcpReply({ success: false, error: "the save was not confirmed", error_code: "SAVE_NOT_CONFIRMED" }));
+    const c = remoteCase("gc1a-resolve-snc", f.port);
+    const r = await relayWithEnv(baseEnv(c, { RELAY_HTTP_PORT: String(f.port), RELAY_AGENT_TOKEN: LOCAL_TOKEN, RELAY_HTTP_HOST: REMOTE_IP! }), ["resolve", "m-1", "--agent", AGENT]);
+    expect(f.reqs.length, `precondition: the resolve reached the fake remote. ${r.stderr}`).toBeGreaterThan(0);
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stderr).toContain("could not confirm");
+    expect(r.stderr).toContain("SAVE_NOT_CONFIRMED");
+    expect(r.stderr).toContain("again is safe");
+    expect(r.stderr).not.toContain("refused");
+    expect(r.stdout.trim()).toBe("");
+    await f.close();
+  }, 60_000);
+
+  it("G-c1a M5 REMOTE relay whoami: a tool result SAVE_NOT_CONFIRMED → exit 1 (unchanged), \"could not confirm its save\" + asking again is safe; never \"refused\"", async () => {
+    const f = await fakeRemote(mcpReply({ success: false, error: "the save was not confirmed", error_code: "SAVE_NOT_CONFIRMED" }));
+    const c = remoteCase("gc1a-whoami-snc", f.port);
+    const r = await relayWithEnv(baseEnv(c, { RELAY_HTTP_PORT: String(f.port), RELAY_AGENT_TOKEN: LOCAL_TOKEN, RELAY_HTTP_HOST: REMOTE_IP! }), ["whoami", "--agent", AGENT]);
+    expect(f.reqs.length, `precondition: whoami reached the fake remote. ${r.stderr}`).toBeGreaterThan(0);
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stderr).toContain("could not confirm its save");
+    expect(r.stderr).toContain("SAVE_NOT_CONFIRMED");
+    expect(r.stderr).toContain("asking again is safe");
+    expect(r.stderr).not.toContain("refused");
+    await f.close();
+  }, 60_000);
+
   // #444 R2 (rulings c195b57f, 9533449d, d559d33f)
-  const healthOk = (version = "0.0.0-fake") => (res: http.ServerResponse) => { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ status: "ok", version, protocol_version: "2.4.0" })); };
+  const healthOk =(version = "0.0.0-fake") => (res: http.ServerResponse) => { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ status: "ok", version, protocol_version: "2.4.0" })); };
 
   it("doctor --remote: the env token is bound to <ip>:<another port> → the hub at <ip>:<port> is refused BEFORE ANY REQUEST (zero at the fake, not even /health); the token is in neither stream", async () => {
     const f = await fakeRemote(healthOk());
@@ -1568,6 +1598,67 @@ describe("review R3: relay send trusts only a validated reply (a fake owner door
     expect(r.stdout).toBe("");
   };
 
+  // G-c1a (ruling Q5), the LOCAL route: the door's tool result SAVE_NOT_CONFIRMED (isError) is `uncertain`.
+  const toolSaveNotConfirmed = {
+    status: 200,
+    payload: { ok: true, result: { content: [{ type: "text", text: JSON.stringify({ success: false, error: "the save was not confirmed", error_code: "SAVE_NOT_CONFIRMED" }) }], isError: true } },
+  };
+  it("G-c1a LOCAL: SAVE_NOT_CONFIRMED on every attempt: retried with the SAME key, then `unknown` (exit 3) with the key; never \"refused\"", async () => {
+    const { r, key, seen } = await sendVia("snc-all", [toolSaveNotConfirmed]);
+    expectUnknown(r, key);
+    expect(r.stderr).toContain("SAVE_NOT_CONFIRMED");
+    expect(r.stderr).not.toContain("nothing was stored");
+    expect(seen.length, r.stderr).toBeGreaterThan(1);
+  }, 120_000);
+  it("G-c1a LOCAL: SAVE_NOT_CONFIRMED, then a success naming this key: exit 0 with its id", async () => {
+    const { r, seen } = await sendVia("snc-then-ok", [toolSaveNotConfirmed, toolOk({ success: true, message_id: "m-snc-ok", idempotency_key: keyOf("snc-then-ok") })]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("m-snc-ok");
+    expect(seen).toHaveLength(2);
+  }, 120_000);
+
+  // G-c1a review M5: SAVE_NOT_CONFIRMED is not a refusal (the relay answered and could not confirm its save). A call that
+  // is safe to repeat says so; a call that is not never gets those words.
+  /** One relay verb (no idempotency key) against the scripted door; a real daemon holds the lock. */
+  async function verbVia(tag: string, steps: Step[], argv: (token: string) => string[]) {
+    const c = newCase(tag);
+    const token = seedNativeDb(c);
+    const d = await startDaemon(c);
+    const rec = readRecord(c);
+    const door = await scriptedDoor(rec, steps);
+    fs.writeFileSync(c.record, JSON.stringify({ ...rec, port: door.port }), { mode: 0o600 });
+    const r = await relayAsync(c, argv(token), { RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(door.port), RELAY_AGENT_TOKEN: token });
+    await stopDaemon(d.child);
+    expect(door.seen.length, `precondition: the verb reached the scripted door. ${r.stderr}`).toBeGreaterThanOrEqual(1);
+    expect(door.seen.every((x) => x.opened), "the door opened every request").toBe(true);
+    return r;
+  }
+  const UNCONFIRMED = "could not confirm its save (SAVE_NOT_CONFIRMED)";
+  it("G-c1a M5 LOCAL relay whoami: SAVE_NOT_CONFIRMED → exit 1 (unchanged), \"could not confirm its save\" + asking again is safe; never \"refused\"", async () => {
+    const r = await verbVia("m5-whoami", [toolSaveNotConfirmed], () => ["whoami", "--agent", AGENT]);
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stderr).toContain(UNCONFIRMED);
+    expect(r.stderr).toContain("asking again is safe");
+    expect(r.stderr).not.toContain("refused");
+  }, 120_000);
+  it("G-c1a M5 relay owner liveness: SAVE_NOT_CONFIRMED → exit 1 (unchanged), \"could not confirm its save\" + asking again is safe; never \"refused\"", async () => {
+    const r = await verbVia("m5-liveness", [toolSaveNotConfirmed], () => ["owner", "liveness", AGENT, "--pid", "4242", "--timeout-ms", "5000"]);
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stderr).toContain(UNCONFIRMED);
+    expect(r.stderr).toContain("asking again is safe");
+    expect(r.stderr).not.toContain("refused");
+  }, 120_000);
+  it("G-c1a M5: the helpers' defaults: SAVE_NOT_CONFIRMED is never \"refused\", and \"asking again is safe\" only when the caller names the call safe to repeat; a real refusal keeps its text (KNOWN-GOOD)", () => {
+    const snc = { success: false, error_code: "SAVE_NOT_CONFIRMED" };
+    expect(remoteRefusal(200, snc)).toContain("could not confirm its save (HTTP 200, SAVE_NOT_CONFIRMED)");
+    expect(remoteRefusal(503, snc)).not.toMatch(/refused|again is safe/);
+    expect(remoteRefusal(200, snc, { repeatSafe: true })).toContain("asking again is safe");
+    expect(safeRefusal(snc)).not.toMatch(/refused|again is safe/);
+    expect(safeRefusal(snc, { repeatSafe: true })).toContain("asking again is safe");
+    expect(safeRefusal({ error_code: "AUTH_FAILED" })).toBe("the relay refused (AUTH_FAILED)");
+    expect(remoteRefusal(401, { error_code: "AUTH_FAILED" })).toContain("refused (HTTP 401, auth_error");
+  });
+
   it("P2-1: attempt 1 lost, attempt 2 a 200 success carrying a DIFFERENT key: `unknown` (exit 3) with the key, never exit 0", async () => {
     const { r, key } = await sendVia("mismatch-after-lost", ["reset", toolOk({ success: true, message_id: "m-other", idempotency_key: "some-other-key" })]);
     expectUnknown(r, key);
@@ -1842,6 +1933,70 @@ describe.skipIf(!REMOTE_IP)("ADR-0052 PR1: relay send, REMOTE path (/api/send-me
     const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "pr1-k-409"]);
     expect(r.status, r.stderr).toBe(1);
     expect(f.keys()).toEqual(["pr1-k-409"]);
+    await f.close();
+  }, 60_000);
+
+  // G-c1a (ruling Q5): SAVE_NOT_CONFIRMED = the relay stored it and could not confirm the save. The message MAY be
+  // stored: `uncertain`, retried with the SAME key, and when the attempts run out exit 3 with the key; never "refused",
+  // never "nothing was stored".
+  const saveNotConfirmed = (_n: number, res: http.ServerResponse) => {
+    res.writeHead(503, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ success: false, error: "the save was not confirmed", error_code: "SAVE_NOT_CONFIRMED" }));
+  };
+  it("G-c1a: a 503 SAVE_NOT_CONFIRMED on every attempt: retried with the SAME key, then `unknown` (exit 3) naming the key; never \"nothing was stored\"", async () => {
+    const f = await fakeRemote(saveNotConfirmed);
+    const c = remoteCase("gc1a-snc-all", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "gc1a-k-snc", "--timeout-ms", "5000"]);
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain("--idempotency-key gc1a-k-snc");
+    expect(r.stderr).toContain("SAVE_NOT_CONFIRMED");
+    expect(r.stderr).not.toContain("nothing was stored");
+    expect(r.stdout.trim()).toBe("");
+    const keys = f.keys();
+    expect(keys.length, r.stderr).toBeGreaterThan(1);
+    expect(new Set(keys)).toEqual(new Set(["gc1a-k-snc"]));
+    await f.close();
+  }, 60_000);
+
+  it("G-c1a: a 503 SAVE_NOT_CONFIRMED, then a success naming this key: exit 0 with its id", async () => {
+    const f = await fakeRemote((n, res, sock, body) => (n === 1 ? saveNotConfirmed(n, res) : ok("gc1a-snc-id")(n, res, sock, body)));
+    const c = remoteCase("gc1a-snc-then-ok", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--timeout-ms", "5000"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("gc1a-snc-id");
+    const keys = f.keys();
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).toBe(keys[0]);
+    await f.close();
+  }, 60_000);
+
+  it("G-c1a: an attempt that may be stored (a reset after the write), then 503 CONCURRENT_UPDATE: `unknown` (exit 3), and never \"nothing was stored\"", async () => {
+    const f = await fakeRemote((n, res, sock) => {
+      if (n === 1) return void sock.destroy();
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: false, error: "busy", error_code: "CONCURRENT_UPDATE" }));
+    });
+    const c = remoteCase("gc1a-reset-then-busy", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "gc1a-k-rb", "--timeout-ms", "5000"]);
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain("--idempotency-key gc1a-k-rb");
+    expect(r.stderr).toContain("CONCURRENT_UPDATE");
+    expect(r.stderr).not.toContain("nothing was stored");
+    expect(f.keys().length, r.stderr).toBeGreaterThan(1);
+    await f.close();
+  }, 60_000);
+
+  it("G-c1a: a 503 SAVE_NOT_CONFIRMED, then a success that does NOT name the key: `unknown` (exit 3), never exit 0 (the first may be stored)", async () => {
+    const f = await fakeRemote((n, res) => {
+      if (n === 1) return saveNotConfirmed(n, res);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: true, message_id: "gc1a-snc-nokey", status: "stored" }));
+    });
+    const c = remoteCase("gc1a-snc-nokey", f.port);
+    const r = await relayWithEnv(remoteEnv(c, f.port), ["send", "pr1-peer", "hi", "--from", AGENT, "--idempotency-key", "gc1a-k-nokey", "--timeout-ms", "5000"]);
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain("--idempotency-key gc1a-k-nokey");
+    expect(r.stdout.trim()).toBe("");
     await f.close();
   }, 60_000);
 });

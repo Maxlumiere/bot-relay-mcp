@@ -25,6 +25,7 @@ Source of truth: [`src/error-codes.ts`](../src/error-codes.ts).
 | `PAYLOAD_TOO_LARGE` | Validation | Exceeds `RELAY_MAX_PAYLOAD_BYTES` (per-field) or outer 1MB HTTP body cap. |
 | `BODY_STRUCTURE_LIMIT` | Validation | HTTP 400 before auth (SEC-24): the request body holds an array over 1000 elements or nests deeper than 64 levels. |
 | `CONCURRENT_UPDATE` | Concurrency | CAS write lost a race. Re-read and retry. |
+| `SAVE_NOT_CONFIRMED` | Durability | The relay made the change and could not confirm its database saved it (ADR-0056). The change may be in place: where the operation takes a key (a send with `--idempotency-key`, a register's `registration_recovery`), retry with the same key; otherwise re-read first (a send without a key, a spawn, a task, a broadcast). Never read it as "nothing was stored". If it repeats, look at durability in the relay's `/health`. |
 | `INVALID_STATE` | State | State-transition violation (e.g., cancel a completed task). |
 | `RATE_LIMITED` | Capacity | Rate-limit bucket exceeded. |
 | `SSRF_REFUSED` | Network | v2.1 Phase 4e — webhook URL or DNS resolution in a blocked range. |

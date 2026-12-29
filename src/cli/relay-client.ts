@@ -164,8 +164,25 @@ export function remoteRefusalCode(status: number, parsed: unknown): RemoteRefusa
   return null;
 }
 
-/** The ONE rendering of a remote refusal: the HTTP status and a closed-set code; the reply's own text is withheld. */
-export function remoteRefusal(status: number, parsed: unknown): string {
+/**
+ * G-c1a review M5: SAVE_NOT_CONFIRMED is NOT a refusal. The relay answered, made the change, and could not confirm its
+ * save, so the change MAY be in place. Said by ONE text. "Asking again is safe" only when the CALLER names its call safe
+ * to repeat (a read, or a change that is the same when made twice); the default never says it, so a call that is not
+ * (a send without a key, a spawn, a task, a broadcast) cannot get those words by accident.
+ */
+export function isSaveNotConfirmed(parsed: unknown): boolean {
+  return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && (parsed as Record<string, unknown>).error_code === "SAVE_NOT_CONFIRMED";
+}
+export function saveNotConfirmedText(who: string, opts: { repeatSafe?: boolean; status?: number } = {}): string {
+  return `${who} answered but could not confirm its save (${opts.status !== undefined ? `HTTP ${opts.status}, ` : ""}SAVE_NOT_CONFIRMED)${opts.repeatSafe ? "; asking again is safe" : ""}`;
+}
+
+/**
+ * The ONE rendering of a remote refusal: the HTTP status and a closed-set code; the reply's own text is withheld.
+ * SAVE_NOT_CONFIRMED is no refusal (saveNotConfirmedText); `repeatSafe` as there.
+ */
+export function remoteRefusal(status: number, parsed: unknown, opts: { repeatSafe?: boolean } = {}): string {
+  if (isSaveNotConfirmed(parsed)) return saveNotConfirmedText("the remote relay", { status, repeatSafe: opts.repeatSafe });
   const code = remoteRefusalCode(status, parsed);
   return `the remote relay refused (HTTP ${status}${code ? `, ${code}` : ""}; its reply text is withheld: it can carry credentials)`;
 }

@@ -76,6 +76,10 @@ export const ERROR_CODES = {
   // State / concurrency -----------------------------------------------------
   /** CAS write lost a race — re-read and retry. */
   CONCURRENT_UPDATE: "CONCURRENT_UPDATE",
+  /** ADR-0056 (G-c1): the relay made the change, and could not confirm that its database saved it (the commit's sync
+   * did not complete in time, or durability is latched: see durability in the relay's /health). The change MAY be in
+   * place: a client retries with the same key, or re-reads; it never reads this as "nothing was stored". */
+  SAVE_NOT_CONFIRMED: "SAVE_NOT_CONFIRMED",
   /** ADR-0012 — a force TAKEOVER lost its compare-and-swap: the row's
    * session_id no longer equals the caller's expected_session_id (another
    * relaunch won, or the row went live). The caller MUST re-read (its LIVE gate

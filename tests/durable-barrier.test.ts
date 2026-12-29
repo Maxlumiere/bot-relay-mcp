@@ -368,6 +368,57 @@ describe("the barrier core (§2.2) and its failure policy (§2.7, row 13)", () =
     expect(unhandled).toEqual([]);
   });
 
+  it("A THROWING LOGGER AT A RETRIED FAILURE (G-c1, ruling 28 Dec 00:17): its waiter is told at once by its own code, never left to the deadline, and nothing escapes", async () => {
+    vi.spyOn(log, "warn").mockImplementation(() => {
+      throw new Error("stderr is gone");
+    });
+    cleanups.push(() => vi.mocked(log.warn).mockRestore());
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    cleanups.push(() => void process.off("unhandledRejection", onUnhandled));
+    const { b, st } = barrierWith({ seq: () => 2, deadlineMs: 3_000 });
+    const p = settled(b.durable(2));
+    st.calls[0].reject(new DurabilityError("wal-absent", "the -wal file does not exist"));
+    const r = (await Promise.race([p, sleep(1_000).then(() => "not told" as const)])) as { ok: boolean; e: { code: string } } | "not told";
+    expect(r, "the waiter was left to its deadline").not.toBe("not told");
+    expect((r as { e: { code: string } }).e.code).toBe("wal-absent");
+    expect(b.state()).toBe("ok");
+    await sleep(50);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("A THROWING LOGGER WHEN THE SYNC WORKS AGAIN: a waiter that sync did not cover still gets its own sync (the pump runs), and nothing escapes", async () => {
+    vi.spyOn(log, "warn").mockImplementation(() => undefined);
+    vi.spyOn(log, "info").mockImplementation(() => {
+      throw new Error("stderr is gone");
+    });
+    cleanups.push(() => (vi.mocked(log.warn).mockRestore(), vi.mocked(log.info).mockRestore()));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    cleanups.push(() => void process.off("unhandledRejection", onUnhandled));
+    let seq = 2;
+    const { b, st } = barrierWith({ seq: () => seq, deadlineMs: 3_000 });
+    // A retried failure first, so the recovery has a line to log ("works again").
+    const first = settled(b.durable(2));
+    st.calls[0].reject(new DurabilityError("wal-absent", "the -wal file does not exist"));
+    await first;
+    const covered = b.durable(2);
+    expect(st.calls.length, "precondition: a second sync runs, from seq 2").toBe(2);
+    seq = 3;
+    const later = settled(b.durable(3)); // not covered by the in-flight sync (it started at 2)
+    st.calls[1].resolve();
+    await covered;
+    await until(() => st.calls.length === 3, 1_000, "the pump starting the next sync for the uncovered waiter");
+    st.calls[2].resolve();
+    const r = (await Promise.race([later, sleep(1_000).then(() => "not told" as const)])) as { ok: boolean } | "not told";
+    expect(r, "the uncovered waiter was left to its deadline").not.toBe("not told");
+    expect((r as { ok: boolean }).ok).toBe(true);
+    await sleep(50);
+    expect(unhandled).toEqual([]);
+  });
+
   it("A COMPLETED CLOSE IS FINAL (A2): reopen() after it refuses, touches the primitive not at all, and the barrier stays closed", async () => {
     let reopens = 0;
     const b = new DurabilityBarrier({

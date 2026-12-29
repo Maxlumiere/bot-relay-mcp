@@ -352,16 +352,31 @@ export async function run(argv: string[]): Promise<number> {
       ({ status, text } = await attemptOnce(attemptTimeoutMs));
       // A keyed send the relay could not store because its database stayed busy (CONCURRENT_UPDATE: nothing was
       // stored) is retried exactly like "no answer": with the same key, inside the same deadline.
-      let busy = false;
+      // G-c1a (ruling Q5): SAVE_NOT_CONFIRMED = the relay stored it and could not confirm the save. The message MAY be
+      // stored, so it is `uncertain` (only a validated same-key success clears that), retried with the same key, and
+      // when the attempts run out the send ends `unknown` (exit 3) with the key; never "refused", never "nothing was
+      // stored".
+      let code: unknown;
       try {
-        busy = JSON.parse(text)?.error_code === "CONCURRENT_UPDATE";
+        code = JSON.parse(text)?.error_code;
       } catch {
-        busy = false;
+        code = undefined;
       }
-      if (!busy) {
+      if (code !== "CONCURRENT_UPDATE" && code !== "SAVE_NOT_CONFIRMED") {
         answered = true;
       } else {
-        lastWhy = "the relay's database was busy (CONCURRENT_UPDATE): nothing was stored";
+        if (code === "SAVE_NOT_CONFIRMED") {
+          uncertain = true;
+          lastWhy = "the relay could not confirm the message was saved (SAVE_NOT_CONFIRMED)";
+        } else {
+          // Said ONCE (G-c1a review): a second busy answer after an uncertain attempt adds nothing new.
+          const busy = "; then the relay's database was busy (CONCURRENT_UPDATE)";
+          lastWhy = uncertain
+            ? lastWhy.includes(busy)
+              ? lastWhy
+              : `${lastWhy}${busy}`
+            : "the relay's database was busy (CONCURRENT_UPDATE): nothing was stored";
+        }
         const backoff = Math.min(200 * attempt, Math.max(0, deadline - Date.now()));
         if (attempt < SEND_ATTEMPTS && backoff > 0) await new Promise((r) => setTimeout(r, backoff));
       }
@@ -390,7 +405,13 @@ export async function run(argv: string[]): Promise<number> {
     }
   }
   if (!answered) {
-    process.stderr.write(unknownLine(`the request was sent but no answer came (${lastWhy || "out of time"})`));
+    process.stderr.write(
+      unknownLine(
+        lastWhy.includes("SAVE_NOT_CONFIRMED")
+          ? `the request was sent and no attempt was confirmed saved (${lastWhy})`
+          : `the request was sent but no answer came (${lastWhy || "out of time"})`,
+      ),
+    );
     return SEND_EXIT.unknown;
   }
   let parsed: any = null;
