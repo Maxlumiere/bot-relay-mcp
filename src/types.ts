@@ -236,6 +236,8 @@ export function startsWithTwoSlashesOnWindows(v: string, platform: NodeJS.Platfo
   return platform === "win32" && /^[\\/]{2}/.test(v);
 }
 export const TWO_SLASHES_REFUSAL = "must not start with two slashes on Windows: a network path is not accepted";
+/** The longest cwd or brief_file_path spawn_agent takes, in characters: the schema and the handler's own check. */
+export const SPAWN_PATH_MAX_CHARS = 1024;
 
 export const SpawnAgentSchema = z.object({
   name: z.string()
@@ -252,7 +254,7 @@ export const SpawnAgentSchema = z.object({
       .regex(SPAWN_CAPABILITY_PATTERN, "each capability must match [A-Za-z0-9_.-]+")
   ).default([]).describe("Capabilities of the new agent"),
   cwd: z.string()
-    .max(1024)
+    .max(SPAWN_PATH_MAX_CHARS)
     .regex(SPAWN_CWD_PATTERN, "cwd must be an absolute path: /folder/sub, or on Windows also C:\\folder\\sub; names may hold letters, digits, _ . - and space")
     .refine((v) => isSpawnPath(v), "cwd is a Windows drive-letter path, which is taken on Windows only")
     .refine((v) => !SPAWN_CWD_FORBIDDEN.test(v), "cwd contains a forbidden character (shell metachar or control char)")
@@ -261,7 +263,7 @@ export const SpawnAgentSchema = z.object({
     .describe("Absolute path working directory for the new terminal (on Windows, C:\\... with backslashes). Defaults to user's home."),
   initial_message: z.string().max(10000).optional().describe("Optional message to queue for the new agent before it spawns. It will see this on session start."),
   brief_file_path: z.string()
-    .max(1024)
+    .max(SPAWN_PATH_MAX_CHARS)
     .regex(SPAWN_BRIEF_PATH_PATTERN, "brief_file_path must be an absolute path: /folder/sub, or on Windows also C:\\folder\\sub; names may hold letters, digits, _ . - and space")
     .refine((v) => isSpawnPath(v), "brief_file_path is a Windows drive-letter path, which is taken on Windows only")
     .refine((v) => !SPAWN_BRIEF_PATH_FORBIDDEN.test(v), "brief_file_path contains a forbidden character (shell metachar or control char)")

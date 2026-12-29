@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### spawn_agent checks its cwd before it registers anything
+
+- **Fixed:** `spawn_agent`'s handler checks `cwd` at its start with the schema's own rule (at most 1024 characters, an
+  absolute path the platform takes, on Windows never two leading slashes), beside its `brief_file_path` check. A cwd it does not take is
+  refused with `VALIDATION` before the agent is registered, its token file written, its message queued or anything
+  launched. The schema already refused such a cwd; this covers a caller that reaches the handler without it.
+
 ### A lost register reply can be retried with the client's own key
 
 - **Added:** `register_agent` takes an optional `registration_recovery`: the client's own key, exactly 43 base64url
