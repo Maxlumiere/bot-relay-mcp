@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### A database file reached through a link: the wasm driver checks the side files beside the real file
+
+- **Fixed:** before the wasm driver reads a database file (a backup, or an owned-wasm open), it refuses when a `-wal`,
+  `-shm` or `-journal` file is beside it, because it reads only the main file. With the configured database file a
+  symbolic link, SQLite keeps those files beside the real file, so the check looked in the wrong folder: a backup made
+  while another process wrote natively was reported as made and missed every commit still in the `-wal`. The check now
+  looks beside both names, and a side file it cannot check (any error but "not found") refuses too, naming the error.
+
+### A database file linked into another folder: its -wal and -shm are restricted and reported
+
+- **Fixed:** SQLite keeps a database's `-wal` and `-shm` beside the real file. A new one takes the database file's
+  mode on POSIX and its folder's ACL on Windows, so in the normal layout the boot's narrowing of the database file and
+  folder covers them. With the database file a symbolic link into another folder, that folder was never narrowed or
+  reported: on Windows the side files took its ACL, and on POSIX side files left at a wider mode by an unclean stop
+  stayed so on the next boot. In both cases the relay said nothing. Now, only in that layout, after the schema setup,
+  once per boot and for the side files that exist then, the boot sets the real `-wal` and `-shm` to 0600 (an
+  owner-only ACL on Windows), and reports them and that folder as DEGRADED when they are not private. Side files made
+  later in the process's life are not narrowed again until the next boot. The relay never changes that folder: it is
+  the user's. The normal layout makes no extra restriction or privacy check.
+
 ### A checkpoint worker's late "open" and "beat" are ignored once it is condemned, stopped or ended
 
 - **Fixed:** a message a checkpoint worker had already queued could be read after the controller was done with that
