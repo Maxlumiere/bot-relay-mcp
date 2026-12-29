@@ -61,6 +61,20 @@ afterAll(() => {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Until the request has ASKED for its save (at most 5 s, then a named failure), then about 50 ms more. A "no answer
+ * yet" check after a fixed sleep also passes for a request that has not asked for anything yet, and a first call can
+ * take longer than any fixed sleep to get there (MEASURED: 97-253 ms on a loaded macOS runner; ruling 404a3b1b b).
+ */
+async function askedForSave(h: { calls: unknown[] }, what = "the request asked for its save"): Promise<void> {
+  const end = Date.now() + 5_000;
+  while (h.calls.length === 0) {
+    if (Date.now() > end) throw new Error(`${what}: no save was asked for within 5 s`);
+    await sleep(5);
+  }
+  await sleep(50);
+}
+
 /** The process barrier on a primitive the row controls: each sync is a pending call until released or failed. */
 function heldBarrier() {
   const calls: { resolve: () => void; reject: (e: Error) => void }[] = [];
@@ -136,7 +150,7 @@ describe("G-c1 (i): tools/call answers only after its save", () => {
     const h = heldBarrier();
     const { tools } = createRelayServer();
     const s = track(tools.callTool({ params: discover() }));
-    await sleep(150);
+    await askedForSave(h);
     expect(s.settled, "no answer while the save is held").toBe(false);
     expect(h.calls.length, "the call asked for a save").toBeGreaterThan(0);
     await h.releaseUntil(s);
@@ -151,7 +165,7 @@ describe("G-c1 (i): tools/call answers only after its save", () => {
     const h = heldBarrier();
     const { tools } = createRelayServer();
     const s = track(tools.callTool({ params: discover() }));
-    await sleep(100);
+    await askedForSave(h);
     h.fail();
     for (let i = 0; i < 50 && !s.settled; i++) await sleep(10);
     expect(s.settled).toBe(true);
@@ -171,7 +185,7 @@ describe("G-c1 (i): tools/call answers only after its save", () => {
     const h = heldBarrier();
     const { tools } = createRelayServer();
     const s = track(tools.callTool({ params: { name: "get_standup", arguments: { since: "0m", agent_token: TOKEN } } }));
-    await sleep(150);
+    await askedForSave(h);
     expect(s.settled, "no error answer while the save is held").toBe(false);
     expect(h.calls.length, "the audit row asked for a save").toBeGreaterThan(0);
     await h.releaseUntil(s);
@@ -185,7 +199,7 @@ describe("G-c1 (i): tools/call answers only after its save", () => {
     const h = heldBarrier();
     const { tools } = createRelayServer();
     const s = track(tools.callTool({ params: { name: "discover_agents", arguments: { role: "gc1-planted", agent_token: TOKEN } } }));
-    await sleep(150);
+    await askedForSave(h);
     expect(s.settled, "no thrown answer while the save is held").toBe(false);
     await h.releaseUntil(s);
     expect(s.settled).toBe(true);
@@ -198,7 +212,7 @@ describe("G-c1 (i): tools/call answers only after its save", () => {
     const { client, sent } = await linkedClient();
     const ac = new AbortController();
     const s = track(client.callTool(discover(), undefined, { signal: ac.signal }));
-    await sleep(100);
+    await askedForSave(h);
     ac.abort();
     await sleep(20);
     for (const c of h.calls.splice(0)) c.resolve();
@@ -223,7 +237,7 @@ describe("G-c1 (i): tools/call answers only after its save", () => {
     for (const c of h.calls.splice(0)) c.resolve();
     frame({ jsonrpc: "2.0", method: "notifications/initialized" });
     frame({ jsonrpc: "2.0", id: 2, method: "tools/call", params: discover() });
-    await sleep(150);
+    await askedForSave(h);
     expect(out.includes('"id":2'), "nothing for the call on stdout while the save is held").toBe(false);
     const done = { settled: false };
     const poll = (async () => {
@@ -248,7 +262,7 @@ describe("G-c1 (ii): the other request handlers wait in a store of their own", (
     const h = heldBarrier();
     const { client } = await linkedClient();
     const s = track(client.readResource({ uri: "relay://inbox/gc1-row-agent" }));
-    await sleep(150);
+    await askedForSave(h);
     expect(s.settled, "no answer while the save is held").toBe(false);
     expect(h.calls.length, "the read asked for a save").toBeGreaterThan(0);
     await h.releaseUntil(s);
@@ -262,7 +276,7 @@ describe("G-c1 (ii): the other request handlers wait in a store of their own", (
     const h = heldBarrier();
     const { client } = await linkedClient();
     const s = track(client.readResource({ uri: "relay://inbox/gc1-row-agent" }));
-    await sleep(150);
+    await askedForSave(h);
     expect(s.settled, "no thrown answer while the save is held").toBe(false);
     await h.releaseUntil(s);
     expect(s.settled).toBe(true);
@@ -275,7 +289,7 @@ describe("G-c1 (ii): the other request handlers wait in a store of their own", (
     const h = heldBarrier();
     const { client } = await linkedClient();
     const s = track(client.readResource({ uri: "relay://inbox/gc1-row-agent" }));
-    await sleep(100);
+    await askedForSave(h);
     h.fail();
     for (let i = 0; i < 50 && !s.settled; i++) await sleep(10);
     expect(s.settled).toBe(true);
@@ -346,7 +360,7 @@ describe("G-c1: each /mcp road writes the answer only after the save (the effect
     const port = await daemon();
     const h = heldBarrier();
     const s = postRaw(port, {}, { jsonrpc: "2.0", id: 1, method: "tools/call", params: discover() });
-    await sleep(200);
+    await askedForSave(h);
     expect(s.body.includes('"id":1'), "no answer on the wire while the save is held").toBe(false);
     expect(s.settled, "the response is still open").toBe(false);
     expect(h.calls.length, "the call asked for a save").toBeGreaterThan(0);
@@ -369,7 +383,7 @@ describe("G-c1: each /mcp road writes the answer only after the save (the effect
     await until(() => note.settled);
     const h = heldBarrier();
     const s = postRaw(port, { "mcp-session-id": sid }, { jsonrpc: "2.0", id: 2, method: "tools/call", params: discover() });
-    await sleep(200);
+    await askedForSave(h);
     expect(s.body.includes('"id":2'), "no answer on the session's stream while the save is held").toBe(false);
     expect(h.calls.length, "the call asked for a save").toBeGreaterThan(0);
     await h.releaseUntil({ get settled() { return s.body.includes('"id":2'); } });
@@ -387,7 +401,7 @@ describe("G-c1: each /mcp road writes the answer only after the save (the effect
       { "MCP-Protocol-Version": MODERN, "Mcp-Method": "tools/call", "Mcp-Name": "discover_agents" },
       { jsonrpc: "2.0", id: 3, method: "tools/call", params: { ...discover(), _meta: modernMeta } },
     );
-    await sleep(200);
+    await askedForSave(h);
     expect(s.body.includes('"id":3'), "no answer on the wire while the save is held").toBe(false);
     expect(s.settled, "the response is still open").toBe(false);
     expect(h.calls.length, "the call asked for a save").toBeGreaterThan(0);
@@ -403,7 +417,7 @@ describe("G-c1: each /mcp road writes the answer only after the save (the effect
     const port = await daemon();
     const h = heldBarrier();
     const call = postRaw(port, {}, { jsonrpc: "2.0", id: 4, method: "tools/call", params: discover() });
-    await sleep(200);
+    await askedForSave(h);
     expect(call.settled, "the tools/call waits while the save is held").toBe(false);
     expect(h.calls.length, "the call holds a save").toBeGreaterThan(0);
     const init = postRaw(port, {}, INIT);
@@ -425,7 +439,7 @@ describe("G-c1: answerAfterSave itself (ruling 1edfabe5 addition 1)", () => {
     const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
     const h = heldBarrier();
     const s = track(answerAfterSave(undefined, { where: "a row's answer" }));
-    await sleep(100);
+    await askedForSave(h);
     expect(s.settled, "a store-less answer waits while the save is held").toBe(false);
     await h.releaseUntil(s);
     expect(s.settled).toBe(true);

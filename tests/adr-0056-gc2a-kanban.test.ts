@@ -97,7 +97,10 @@ describe("G-c2a (ruling ff85f056 point 2): the board push waits for the save", (
   it("nothing is posted while the save is held; once it is saved, the push goes out", async () => {
     const h = heldBarrier();
     const p = pushKanbanSnapshotOnce();
-    await sleep(300);
+    // Until the push has asked for its save, then about 50 ms (ruling 404a3b1b b): never a fixed time.
+    await until(() => h.calls.length > 0, 5_000);
+    expect(h.calls.length, "the push asked for a save").toBeGreaterThan(0);
+    await sleep(50);
     expect(pushes, "no board POST while the save is held").toEqual([]);
     for (let i = 0; i < 20 && pushes.length === 0; i++) {
       h.release();
@@ -121,7 +124,9 @@ describe("G-c2a (ruling ff85f056 point 2): the board push waits for the save", (
   it("one at a time: a push due while one is still running is skipped, and only one POST goes out", async () => {
     const h = heldBarrier();
     const first = pushKanbanSnapshotOnce();
-    await sleep(50);
+    // Until the first push is in its wait (ruling 404a3b1b b), never a fixed time.
+    await until(() => h.calls.length > 0, 5_000);
+    expect(h.calls.length, "the first push asked for a save").toBeGreaterThan(0);
     const second = await pushKanbanSnapshotOnce();
     expect(second.pushed, "the second push is skipped while the first runs").toBe(false);
     for (let i = 0; i < 20 && pushes.length === 0; i++) {

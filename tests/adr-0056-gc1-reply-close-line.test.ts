@@ -208,9 +208,11 @@ describe("G-c1: reply() waits on the response's own store", () => {
     const h = heldBarrier();
     statement();
     const a = get(bare, "/nostore");
-    await sleep(200);
+    // Until the answer has asked for its save, then about 50 ms (ruling 404a3b1b b): never a fixed time.
+    await until(() => h.calls.length > 0, 5_000);
+    expect(h.calls.length, "the answer asked for a save").toBeGreaterThan(0);
+    await sleep(50);
     expect(a.settled, "a store-less answer waits while the save is held").toBe(false);
-    expect(h.calls.length).toBeGreaterThan(0);
     for (let i = 0; i < 50 && !a.settled; i++) {
       for (const c of h.calls.splice(0)) c.resolve();
       await sleep(10);

@@ -116,7 +116,7 @@ const liveHolderWorkers = new Set<Worker>();
 async function holdWriteLockOn(
   dbPath: string,
   capMs: number,
-  opts: { onBusy?: () => void; startDelayMs?: number; exitAfterHeld?: boolean } = {},
+  opts: { onBusy?: () => void; startDelayMs?: number; exitAfterHeld?: boolean; fkAuditWaitMs?: number } = {},
 ): Promise<{ release: () => Promise<void> }> {
   const w = new Worker(
     `const { parentPort, workerData } = require("worker_threads");
@@ -125,6 +125,23 @@ async function holdWriteLockOn(
      c.pragma("busy_timeout = 0");
      const nap = new Int32Array(new SharedArrayBuffer(4));
      if (workerData.startDelay > 0) Atomics.wait(nap, 0, 0, workerData.startDelay); // a test seam: a slow start
+     // A daemon's one-time start-up foreign-key audit runs after its READY line and waits for this lock on the daemon's
+     // own thread (ruling 404a3b1b b): with fkAuditWait, wait until that audit has ended, then take the lock.
+     if (workerData.fkAuditWait > 0) {
+       const auditEnd = Date.now() + workerData.fkAuditWait;
+       for (;;) {
+         let done = null;
+         try {
+           const r = c.prepare("SELECT fk_audit_completed_at AS d FROM schema_info WHERE id = 1").get();
+           done = r ? r.d : null;
+         } catch (e) {
+           if (e.code !== "SQLITE_BUSY") throw e;
+         }
+         if (done) break;
+         if (Date.now() >= auditEnd) throw new Error("the daemon's start-up foreign-key audit did not end within " + workerData.fkAuditWait + " ms (schema_info.fk_audit_completed_at is still empty): the lock was not taken");
+         Atomics.wait(nap, 0, 0, 20);
+       }
+     }
      const until = Date.now() + workerData.acquireWait;
      let reported = false;
      for (;;) {
@@ -146,7 +163,7 @@ async function holdWriteLockOn(
      const release = () => { if (done) return; done = true; try { c.exec("ROLLBACK"); c.close(); } catch {} parentPort.postMessage("released"); };
      const t = setTimeout(release, workerData.cap);
      parentPort.on("message", (m) => { if (m === "release") { clearTimeout(t); release(); } });`,
-    { eval: true, workerData: { db: dbPath, cap: capMs, bsq: BSQ, acquireWait: HOLDER_ACQUIRE_WAIT_MS, startDelay: opts.startDelayMs ?? 0, exitAfterHeld: opts.exitAfterHeld === true } },
+    { eval: true, workerData: { db: dbPath, cap: capMs, bsq: BSQ, acquireWait: HOLDER_ACQUIRE_WAIT_MS, startDelay: opts.startDelayMs ?? 0, exitAfterHeld: opts.exitAfterHeld === true, fkAuditWait: opts.fkAuditWaitMs ?? 0 } },
   );
   liveHolderWorkers.add(w);
   w.once("exit", () => liveHolderWorkers.delete(w));
@@ -1848,8 +1865,9 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
     const d = await startDaemon(root);
     let lock: { release: () => Promise<void> } | null = null;
     try {
-      // The daemon's DB is held from ANOTHER thread here (its own connection), through the signal and the drain.
-      lock = await holdWriteLockOn(path.join(root, "relay.db"), 12_000);
+      // The daemon's DB is held from ANOTHER thread here (its own connection), through the signal and the drain. It is
+      // taken only once the daemon's start-up audit has ended, so that audit never waits on it; the row releases it.
+      lock = await holdWriteLockOn(path.join(root, "relay.db"), 40_000, { fkAuditWaitMs: 15_000 });
       expect(await refuseOn(d.port, 3)).toEqual(Array(3).fill("AUTH_FAILED"));
       await stopWith(d, "SIGTERM");
       expect(d.stderr(), d.stderr().slice(-3000)).toMatch(/the final flush could not write the pending audit .*pending refusals by reason: unknown_token count=3 first_at=\S+ last_at=\S+\./);
@@ -1917,7 +1935,8 @@ describe("item 6 (ruling b, MANDATORY): a REAL daemon process flushes the pendin
     const d = await startDaemon(root, { RELAY_SHUTDOWN_DEADLINE_MS: "600" });
     let lock: { release: () => Promise<void> } | null = null;
     try {
-      lock = await holdWriteLockOn(path.join(root, "relay.db"), 12_000);
+      // Taken only once the daemon's start-up audit has ended (as above); the row releases it.
+      lock = await holdWriteLockOn(path.join(root, "relay.db"), 40_000, { fkAuditWaitMs: 15_000 });
       expect(await refuseOn(d.port, 2)).toEqual(Array(2).fill("AUTH_FAILED"));
       const t0 = performance.now();
       await stopWith(d, "SIGTERM");
