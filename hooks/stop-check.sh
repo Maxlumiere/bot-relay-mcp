@@ -58,6 +58,21 @@
 #           swallow the wake for a NEW batch after a continuation drained
 #           the old one. Keyed on state-file mtime under
 #           ~/.bot-relay/hook-state/.
+#        d. On a TRUSTED payload, the same mail is not woken for twice in a
+#           row: the hook does not block when every pending id was already in
+#           the last wake it gave THIS session (a subset: mail drained since
+#           never counts as new), and that wake is younger than the reminder
+#           time (RELAY_HOOK_NOTICE_REMIND_SECS, as PostToolUse: default 600,
+#           max 3600, 120 while anything pending is high priority, 0 = off).
+#           Mail the agent cannot act on (a message the relay cannot open, an
+#           unbound session's mail) otherwise woke it at EVERY natural stop.
+#           A new id wakes at once. Only a wake really emitted is recorded,
+#           one file per agent and session under
+#           ${RELAY_HOME:-$HOME/.bot-relay}/hook-state/, replaced atomically.
+#           Any doubt wakes as before: no valid session id, a state file that
+#           cannot be read or is dated in the future, more than 500 ids, or a
+#           remote page that does not show the whole set. The re-arm heal is
+#           never held back by it.
 #
 # COST, stated for the operator: a block steals the turn boundary — the agent
 # continues into mail processing before yielding, and anything the human types
@@ -255,6 +270,7 @@ HTTP_HOST="${RELAY_HTTP_HOST:-127.0.0.1}"
 RELAY_CLI="$(cd "$HOOKS_DIR/.." 2>/dev/null && pwd)/bin/relay"
 MAX_MESSAGES="${RELAY_HOOK_MAX_MESSAGES:-20}"
 DAMPER_SECS="${RELAY_STOP_WAKE_DAMPER_SECS:-120}"
+REMIND_SECS="${RELAY_HOOK_NOTICE_REMIND_SECS:-600}"
 
 # --- Guard: no agent name means nothing to do ---
 
@@ -295,6 +311,12 @@ if ! relay_whole_match "$DAMPER_SECS" '^[0-9]{1,4}$' || [ "$DAMPER_SECS" -gt 360
   DAMPER_SECS=120
 fi
 
+# The trusted-payload wake bound (guard d): PostToolUse's reminder setting and parse.
+if ! relay_whole_match "$REMIND_SECS" '^[0-9]{1,4}$' || [ "$REMIND_SECS" -gt 3600 ]; then
+  REMIND_SECS=600
+fi
+REMIND_SECS=$((10#$REMIND_SECS))
+
 # Token shape: base64url-ish, 8-128 chars, strictly alnum/_/=/./- (no whitespace,
 # no control chars — blocks header-injection via newlines in env var).
 if [ -n "$AGENT_TOKEN" ]; then
@@ -303,11 +325,13 @@ if [ -n "$AGENT_TOKEN" ]; then
   fi
 fi
 
-# --- Read helpers — both emit "COUNT<US>LATEST_FROM<US>TOP_PRIORITY" ----------
+# --- Read helpers — both emit "COUNT<US>LATEST_FROM<US>TOP_PRIORITY<US>IDS<US>WHOLE"
 # <US> = 0x1f. Neither mutates message state. COUNT is the FULL pending count,
 # never a page length. LATEST_FROM is the newest message's sender, held to the
 # agent-name pattern ("unknown" otherwise): it is the one sender-chosen field in
-# the wake. TOP is "high" when anything pending is high or critical.
+# the wake. TOP is "high" when anything pending is high or critical. IDS is the
+# ids the read showed, comma-separated; WHOLE is 1 only when they are the whole
+# pending set and every id has the id shape (guard d trusts nothing less).
 
 # LOCAL: `relay pending --json` output on stdin (the full canonical set).
 F1_SUMMARY_PY='
@@ -328,7 +352,10 @@ except Exception:
 who = newest.get("from")
 who = who if isinstance(who, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", who) else "unknown"
 top = "high" if d.get("top_priority") in ("critical", "high") else "normal"
-sys.stdout.write("%d\x1f%s\x1f%s" % (n, who, top))
+ids = [m.get("id") for m in msgs]
+# Above 500 no ids are carried (WHOLE=0, so it wakes): the whole set in one environment value can pass the OS limit.
+whole = len(ids) <= 500 and all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", i) for i in ids)
+sys.stdout.write("%d\x1f%s\x1f%s\x1f%s\x1f%d" % (n, who, top, ",".join(ids) if whole else "", 1 if whole else 0))
 '
 
 # REMOTE mode only: never called when a local instance exists.
@@ -433,7 +460,11 @@ count = total
 top = "high" if any(m.get("priority") in ("critical", "high") for m in msgs) else "normal"
 latest = max(msgs, key=lambda m: str(m.get("created_at", ""))).get("from_agent")
 latest = latest if isinstance(latest, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", latest) else "unknown"
-sys.stdout.write(f"{count}\x1f{latest}\x1f{top}")
+ids = [m.get("id") for m in msgs]
+# WHOLE only when the page shows every pending message (guard d): a partial page always wakes. Above 500 no ids are
+# carried, as on the local road (a page here holds at most 100 rows today, so this cannot fire yet).
+whole = total == len(msgs) and len(ids) <= 500 and all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", i) for i in ids)
+sys.stdout.write(f"{count}\x1f{latest}\x1f{top}\x1f{','.join(ids) if whole else ''}\x1f{1 if whole else 0}")
 PYEOF
   return $?
 }
@@ -745,11 +776,56 @@ fi
 # as "continue now with this in front of you". The reason tells the agent to
 # fetch its own mail — the hook deliberately does NOT carry bodies, so the
 # mark-as-read stays inside the agent's authenticated get_messages call.
+#
+# Guard d (the trusted-payload bound) is decided here, beside the wake it may
+# hold back, and the wake is recorded only after it was written.
 command -v python3 >/dev/null 2>&1 || exit 0
-SUMMARY="$SUMMARY" AN="$AGENT_NAME" VIA="$MODE" HL="$HEAL_LINE" python3 -c '
-import json, os, sys
-count, latest_from, top = os.environ["SUMMARY"].split("\x1f", 2)
+SUMMARY="$SUMMARY" AN="$AGENT_NAME" VIA="$MODE" HL="$HEAL_LINE" HI="$HOOK_INPUT" TRUSTED="$GUARD_TRUSTED" \
+  REMIND="$REMIND_SECS" STATE_DIR="${RELAY_HOME:-$HOME/.bot-relay}/hook-state" python3 -c '
+import json, os, re, stat, sys, time
+parts = os.environ["SUMMARY"].split("\x1f")
+count, latest_from, top = parts[0], parts[1], parts[2]
+ids = parts[3].split(",") if len(parts) > 4 and parts[4] == "1" and parts[3] else None
 an = os.environ["AN"]
+
+# Guard d: positive evidence only. Any doubt leaves `bound` None: wake as before, record nothing.
+bound = None
+if os.environ.get("TRUSTED") == "1" and int(os.environ.get("REMIND", "0")) > 0 and ids and len(set(ids)) <= 500:
+    try:
+        sid = json.loads(os.environ.get("HI", "")).get("session_id")
+    except Exception:
+        sid = None
+    if isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid):
+        bound = os.path.join(os.environ["STATE_DIR"], "stop-wake-ids-%s@%s" % (an, sid))
+damped = False
+if bound is not None:
+    window = int(os.environ["REMIND"])
+    if top == "high" and window > 120:
+        window = 120
+    try:
+        # O_NONBLOCK: a FIFO at this name must not hold the hook at the open; a file that is not regular reads as doubt.
+        fd = os.open(bound, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            st = os.fstat(fd)
+            raw = os.read(fd, 65536) if stat.S_ISREG(st.st_mode) else b""
+        finally:
+            os.close(fd)
+        now, last = int(time.time()), int(st.st_mtime)
+        prev = json.loads(raw.decode("utf-8"))
+        if (
+            now >= last and now - last < window
+            and isinstance(prev, list) and 0 < len(prev) <= 500 and all(isinstance(i, str) for i in prev)
+            and set(ids) <= set(prev)
+        ):
+            damped = True
+    except Exception:
+        damped = False
+if damped:
+    # The mail wake is held back; the once-per-session heal never is.
+    if os.environ.get("HL"):
+        sys.stdout.write(json.dumps({"decision": "block", "reason": os.environ["HL"] + " Then continue."}))
+    sys.exit(0)
+
 plural = "s" if count != "1" else ""
 prio = " (high priority)" if top == "high" else ""
 via = " via remote relay" if os.environ.get("VIA") == "remote" else ""
@@ -763,5 +839,23 @@ if os.environ.get("HL"):
     reason += " " + os.environ["HL"]
 
 sys.stdout.write(json.dumps({"decision": "block", "reason": reason}))
+sys.stdout.flush()
+# Recorded only now, after the wake was written: the ids this session was woken for.
+if bound is not None:
+    d = os.path.dirname(bound)
+    tmp = "%s.%d.%s" % (bound, os.getpid(), os.urandom(4).hex())
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.write(fd, json.dumps(sorted(set(ids))).encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, bound)  # rename(2): replaces a planted link, never follows it
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 ' 2>/dev/null
 exit 0
