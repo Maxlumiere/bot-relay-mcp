@@ -24,7 +24,8 @@
  *   so their parsing is unchanged. `peek` prints `relay pending --json`'s answer (+ "source": "owner", "registered").
  * - BOUNDS: the caller's watchdog is the guaranteed bound (the hooks run it under relay_run_pending); --timeout-ms
  *   (default 5000) bounds the exchange and, best-effort, the run; spawned system tools take a timeout within it.
- * Every failure is one stderr line "relay owner: <why>", exit 1.
+ * Every failure is one stderr line "relay owner: <why>", exit 1; for a register, exit 7 when NOTHING was sent (as
+ * curl's 7), so the hooks read that fact from the exit code on both routes, never from the text.
  */
 import { RELAY_MAIL_NOTICE } from "../relay-mail-notice.js";
 import fs from "fs";
@@ -241,15 +242,23 @@ async function mintSecretOrUndefined(): Promise<string | undefined> {
 }
 
 export async function run(argv: string[]): Promise<number> {
+  // The client's registration key is read ONCE and leaves this process's environment at once: no child spawned
+  // later (a system tool) inherits it.
+  const registrationKey = process.env.RELAY_REGISTRATION_KEY || undefined;
+  delete process.env.RELAY_REGISTRATION_KEY;
   const a = parse(argv);
   if (typeof a === "string") {
     process.stderr.write(`relay owner: ${a}\n${USAGE}`);
     return 2;
   }
-  const fail = (why: string): number => {
+  // A register says by its exit code whether anything was sent: 7 = nothing was (every failure before the exchange,
+  // and an exchange that failed before writing), 1 = sent with the outcome unknown, or refused.
+  const isRegister = a.sub === "tool" && a.target === "register_agent";
+  const fail = (why: string, unsent = false): number => {
     process.stderr.write(`relay owner: ${why}\n`);
-    return 1;
+    return unsent && isRegister ? 7 : 1;
   };
+  const failUnsent = (why: string): number => fail(why, true);
   const deadline = Date.now() + a.timeoutMs;
   setSystemSpawnDeadline(deadline);
   // Best-effort inside node (a synchronous step cannot be interrupted): the caller's watchdog is the guaranteed bound.
@@ -262,12 +271,12 @@ export async function run(argv: string[]): Promise<number> {
     // (relay pending's source decision routes an auto-discovered instance remote when it is set): the resolver's DB.
     const { resolveInstance } = await import("../instance.js");
     const resolution = resolveInstance({});
-    if (resolution.kind === "error") return fail(`no local relay instance (${resolution.reason})`);
-    if (!fs.existsSync(resolution.dbPath)) return fail(`no local relay DB at ${resolution.dbPath}`);
+    if (resolution.kind === "error") return failUnsent(`no local relay instance (${resolution.reason})`);
+    if (!fs.existsSync(resolution.dbPath)) return failUnsent(`no local relay DB at ${resolution.dbPath}`);
     const source = { dbPath: resolution.dbPath };
     const instanceId = resolution.kind === "instance" ? resolution.id : "";
     const v = ownerEndpointVerdict(source.dbPath, instanceId);
-    if (!v.ok) return fail(`no trusted owner endpoint for ${source.dbPath} (${v.reason}): restart the relay daemon if it is running`);
+    if (!v.ok) return failUnsent(`no trusted owner endpoint for ${source.dbPath} (${v.reason}): restart the relay daemon if it is running`);
     // The client's OWN binding (never the record's): a record relocated from another instance cannot pass for this one.
     const binding: DoorBinding = { instance_id: instanceId, db_path: fs.realpathSync.native(source.dbPath) };
     const token = process.env.RELAY_AGENT_TOKEN || undefined;
@@ -295,15 +304,21 @@ export async function run(argv: string[]): Promise<number> {
         try {
           toolArgs = JSON.parse(a.argsJson!) as Record<string, unknown>;
         } catch (err) {
-          return fail(`--args-json is not JSON (${(err as Error).message})`);
+          return failUnsent(`--args-json is not JSON (${(err as Error).message})`);
         }
-        if (toolArgs === null || typeof toolArgs !== "object" || Array.isArray(toolArgs)) return fail("--args-json must be a JSON object");
+        if (toolArgs === null || typeof toolArgs !== "object" || Array.isArray(toolArgs)) return failUnsent("--args-json must be a JSON object");
         // Credentials never ride argv: they come from this process's environment (and the secret from its file).
-        if (["agent_token", "recovery_token", "mint_secret", "http_secret"].some((k) => k in toolArgs)) return fail("--args-json must not carry a credential (it comes from the environment)");
+        if (["agent_token", "recovery_token", "mint_secret", "http_secret", "registration_recovery"].some((k) => k in toolArgs)) return failUnsent("--args-json must not carry a credential (it comes from the environment)");
         if (a.withRecovery) {
           const rec = process.env.RELAY_RECOVERY_TOKEN;
-          if (!rec) return fail("--with-recovery-token: RELAY_RECOVERY_TOKEN is not set");
+          if (!rec) return failUnsent("--with-recovery-token: RELAY_RECOVERY_TOKEN is not set");
           toolArgs = { ...toolArgs, recovery_token: rec };
+        } else if (tool === "register_agent" && registrationKey && !token) {
+          // The client's registration key (a first mint's retry proof) comes from the environment, never argv, and only
+          // for a first mint: a register with no token, never beside a recovery. A malformed key sends nothing.
+          const { REGISTRATION_KEY_PATTERN } = await import("../types.js"); // the server's own pattern (loaded only here)
+          if (!REGISTRATION_KEY_PATTERN.test(registrationKey)) return failUnsent("RELAY_REGISTRATION_KEY is not 43 base64url characters: nothing was sent");
+          toolArgs = { ...toolArgs, registration_recovery: registrationKey };
         }
         agentName = typeof toolArgs.name === "string" ? toolArgs.name : typeof toolArgs.agent_name === "string" ? toolArgs.agent_name : "";
         if (!AGENT_RE.test(agentName)) agentName = "unnamed";
@@ -319,7 +334,7 @@ export async function run(argv: string[]): Promise<number> {
     try {
       reply = await doorExchange(v.port, v.key, binding, doorPath, { agent_name: agentName, args }, deadline);
     } catch (err) {
-      return fail((err as Error).message);
+      return fail((err as Error).message, (err as { phase?: string }).phase === "unsent");
     }
     const p = reply.payload;
     if (reply.status !== 200 || p.ok !== true) return fail(`the owner refused (${reply.status}): ${typeof p.error === "string" ? p.error : "no reason given"}`);

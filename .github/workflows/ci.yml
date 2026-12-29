@@ -670,6 +670,15 @@ jobs:
         if: ${{ !cancelled() }}
         run: node tools/ci/require-rows-passed.mjs wt-win.json "the spawned agent CLI is reached, in a folder named with a semicolon" "the same script as a plain -Command never reaches the agent CLI" "PowerShell's parser reads the driver's script without an error" "a module that does not load does not stop the script"
 
+      # spawn_agent called without its schema: a network cwd (two leading slashes of either kind) is refused at the
+      # handler's start, before anything is registered. The rows are Windows-only, so the next step fails unless they PASSED.
+      - name: "spawn_agent's cwd is checked first (Windows)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/spawn-cwd-first.test.ts --reporter=verbose --reporter=json --outputFile.json=spawn-cwd-win.json
+      - name: "spawn_agent's cwd is checked first: the Windows rows PASSED (not skipped, not filtered away)"
+        if: ${{ !cancelled() }}
+        run: 'node tools/ci/require-rows-passed.mjs spawn-cwd-win.json "WINDOWS: a cwd with two forward slashes" "WINDOWS: a cwd with two backslashes" "WINDOWS KNOWN-GOOD: a drive-letter cwd" "no cwd at all still registers and launches"'
+
   # REQUIRED CHECK. macOS launchd side-effect guard. The Ubuntu jobs structurally CANNOT catch a test that shells
   # to real `launchctl` — init.ts's daemon bootstrap is darwin-gated, so a `runInit` test that forgets
   # RELAY_SKIP_DAEMON silently installs a real launchd KeepAlive service + a :3777 daemon on a contributor's Mac

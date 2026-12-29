@@ -11,6 +11,13 @@
   nothing set them back: the daemon connection stayed open with no worker and no checkpoints. Both messages are now
   ignored once that worker is condemned, being stopped or ended.
 
+### spawn_agent checks its cwd before it registers anything
+
+- **Fixed:** `spawn_agent`'s handler checks `cwd` at its start with the schema's own rule (at most 1024 characters, an
+  absolute path the platform takes, on Windows never two leading slashes), beside its `brief_file_path` check. A cwd it does not take is
+  refused with `VALIDATION` before the agent is registered, its token file written, its message queued or anything
+  launched. The schema already refused such a cwd; this covers a caller that reaches the handler without it.
+
 ### A lost register reply can be retried with the client's own key
 
 - **Added:** `register_agent` takes an optional `registration_recovery`: the client's own key, exactly 43 base64url
@@ -25,6 +32,52 @@
   retry with the key can never replace the token they set, and the old handle can no longer abandon that row.
 - **Fixed:** the traffic recorder masks `registration_recovery` and `recovery_handle` by name, and the logger masks a
   JSON `recovery_handle` as it already masked `registration_recovery`.
+
+### Our clients send that key, and retry a register that got no answer
+
+- **Fixed:** a first registration whose reply was lost (a cut connection, a timeout) left a live row and no token, and
+  the next register failed on the name until `relay recover`. The SessionStart hooks, `bin/codex-relay` and
+  `relay pair` now send a key of their own on a first mint (kept in the registering process's memory only: never a
+  file, never exported, never on a command line), and send the same register again with the same key when it got no
+  decision: no answer, an HTTP 5xx, `CONCURRENT_UPDATE`, or a reply holding neither a token, an error nor a success.
+  A reply cut in the middle of its body is no answer: curl's exit code decides first, whatever part of a body came.
+  At most two retries per process, each only with time left. Any other answer is a decision, never retried, any HTTP
+  4xx included (also in `relay pair`).
+- **Changed:** the Claude SessionStart hook retries before the mail read while there is time for it. With none left,
+  its verdict is `DEGRADED` ("the relay did not answer the registration in Ns; it may have been made; one retry
+  follows the mail read", or for an answer that decided nothing "the relay did not decide the registration (CODE or
+  HTTP nnn); one retry follows the mail read", with no failure printed before that retry), and one retry runs right
+  after the mail read: a refusal then makes the verdict `REGISTER_FAILED`, and a success says "registered after the
+  mail read; the token is saved" (the verdict stays `DEGRADED`). With no time left for that retry either, the skip is
+  named and the verdict states the final fact, never a retry to come. A register that met only refused connections
+  keeps today's text, and no retry follows the mail read.
+- **Changed:** the texts state facts. A refused retry says "the first registration got no answer and the retry was
+  refused (CODE)", or "got no decision" when the first answer was an HTTP 5xx or `CONCURRENT_UPDATE`; a register sent
+  with no answer and no retry left says "the registration got no answer; it may have been made" (before, "daemon
+  unreachable: register skipped"), also when a later retry met a refused connection (the daemon restarting); both add
+  "if no other window runs as NAME: relay recover NAME". A refused connection that follows no such register keeps its
+  text. `relay pair` says the same facts, with `relay recover NAME` to run on the hub.
+- **Changed:** `bin/codex-relay` does not retry: when its register got no decision it hands its key to its own Codex as
+  `RELAY_LAUNCH_REGISTRATION` (an inherited one is dropped), and the Codex hook sends it. It prepares the role and
+  capabilities exactly as the Codex hook, so that retry is never refused for a difference.
+- **Changed:** on the curl route the register's body goes in curl's config on stdin, never on the command line, in all
+  three shell clients; a body that cannot be put there is not sent, and the client says so. `relay owner tool` takes
+  the key from `RELAY_REGISTRATION_KEY`, for `register_agent` only and never with `--with-recovery-token`; it refuses a
+  key that is not 43 base64url characters, and refuses `registration_recovery` in `--args-json`, with no request. It
+  sends the key only on a first mint (with no `RELAY_AGENT_TOKEN`), and removes `RELAY_REGISTRATION_KEY` from its own
+  environment once read. For a register it exits 7 when nothing was sent (as curl's 7: a stopped daemon, a refusal
+  before the request); the three shell clients read that exit code, so a stopped daemon is never told "it may have
+  been made".
+- **Changed:** the Codex hook takes `RELAY_LAUNCH_REGISTRATION` into a variable of its own and removes it from the
+  environment before it starts any process, whether or not it uses it. A register answered with an HTTP 4xx is a
+  decision but not health: the verdict stays `CANNOT-JUDGE`.
+- **Changed:** `bin/codex-relay` and the Codex hook drop a capability list that holds a space or is longer than 256
+  characters (the same rule in both, so the hook's retry matches the launch register). The agent then registers
+  without capabilities and keeps none; both now say so on stderr, naming `RELAY_AGENT_CAPABILITIES` and the rule
+  (never its value).
+- **Fixed:** the Codex hook and `bin/codex-relay` said nothing when a minted token could not be stored in the vault.
+  They now say so, with `relay recover NAME`, as the Claude hook does.
+- **Limits:** a window closed before its retry, and a stall longer than the hook's budget, still need `relay recover`.
 
 ### BREAKING: a managed rotation's grace window is 0 or at least 60 s, and its push message commits with it
 
