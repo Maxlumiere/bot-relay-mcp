@@ -954,9 +954,12 @@ AUTH_STATE=""
 RECOVERY_COMPLETED=0
 # Ruling 5d081dc8 A: the recovery completed and its fresh token could not be stored (this window holds the old, dead one).
 RELAY_REC_VAULT_FAILED=0
+# The recovery completed and its reply held no token (this window holds the old, dead one).
+RELAY_REC_NO_TOKEN=0
 # ADR-0036 S1 (§8a D7 f): did the daemon answer? Recorded by the first HTTP call that
-# proves it either way ("" = not known yet, 1 = answered, 0 = unreachable). The verdict
-# block after register reads it, so a daemon that never came up cannot print HEALTHY.
+# proves it either way ("" = not known yet, 1 = answered, 0 = unreachable, unproven =
+# something answered /health off the bearer route, which proves no relay of this DB). The
+# verdict block after register reads it, so a daemon that never came up cannot print HEALTHY.
 DAEMON_REACHABLE=""
 # The door's sealed peek above proved the daemon answered.
 [ "$RELAY_CRED_ROUTE" = door ] && DAEMON_REACHABLE=1
@@ -1053,6 +1056,11 @@ HTTP_STATUS:000"
           RELAY_REC_VAULT_FAILED=1
           relay_say "[relay]   Fix the vault directory, then run \`relay recover $AGENT_NAME\` and restart this terminal." stderr
         fi
+      else
+        # The reply says the recovery completed and holds no token: its one-use recovery token is spent, and this
+        # window holds the old, dead token.
+        relay_say "[relay] Recovery completed for \"$AGENT_NAME\" but its reply held no token: run \`relay recover $AGENT_NAME\`, then restart this terminal." stderr
+        RELAY_REC_NO_TOKEN=1
       fi
     else
       # G-c1a review M2: an answer that decided nothing is not a failed recovery. After no answer at all (something
@@ -1442,6 +1450,7 @@ HTTP_STATUS:000"
         RELAY_REG_NOT_SENT=1
         REG_BODY=""
         relay_say "[RELAY] the registration request could not be put in curl's config (it never goes on the command line): no request was sent." stderr
+        [ -z "${RELAY_AGENT_TOKEN:-}" ] && echo "[RELAY] *** REGISTRATION FAILED — you can read mail but CANNOT SEND ***" >&2
         return 1
       fi
       REG_BODY=$({ relay_mint_secret_curl_config || true; relay_curl_token_config "${RELAY_AGENT_TOKEN:-}" || true; printf '%s\n' "$reg_data"; } | curl "${RELAY_CURL_GUARD[@]}" -s -m "$RELAY_STEP_SECS" -w "\nHTTP_STATUS:%{http_code}\n" -K - \
@@ -1564,6 +1573,9 @@ HTTP_STATUS:000"
       relay_say "[relay] the relay refused the registration (HTTP $RELAY_REG_STATUS)." stderr
     fi
     echo "[relay] Set RELAY_HOOK_DEBUG=1 to see a summary of the reply." >&2
+  elif [ -n "${RELAY_AGENT_TOKEN:-}" ] && [ "$RELAY_REG_LATE" -eq 0 ] && [[ "$RELAY_REG_STATUS" == 4?? ]]; then
+    # A token holder's re-register refused with an HTTP 4xx: a refusal, never health; the token it holds is kept.
+    relay_say "[relay] the relay refused the registration (HTTP $RELAY_REG_STATUS); the token is kept." stderr
   elif [ -z "${RELAY_AGENT_TOKEN:-}" ] && [ "$RELAY_REG_LATE" -eq 0 ] && printf '%s' "$REG_BODY" | grep -qE '"isError":[[:space:]]*true'; then
     echo "[RELAY] *** REGISTRATION FAILED — you can read mail but CANNOT SEND ***" >&2
     relay_say "[relay] register_agent issued no token for \"$AGENT_NAME\" (the server returned an error)." stderr
@@ -1642,7 +1654,10 @@ if [ -z "$DAEMON_REACHABLE" ] && command -v curl >/dev/null 2>&1 && relay_budget
   # Register was skipped (a LIVE row or a completed recovery), so nothing above proved
   # the daemon is up. One bounded probe settles it.
   if curl "${RELAY_CURL_GUARD[@]}" -fsS --max-time "$RELAY_STEP_SECS" "http://${HTTP_HOST}:${HTTP_PORT}/health" >/dev/null 2>&1; then
-    DAEMON_REACHABLE=1
+    # An answer proves the relay only on the bearer route (a declared remote). Off it, this hook has no credential
+    # route to this DB's relay (no owner record, or its door failed: the door route never gets here), and anything on
+    # the port can answer (curl -f accepts a redirect too; it need not be a relay): "unproven", never 1.
+    if [ "$RELAY_CRED_ROUTE" = bearer ]; then DAEMON_REACHABLE=1; else DAEMON_REACHABLE=unproven; fi
   else
     DAEMON_REACHABLE=0
   fi
@@ -1671,6 +1686,9 @@ RELAY_REG_DECODE_JS='/*relay-reg-decode*/let s="";process.stdin.on("data",(d)=>{
 if [ "${RELAY_REC_VAULT_FAILED:-0}" -eq 1 ] && command -v relay_verdict_raise >/dev/null 2>&1; then
   relay_verdict_raise "AUTH_FAILED" "recovery completed but the vault write failed (relay recover)" " agent=\"$AGENT_NAME\""
 fi
+if [ "${RELAY_REC_NO_TOKEN:-0}" -eq 1 ] && command -v relay_verdict_raise >/dev/null 2>&1; then
+  relay_verdict_raise "AUTH_FAILED" "recovery completed but its reply held no token (relay recover)" " agent=\"$AGENT_NAME\""
+fi
 if [ "${RELAY_LIVENESS_CUT:-0}" = 1 ] && command -v relay_verdict_raise >/dev/null 2>&1; then
   if [ "$RELAY_CRED_ROUTE" != door ] && ! command -v curl >/dev/null 2>&1; then
     relay_verdict_raise "DEGRADED" "curl unavailable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\"" other
@@ -1681,6 +1699,10 @@ if [ "${RELAY_LIVENESS_CUT:-0}" = 1 ] && command -v relay_verdict_raise >/dev/nu
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_VAULT_FAILED:-0}" -eq 1 ]; then
     # G-c1a review M3: the relay minted, and the token could not be stored: this window CANNOT SEND (as the Codex hook).
     relay_verdict_raise "REGISTER_FAILED" "register_agent succeeded but vault write failed (relay recover)" " agent=\"$AGENT_NAME\""
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_NOT_SENT:-0}" -eq 1 ] && [ -z "${RELAY_AGENT_TOKEN:-}" ]; then
+    relay_verdict_raise "REGISTER_FAILED" "the registration was not sent" " agent=\"$AGENT_NAME\""
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_NOT_SENT:-0}" -eq 1 ]; then
+    relay_verdict_raise "DEGRADED" "the registration was not sent; the token is kept" " agent=\"$AGENT_NAME\"" other
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ -n "${RELAY_REG_RETRY_4XX_REASON:-}" ]; then
     relay_verdict_raise "REGISTER_FAILED" "$(relay_verdict_value "$RELAY_REG_RETRY_4XX_REASON")" " agent=\"$AGENT_NAME\""
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_FINAL_NO_ANSWER:-0}" -eq 1 ]; then
@@ -1697,6 +1719,8 @@ if [ "${RELAY_LIVENESS_CUT:-0}" = 1 ] && command -v relay_verdict_raise >/dev/nu
     relay_verdict_raise "DEGRADED" "daemon unreachable: register skipped, wake may be unavailable" " agent=\"$AGENT_NAME\" port=\"$(relay_verdict_value "$HTTP_PORT")\"" other
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ -z "${RELAY_AGENT_TOKEN:-}" ] && [[ "${RELAY_REG_STATUS:-}" == 4?? ]]; then
     relay_verdict_raise "REGISTER_FAILED" "the relay refused the registration (HTTP $(relay_verdict_value "$RELAY_REG_STATUS"))" " agent=\"$AGENT_NAME\""
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ -n "${RELAY_AGENT_TOKEN:-}" ] && [[ "${RELAY_REG_STATUS:-}" == 4?? ]]; then
+    relay_verdict_raise "DEGRADED" "the relay refused the registration (HTTP $(relay_verdict_value "$RELAY_REG_STATUS")); the token is kept" " agent=\"$AGENT_NAME\"" other
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ]; then
     RELAY_REG_DECODED="undecodable"
     if relay_budget_for "the register reply decode" 2; then
@@ -1735,6 +1759,11 @@ elif command -v relay_verdict_raise >/dev/null 2>&1; then
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_VAULT_FAILED:-0}" -eq 1 ]; then
     # G-c1a review M3: the relay minted, and the token could not be stored: this window CANNOT SEND (as the Codex hook).
     relay_verdict_raise "REGISTER_FAILED" "register_agent succeeded but vault write failed (relay recover)" " agent=\"$AGENT_NAME\""
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_NOT_SENT:-0}" -eq 1 ] && [ -z "${RELAY_AGENT_TOKEN:-}" ]; then
+    # No request was sent (its body could not be put in curl's config): nothing to send with.
+    relay_verdict_raise "REGISTER_FAILED" "the registration was not sent" " agent=\"$AGENT_NAME\""
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_NOT_SENT:-0}" -eq 1 ]; then
+    [ "$RELAY_VERDICT" = "CANNOT-JUDGE" ] || relay_verdict_raise "DEGRADED" "the registration was not sent; the token is kept" " agent=\"$AGENT_NAME\"" other
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ -n "${RELAY_REG_RETRY_4XX_REASON:-}" ]; then
     relay_verdict_raise "REGISTER_FAILED" "$(relay_verdict_value "$RELAY_REG_RETRY_4XX_REASON")" " agent=\"$AGENT_NAME\""
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_FINAL_NO_ANSWER:-0}" -eq 1 ]; then
@@ -1752,6 +1781,9 @@ elif command -v relay_verdict_raise >/dev/null 2>&1; then
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ -z "${RELAY_AGENT_TOKEN:-}" ] && [[ "${RELAY_REG_STATUS:-}" == 4?? ]]; then
     # An HTTP 4xx without a token is a refusal, never health (as ruled).
     relay_verdict_raise "REGISTER_FAILED" "the relay refused the registration (HTTP $(relay_verdict_value "$RELAY_REG_STATUS"))" " agent=\"$AGENT_NAME\""
+  elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ -n "${RELAY_AGENT_TOKEN:-}" ] && [[ "${RELAY_REG_STATUS:-}" == 4?? ]]; then
+    # With a token, the same refusal keeps the token: DEGRADED, never HEALTHY.
+    [ "$RELAY_VERDICT" = "CANNOT-JUDGE" ] || relay_verdict_raise "DEGRADED" "the relay refused the registration (HTTP $(relay_verdict_value "$RELAY_REG_STATUS")); the token is kept" " agent=\"$AGENT_NAME\"" other
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && [ "${RELAY_REG_MINT_REFUSED:-0}" -eq 1 ]; then
     relay_verdict_raise "REGISTER_FAILED" "a new name needs the relay's registration secret (MINT_SECRET_REQUIRED)" " agent=\"$AGENT_NAME\" secret_file=\"$(relay_verdict_value "$RELAY_MINT_SECRET_FILE")\""
   elif [ "$REGISTER_ATTEMPTED" -eq 1 ] && printf '%s' "${REG_BODY:-}" | grep -qE '"isError":[[:space:]]*true'; then
@@ -1763,17 +1795,35 @@ elif command -v relay_verdict_raise >/dev/null 2>&1; then
   fi
 fi
 
-# A registration skipped because the DB has no valid owner record, while the daemon answers, is a fault of its own: named.
-# (A daemon that does not answer has its branches above; the words here are for the mail read alone.) The mail read runs
-# next and takes the reason from RELAY_REGISTER_SKIPPED (relay_mail_unreadable).
+# A. A registration skipped on a LOCAL DB for want of a credential route (no owner record, a door that failed, no budget
+# for the door check, a DB verdict with no door), while the daemon is not known to be down, is a fault of its own: named.
+# (A daemon that does not answer has its branches above; the words here are then for the mail read alone.) The mail read
+# runs next and takes the reason from RELAY_REGISTER_SKIPPED (relay_mail_unreadable): it is stored as raised, so
+# relay_verdict_raise drops it there as already said.
+# B. A LIVE row skipped the registration, and only the /health probe answered, off the bearer route: nothing proves it
+# is this DB's relay. A and B exclude each other (SKIP_REGISTER), so one run says one of them. Both stay outside the two
+# chains above, so neither depends on a cut liveness read.
 RELAY_REGISTER_SKIPPED=""
-if [ "$_no_owner_record" = 1 ] && [ "$SKIP_REGISTER" -eq 0 ]; then
+if [ "$SKIP_REGISTER" -eq 0 ] && [ "$_local_db" = 1 ] && [ "$RELAY_CRED_ROUTE" = none ]; then
   if [ "$DAEMON_REACHABLE" = 0 ]; then
     RELAY_REGISTER_SKIPPED="daemon unreachable: register skipped, wake may be unavailable"
   else
-    RELAY_REGISTER_SKIPPED="registration skipped: no owner record (the relay daemon has just started, or is too old to write one)"
+    if [ "$_no_owner_record" = 1 ]; then
+      RELAY_REGISTER_SKIPPED="registration skipped: no owner record (the relay daemon has just started, or is too old to write one)"
+    else
+      RELAY_REGISTER_SKIPPED="$(relay_verdict_value "registration skipped: ${_cred_why}")"
+    fi
+    # Stored already as relay_verdict_value prints it, so the raise (through it again: the same bytes) and the mail
+    # read's relay_degrade carry the identical string.
     command -v relay_verdict_raise >/dev/null 2>&1 && relay_verdict_raise "DEGRADED" "$(relay_verdict_value "$RELAY_REGISTER_SKIPPED")" " agent=\"$AGENT_NAME\"" other
   fi
+elif [ "$SKIP_REGISTER" -eq 1 ] && [ "$DAEMON_REACHABLE" = unproven ] && command -v relay_verdict_raise >/dev/null 2>&1; then
+  relay_verdict_raise "DEGRADED" "something answered /health, but it is not proven to be this DB's relay: $(relay_verdict_value "${_cred_why:-no credential route to it}")" " agent=\"$AGENT_NAME\" port=\"$(relay_verdict_value "$HTTP_PORT")\"" other
+fi
+# The closing rule: with no credential route nothing proved this DB's relay, so a verdict still HEALTHY here (a path A
+# and B do not name, e.g. a resolver that found no DB while its file exists by the time it is read) is DEGRADED.
+if [ "$RELAY_CRED_ROUTE" = none ] && [ "$RELAY_VERDICT" = HEALTHY ] && command -v relay_verdict_raise >/dev/null 2>&1; then
+  relay_verdict_raise "DEGRADED" "nothing proved this DB's relay: $(relay_verdict_value "${_cred_why:-no credential route to it}")" " agent=\"$AGENT_NAME\"" other
 fi
 
 # --- ADR-0036 S1: RECORD this window's binding, and SAY SO ---------------------

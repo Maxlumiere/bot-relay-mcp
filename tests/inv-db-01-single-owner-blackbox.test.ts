@@ -366,7 +366,8 @@ const showAttempts = (as: Array<HealthAttempt & { atMs: number }>) => as.map((a)
  * owner's start path cannot poll before every racer settles, and a slow loser's exit must not spend the owner's window
  * (design-owner's final read, (A)). The gap from the listening line to the first attempt is printed with the attempts.
  * The window is ENFORCED (Codex #570 R1 B1): no attempt starts after it closes, each attempt's budget is capped to the
- * time left, and an attempt the window closed on (or a 200 completing after it) is "late", a FAIL.
+ * time left, and an attempt the window closed on (or a 200 completing after it) is "late", a FAIL that ends the check
+ * (its budget was the rest of the window). `opts.now` is the window's clock, default performance.now().
  *   - mode "start" (an owner's start path, the default): every failed attempt before the 200 is tolerated, and printed
  *     (SLOW-HEALTH), never silent.
  *   - mode "follow-up" (a "still answers" check on an owner already seen answering): ONLY "timeout" is tolerated before
@@ -380,35 +381,40 @@ async function expectHealthy(
   why: string,
   detail = "",
   alive?: () => string | null,
-  opts: { bound?: number; mode?: "start" | "follow-up" } = {},
+  opts: { bound?: number; mode?: "start" | "follow-up"; now?: () => number } = {},
 ): Promise<Array<HealthAttempt & { atMs: number }>> {
   const bound = opts.bound ?? HEALTH_POLL_BOUND;
   const followUp = opts.mode === "follow-up";
-  const pollStart = performance.now();
+  // The window's clock (a seam: a row passes one that reads short of the deadline, as when a timer fires early).
+  const now = opts.now ?? (() => performance.now());
+  const pollStart = now();
   const windowStart = Math.max(readyAt, pollStart);
   const deadline = windowStart + bound;
   const gap = `gap ${Math.round(pollStart - readyAt)}ms from the listening line to the first attempt`;
   const attempts: Array<HealthAttempt & { atMs: number }> = [];
   let intolerable: (HealthAttempt & { atMs: number }) | undefined;
   for (;;) {
-    const atMs = Math.round(performance.now() - windowStart);
-    const left = deadline - performance.now();
+    const atMs = Math.round(now() - windowStart);
+    const left = deadline - now();
     if (left <= 0) {
       if (attempts.length === 0) attempts.push({ ok: false, reason: "late", elapsedMs: 0, atMs });
       break;
     }
     const budget = Math.min(HTTP_REQUEST_TIMEOUT, left);
     const a = await healthOk(port, budget);
-    const closed = performance.now() > deadline;
+    const closed = now() > deadline;
     const late = (a.ok && closed) || (a.reason === "timeout" && budget < HTTP_REQUEST_TIMEOUT);
     const rec = late ? { ...a, ok: false, reason: "late", atMs } : { ...a, atMs };
     attempts.push(rec);
     if (rec.ok) break;
+    // A late attempt's budget was the rest of the window: the window is over, whatever the clock reads now (a timer
+    // can fire up to 0.9 ms early against performance.now(), and a second attempt would start after the bound).
+    if (rec.reason === "late") break;
     if (followUp && rec.reason !== "timeout" && rec.reason !== "late") {
       intolerable = rec;
       break;
     }
-    await sleep(Math.max(0, Math.min(HEALTH_POLL_INTERVAL, deadline - performance.now())));
+    await sleep(Math.max(0, Math.min(HEALTH_POLL_INTERVAL, deadline - now())));
   }
   const last = attempts[attempts.length - 1]!;
   if (process.env.HEALTH_MEASURE_FILE) fs.appendFileSync(process.env.HEALTH_MEASURE_FILE, JSON.stringify({ why, ok: last.ok, gapMs: Math.round(pollStart - readyAt), attempts }) + "\n");
@@ -420,6 +426,32 @@ async function expectHealthy(
   const gone = alive?.() ?? null;
   expect(gone, `${why}: the 200 came, but the process that should have answered had already exited (${gone}): someone else answered\n${detail}`).toBeNull();
   return attempts;
+}
+
+/**
+ * The EARLY timer, forced (a CI run once listed ['+0ms late', '+300ms late'] for a 300 ms bound): a timer can fire up
+ * to 0.9 ms early against performance.now(), so after an attempt whose budget was the rest of the window the clock can
+ * still show time left. This clock reads performance.now(), except that its first `shortReads` reads from 1 ms before
+ * the deadline on (the deadline = its own first read, the window's start, plus `bound`) read 0.9, 0.7, 0.5, 0.3 ms
+ * SHORT of it, as reads after an early timer do. A FIXED lag does not force it (measured on macOS: a clock 1 ms behind
+ * from its second read gave one attempt in 10 of 10 runs without the late-attempt break): the attempt's own timer and
+ * the poll's sleep run on the real time. `reads()` counts every read (the seam is wired).
+ */
+function earlyTimerClock(bound: number, shortReads = 4): { now: () => number; reads: () => number } {
+  let origin: number | undefined;
+  let short = 0;
+  let reads = 0;
+  return {
+    now: () => {
+      reads++;
+      const t = performance.now();
+      origin ??= t;
+      const deadline = origin + bound;
+      if (t >= deadline - 1 && short < shortReads) return deadline - (0.9 - 0.2 * short++);
+      return t;
+    },
+    reads: () => reads,
+  };
 }
 
 /**
@@ -1013,6 +1045,19 @@ describe("the /health instrument names every attempt's outcome (controls)", () =
       expect(err, "no 200 is a FAIL").not.toBeNull();
       expect(String(err?.message).match(/\+\d+ms (late|timeout)/g), "exactly one attempt, named late").toEqual([expect.stringMatching(/late$/)]);
       expect(performance.now() - t0, "it ends near the bound, never at the 5 s default").toBeLessThan(2_500);
+    } finally {
+      await st.close();
+    }
+  }, 20_000);
+
+  it("B1: an attempt that ends LATE ends the check, even when the clock still shows time left (an EARLY timer, forced through the clock seam): ONE attempt", async () => {
+    const st = await stub(null);
+    try {
+      const clock = earlyTimerClock(300);
+      const err = await expectHealthy(st.port, performance.now(), "ctl-early-timer", "", undefined, { bound: 300, now: clock.now }).then(() => null, (e: Error) => e);
+      expect(clock.reads(), "the check reads the window through the clock it is given").toBeGreaterThan(0);
+      expect(err, "no 200 is a FAIL").not.toBeNull();
+      expect(String(err?.message).match(/\+\d+ms (late|timeout)/g), "exactly one attempt, named late").toEqual([expect.stringMatching(/late$/)]);
     } finally {
       await st.close();
     }
