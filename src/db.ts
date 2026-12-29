@@ -50,7 +50,7 @@ import { authSource, verifyCredential, verifySecretHash } from "./token-verify.j
 import { scanRefund, scanTake } from "./auth-throttle.js";
 import { normalizeAgentClass, TOPOLOGY_VISIBLE_CLASSES, TOPOLOGY_HIDDEN_CLASSES, TRANSIENT } from "./agent-class.js";
 import { authCacheGet, authCacheSet, authCacheTtlMs } from "./auth-cache.js";
-import { encryptContent, decryptContent } from "./encryption.js";
+import { encryptContent, decryptContent, classifyStored } from "./encryption.js";
 import { truncatedPreview } from "./preview.js";
 import {
   type CompatDatabase,
@@ -7640,8 +7640,113 @@ export interface DrainEffect {
   resolved: number;
   /** Rows this call DELIVERED (a non-peek drain that returned them and stamped read_at / last_drain_at). 0 on a peek, a read-status browse, or an empty result. */
   delivered: number;
+  /** The ids this call returned but could not open (content null + UNOPENABLE_MESSAGE_TEXT): never marked or resolved. */
+  unopenable: string[];
+  /** True when the read saw every matching row (with an unopenable row, has_more is then false: another drain brings nothing new). */
+  scanReachedEnd: boolean;
+  /** Unopenable rows the read passed but did not return (past the `limit` that ride along). */
+  unopenableLeftOut: number;
   /** ADR-0056 G-c1 (Q2 (b)): what this call changed, for restoreRefusedDrain. Absent when it changed nothing. */
   undo?: DrainUndo;
+}
+
+/** A drained row: `content` is null, with `content_error`, when this relay cannot open the row. */
+export type DrainedMessage = Omit<MessageRecord, "content"> & { content: string | null; content_error?: string };
+
+/**
+ * The drain's own text for a row this relay cannot open. It speaks for the relay
+ * that answers, and names the way out. A missing key, another key under the row's id and a damaged envelope read the
+ * same: no key id, no reason class and no ciphertext reach the caller (the daemon log has the detail).
+ */
+export const UNOPENABLE_MESSAGE_TEXT =
+  "this relay holds no key that opens this message. It was not marked read or resolved. Ask the sender to send it again, then resolve_messages with this id; or restore the key and restart the relay.";
+
+/** Key ids already warned about in this process: one warning per key id, debug after that. */
+const unopenableKeyIdsWarned = new Set<string>();
+
+function noteUnopenable(agentName: string, id: string, stored: string): void {
+  let keyId = "(none)";
+  let reason = "malformed";
+  try {
+    const c = classifyStored(stored);
+    if (c.kind !== "plaintext") {
+      keyId = c.keyId;
+      reason = c.kind === "unverifiable" ? c.reason : "decrypt_failed";
+    }
+  } catch {
+    /* the classification itself failed: the defaults stand */
+  }
+  const line = `[drain] message ${id} for ${agentName} cannot be opened (key id "${keyId}", ${reason}): returned without content, not marked read or resolved`;
+  if (unopenableKeyIdsWarned.has(keyId)) {
+    log.debug(line);
+  } else {
+    unopenableKeyIdsWarned.add(keyId);
+    log.warn(line);
+  }
+}
+
+/**
+ * The drain's read, decrypted row by row BEFORE anything is stamped or marked. No transaction (on the wasm driver a
+ * transaction's end writes the whole file back, a peek's too). First today's single query with LIMIT. Only when a row
+ * did not open and that page was full: ONE second statement from the start of the same order, read with iterate() and
+ * stopped once `limit` rows have opened. One statement is its own snapshot, so nothing shifts under it; no other query
+ * runs on the connection while it iterates, and the log lines are written after the loop. Unopenable rows never fill
+ * the limit: at most `limit` of them ride along, each in its place; the ones the scan passed after that are counted in
+ * `leftOut`. `reachedEnd` is true when the scan saw every matching row.
+ */
+function selectDrainRows(
+  db: ReturnType<typeof getDb>,
+  agentName: string,
+  where: string,
+  params: unknown[],
+  limit: number,
+): { picked: DrainedMessage[]; opened: DrainedMessage[]; unopenable: DrainedMessage[]; reachedEnd: boolean; leftOut: number } {
+  let picked: DrainedMessage[] = [];
+  let opened: DrainedMessage[] = [];
+  let unopenable: DrainedMessage[] = [];
+  let leftOut = 0;
+  let notes: { id: string; stored: string }[] = [];
+  const take = (r: MessageRecord): void => {
+    let content: string;
+    try {
+      content = decryptContent(r.content) ?? r.content;
+    } catch {
+      if (unopenable.length < limit) {
+        const row: DrainedMessage = { ...r, content: null, content_error: UNOPENABLE_MESSAGE_TEXT };
+        unopenable.push(row);
+        picked.push(row);
+        notes.push({ id: r.id, stored: r.content });
+      } else {
+        leftOut++;
+      }
+      return;
+    }
+    const row: DrainedMessage = { ...r, content };
+    opened.push(row);
+    picked.push(row);
+  };
+  const first = db.prepare(`SELECT * FROM messages WHERE ${where} ${DRAIN_PRIORITY_ORDER_SQL} LIMIT ?`).all(...params, limit) as MessageRecord[];
+  for (const r of first) take(r);
+  let reachedEnd = first.length < limit;
+  if (unopenable.length > 0 && !reachedEnd) {
+    // The page was full and a row did not open: read again from the start, in one statement.
+    picked = [];
+    opened = [];
+    unopenable = [];
+    leftOut = 0;
+    notes = [];
+    reachedEnd = true;
+    // The same WHERE and ORDER BY as the first page, without LIMIT.
+    for (const r of db.prepare(`SELECT * FROM messages WHERE ${where} ${DRAIN_PRIORITY_ORDER_SQL}`).iterate(...params) as IterableIterator<MessageRecord>) {
+      take(r);
+      if (opened.length >= limit) {
+        reachedEnd = false;
+        break;
+      }
+    }
+  }
+  for (const n of notes) noteUnopenable(agentName, n.id, n.stored);
+  return { picked, opened, unopenable, reachedEnd, leftOut };
 }
 
 /**
@@ -7878,10 +7983,12 @@ export function getMessages(
   // returned messages (set resolved_at) in the SAME transaction as the
   // read-mark, so the next poll — even from a fresh session — never re-floods
   // with already-handled mail. Default false ⇒ byte-identical to prior
-  // behavior. Ignored on peek (observation only) and on read/all/history/
-  // resolved reads (those never mark, so they never resolve).
+  // behavior. Ignored on peek (observation only) and on every status but
+  // 'pending'. Note: a non-peek all/history/resolved read DOES mark the rows it
+  // returns read for this session (only status 'read' never marks); it never
+  // resolves them.
   ack = false,
-): MessageRecord[] {
+): DrainedMessage[] {
   return getMessagesWithEffect(agentName, status, limit, peek, sinceIso, lane, ack).rows;
 }
 
@@ -7894,7 +8001,7 @@ export function getMessagesWithEffect(
   sinceIso: string | null = null,
   lane: "all" | "direct" | "capability" = "all",
   ack = false,
-): { rows: MessageRecord[]; effect: DrainEffect } {
+): { rows: DrainedMessage[]; effect: DrainEffect } {
   const db = getDb();
   // No touchAgent here — observation is not liveness (v1.3 presence fix)
 
@@ -7903,7 +8010,6 @@ export function getMessagesWithEffect(
   const agentRow = db.prepare("SELECT session_id FROM agents WHERE name = ?").get(agentName) as { session_id: string | null } | undefined;
   const currentSession = agentRow?.session_id ?? null;
 
-  const priorityOrder = DRAIN_PRIORITY_ORDER_SQL + " LIMIT ?";
   // v2.7.0 external-review-flagged P1 fix — `since` filter MUST run in SQL BEFORE
   // the mark-as-read mutation below, otherwise messages older than the bound get
   // marked read silently and never resurface to this session.
@@ -7913,9 +8019,102 @@ export function getMessagesWithEffect(
   // cannot drift. The window rule inside it: history reads use a plain `created_at >= ?`;
   // the pending branch routes through pendingSinceClause so never-drained mail stays eligible.
   const { where, params } = buildMessageWhere(agentName, status, sinceIso, lane, currentSession);
-  const rows = db.prepare(
-    `SELECT * FROM messages WHERE ${where} ${priorityOrder}`
-  ).all(...params, limit) as MessageRecord[];
+  // A row this relay cannot open (its key is gone, another key holds its id, a damaged envelope) used to fail the
+  // whole call AFTER the marks below: the mail counted as read and nobody saw it. Now every row is decrypted HERE,
+  // before the seq stamp and the marks, and an unopenable row is returned in its place with `content: null` and the
+  // fixed UNOPENABLE_MESSAGE_TEXT. It is never marked and never stops the others.
+  const { picked, opened, unopenable, reachedEnd, leftOut } = selectDrainRows(db, agentName, where, params, limit);
+  const rows = picked;
+
+  // The seq stamp runs BEFORE the marks (a seq stamp is harmless, a peek does it too), so nothing
+  // that can fail comes after them. It covers every returned row, the unopenable ones too.
+  //
+  // v2.3.0 Part C.2 — first-observation seq assignment. Per Codex Q9 lock:
+  // mailbox seq is assigned when the RECIPIENT first observes a message,
+  // not when it was created (and not at delivery — observation is the
+  // event). Over-fetched rows (e.g. status='read' or since filters that
+  // haven't been applied yet) get their seq stamped here too — the
+  // point is "seq reflects the order the recipient saw
+  // them", which is stable regardless of how they filter later.
+  //
+  // v2.3.0 Codex HIGH #1 patch — atomic seq assignment:
+  //   1. BEGIN IMMEDIATE (via better-sqlite3's .immediate() modifier)
+  //      serializes cross-process concurrent readers at the SQLite file
+  //      lock — no two processes can both think next_seq=N and stamp
+  //      different rows with the same N.
+  //   2. Mailbox.next_seq is READ INSIDE the tx so every tx sees the
+  //      latest committed counter, not a pre-tx snapshot.
+  //   3. `next` advances ONLY on successful UPDATE (r.changes === 1).
+  //      Rows already stamped by a concurrent reader no-op here and we
+  //      skip — their seq stays the one the other reader assigned.
+  //   4. Mailbox.next_seq persists the actual claim count, not the
+  //      candidate count.
+  // Together these guarantee per-recipient seq uniqueness + strict
+  // monotonicity under cross-process concurrent reads.
+  const unseqIds = rows.filter((r) => r.seq == null).map((r) => r.id);
+  if (unseqIds.length > 0) {
+    // Ensure the mailbox row exists. INSERT OR IGNORE is idempotent +
+    // safe outside the immediate tx — concurrent callers converge on
+    // the same row id via the UNIQUE INDEX on agent_name.
+    getOrCreateMailbox(agentName);
+    const claimedByMe: Map<string, { seq: number; epoch: string }> = new Map();
+    const assignTx = db.transaction(() => {
+      const mailbox = db
+        .prepare("SELECT mailbox_id, epoch, next_seq FROM mailbox WHERE agent_name = ?")
+        .get(agentName) as { mailbox_id: string; epoch: string; next_seq: number } | undefined;
+      if (!mailbox) return;
+      let next = mailbox.next_seq;
+      const upd = db.prepare(
+        "UPDATE messages SET seq = ?, epoch = ? WHERE id = ? AND seq IS NULL",
+      );
+      for (const id of unseqIds) {
+        const candidateSeq = next + 1;
+        const r = upd.run(candidateSeq, mailbox.epoch, id);
+        if (r.changes === 1) {
+          next = candidateSeq;
+          claimedByMe.set(id, { seq: candidateSeq, epoch: mailbox.epoch });
+        }
+        // r.changes === 0 → another concurrent reader already stamped
+        // this row. Skip without advancing next — that row's seq is
+        // authoritative (the other reader's assigned value).
+      }
+      if (next !== mailbox.next_seq) {
+        db.prepare("UPDATE mailbox SET next_seq = ? WHERE mailbox_id = ?").run(
+          next,
+          mailbox.mailbox_id,
+        );
+      }
+    });
+    // Use BEGIN IMMEDIATE via better-sqlite3's .immediate() modifier so
+    // cross-process concurrent readers serialize at tx START, not at
+    // the first write. Fall back to the default mode on drivers that
+    // don't expose .immediate() (the wasm driver is single-connection
+    // so cross-process races don't apply).
+    const immediateCaller = (assignTx as unknown as { immediate?: () => void }).immediate;
+    if (typeof immediateCaller === "function") {
+      (assignTx as unknown as { immediate: () => void }).immediate();
+    } else {
+      assignTx();
+    }
+    // Hydrate the rows we claimed with the freshly-assigned seq/epoch.
+    // For rows another reader claimed, fetch their committed values via
+    // a targeted SELECT so the caller still sees consistent seqs.
+    const unclaimedByMe = unseqIds.filter((id) => !claimedByMe.has(id));
+    if (unclaimedByMe.length > 0) {
+      const refresh = db.prepare(
+        `SELECT id, seq, epoch FROM messages WHERE id IN (${unclaimedByMe.map(() => "?").join(",")})`,
+      );
+      const fresh = refresh.all(...unclaimedByMe) as { id: string; seq: number; epoch: string }[];
+      for (const r of fresh) claimedByMe.set(r.id, { seq: r.seq, epoch: r.epoch });
+    }
+    for (const r of rows) {
+      const hit = claimedByMe.get(r.id);
+      if (hit) {
+        r.seq = hit.seq;
+        r.epoch = hit.epoch;
+      }
+    }
+  }
 
   // Mark messages as read by THIS session. The old binary `status` column
   // remains populated for back-compat readers but is no longer authoritative.
@@ -7939,8 +8138,9 @@ export function getMessagesWithEffect(
   // and read_at + last_drain_at (DELIVERED) are AGENT-level and are stamped
   // whenever the model's drain returned rows. Delivery is never blocked by
   // identity bookkeeping.
-  if (!peek && rows.length > 0 && status !== "read") {
-    const ids = rows.map((r) => r.id);
+  if (!peek && opened.length > 0 && status !== "read") {
+    // Only the rows that OPENED: an unopenable row is never marked, resolved or stamped read_at.
+    const ids = opened.map((r) => r.id);
     const placeholders = ids.map(() => "?").join(",");
     // v2.12.0 — resolve-on-ack. Only the PENDING drain path resolves: it is
     // the "drain my queue, I've handled all of these" call. Browsing history
@@ -8060,103 +8260,24 @@ export function getMessagesWithEffect(
     // drain (#60 / codex #200), so it can never lag or be lost relative to the drain.
     emitInboxChanged({ agent_name: agentName, reason: "message_read", id: outboxId });
   }
-
-  // v2.3.0 Part C.2 — first-observation seq assignment. Per Codex Q9 lock:
-  // mailbox seq is assigned when the RECIPIENT first observes a message,
-  // not when it was created (and not at delivery — observation is the
-  // event). Over-fetched rows (e.g. status='read' or since filters that
-  // haven't been applied yet) get their seq stamped here too — the
-  // point is "seq reflects the order the recipient saw
-  // them", which is stable regardless of how they filter later.
-  //
-  // v2.3.0 Codex HIGH #1 patch — atomic seq assignment:
-  //   1. BEGIN IMMEDIATE (via better-sqlite3's .immediate() modifier)
-  //      serializes cross-process concurrent readers at the SQLite file
-  //      lock — no two processes can both think next_seq=N and stamp
-  //      different rows with the same N.
-  //   2. Mailbox.next_seq is READ INSIDE the tx so every tx sees the
-  //      latest committed counter, not a pre-tx snapshot.
-  //   3. `next` advances ONLY on successful UPDATE (r.changes === 1).
-  //      Rows already stamped by a concurrent reader no-op here and we
-  //      skip — their seq stays the one the other reader assigned.
-  //   4. Mailbox.next_seq persists the actual claim count, not the
-  //      candidate count.
-  // Together these guarantee per-recipient seq uniqueness + strict
-  // monotonicity under cross-process concurrent reads.
-  const unseqIds = rows.filter((r) => r.seq == null).map((r) => r.id);
-  if (unseqIds.length > 0) {
-    // Ensure the mailbox row exists. INSERT OR IGNORE is idempotent +
-    // safe outside the immediate tx — concurrent callers converge on
-    // the same row id via the UNIQUE INDEX on agent_name.
-    getOrCreateMailbox(agentName);
-    const claimedByMe: Map<string, { seq: number; epoch: string }> = new Map();
-    const assignTx = db.transaction(() => {
-      const mailbox = db
-        .prepare("SELECT mailbox_id, epoch, next_seq FROM mailbox WHERE agent_name = ?")
-        .get(agentName) as { mailbox_id: string; epoch: string; next_seq: number } | undefined;
-      if (!mailbox) return;
-      let next = mailbox.next_seq;
-      const upd = db.prepare(
-        "UPDATE messages SET seq = ?, epoch = ? WHERE id = ? AND seq IS NULL",
-      );
-      for (const id of unseqIds) {
-        const candidateSeq = next + 1;
-        const r = upd.run(candidateSeq, mailbox.epoch, id);
-        if (r.changes === 1) {
-          next = candidateSeq;
-          claimedByMe.set(id, { seq: candidateSeq, epoch: mailbox.epoch });
-        }
-        // r.changes === 0 → another concurrent reader already stamped
-        // this row. Skip without advancing next — that row's seq is
-        // authoritative (the other reader's assigned value).
-      }
-      if (next !== mailbox.next_seq) {
-        db.prepare("UPDATE mailbox SET next_seq = ? WHERE mailbox_id = ?").run(
-          next,
-          mailbox.mailbox_id,
-        );
-      }
-    });
-    // Use BEGIN IMMEDIATE via better-sqlite3's .immediate() modifier so
-    // cross-process concurrent readers serialize at tx START, not at
-    // the first write. Fall back to the default mode on drivers that
-    // don't expose .immediate() (the wasm driver is single-connection
-    // so cross-process races don't apply).
-    const immediateCaller = (assignTx as unknown as { immediate?: () => void }).immediate;
-    if (typeof immediateCaller === "function") {
-      (assignTx as unknown as { immediate: () => void }).immediate();
-    } else {
-      assignTx();
-    }
-    // Hydrate the rows we claimed with the freshly-assigned seq/epoch.
-    // For rows another reader claimed, fetch their committed values via
-    // a targeted SELECT so the caller still sees consistent seqs.
-    const unclaimedByMe = unseqIds.filter((id) => !claimedByMe.has(id));
-    if (unclaimedByMe.length > 0) {
-      const refresh = db.prepare(
-        `SELECT id, seq, epoch FROM messages WHERE id IN (${unclaimedByMe.map(() => "?").join(",")})`,
-      );
-      const fresh = refresh.all(...unclaimedByMe) as { id: string; seq: number; epoch: string }[];
-      for (const r of fresh) claimedByMe.set(r.id, { seq: r.seq, epoch: r.epoch });
-    }
-    for (const r of rows) {
-      const hit = claimedByMe.get(r.id);
-      if (hit) {
-        r.seq = hit.seq;
-        r.epoch = hit.epoch;
-      }
-    }
+  // A drain that returned rows is a drain, even when none of them opened: last_drain_at is the agent-level DELIVERED
+  // marker the wake alarm reads, so an awake agent whose only mail cannot be opened is not reported UNCOVERED. Nothing
+  // moved to read, so no message_read event.
+  if (!peek && status !== "read" && opened.length === 0 && unopenable.length > 0) {
+    updateAgentMetadata(agentName, { last_drain_at: now() });
   }
 
-  // v1.7: decrypt content field on read (safe-no-op for plaintext rows)
   return {
-    rows: rows.map((r) => ({ ...r, content: decryptContent(r.content) ?? r.content })),
+    rows,
     effect: {
       sessionBound: !!currentSession,
       marked: drainedRows,
       resolveRan,
       resolved: resolvedRows,
-      delivered: !peek && status !== "read" ? rows.length : 0,
+      delivered: !peek && status !== "read" ? opened.length : 0,
+      unopenable: unopenable.map((r) => r.id),
+      scanReachedEnd: reachedEnd,
+      unopenableLeftOut: leftOut,
       ...(undo ? { undo } : {}),
     },
   };

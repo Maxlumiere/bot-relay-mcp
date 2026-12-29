@@ -285,7 +285,11 @@ export function handleGetMessages(input: GetMessagesInput) {
   const undo = effect.undo;
   if (undo) onAnswerRefused(() => void restoreRefusedDrain(undo));
   const messages = raw;
-  const hasMore = totalMatching > messages.length;
+  // A row that did not open, and a read that saw every matching row: another drain brings nothing new, so has_more is
+  // false (otherwise a client draining until has_more turns false would loop on the same unopenable rows). The
+  // unopenable rows it passed but did not return are counted in unopenable_left_out. Otherwise as before.
+  const hasMore = effect.unopenable.length > 0 && effect.scanReachedEnd ? false : totalMatching > messages.length;
+  const leftOut = effect.unopenableLeftOut > 0 ? { unopenable_left_out: effect.unopenableLeftOut } : {};
   // v2.3.0 Part A.2 — live consistency probe. Off by default; when
   // enabled via RELAY_CONSISTENCY_PROBE=1, samples every Nth call and
   // logs a stderr warning if a raw SQL superset query sees pending
@@ -321,20 +325,31 @@ export function handleGetMessages(input: GetMessagesInput) {
   // ran (every returned row is then resolved), or there was nothing to ack.
   // `resolved_count` is the rows that UPDATE changed.
   const ackRequested = (input.ack ?? false) === true && input.status === "pending";
+  // When only rows that could not be opened came back, nothing was resolved: acked is false.
   const acked = messages.length === 0 || effect.resolveRan;
   // ADR-0041 R3: a NULL session is the honest "unbound" state. The drain delivered
   // and stamped the agent-level axes, but there is no per-session read mark, so the
   // same mail comes back next time unless it is resolved. Say so, and name the remedy.
   // Codex round 1: the warning states only what THIS call did. A peek records
   // nothing, and a drain that returned no rows has nothing to record.
+  // Rows this relay could not open are returned but never marked; they get their own sentence, so a
+  // drain that returned only such rows never reads as "No mail was returned".
+  const unopenableNote =
+    effect.unopenable.length > 0
+      ? ` ${effect.unopenable.length} message(s) could not be opened (this relay holds no key for them): they were not marked read or resolved.`
+      : "";
   const whatHappened =
     input.peek === true
       ? "This was a peek, so nothing was recorded."
       : effect.delivered === 0
-        ? "No mail was returned, so there was nothing to record."
+        ? effect.unopenable.length > 0
+          ? `${effect.unopenable.length} message(s) were returned but could not be opened (this relay holds no key for them): ` +
+            `last_drain_at was stamped, and nothing was marked read or resolved.`
+          : "No mail was returned, so there was nothing to record."
         : `${effect.delivered} message(s) were delivered: read_at and last_drain_at were stamped` +
           (effect.resolved > 0 ? `, and ${effect.resolved} resolved` : "") +
-          `, but no per-session read mark was written, so unresolved mail is returned again on the next drain.`;
+          `, but no per-session read mark was written, so unresolved mail is returned again on the next drain.` +
+          unopenableNote;
   const unboundWarning = effect.sessionBound
     ? undefined
     : {
@@ -367,10 +382,11 @@ export function handleGetMessages(input: GetMessagesInput) {
             ...(input.status === "pending"
               ? {
                   has_more: hasMore,
+                  ...leftOut,
                   total_pending: report.total_pending,
                   ...(report.hidden_by_since ? { hidden_by_since: report.hidden_by_since } : {}),
                 }
-              : { has_more: hasMore, total: totalMatching }),
+              : { has_more: hasMore, ...leftOut, total: totalMatching }),
             agent: input.agent_name,
             filter: input.status,
             since,
@@ -382,6 +398,8 @@ export function handleGetMessages(input: GetMessagesInput) {
                   ...(acked
                     ? {}
                     : { ack_not_applied: "the resolve did not run for the returned rows; nothing was acked" }),
+                  // ack never resolves a row nobody could open; they are named here.
+                  ...(effect.unopenable.length > 0 ? { not_acked: effect.unopenable } : {}),
                 }
               : {}),
             ...(unboundWarning ? { warning: unboundWarning } : {}),

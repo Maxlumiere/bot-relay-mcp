@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+### A message the relay cannot open no longer fails the drain after its marks
+
+- **Fixed:** `get_messages` marked the rows it selected as read (and resolved them, with `ack`), and only then
+  decrypted them. One message whose key was gone, whose key id held other bytes, or whose stored envelope was damaged
+  made the whole call fail after the marks, so the mail counted as read (with `ack`: resolved for every session) and
+  nobody saw it. Now every row is decrypted before anything is stamped or marked. A message the relay cannot open is
+  returned in its place with `content: null` and a `content_error` that names the way out. It was not marked read or
+  resolved, and `ack` never resolves it (the receipt's `not_acked` names it), so a pending one is delivered once its
+  key is back and the relay restarted. It does not fill `limit`: at most `limit` such messages come back in one call,
+  beside up to `limit` that opened, and `unopenable_left_out` counts the ones the read passed and did not return.
+  When such a message came back and the read saw every matching message, `has_more` is false, so a client that
+  drains until `has_more` is false does not loop on them. `last_drain_at` is stamped when a drain returned only such
+  messages. The daemon logs one warning per key id. Typed clients: a drained message's `content` may now be null.
+- **Fixed:** a tool call that failed after its statements (for example a refused audit write after a drain) kept
+  the drain's marks while the caller got an error: the mail counted as read and nobody saw it. What the call
+  registered for an undelivered answer now runs before that error goes out, so the next drain returns the mail.
+- **Changed:** the `get_messages` description says that a non-peek read with status `all`, `history` or `resolved`
+  marks the rows it returns read for the session (it always did; only `read` never marks).
+
+### The Stop hook no longer wakes an agent at every stop for the same mail
+
+- **Changed:** on a natural stop (a payload whose `stop_hook_active` is false), the Stop hook forced a continuation at
+  every stop while any mail was pending. Mail the agent cannot act on (a message the relay cannot open, an unbound
+  session's mail) woke it at every stop, for good. Now it does not block when every pending message was already in
+  the last wake it gave the same session, and that wake is younger than `RELAY_HOOK_NOTICE_REMIND_SECS` (the
+  PostToolUse setting: default 600 s, 120 s while anything pending is high priority, 0 turns this off). A new message
+  wakes at once, and so does another session. With no valid session id, a state file that cannot be read or is dated
+  in the future or is not a regular file, more than 500 pending messages (their ids are then not carried at all), or a
+  remote page that does not show every pending message, it wakes as before. The state is one file per agent and
+  session under `${RELAY_HOME:-$HOME/.bot-relay}/hook-state/`; the files are small and are not removed, as with
+  PostToolUse. The watch re-arm reminder is never held back by it.
+
 ### An open event stream no longer holds a place in the limit of requests at once
 
 - **Fixed:** each open event stream (`GET /mcp` for a session) held one of the 10 places an address may use at once

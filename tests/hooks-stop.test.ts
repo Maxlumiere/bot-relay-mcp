@@ -408,6 +408,8 @@ describe("Stop hook — loop guards (suppression must never consume)", () => {
     // On a trusted payload, stop_hook_active alone guarantees one wake per
     // natural stop; damping on top would swallow the wake for a new batch
     // arriving after a continuation drained the old one (codex #124).
+    // The trusted-payload bound (guard d, tests/stop-hook-wake-bound.test.ts) damps the SAME set in the same session;
+    // it is turned off here (RELAY_HOOK_NOTICE_REMIND_SECS=0) so this row still pins only the untrusted damper's skip.
     const senderTok = await registerWithToken("stop-sender-10", []);
     const recvTok = await registerWithToken("stop-recv-10", []);
     await sendMessage("stop-sender-10", "stop-recv-10", "trusted mode", senderTok);
@@ -419,6 +421,7 @@ describe("Stop hook — loop guards (suppression must never consume)", () => {
       RELAY_HTTP_PORT: String(port),
       RELAY_DB_PATH: TEST_DB_PATH,
       RELAY_STOP_WAKE_DAMPER_SECS: "3600",
+      RELAY_HOOK_NOTICE_REMIND_SECS: "0",
     };
     const payload = { stdinPayload: JSON.stringify({ session_id: "s1", stop_hook_active: false }) };
     const r1 = await runHook(env, payload);
