@@ -118,7 +118,10 @@ describe("G-c2b (ruling ff85f056 point 9): an edge frame waits for the save", ()
     const h = heldBarrier();
     const id = uniq("m");
     edge(id);
-    await sleep(250);
+    // Until the save is asked for, then about 50 ms (ruling 404a3b1b b): never a fixed time from the start.
+    await until(() => h.calls.length > 0, 5_000);
+    expect(h.calls.length, "the frame asked for its save").toBeGreaterThan(0);
+    await sleep(50);
     expect(c.frames.filter((f) => f.entity_id === id), "no frame while the save is held").toEqual([]);
     await h.release(() => c.frames.some((f) => f.entity_id === id));
     expect(c.frames.filter((f) => f.entity_id === id)).toHaveLength(1);
@@ -241,7 +244,10 @@ describe("G-c2b (ruling ff85f056 point 10): the state tick waits for the save, t
     const r = tickRig();
     const h = heldBarrier();
     r.tick();
-    await sleep(250);
+    // Until the save is asked for, then about 50 ms (ruling 404a3b1b b): never a fixed time from the start.
+    await until(() => h.calls.length > 0, 5_000);
+    expect(h.calls.length, "the tick asked for its save").toBeGreaterThan(0);
+    await sleep(50);
     expect(r.sent, "no frame while the save is held").toEqual([]);
     expect(r.br.getLastBroadcastedState().size, "nothing committed to the baseline").toBe(0);
     await h.release(() => r.sent.length > 0);

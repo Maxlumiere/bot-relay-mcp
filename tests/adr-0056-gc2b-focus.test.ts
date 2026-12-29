@@ -147,7 +147,10 @@ describe("G-c2b (ruling ff85f056 point 12): focus-terminal raises the window onl
     const go = await prepareFocus();
     const h = heldBarrier();
     const s = go();
-    await sleep(250);
+    // Until the save is asked for, then about 50 ms (ruling 404a3b1b b): never a fixed time from the start.
+    await until(() => h.calls.length > 0, 5_000);
+    expect(h.calls.length, "the save before the raise is asked for").toBeGreaterThan(0);
+    await sleep(50);
     expect(raises, "no window raised while the save is held").toEqual([]);
     expect(s.settled).toBe(false);
     await h.release(() => s.settled);

@@ -125,7 +125,10 @@ describe("G-c2b (ruling ff85f056 point 11): the wake-coverage status file waits 
     const warn = vi.spyOn(log, "warn");
     const h = heldBarrier();
     sweepRig(); // its first sweep runs at start
-    await sleep(250);
+    // Until the save is asked for, then about 50 ms (ruling 404a3b1b b): never a fixed time from the start.
+    await until(() => h.calls.length > 0, 5_000);
+    expect(h.calls.length, "the sweep asked for its save").toBeGreaterThan(0);
+    await sleep(50);
     expect(warn.mock.calls.flat().map(String).join("\n"), "the stderr line does not wait").toContain("[wake-coverage] UNCOVERED — gc2b-wc-stuck");
     expect(written(), "no status file while the save is held").toBeNull();
     await h.release(() => written() !== null);
