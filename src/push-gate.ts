@@ -27,13 +27,32 @@ import { describeError } from "./public-error.js";
 /** ok: the push may go out; `deadlineMs` is the barrier's wait bound (null: no barrier, today's behaviour). */
 export type PushGate = { ok: true; deadlineMs: number | null } | { ok: false };
 
-/** The push sites: a closed set (ruling e799d2f3 A1). */
-export type PushSite = "webhook delivery" | "webhook retry" | "board push";
+/**
+ * The push sites: a closed set (ruling e799d2f3 A1). G-c2b (ruling ff85f056 points 9 to 11) adds the dashboard's edge
+ * frames, its state tick and the wake-coverage status file.
+ */
+export type PushSite = "webhook delivery" | "webhook retry" | "board push" | "dashboard frame" | "dashboard tick" | "wake-coverage file";
 
 const drops = new Map<PushSite, number>();
 const failing = new Set<PushSite>();
 
-/** Wait for the save of every commit so far before a push from `where`. Never throws. */
+/**
+ * Whether a push must wait for the save at all. False only where no barrier exists and none is required (`relay test`,
+ * an in-process server): there the caller pushes at once, synchronously, exactly as before ("a process without a server
+ * boot behaves as today"). A required barrier that is missing counts as a wait: saveBeforePush then refuses the push.
+ */
+export function pushWaitsForSave(): boolean {
+  try {
+    return requiredBarrier() !== null;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Wait for the save of every commit so far before a push from `where`. Never throws, and never waits unbounded: the
+ * barrier gives each waiter its own deadline (deadlineMs()), so a caller may hold a "one at a time" flag across it.
+ */
 export async function saveBeforePush(where: PushSite): Promise<PushGate> {
   // One await first: a caller inside a transaction (impossible after an await) never reaches durable() synchronously.
   await null;
@@ -75,6 +94,14 @@ export function pushGateDrops(): Record<string, number> {
 export function _resetPushGateForTests(): void {
   drops.clear();
   failing.clear();
+}
+
+/**
+ * Ruling fd9c222c C: the one log line for an error that reached the END of a push's chain (an edge frame, the state tick,
+ * the status write), so the chain never rejects unhandled. The logging itself never throws (quietly).
+ */
+export function logAfterSaveError(where: PushSite, err: unknown): void {
+  quietly(() => log.warn(`[durable] ${where}: an error after the save; this one is dropped, the next one runs: ${describeError(err)}`));
 }
 
 function quietly(fn: () => void): void {

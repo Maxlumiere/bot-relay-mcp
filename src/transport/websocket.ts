@@ -40,6 +40,7 @@ import type { Duplex } from "stream";
 import { loadConfig, resolveDashboardSecret } from "../config.js";
 import { isLoopbackPeer } from "../cidr.js";
 import { log } from "../logger.js";
+import { logAfterSaveError, pushWaitsForSave, saveBeforePush } from "../push-gate.js";
 import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { noteQueryAuthDeprecated, readSessionCookie, secretMatches, SIGN_IN_HINT, verifySessionValue } from "./dashboard-session.js";
 import {
@@ -74,6 +75,7 @@ import {
  *   no_clients    accepted, but no OPEN client (a client that connects later loads /api/snapshot, and its connect
  *                 bumps the baseline generation, so a STATE broadcaster re-sends its current state)
  *   error         nothing was queued (every OPEN client's send threw, or the broadcast itself threw)
+ * (broadcastDashboardEdge may also answer "waiting": the frame waits for the save, then goes to the clients open then.)
  * A client whose send fails (at once, or later in its write callback) is TERMINATED and removed, never just forgotten:
  * its page sees the close, reconnects, and that connect re-sends the current state (dashboardBaselineGeneration).
  * A STATE broadcaster must treat only `queued` / `no_clients` as committed and send the latest state again otherwise
@@ -398,57 +400,109 @@ export function attachDashboardWs(server: HttpServer): void {
 }
 
 /**
- * Broadcast an event to every connected dashboard client. Rate-limited: at
- * most one broadcast per 500ms per (event, entity_id) tuple. Exceeding that
- * drops the broadcast silently — the next state transition will emit its
- * own fresh broadcast and clients poll-refresh via /api/snapshot if they
- * want canonical state.
+ * The rate limiter: at most one frame per 500 ms per (event, entity_id). A frame inside the window is dropped (counted,
+ * never queued): the next state transition emits its own frame, and clients refetch /api/snapshot. Returns the stamp
+ * it set, or null when the frame was dropped.
+ */
+function stampOrDrop(evt: DashboardEvent): { key: string; stamp: number } | null {
+  const key = `${evt.event}:${evt.entity_id}`;
+  const now = Date.now();
+  const last = lastBroadcastAt.get(key);
+  if (last !== undefined && now - last < BROADCAST_MIN_INTERVAL_MS) {
+    rateLimitedDrops.set(evt.event, (rateLimitedDrops.get(evt.event) ?? 0) + 1);
+    return null;
+  }
+  lastBroadcastAt.set(key, now);
+
+  // Opportunistic GC — mirrors the rateLimitCheck pattern in http.ts.
+  if (lastBroadcastAt.size > 1024) {
+    for (const [k, ts] of lastBroadcastAt) {
+      if (now - ts > BROADCAST_MIN_INTERVAL_MS * 10) lastBroadcastAt.delete(k);
+    }
+  }
+  return { key, stamp: now };
+}
+
+function hasOpenClient(): boolean {
+  for (const ws of clients) if (ws.readyState === WebSocket.OPEN) return true;
+  return false;
+}
+
+/** Send one frame to every client OPEN now. */
+function sendToOpenClients(line: string): DashboardBroadcastResult {
+  let open = 0;
+  let queued = 0;
+  for (const ws of clients) {
+    // Only an OPEN socket can carry the frame: ws's send() on a CLOSING/CLOSED socket returns without throwing and
+    // without sending, so counting it would record a state no screen received. Its own close removes it.
+    if (ws.readyState !== WebSocket.OPEN) continue;
+    open++;
+    try {
+      // A write that fails AFTER send() returned reports here: the frame was queued and committed, but never arrived.
+      // End that client (it reconnects, see dropClient) and void every STATE baseline, so the next tick re-sends the
+      // current state to the clients that remain.
+      ws.send(line, (err) => {
+        if (!err) return;
+        dropClient(ws);
+        baselineGeneration++;
+      });
+      queued++;
+    } catch {
+      dropClient(ws);
+    }
+  }
+  if (open === 0) return "no_clients"; // nothing to fan out to
+  return queued > 0 ? "queued" : "error";
+}
+
+/**
+ * The SYNCHRONOUS send, for the state tick only (ruling ff85f056 point 10): the tick commits its baseline on this
+ * answer ("queued"), so it waits for the save itself BEFORE it calls this (dashboard-state-broadcaster.ts). Every other
+ * caller is an edge caller and uses broadcastDashboardEdge, which waits for the save first.
  *
- * NEVER throws. Event sources are callbacks from hot paths (send_message,
- * update_task, etc.); a broadcast failure must not escape to the caller.
+ * Rate-limited (stampOrDrop). NEVER throws.
  */
 export function broadcastDashboardEvent(evt: DashboardEvent): DashboardBroadcastResult {
   try {
-    const key = `${evt.event}:${evt.entity_id}`;
-    const now = Date.now();
-    const last = lastBroadcastAt.get(key);
-    if (last !== undefined && now - last < BROADCAST_MIN_INTERVAL_MS) {
-      rateLimitedDrops.set(evt.event, (rateLimitedDrops.get(evt.event) ?? 0) + 1);
-      return "rate_limited";
-    }
-    lastBroadcastAt.set(key, now);
+    if (!stampOrDrop(evt)) return "rate_limited";
+    return sendToOpenClients(JSON.stringify(evt));
+  } catch (err) {
+    log.warn(
+      `[dashboard-ws] broadcast error (swallowed): ${err instanceof Error ? err.message : String(err)}`
+    );
+    return "error";
+  }
+}
 
-    // Opportunistic GC — mirrors the rateLimitCheck pattern in http.ts.
-    if (lastBroadcastAt.size > 1024) {
-      for (const [k, ts] of lastBroadcastAt) {
-        if (now - ts > BROADCAST_MIN_INTERVAL_MS * 10) lastBroadcastAt.delete(k);
-      }
-    }
-
+/**
+ * An EDGE frame ("something changed, refetch"), after the save (ruling ff85f056 point 9). In order:
+ *   1. the rate limiter, first: one frame per event and entity per 500 ms. It bounds the frames per event and entity,
+ *      not the total: each waiter ends within the barrier's deadline (ruling fd9c222c F);
+ *   2. no OPEN client: nothing to send, so no wait ("no_clients");
+ *   3. the wait for the save of every commit so far (saveBeforePush, "dashboard frame"); then the frame goes to the
+ *      clients OPEN at that moment, read after the wait ("waiting" is returned at once). A failed save sends nothing
+ *      and takes its OWN stamp back (a newer frame's stamp stays), so the next frame for that entity is not swallowed
+ *      by the limiter. An error after the save is one log line; the chain never rejects (ruling fd9c222c C).
+ * A process without a server boot has no barrier to wait for: the frame goes out at once, as before.
+ * Callers are hot paths (send_message, update_task, ...): NEVER throws.
+ */
+export function broadcastDashboardEdge(evt: DashboardEvent): DashboardBroadcastResult | "waiting" {
+  try {
+    const stamped = stampOrDrop(evt);
+    if (!stamped) return "rate_limited";
+    if (!hasOpenClient()) return "no_clients";
     const line = JSON.stringify(evt);
-    let open = 0;
-    let queued = 0;
-    for (const ws of clients) {
-      // Only an OPEN socket can carry the frame: ws's send() on a CLOSING/CLOSED socket returns without throwing and
-      // without sending, so counting it would record a state no screen received. Its own close removes it.
-      if (ws.readyState !== WebSocket.OPEN) continue;
-      open++;
-      try {
-        // A write that fails AFTER send() returned reports here: the frame was queued and committed, but never arrived.
-        // End that client (it reconnects, see dropClient) and void every STATE baseline, so the next tick re-sends the
-        // current state to the clients that remain.
-        ws.send(line, (err) => {
-          if (!err) return;
-          dropClient(ws);
-          baselineGeneration++;
-        });
-        queued++;
-      } catch {
-        dropClient(ws);
-      }
-    }
-    if (open === 0) return "no_clients"; // nothing to fan out to
-    return queued > 0 ? "queued" : "error";
+    if (!pushWaitsForSave()) return sendToOpenClients(line);
+    void saveBeforePush("dashboard frame")
+      .then((gate) => {
+        if (gate.ok) {
+          sendToOpenClients(line);
+        } else if (lastBroadcastAt.get(stamped.key) === stamped.stamp) {
+          lastBroadcastAt.delete(stamped.key);
+        }
+      })
+      .catch((err: unknown) => logAfterSaveError("dashboard frame", err));
+    return "waiting";
   } catch (err) {
     log.warn(
       `[dashboard-ws] broadcast error (swallowed): ${err instanceof Error ? err.message : String(err)}`

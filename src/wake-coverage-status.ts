@@ -185,6 +185,32 @@ function sanitizeLine(s: string): string {
 const FUTURE_SKEW_MS = 60_000;
 
 /**
+ * The status file's age limit for its readers (ruling fd9c222c B): the sweep runs hourly, so a file older than 3 hours
+ * says the sweep stopped, or its saves failed (the file is written only after its save). The SessionStart hook passes
+ * its own copy of this number (hooks/check-relay.sh STALE_AFTER_MS); a row pins that the two are equal.
+ */
+export const WAKE_COVERAGE_STALE_AFTER_MS = 3 * 60 * 60 * 1000;
+
+/** Whether a status record is fresh enough to be believed, and if not, why. `ageMs` is null for an unparseable time. */
+export type WakeCoverageFreshness =
+  | { fresh: true; ageMs: number }
+  | { fresh: false; why: "unparseable" | "stale" | "future"; ageMs: number | null };
+
+/**
+ * THE ONE JUDGE of a status record's age (ruling fd9c222c B), for every reader: the SessionStart line
+ * (formatWakeCoverageStatusLine) and `relay doorbell`. Not fresh: generatedAt unparseable, older than `staleAfterMs`,
+ * or more than FUTURE_SKEW_MS ahead of now. A record that is not fresh is unknown, never a finding of the present.
+ */
+export function wakeCoverageFreshness(status: WakeCoverageStatus, nowMs: number, staleAfterMs: number = WAKE_COVERAGE_STALE_AFTER_MS): WakeCoverageFreshness {
+  const gen = Date.parse(status.generatedAt);
+  if (!Number.isFinite(gen)) return { fresh: false, why: "unparseable", ageMs: null };
+  const ageMs = nowMs - gen;
+  if (ageMs > staleAfterMs) return { fresh: false, why: "stale", ageMs };
+  if (ageMs < -FUTURE_SKEW_MS) return { fresh: false, why: "future", ageMs };
+  return { fresh: true, ageMs };
+}
+
+/**
  * The SessionStart / briefing LINE (ADR-0026 item 1) — a STALENESS-ENFORCING reader. Turns the
  * durable status into the exact `[RELAY]` line injected into session context:
  *  - null (no/unreadable file) → UNKNOWN (never healthy — silence-as-failure).
@@ -211,15 +237,15 @@ export function formatWakeCoverageStatusLine(
   // STALE (past) OR FUTURE-SKEWED (ahead of now beyond FUTURE_SKEW_MS) → UNKNOWN. A future
   // generatedAt would otherwise escape the past-only staleness check and read OK indefinitely
   // (codex P1). Small negative ages (NTP jitter) stay within tolerance and read OK below.
-  const gen = Date.parse(status.generatedAt);
-  const ageMs = nowMs - gen;
-  if (!Number.isFinite(gen) || ageMs > staleAfterMs || ageMs < -FUTURE_SKEW_MS) {
+  const judged = wakeCoverageFreshness(status, nowMs, staleAfterMs);
+  if (!judged.fresh) {
     let age: string;
-    if (!Number.isFinite(gen)) age = "an unparseable time";
-    else if (ageMs < 0) age = `${humanAge(-ageMs)} in the future`;
-    else age = `${humanAge(ageMs)} ago`;
+    if (judged.ageMs === null) age = "an unparseable time";
+    else if (judged.ageMs < 0) age = `${humanAge(-judged.ageMs)} in the future`;
+    else age = `${humanAge(judged.ageMs)} ago`;
     return `[RELAY] wake-coverage: UNKNOWN — status is STALE or clock-skewed (generated ${age}); the sweep may have stopped or the writer's clock is wrong. Treat as unknown, not healthy.`;
   }
+  const ageMs = judged.ageMs;
   // uncoveredCount is a validated number here (the guard rejects non-numbers) — NO `?? 0` default,
   // which would turn "I don't know" into "0 uncovered = healthy" (the default IS the bug). Finding
   // data is sanitized so a crafted/corrupt agent name cannot make this a multi-line briefing.

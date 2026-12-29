@@ -150,7 +150,7 @@ export interface DoorbellStatus {
    */
   wake_coverage:
     | { state: "read"; generated_at: string; findings: Array<{ agent: string; verdict: string; class: "alarm" | "report" | "unjudged"; pending_count: number | null; oldest_age_seconds: number | null; reason?: string }> }
-    | { state: "unknown" };
+    | { state: "unknown"; generated_at?: string };
   /** PR 8a: the wake policy's state: valid, or policy_invalid with a content-free why (no agent can be woken then). */
   policy: { state: "valid" } | { state: "policy_invalid"; why: string };
   /**
@@ -237,11 +237,16 @@ async function liveCounts(dbPath: string, agents: string[]): Promise<{ ok: true;
   }
 }
 
-/** PR 8b: the wake-coverage sink's findings, classed (read-only; an absent or invalid sink is "unknown"). */
-async function readWakeCoverage(): Promise<DoorbellStatus["wake_coverage"]> {
-  const { readWakeCoverageStatus } = await import("../wake-coverage-status.js");
+/**
+ * PR 8b: the wake-coverage sink's findings, classed (read-only; an absent or invalid sink is "unknown"). Ruling
+ * fd9c222c B: a file that is not fresh (wakeCoverageFreshness: an unparseable time, older than 3 hours, more than 60 s
+ * ahead) is "unknown" too, with its generated_at and no findings: an old file's findings are not the present.
+ */
+async function readWakeCoverage(nowWall: number): Promise<DoorbellStatus["wake_coverage"]> {
+  const { readWakeCoverageStatus, wakeCoverageFreshness } = await import("../wake-coverage-status.js");
   const st = readWakeCoverageStatus();
   if (st === null) return { state: "unknown" };
+  if (!wakeCoverageFreshness(st, nowWall).fresh) return { state: "unknown", generated_at: st.generatedAt };
   const cls = (v: string): "alarm" | "report" | "unjudged" => (v === "uncovered" ? "alarm" : v === "needs_human" ? "report" : "unjudged");
   return {
     state: "read",
@@ -408,7 +413,7 @@ export async function readDoorbellStatus(dbPath: string, resolution: Record<stri
     .sort((a, b) => (a.since < b.since ? -1 : a.since > b.since ? 1 : a.agent_name < b.agent_name ? -1 : 1));
   const openBoardCasesLive: DoorbellStatus["open_board_cases_live"] = live.ok ? { ok: true } : { ok: false, why: live.why };
   const dormantWatches = await countDormantWatches(dbPath);
-  const wakeCoverage = await readWakeCoverage();
+  const wakeCoverage = await readWakeCoverage(nowWall);
   const { policy, held } = await readPolicyAndHeld(dbPath);
 
   if (hb.kind === "absent") {
