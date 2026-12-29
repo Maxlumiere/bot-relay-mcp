@@ -36,6 +36,7 @@ import {
   type DashboardAgentState,
 } from "./agent-state-machine.js";
 import type { DashboardBroadcastResult, DashboardEvent } from "./transport/websocket.js";
+import { logAfterSaveError, pushWaitsForSave, saveBeforePush } from "./push-gate.js";
 
 /**
  * Per-agent snapshot the broadcaster needs to derive state. Sourced
@@ -56,7 +57,10 @@ export type BroadcastFn = (evt: DashboardEvent) => DashboardBroadcastResult;
 export interface BroadcasterDeps {
   /** Snapshot provider — typically reads from `agents` table + pending-message counts. */
   getAgents: AgentSnapshotsProvider;
-  /** Broadcast sink — typically `broadcastDashboardEvent` from websocket.ts. */
+  /**
+   * Broadcast sink — `broadcastDashboardEvent` from websocket.ts, the SYNCHRONOUS send (never the gated edge one: the
+   * tick waits for the save itself, then commits on this answer).
+   */
   broadcast: BroadcastFn;
   /**
    * The dashboard's baseline generation (`dashboardBaselineGeneration` from websocket.ts): bumped on every client
@@ -136,6 +140,10 @@ export class DashboardStateBroadcaster {
   /** The baseline generation the map above was built for; null = none yet. */
   private baselineBuiltFor: number | null = null;
   private handle: { stop: () => void } | null = null;
+  /** A tick is waiting for its save (one at a time). */
+  private waiting = false;
+  /** Bumped by stop(): a tick whose wait ends after a stop sends nothing. */
+  private runs = 0;
 
   constructor(deps: BroadcasterDeps) {
     this.deps = {
@@ -169,6 +177,7 @@ export class DashboardStateBroadcaster {
 
   /** Stop the tick + clear the dedup state. Idempotent. */
   stop(): void {
+    this.runs++;
     if (this.handle !== null) {
       this.handle.stop();
       this.handle = null;
@@ -182,17 +191,47 @@ export class DashboardStateBroadcaster {
    * scheduling. Production callers should `start()` instead.
    */
   tick(): void {
+    // One at a time (ruling ff85f056 point 10): RELAY_DECAY_TICK_MS can be shorter than the save's wait. A tick that
+    // comes due while one waits does nothing. The flag is held only across saveBeforePush, which never throws and whose
+    // wait the barrier bounds (its deadline), so it can never stay set.
+    if (this.waiting) return;
+    // The generation is taken BEFORE the reads: a client that connects while this tick reads or waits bumps it, so the
+    // next tick sees the change and re-sends every current state.
+    const generation = this.deps.baselineGeneration();
+    const now = this.deps.now();
+    const snapshots = this.deps.getAgents();
+    // The frame carries a state derived from those reads, so it waits for the save of every commit so far (another
+    // process's included), then sends SYNCHRONOUSLY: the baseline is committed on the send's own answer ("queued").
+    // A process without a server boot has no barrier: the tick runs at once, as before.
+    if (!pushWaitsForSave()) {
+      this.commit(generation, now, snapshots);
+      return;
+    }
+    this.waiting = true;
+    const run = this.runs;
+    void saveBeforePush("dashboard tick")
+      .then((gate) => {
+        // A failed save sends and commits nothing: the next tick sends the CURRENT state ("latest wins"). A tick
+        // stopped during the wait sends nothing.
+        if (gate.ok && run === this.runs) this.commit(generation, now, snapshots);
+      })
+      // Ruling fd9c222c C: an error in commit() (a snapshot that throws) is one log line; the next tick runs.
+      .catch((err: unknown) => logAfterSaveError("dashboard tick", err))
+      .finally(() => {
+        this.waiting = false;
+      });
+  }
+
+  /** Send each changed state and commit the ones queued (the tick's synchronous half, after its wait). */
+  private commit(generation: number, now: number, snapshots: BroadcasterAgentSnapshot[]): void {
     // The baseline generation moved since the map was built: a client connected (its snapshot can differ from what
     // this broadcaster last queued, e.g. a transition that was rate-limited, then reverted), or a queued frame failed
     // in its write callback (it never arrived). Void the map, so this tick re-sends every agent's CURRENT state to
-    // every client: never a stale one, since the re-send is derived now.
-    const generation = this.deps.baselineGeneration();
+    // every client: the state this tick read.
     if (generation !== this.baselineBuiltFor) {
       this.lastBroadcastedState.clear();
       this.baselineBuiltFor = generation;
     }
-    const now = this.deps.now();
-    const snapshots = this.deps.getAgents();
     for (const snap of snapshots) {
       const next = deriveDashboardState(snap.inputs, now, this.deps.thresholds);
       const prev = this.lastBroadcastedState.get(snap.name);

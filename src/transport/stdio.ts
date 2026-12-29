@@ -12,7 +12,7 @@ import { endAgentSessionOnSignal, getAgentSessionId, logAudit, recordOwnConnecto
 import { detectAgentProcess, setOwnDetectedAgent, type AgentProcess } from "../liveness.js";
 import { LOADED_BUILD } from "../loaded-build.js";
 import { log } from "../logger.js";
-import { broadcastDashboardEvent } from "./websocket.js";
+import { broadcastDashboardEdge } from "./websocket.js";
 import { connectWithDroppedRequestAnswers } from "./stdio-params-intake.js";
 
 /**
@@ -175,7 +175,7 @@ export function performAutoUnregister(
       // through `agent.status_changed`; this emit is the lower-level
       // immediate signal, distinct from the periodic state derivation).
       try {
-        broadcastDashboardEvent({
+        broadcastDashboardEdge({
           event: "agent.state_changed",
           entity_id: name,
           ts: new Date().toISOString(),
