@@ -72,6 +72,8 @@ export interface CheckpointWorkerOptions {
   _journalSizeLimitForTests?: null;
   /** TESTS ONLY: every stat of the -wal in the thread fails with this code (ruling 11e9fcb4 (4) rows). */
   _walStatFaultForTests?: string;
+  /** TESTS ONLY: the thread's slow-PASSIVE limit in ms (ruling aa9325a7 (d); -1: every PASSIVE defers its RESTART). */
+  _slowPassiveMsForTests?: number;
   /** TESTS ONLY, a KNOWN-BAD: stopSync releases the reservation and reports ready at once (the reviewed behaviour). */
   _releaseBeforeExitForTests?: boolean;
 }
@@ -275,7 +277,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
     token = noteNativeHandleOpened(dbPath, standIn); // RESERVE before the worker can open (ruling (2))
     const sab = new SharedArrayBuffer(4);
     closedFlag = new Int32Array(sab);
-    const data: WorkerConfig = { dbPath, walPath, header, nativeBinding: binary, tickMs: cfg.tickMs, thresholdPages: cfg.thresholdPages, starveBytes: cfg.starveBytes, starveAttempts: cfg.starveAttempts, closedFlag: sab, skipReadAtOpen: opts._skipReadAtOpenForTests === true, ...(opts._periodMsForTests !== undefined ? { periodMsForTests: opts._periodMsForTests } : {}), ...(opts._walStatFaultForTests !== undefined ? { walStatFaultForTests: opts._walStatFaultForTests } : {}) };
+    const data: WorkerConfig = { dbPath, walPath, header, nativeBinding: binary, tickMs: cfg.tickMs, thresholdPages: cfg.thresholdPages, starveBytes: cfg.starveBytes, starveAttempts: cfg.starveAttempts, closedFlag: sab, skipReadAtOpen: opts._skipReadAtOpenForTests === true, ...(opts._periodMsForTests !== undefined ? { periodMsForTests: opts._periodMsForTests } : {}), ...(opts._walStatFaultForTests !== undefined ? { walStatFaultForTests: opts._walStatFaultForTests } : {}), ...(opts._slowPassiveMsForTests !== undefined ? { slowPassiveMsForTests: opts._slowPassiveMsForTests } : {}) };
     let w: Worker;
     try {
       w = new Worker(typeof url === "string" ? path.resolve(url) : fileURLToPath(url), { workerData: data });
@@ -345,7 +347,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
         for (const s of statsWaiters.splice(0)) s(m.stats);
       } else if (m.type === "starved") {
         reports.push({ at: Date.now(), unbackfilledBytes: m.unbackfilledBytes, attempts: m.attempts, restart: m.restart });
-        log.warn(`[checkpoint-worker] STARVED: ${m.unbackfilledBytes} bytes of WAL stayed unbackfilled across ${m.attempts} checkpoints (a reader pins them); RESTART checkpoint: ${m.restart}. The daemon is not blocked.`);
+        log.warn(`[checkpoint-worker] STARVED: ${m.unbackfilledBytes} bytes of WAL stayed unbackfilled across ${m.attempts} checkpoints (a reader pins them); RESTART checkpoint: ${m.restart}. It does not wait for a lock, but a daemon write waits while it syncs.`);
       } else if (m.type === "error") {
         log.warn(`[checkpoint-worker] ${m.why}`);
       } else if (m.type === "lock-held") {
@@ -353,7 +355,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
       } else if (m.type === "closed") {
         const s = m.stats;
         // Ruling df893e97: the count bar reads this line (the worker's own count of checkpoints that emptied the WAL).
-        log.info(`[checkpoint-worker] stopped: ${s.checkpoints} checkpoints (${s.backfills} backfilled, ${s.emptied} emptied the WAL), ${s.skippedBusy} skipped busy, ${s.errors} errors, ${s.starved} starved; ${s.idle} of ${s.ticks} ticks idle, ${s.belowT} below T`);
+        log.info(`[checkpoint-worker] stopped: ${s.checkpoints} checkpoints (${s.backfills} backfilled, ${s.emptied} emptied the WAL), ${s.skippedBusy} skipped busy, ${s.errors} errors, ${s.starved} starved; ${s.idle} of ${s.ticks} ticks idle, ${s.belowT} below T; RESTARTs at the size limit: ${s.restarts} done, ${s.restartsBusy} busy, ${s.restartsDeferred} put off after a slow PASSIVE`);
         end("closed");
       } else if (m.type === "close-failed") {
         log.warn(`[checkpoint-worker] its connection's close failed (${m.why}): the thread ends, and its exit closes it`);
