@@ -181,6 +181,10 @@ let policy: (n: number, args: Record<string, unknown>) => Act = () => "pass";
 let onReplied: (r: Reg) => void = () => {};
 /** Called with the path of every owner-door call that is NOT a register (a peek, a session read), before it is forwarded. */
 let onDoorCall: (url: string) => void = () => {};
+/** When set, a plain POST /mcp health_check (the token check on the curl route) gets no reply: its connection is
+ * destroyed before any byte. Counted in healthChecksDropped. Reset by every run. */
+let dropHealthCheck = false;
+let healthChecksDropped = 0;
 
 let relay: HttpServer;
 let relayPort = 0;
@@ -335,6 +339,11 @@ async function mcpExchange(req: http.IncomingMessage, res: http.ServerResponse, 
     /* not JSON (a /health GET has no body) */
   }
   const run = () => forward(req.url ?? "", req.method, req.headers, body);
+  if (dropHealthCheck && (req.url ?? "") === "/mcp" && call?.params?.name === "health_check") {
+    healthChecksDropped += 1;
+    res.destroy();
+    return;
+  }
   if ((req.url ?? "") !== "/mcp" || call?.params?.name !== "register_agent") {
     const gone = watchClient(res, null, since);
     const up = await run();
@@ -373,6 +382,8 @@ function resetRun(): void {
   fs.rmSync(ARGV_DIR, { recursive: true, force: true });
   fs.mkdirSync(ARGV_DIR);
   regs.length = 0;
+  dropHealthCheck = false;
+  healthChecksDropped = 0;
 }
 function run(args: string[], env: Record<string, string>, stdin = ""): Promise<RunResult> {
   resetRun();
@@ -2202,5 +2213,148 @@ describe("G-c1a last commit G: relay recover only when an earlier attempt may ha
     expect(regs.length, out.slice(-1500)).toBe(2);
     expect(out).toContain("the first registration got no decision and the retry was refused (NAME_COLLISION_ACTIVE)");
     expect(out).toContain(`relay recover ${name}`);
+  });
+});
+
+// ---------------------------------------------------------------- the hook owner-door PR: three verdict rows
+
+/** `token` held in this agent's remote-scope vault file, as a hook that registered there left it. */
+function seedRemoteVault(name: string, token: string): { file: string; bytes: string; mtimeMs: number } {
+  const dir = remoteScopeDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, `${name}.token`);
+  fs.writeFileSync(file, token, { mode: 0o600 });
+  return { file, bytes: fs.readFileSync(file, "utf-8"), mtimeMs: fs.statSync(file).mtimeMs };
+}
+function expectVaultUnchanged(seed: { file: string; bytes: string; mtimeMs: number }): void {
+  expect(fs.readFileSync(seed.file, "utf-8"), "the token file holds the same token").toBe(seed.bytes);
+  expect(fs.statSync(seed.file).mtimeMs, "the token file was not rewritten").toBe(seed.mtimeMs);
+}
+
+describe("check-relay.sh: a token holder's re-register refused with an HTTP 4xx is DEGRADED, the token kept", SLOW, () => {
+  it.each([429, 401, 409])("HTTP %i: DEGRADED \"the relay refused the registration (HTTP nnn); the token is kept\"; the token file unchanged; never HEALTHY, never CANNOT SEND", async (status) => {
+    const name = `kc-od-${status}`;
+    const seed = seedRemoteVault(name, heldToken(name, "tester"));
+    const root = remoteTree("pinned");
+    policy = () => ({ force: "{}", status });
+    const r = await run([path.join(root, "hooks", "check-relay.sh")], remoteEnv(name, home(`od-${status}`)));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one re-register, never retried. ${out.slice(-1500)}`).toBe(1);
+    expect(keyOf(regs[0]), "precondition: a re-register").toBeUndefined();
+    expect(lastVerdict(out)).toContain(`VERDICT=DEGRADED reason="the relay refused the registration (HTTP ${status}); the token is kept"`);
+    expect(out).not.toContain("CANNOT SEND");
+    expectVaultUnchanged(seed);
+  });
+});
+
+describe("codex-session-start.sh: a token holder's re-register refused with an HTTP 4xx is DEGRADED, the token kept", SLOW, () => {
+  it.each([
+    { status: 429, force: "{}", body: "an empty body" },
+    { status: 409, force: forcedError("NAME_COLLISION_ACTIVE"), body: "an isError body" },
+  ])("HTTP $status with $body: DEGRADED \"the relay refused the registration (HTTP $status); the token is kept\"; its context says the token is kept; the token file unchanged", async ({ status, force }) => {
+    const name = `kc-od-cx-${status}`;
+    const seed = seedRemoteVault(name, heldToken(name, "auditor"));
+    const root = remoteTree("pinned");
+    policy = () => ({ force, status });
+    const r = await run([path.join(root, "hooks", "codex", "codex-session-start.sh")], { ...remoteEnv(name, home(`od-cx-${status}`)), RELAY_AGENT_ROLE: "auditor" }, CODEX_STDIN);
+    expect(regs.length, `precondition: one re-register, never retried. ${r.stderr.slice(-1500)}`).toBe(1);
+    expect(keyOf(regs[0]), "precondition: a re-register").toBeUndefined();
+    expect(lastVerdict(r.stderr)).toContain(`VERDICT=DEGRADED reason="the relay refused the registration (HTTP ${status}); the token is kept"`);
+    const ctx = codexContext(r.stdout);
+    expect(ctx).toContain(`Your re-registration was refused by the relay (HTTP ${status}); your token is kept.`);
+    expect(ctx).not.toMatch(/CANNOT SEND|NOT REGISTERED|REGISTRATION FAILED/);
+    expectVaultUnchanged(seed);
+  });
+});
+
+describe("check-relay.sh: a recovery that says it completed but holds no token is AUTH_FAILED", SLOW, () => {
+  it("AUTH_FAILED \"recovery completed but its reply held no token (relay recover)\"; never HEALTHY", async () => {
+    const name = "kc-od-rec-notoken";
+    const { token, ticket } = revokedWithTicket(name);
+    policy = () => ({
+      force: JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ success: true, recovery_completed: true, note: "forced by the test" }) }] } }),
+    });
+    const r = await run([CHECK_RELAY], localEnv(name, home("od-rec-notoken"), { RELAY_AGENT_TOKEN: token, RELAY_RECOVERY_TOKEN: ticket }));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: one recovery register. ${out.slice(-1500)}`).toBe(1);
+    expect(lastVerdict(out)).toContain('VERDICT=AUTH_FAILED reason="recovery completed but its reply held no token (relay recover)"');
+  });
+});
+
+describe("a register that was never sent is REGISTER_FAILED, with a mailbox that reads well", SLOW, () => {
+  it("check-relay.sh: REGISTER_FAILED \"the registration was not sent\", and CANNOT SEND", async () => {
+    const name = "kc-od-notsent-cr";
+    heldToken(name, "auditor"); // the row exists, so the mail read reads well; the hook holds no token (a first mint)
+    const root = remoteTree("refuse", REFUSE_DATA);
+    const r = await run([path.join(root, "hooks", "check-relay.sh")], { ...remoteEnv(name, home("od-notsent-cr")), RELAY_AGENT_ROLE: "auditor" });
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: no register request. ${out.slice(-1500)}`).toBe(0);
+    expect(out, "precondition: the mail read read well").not.toMatch(/is not registered in|relay unreadable|could not be read/);
+    expect(lastVerdict(out)).toContain('VERDICT=REGISTER_FAILED reason="the registration was not sent"');
+    expect(out).toContain("CANNOT SEND");
+  });
+
+  it("codex-session-start.sh: REGISTER_FAILED \"the registration was not sent\"; its context says CANNOT SEND", async () => {
+    const name = "kc-od-notsent-cx";
+    heldToken(name, "auditor");
+    const root = remoteTree("refuse", REFUSE_DATA);
+    const r = await run([path.join(root, "hooks", "codex", "codex-session-start.sh")], { ...remoteEnv(name, home("od-notsent-cx")), RELAY_AGENT_ROLE: "auditor" }, CODEX_STDIN);
+    expect(regs.length, `precondition: no register request. ${r.stderr.slice(-1500)}`).toBe(0);
+    expect(lastVerdict(r.stderr)).toContain('VERDICT=REGISTER_FAILED reason="the registration was not sent"');
+    expect(codexContext(r.stdout)).toContain("CANNOT SEND");
+  });
+
+  it("codex-session-start.sh, a token held: DEGRADED \"the registration was not sent; the token is kept\"; its context says so, never NOT REGISTERED", async () => {
+    const name = "kc-od-notsent-cx-held";
+    const seed = seedRemoteVault(name, heldToken(name, "auditor"));
+    const root = remoteTree("refuse", REFUSE_DATA);
+    const r = await run([path.join(root, "hooks", "codex", "codex-session-start.sh")], { ...remoteEnv(name, home("od-notsent-cx-held")), RELAY_AGENT_ROLE: "auditor" }, CODEX_STDIN);
+    expect(regs.length, `precondition: no register request. ${r.stderr.slice(-1500)}`).toBe(0);
+    expect(lastVerdict(r.stderr)).toContain('VERDICT=DEGRADED reason="the registration was not sent; the token is kept"');
+    const ctx = codexContext(r.stdout);
+    expect(ctx).toContain("Your re-registration was not sent; your token is kept.");
+    expect(ctx).not.toMatch(/NOT REGISTERED|CANNOT SEND/);
+    expectVaultUnchanged(seed);
+  });
+});
+
+describe("KNOWN-GOOD: on a declared remote (the bearer route), an answer is proof, as before", SLOW, () => {
+  it("a LIVE row on a declared remote: HEALTHY, no registration", async () => {
+    const name = "kc-od-remote-live";
+    const token = dbRegister(name, "tester", []).plaintext_token as string;
+    const helper = path.join(REPO_ROOT, "hooks", "_vault-helpers.sh");
+    const sh = (s: string, ...a: string[]) => (cp.spawnSync("bash", ["-c", s, "bash", ...a], { encoding: "utf-8" }).stdout ?? "").trim();
+    const start = sh(`. "$1"; relay_pid_start "$2"`, helper, String(process.pid));
+    const guid = sh(`. "$1"; relay_machine_guid`, helper);
+    expect(start && guid, "precondition: an anchor alive on this host").toBeTruthy();
+    getDb()
+      .prepare("UPDATE agents SET session_id = 'sess-live', host_shell_pids = '[111,222]', agent_pid = ?, agent_pid_start = ?, host_id = ?, last_seen = ?, agent_status = 'online' WHERE name = ?")
+      .run(process.pid, start, guid, new Date().toISOString(), name);
+    const root = remoteTree("pinned");
+    const r = await run([path.join(root, "hooks", "check-relay.sh")], remoteEnv(name, home("od-remote-live"), { RELAY_AGENT_TOKEN: token }));
+    const out = r.stdout + r.stderr;
+    expect(regs.length, `precondition: the LIVE row skipped the registration. ${out.slice(-1500)}`).toBe(0);
+    expect(lastVerdict(out), out.slice(-1500)).toMatch(/VERDICT=HEALTHY\b/);
+  });
+
+  it("a LIVE row on a declared remote whose token check gets no reply: the /health answer still proves it (the bearer route): HEALTHY", async () => {
+    const name = "kc-od-remote-live-nobody";
+    const token = dbRegister(name, "tester", []).plaintext_token as string;
+    const helper = path.join(REPO_ROOT, "hooks", "_vault-helpers.sh");
+    const sh = (s: string, ...a: string[]) => (cp.spawnSync("bash", ["-c", s, "bash", ...a], { encoding: "utf-8" }).stdout ?? "").trim();
+    const start = sh(`. "$1"; relay_pid_start "$2"`, helper, String(process.pid));
+    const guid = sh(`. "$1"; relay_machine_guid`, helper);
+    expect(start && guid, "precondition: an anchor alive on this host").toBeTruthy();
+    getDb()
+      .prepare("UPDATE agents SET session_id = 'sess-live', host_shell_pids = '[111,222]', agent_pid = ?, agent_pid_start = ?, host_id = ?, last_seen = ?, agent_status = 'online' WHERE name = ?")
+      .run(process.pid, start, guid, new Date().toISOString(), name);
+    const root = remoteTree("pinned");
+    resetRun();
+    dropHealthCheck = true;
+    const r = await spawnRun([path.join(root, "hooks", "check-relay.sh")], remoteEnv(name, home("od-remote-live-nobody"), { RELAY_AGENT_TOKEN: token }));
+    const out = r.stdout + r.stderr;
+    expect(healthChecksDropped, `precondition: the token check was sent and got no reply. ${out.slice(-1500)}`).toBeGreaterThan(0);
+    expect(regs.length, `precondition: the LIVE row skipped the registration. ${out.slice(-1500)}`).toBe(0);
+    expect(lastVerdict(out), out.slice(-1500)).toMatch(/VERDICT=HEALTHY\b/);
   });
 });
