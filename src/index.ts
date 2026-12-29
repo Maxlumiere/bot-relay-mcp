@@ -17,6 +17,7 @@ import { registerConfigSecret } from "./secret-registry.js";
 import { closeDb, getDb, initializeDb, registerBeforeCloseDb } from "./db.js";
 import { setProcessCheckpointWorker, startCheckpointWorker } from "./checkpoint-worker.js";
 import { startDaemonDurability } from "./daemon-durability.js";
+import { markBarrierRequired } from "./durable-barrier.js";
 import { markInstanceServer, markStdioServer, ownedDbPath } from "./sqlite-compat.js";
 import { OWNER_PEEK_HOST } from "./owner-endpoint.js";
 import { onShutdown, shutdown, SHUTDOWN_PHASE, waitBudgetMs } from "./shutdown.js";
@@ -42,6 +43,8 @@ async function main(): Promise<void> {
   // INV-DB-01 slice 3: this process is an instance SERVER (the daemon or the stdio MCP server): it keeps the warn on an
   // unreadable config; every other native opener fails closed (sqlite-compat.ts markInstanceServer).
   markInstanceServer();
+  // ADR-0056 G-c1 follow-up c: every answer of this process needs the durability barrier, set before any listener opens.
+  markBarrierRequired();
   checkNodeVersion();
 
   // v2.2.1 B1: CLI flag parsing. Must run BEFORE loadConfig so CLI values

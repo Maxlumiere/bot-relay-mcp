@@ -30,6 +30,7 @@ import os from "os";
 import path from "path";
 import zlib from "zlib";
 import { fileURLToPath } from "url";
+import ts from "typescript-legacy";
 import type { Server as HttpServer } from "http";
 
 const CANARY_HOME = `cnyhome${crypto.randomBytes(6).toString("hex")}`;
@@ -364,13 +365,139 @@ describe("boot A: a dashboard secret set, default limits", () => {
   });
 });
 
-describe("G2: every MCP request handler is guarded (a syntax pin)", () => {
-  it("each server.setRequestHandler(...) in src/server.ts passes guarded(...) as its handler", () => {
-    const src = fs.readFileSync(path.join(INSTALL_LEXICAL, "src", "server.ts"), "utf-8");
-    const all = src.match(/server\.setRequestHandler\(/g) ?? [];
-    const guardedOnes = src.match(/server\.setRequestHandler\(\s*\w+,\s*guarded\(/g) ?? [];
-    expect(all.length).toBeGreaterThanOrEqual(8);
-    expect(guardedOnes.length, "a new request handler must be wrapped in guarded(...)").toBe(all.length);
+/**
+ * G2, and ADR-0056 G-c1 (ruling 1edfabe5): every MCP request handler is guarded AND waits for its save. An AST pin
+ * (the regex pin it replaces could not see a handler's body). In src/server.ts and src/transport/modern-door.ts, each
+ * `.setRequestHandler(method, handler)` passes either `answered("…", fn)` (guarded, its own store, the wait), or a
+ * function (bare or in guarded(...)) whose body only returns a call of the gated dispatch: callTool or listTools.
+ * Those two are pinned too: listTools is `answered(...)`, and callTool's body calls answerAfterSave.
+ */
+function unwaitedHandlers(file: string, text: string): string[] {
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  const out: string[] = [];
+  const unwrap = (e: ts.Expression): ts.Expression => {
+    let x = e;
+    while (ts.isAwaitExpression(x) || ts.isParenthesizedExpression(x) || ts.isAsExpression(x)) x = x.expression;
+    return x;
+  };
+  const calleeName = (c: ts.CallExpression) =>
+    ts.isIdentifier(c.expression) ? c.expression.text : ts.isPropertyAccessExpression(c.expression) ? c.expression.name.text : "";
+  const delegatesToDispatch = (fn: ts.Expression): boolean => {
+    if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return false;
+    let body: ts.Expression | undefined;
+    if (ts.isBlock(fn.body)) {
+      const only = fn.body.statements.length === 1 ? fn.body.statements[0] : undefined;
+      body = only && ts.isReturnStatement(only) ? only.expression : undefined;
+    } else body = fn.body;
+    const call = body ? unwrap(body) : undefined;
+    return !!call && ts.isCallExpression(call) && ["callTool", "listTools"].includes(calleeName(call));
+  };
+  const visit = (n: ts.Node): void => {
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "setRequestHandler") {
+      const h = n.arguments[n.arguments.length - 1];
+      const ok =
+        !!h &&
+        ((ts.isCallExpression(h) && calleeName(h) === "answered") ||
+          (ts.isCallExpression(h) && calleeName(h) === "guarded" && !!h.arguments[1] && delegatesToDispatch(h.arguments[1])) ||
+          delegatesToDispatch(h));
+      if (!ok) out.push(`${file}:${sf.getLineAndCharacterOfPosition(n.getStart()).line + 1}`);
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return out;
+}
+const handlerCount = (text: string) => (text.match(/\.setRequestHandler\(/g) ?? []).length;
+
+describe("G2 + ADR-0056 G-c1: every MCP request handler is guarded and waits for its save (an AST pin)", () => {
+  const read = (rel: string) => fs.readFileSync(path.join(INSTALL_LEXICAL, rel), "utf-8");
+
+  it("src/server.ts and src/transport/modern-door.ts: every handler is answered(...) or delegates to callTool/listTools", () => {
+    const server = read("src/server.ts");
+    const door = read("src/transport/modern-door.ts");
+    expect(handlerCount(server)).toBeGreaterThanOrEqual(8);
+    expect(handlerCount(door)).toBe(2);
+    expect([...unwaitedHandlers("src/server.ts", server), ...unwaitedHandlers("src/transport/modern-door.ts", door)]).toEqual([]);
+    // The gated dispatch itself: listTools is answered(...), and callTool's body waits.
+    expect(server).toMatch(/const listTools = answered\(/);
+    const callToolDecl = server.slice(server.indexOf("const callTool = guarded("));
+    expect(callToolDecl.slice(0, callToolDecl.indexOf("server.setRequestHandler(CallToolRequestSchema")), "callTool waits for the save").toMatch(/await answerAfterSave\(callStore,/);
+  });
+
+  it("the pin's own leg: a planted bare handler, and a guarded one that does its own work, are named", () => {
+    const planted = [
+      "server.setRequestHandler(ListPromptsRequestSchema, async () => ({ prompts: [] }));",
+      'server.setRequestHandler(GetPromptRequestSchema, guarded("prompts/get", async () => readSomething()));',
+      'server.setRequestHandler(CallToolRequestSchema, guarded("tools/call", (request, extra) => callTool(request, { signal: extra.signal })));',
+      'server.setRequestHandler(ReadResourceRequestSchema, answered("resources/read", async () => ({})));',
+    ].join("\n");
+    expect(unwaitedHandlers("planted.ts", planted)).toEqual(["planted.ts:1", "planted.ts:2"]);
+  });
+});
+
+/**
+ * ADR-0056 G-c1 (ruling 1be75aa7): http.ts handleStatefulInit is labelled no-db in the effect-site list, because it serves
+ * only initialize, which the SDK answers from constants: no relay handler runs. That label holds only while the relay
+ * registers no handler and no hook for initialize. The behaviour row (in tests/adr-0056-gc1-answer-after-save.test.ts)
+ * cannot see an unwrapped initialize hook that reads the database and still answers at once, so this source row pins it.
+ */
+const TODAYS_HANDLER_SCHEMAS = [
+  "CallToolRequestSchema",
+  "GetPromptRequestSchema",
+  "ListPromptsRequestSchema",
+  "ListResourcesRequestSchema",
+  "ListToolsRequestSchema",
+  "ReadResourceRequestSchema",
+  "SubscribeRequestSchema",
+  "UnsubscribeRequestSchema",
+];
+const INIT_HOOKS = new Set(["oninitialized", "onsessioninitialized"]);
+/** The first argument of every `.setRequestHandler(...)`, as written, sorted. */
+function handlerSchemas(file: string, text: string): string[] {
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  const out: string[] = [];
+  const visit = (n: ts.Node): void => {
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "setRequestHandler") {
+      out.push(n.arguments[0] ? n.arguments[0].getText(sf) : "<none>");
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return out.sort();
+}
+/** Every place an initialize hook is named in code (an identifier, a property name, or a string key), as file:line. */
+function initializeHooks(file: string, text: string): string[] {
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  const out: string[] = [];
+  const visit = (n: ts.Node): void => {
+    if ((ts.isIdentifier(n) || ts.isStringLiteral(n) || ts.isPrivateIdentifier(n)) && INIT_HOOKS.has(n.text.toLowerCase())) {
+      out.push(`${file}:${sf.getLineAndCharacterOfPosition(n.getStart()).line + 1}`);
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return out;
+}
+
+describe("ADR-0056 G-c1: no relay code runs on initialize (pins handleStatefulInit's no-db label)", () => {
+  const read = (rel: string) => fs.readFileSync(path.join(INSTALL_LEXICAL, rel), "utf-8");
+  const FAILURE = "an initialize hook makes handleStatefulInit's no-db label false: gate it";
+
+  it("src/server.ts registers exactly today's 8 handlers, and no initialize hook is set in src/server.ts or src/transport/http.ts", () => {
+    expect(handlerSchemas("src/server.ts", read("src/server.ts")), FAILURE).toEqual(TODAYS_HANDLER_SCHEMAS);
+    expect([...initializeHooks("src/server.ts", read("src/server.ts")), ...initializeHooks("src/transport/http.ts", read("src/transport/http.ts"))], FAILURE).toEqual([]);
+  });
+
+  it("the pin's own leg: a ninth handler and each form of an initialize hook are named", () => {
+    const planted = [
+      "server.setRequestHandler(InitializeRequestSchema, async () => readSomething());",
+      "server.oninitialized = () => touch();",
+      "const t = new StreamableHTTPServerTransport({ onsessioninitialized: (id) => record(id) });",
+      'const u = { "onsessioninitialized": record };',
+    ].join("\n");
+    expect(handlerSchemas("planted.ts", planted)).toEqual(["InitializeRequestSchema"]);
+    expect(handlerSchemas("planted.ts", planted)).not.toEqual(TODAYS_HANDLER_SCHEMAS);
+    expect(initializeHooks("planted.ts", planted)).toEqual(["planted.ts:2", "planted.ts:3", "planted.ts:4"]);
   });
 });
 

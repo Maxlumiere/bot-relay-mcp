@@ -71,6 +71,17 @@ export class DurabilityError extends Error {
   }
 }
 
+/**
+ * durable() inside an open transaction: a PROGRAMMING ERROR (it could certify uncommitted work), thrown synchronously.
+ * Its own class so the one wait that converts every error (src/answer-after-save.ts) can name it in the log.
+ */
+export class DurableInTransactionError extends Error {
+  constructor() {
+    super("durable() called inside an open transaction: it could certify uncommitted work (ADR-0056 §2.5)");
+    this.name = "DurableInTransactionError";
+  }
+}
+
 /** What the barrier syncs. The real one is the -wal handle (walSyncPrimitive); rows inject their own. */
 export interface SyncPrimitive {
   sync(): Promise<void>;
@@ -210,7 +221,7 @@ export class DurabilityBarrier {
    */
   durable(seq: number, opts: { signal?: AbortSignal } = {}): Promise<void> {
     if (this.opts.inTransaction()) {
-      throw new Error("durable() called inside an open transaction: it could certify uncommitted work (ADR-0056 §2.5)");
+      throw new DurableInTransactionError();
     }
     if (!this.opts.primitive) return Promise.resolve();
     if (this.opts.refresh) {
@@ -743,9 +754,28 @@ export function gateRequest(
 
 // --- the process's barrier (the daemon boot path sets it; PR-G's gate reads it) ---
 let processBarrier: DurabilityBarrier | null = null;
+/** G-c1 follow-up c: set by the server boot (src/index.ts main()) before any listener opens. */
+let barrierRequired = false;
+/** Whether a barrier was ever set in this process: a null after one is the shutdown's stop(), "closed". */
+let barrierEverSet = false;
 export function setProcessBarrier(b: DurabilityBarrier | null): void {
   processBarrier = b;
+  if (b) barrierEverSet = true;
 }
 export function getProcessBarrier(): DurabilityBarrier | null {
   return processBarrier;
+}
+/** G-c1 follow-up c: this process ran the server boot, so every answer needs the barrier (requiredBarrier). */
+export function markBarrierRequired(): void {
+  barrierRequired = true;
+}
+/**
+ * G-c1 follow-up c ("required"; READ §3): the barrier an answer waits on. In a process that ran the server boot a
+ * missing one THROWS: "unavailable" when none ever started, "closed" after the shutdown's stop() cleared it. Anywhere
+ * else (`relay test`, an in-process server) it returns null, and the answer is today's.
+ */
+export function requiredBarrier(): DurabilityBarrier | null {
+  if (processBarrier || !barrierRequired) return processBarrier;
+  if (barrierEverSet) throw new DurabilityError("closed", "the durability barrier is closed (the shutdown stopped it)");
+  throw new DurabilityError("unavailable", "the server boot started no durability barrier");
 }

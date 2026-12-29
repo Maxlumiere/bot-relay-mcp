@@ -15,9 +15,11 @@ import { vi } from "vitest";
  * so a `busy_timeout = n` that never took effect is caught. Statements cached outside the trace are not seen: the code
  * under test prepares its statements per call (src/auth-rejection-audit.ts writeWindow, withBusyTimeout's callers).
  *
- * ONE gross wall backstop stays: elapsed < budget + min(1000 ms, busy_timeout / 2), busy_timeout read from the
- * connection. Ruling 9c59c49c: the backstop must itself be under the full wait it guards against, or it could not
- * catch it; a backstop that is not is a violation by itself.
+ * ONE gross wall backstop stays: elapsed < budget + busy_timeout / 2, busy_timeout read from the connection. Ruling
+ * a0db6719 took away its 1000 ms cap: a correct final flush at budget 300 took 1370 ms on a slow runner (its writes ran
+ * with busy_timeout 300), over the capped 1300 ms; uncapped it is 2800 ms there. Ruling 9c59c49c: the backstop must
+ * itself be under the full wait it guards against, or it could not catch it; a backstop that is not is a violation by
+ * itself.
  */
 type Conn = { pragma: (q: string, o?: unknown) => unknown; prepare: (q: string) => unknown };
 
@@ -63,9 +65,9 @@ export function traceBusyWait(conn: Conn, opts: { slowMs?: number; swallowSets?:
   };
 }
 
-/** The gross backstop: budget + min(1000 ms, the full busy_timeout / 2). */
+/** The gross backstop: budget + the full busy_timeout / 2 (ruling a0db6719: no 1000 ms cap). */
 export function backstopMs(fullBusyMs: number, budgetMs = 0): number {
-  return budgetMs + Math.min(1000, fullBusyMs / 2);
+  return budgetMs + fullBusyMs / 2;
 }
 
 /**
@@ -81,6 +83,6 @@ export function busyWaitViolations(t: BusyTrace, o: { budgetMs: number; fullBusy
   if (over.length > 0) v.push(`spy: ${over.length} write(s) ran with busy_timeout above the budget (${o.budgetMs} ms): ${over.map((w) => `${w.busyMs} ms for ${w.sql}`).join("; ")}`);
   const cap = backstopMs(o.fullBusyMs, o.budgetMs);
   if (!(cap < o.fullBusyMs)) v.push(`backstop: ${cap} ms is not under the full busy_timeout (${o.fullBusyMs} ms): it could not catch the wait it guards against`);
-  if (!(o.elapsedMs < cap)) v.push(`backstop: took ${o.elapsedMs.toFixed(0)} ms, not under ${cap} ms (budget ${o.budgetMs} + min(1000, busy_timeout ${o.fullBusyMs} / 2))`);
+  if (!(o.elapsedMs < cap)) v.push(`backstop: took ${o.elapsedMs.toFixed(0)} ms, not under ${cap} ms (budget ${o.budgetMs} + busy_timeout ${o.fullBusyMs} / 2)`);
   return v;
 }

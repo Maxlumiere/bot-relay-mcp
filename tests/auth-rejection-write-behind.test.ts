@@ -721,9 +721,17 @@ describe("item 6, review R2: the fold counts only what is unwritten, the marker 
       await lock.release();
     }
     // Ruling fbd0a573: every write ran with busy_timeout <= the 300 ms budget; the backstop is gross and itself under the
-    // full wait (ruling 9c59c49c).
+    // full wait (ruling 9c59c49c): budget + busy_timeout / 2, 2800 ms at busy_timeout 5000 (ruling a0db6719).
     expect(busyWaitViolations(t, { budgetMs: 300, fullBusyMs: full, elapsedMs, requireWrite: true }), `writes: ${JSON.stringify(t.writes)}`).toEqual([]);
   }, 30_000);
+
+  it("P2-d's backstop (ruling a0db6719: budget + busy_timeout / 2, no 1000 ms cap): 1370 ms at budget 300 passes, 2800 ms fails", () => {
+    // 1370 ms: CI run 52543451655's macOS runner, a correct final flush whose write ran with busy_timeout 300.
+    const t = { writes: [{ sql: "INSERT INTO audit_log", busyMs: 300 }], restore: () => {} };
+    const at = (elapsedMs: number) => busyWaitViolations(t, { budgetMs: 300, fullBusyMs: 5000, elapsedMs, requireWrite: true });
+    expect(at(1370)).toEqual([]);
+    expect(at(2800)).toEqual(["backstop: took 2800 ms, not under 2800 ms (budget 300 + busy_timeout 5000 / 2)"]);
+  });
 });
 
 describe("item 6, review R3: the final failure leaves a marker; tombstones; leftovers; the periodic reconcile", () => {

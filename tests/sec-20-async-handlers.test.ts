@@ -157,8 +157,8 @@ const ASYNC_HANDLERS: Record<string, { writesAfterAwait: string[]; bodySha256: s
     writesAfterAwait: ["src/spawn/dispatcher.ts:spawnAgent"],
     // Re-reviewed for the cwd check at the handler's start (validateSpawnCwd): it only READS its input and may return
     // VALIDATION before the first write and before any await; no new write, no new await.
-    bodySha256: "a7c269846ae27017ca841faf42a95b895b9122629df661ff6f83ef37ef70df77",
-    why: "awaits the token-vault write, then launches the child (its row was written before any await)",
+    bodySha256: "fdd1220269eb8baa63474a9d9f9d09d064673c8ede6fabc76b1ed62307ef1501",
+    why: "awaits the save of the child's row (ADR-0056 G-c1, ruling 1edfabe5 Q3; refused = rolled back, nothing launched), checks the child is still its own (same session, token hash, auth_state 'active': ruling ae878117 A2) and rechecks the caller, awaits the token-vault write (which asks the same check synchronously right before its rename: ruling ae878117 A3; no = refused, the vault file untouched), checks and rechecks again (ruling 7c99584c C: a replaced child = refused, only our own token file removed), then launches the child (its row and its hash read were done before any await)",
   },
   "src/tools/status.ts:handleHealthCheck": {
     writesAfterAwait: [],

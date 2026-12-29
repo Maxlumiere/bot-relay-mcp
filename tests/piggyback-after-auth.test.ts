@@ -139,10 +139,11 @@ describe("this file's own lock holder", () => {
 
 describe("item 6, review R1 #6: the piggyback tick runs after authentication and never waits on a held lock", () => {
   // R4 P3-6: an HTTP round trip measures the scheduler and the loopback too, not only a lock wait. The broken behaviour
-  // waits busy_timeout (5000 ms) on the held lock; the bound is 1000 ms (5x below that, far above a loaded runner's
-  // round trip), and the row prints an unlocked CONTROL call's time beside the measured one.
+  // waits busy_timeout (5000 ms) on the held lock, and the row prints an unlocked CONTROL call's time beside the
+  // measured one.
   // Ruling fbd0a573: the row asserts the MECHANISM (no write on the refusal path may wait: budget 0), with the gross
-  // backstop min(1000, busy_timeout / 2) read from the connection.
+  // backstop budget + busy_timeout / 2 read from the connection (ruling a0db6719: no 1000 ms cap; 2500 ms here, under
+  // the full 5000 ms wait it must catch).
   it("an expired grace row, the counter at the sweep, and a held write lock: an unknown-token refusal returns AUTH_FAILED without waiting (no write that could wait; busy_timeout is 5000)", async () => {
     await expiredGraceAgent("graced-a");
     _resetPiggybackCounterForTests();

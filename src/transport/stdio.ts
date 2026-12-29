@@ -347,11 +347,26 @@ export async function startStdioServer(
 const inFlight = new Set<string | number>();
 let idleWaiters: Array<() => void> = [];
 function trackInFlight(transport: StdioServerTransport): void {
+  const answered = (id: string | number): void => {
+    if (inFlight.delete(id) && inFlight.size === 0) {
+      const w = idleWaiters;
+      idleWaiters = [];
+      for (const f of w) f();
+    }
+  };
   const onmessage = transport.onmessage;
   transport.onmessage = (msg: JSONRPCMessage) => {
-    const m = msg as { id?: string | number; method?: string };
+    const m = msg as { id?: string | number; method?: string; params?: { requestId?: unknown } };
     if (m.id !== undefined && typeof m.method === "string") inFlight.add(m.id);
     onmessage?.(msg);
+    // ADR-0056 G-c1 (ruling 7c99584c E): the SDK sends nothing for a request the client cancelled, so its id would stay
+    // here and the exit at EOF would wait its whole bound. Once the cancel is passed on (the SDK aborted the handler),
+    // the id is no longer awaited. Only a cancel the SDK acts on: it ignores a falsy requestId (0 or ""), whose request
+    // goes on and still owes its answer, so that id stays awaited.
+    if (m.method === "notifications/cancelled") {
+      const rid = m.params?.requestId;
+      if ((typeof rid === "string" || typeof rid === "number") && rid) answered(rid);
+    }
   };
   const send = transport.send.bind(transport);
   transport.send = async (msg: JSONRPCMessage) => {
@@ -359,11 +374,7 @@ function trackInFlight(transport: StdioServerTransport): void {
       await send(msg);
     } finally {
       const m = msg as { id?: string | number; method?: string };
-      if (m.id !== undefined && m.method === undefined && inFlight.delete(m.id) && inFlight.size === 0) {
-        const w = idleWaiters;
-        idleWaiters = [];
-        for (const f of w) f();
-      }
+      if (m.id !== undefined && m.method === undefined) answered(m.id);
     }
   };
   // Item 6 (review R5 P2-1): this wait runs BEFORE the auth-rejection audit's final flush: it is budgeted against the

@@ -11,6 +11,7 @@ import { getKeyringInfo, decryptContent } from "./encryption.js";
 import { dashboardRateLimitedDrops } from "./transport/websocket.js";
 import type { MessageRecord, TaskRecord } from "./types.js";
 import { DASHBOARD_BASE_STYLES, DASHBOARD_THEMES } from "./dashboard-styles.js";
+import { reply, replyRaw } from "./transport/reply.js";
 
 /**
  * v2.2.0 Phase 3: decrypt + truncate a content field for dashboard display.
@@ -147,7 +148,7 @@ export function renderDashboard(_req: Request, res: Response): void {
  * — the signal operators need to see rotation progress without exposing
  * the actual keys.
  */
-export function keyringApi(_req: Request, res: Response): void {
+export function keyringApi(_req: Request, res: Response): Promise<void> {
   try {
     const info = getKeyringInfo();
     const db = getDb();
@@ -168,14 +169,14 @@ export function keyringApi(_req: Request, res: Response): void {
         .prepare("SELECT COUNT(*) AS c FROM webhook_subscriptions WHERE secret LIKE 'enc1:%'")
         .get() as { c: number }).c,
     };
-    res.json({
+    return reply(res, 200, {
       current: info.current,
       known_key_ids: info.known_key_ids,
       legacy_key_id: info.legacy_key_id,
       legacy_row_counts: legacyCounts,
     });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    return reply(res, 500, { error: err instanceof Error ? err.message : String(err) });
   }
 }
 
@@ -201,7 +202,7 @@ function ifNoneMatchSatisfies(header: string | string[] | undefined, etag: strin
  * header give a working If-None-Match / 304 contract (server-now rides the 304,
  * which has no body). See the body-construction comment below.
  */
-export function snapshotApi(req: Request, res: Response): void {
+export function snapshotApi(req: Request, res: Response): Promise<void> {
   try {
     // ADR-0006 — "location is not a principal." Operator-power fields
     // (decrypted content previews + process-identifying agent metadata) are
@@ -344,21 +345,18 @@ export function snapshotApi(req: Request, res: Response): void {
     // Server-now in the `Date` header — present on BOTH the 200 and the 304, so
     // a cache HIT still delivers an authoritative clock (the whole point of the
     // header-not-body split). Set explicitly so a 304 is never clock-less.
-    res.setHeader("Date", new Date().toUTCString());
-    res.setHeader("ETag", etag);
-    // Force revalidation: the client sends If-None-Match so the server takes the
-    // 304-vs-200 decision, rather than a cache serving a blind stale body.
-    res.setHeader("Cache-Control", "no-cache");
+    // ADR-0056 G-c1: these headers go out with the answer, after its save (replyRaw); a 503 carries none of them.
+    // Force revalidation (Cache-Control): the client sends If-None-Match so the server takes the 304-vs-200 decision,
+    // rather than a cache serving a blind stale body.
+    const headers = { Date: new Date().toUTCString(), ETag: etag, "Cache-Control": "no-cache" };
     if (ifNoneMatchSatisfies(req.headers["if-none-match"], etag)) {
-      // 304: no body. Date + ETag already set above.
-      res.status(304).end();
-      return;
+      // 304: no body, Date + ETag. Read from the database like the 200, so it waits like the 200.
+      return replyRaw(res, 304, { headers });
     }
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.status(200).send(payload);
+    return replyRaw(res, 200, { headers: { ...headers, "Content-Type": "application/json; charset=utf-8" }, body: payload });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: msg });
+    return reply(res, 500, { error: msg });
   }
 }
 
@@ -895,7 +893,16 @@ ${DASHBOARD_BASE_STYLES}${DASHBOARD_THEMES}
       // is server-now. The If-None-Match / 304 cache path is for external
       // monitors (lumen), which manage the ETag themselves.
       const res = await fetch('/api/snapshot', { credentials: 'same-origin', cache: 'no-store' });
-      if (!res.ok) throw new Error('snapshot ' + res.status);
+      if (!res.ok) {
+        // ADR-0056 G-c1: a save that was not confirmed answers 503 with its own text (and what to do): show it, and
+        // keep the last board.
+        const failed = await res.json().catch(() => null);
+        if (failed && failed.error_code === 'SAVE_NOT_CONFIRMED' && typeof failed.error === 'string') {
+          document.getElementById('updated').textContent = failed.error;
+          return;
+        }
+        throw new Error('snapshot ' + res.status);
+      }
       snapshotDate = res.headers.get('date');
       snapshot = await res.json();
       // v2.2.1 P1: if the operator hasn't picked a theme yet this session
