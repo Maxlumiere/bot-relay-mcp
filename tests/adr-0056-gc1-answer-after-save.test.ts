@@ -64,7 +64,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /**
  * Until the request has ASKED for its save (at most 5 s, then a named failure), then about 50 ms more. A "no answer
  * yet" check after a fixed sleep also passes for a request that has not asked for anything yet, and a first call can
- * take longer than any fixed sleep to get there (MEASURED: 97-253 ms on a loaded macOS runner; ruling 404a3b1b b).
+ * take longer than any fixed sleep to get there (MEASURED: 97-253 ms in local runs on a Mac; ruling 404a3b1b b).
  */
 async function askedForSave(h: { calls: unknown[] }, what = "the request asked for its save"): Promise<void> {
   const end = Date.now() + 5_000;
