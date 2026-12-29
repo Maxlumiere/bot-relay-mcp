@@ -24,9 +24,10 @@
  * Events are assigned to a workload's WINDOW by strace's wall-clock stamp (CLOCK_REALTIME, the clock Date.now() reads).
  *
  * THE RULE (pre-registered), two-sided against tests/fixtures/fsync-count-baseline.json: commits EXACTLY the baseline;
- * WAL frames inside the baseline's band; non-checkpoint fsyncs EXACTLY 0; |checkpoints - frames/1000| <= 1;
- * over the whole run, |total checkpoints - total frames/1000| <= 1. A decrease is red too. The baseline moves only in
- * its own commit, with a reason.
+ * WAL frames inside the baseline's band; non-checkpoint fsyncs EXACTLY 0. A decrease is red too. The baseline moves only
+ * in its own commit, with a reason. The checkpoint CADENCE (ruling a0db6719, in place of "one per 1000 frames") is
+ * cadenceVerdict's: no checkpoint starts with the -wal under the worker's threshold; per window at most one per tick + 1;
+ * over the whole run at least one complete checkpoint per 1000 frames.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -140,6 +141,16 @@ export interface Counts {
   fsyncs: { checkpointWal: number; checkpointDb: number; walRestart: number; nonCheckpoint: number; barrier: number; partialCheckpoint: number };
   /** The fsyncs (any label) the daemon's MAIN thread ran, by label (counted only when the main thread's tid is known). */
   mainThread: { total: number; checkpoint: number; walRestart: number; nonCheckpoint: number; barrier: number };
+  /**
+   * Ruling a0db6719 rule 1: each checkpoint that STARTS in the window (complete or partial: its -wal fsync), with the
+   * -wal's size at that point as the trace gives it (walSizeAt), or null when the trace cannot give it.
+   */
+  checkpointStarts: Array<WalSize | null>;
+}
+/** The -wal's size at a point of the trace: the furthest end of a WAL write since the last WAL header write, and the page size that header names. */
+export interface WalSize {
+  walBytes: number;
+  pageSize: number;
 }
 export type Label = "frame" | "commit-frame" | "wal-header" | "checkpoint-wal" | "checkpoint-db" | "wal-restart" | "non-checkpoint" | "barrier-sync" | "partial-checkpoint" | "write";
 
@@ -149,7 +160,40 @@ export const emptyCounts = (): Counts => ({
   checkpoints: 0,
   fsyncs: { checkpointWal: 0, checkpointDb: 0, walRestart: 0, nonCheckpoint: 0, barrier: 0, partialCheckpoint: 0 },
   mainThread: { total: 0, checkpoint: 0, walRestart: 0, nonCheckpoint: 0, barrier: 0 },
+  checkpointStarts: [],
 });
+
+/** The page size a WAL header names (bytes 8-11, big-endian; READ in wal.c's header layout), or null when it is not one. */
+export function walHeaderPageSize(head: Buffer | undefined): number | null {
+  if (head === undefined || head.length < 12) return null;
+  const n = head.readUInt32BE(8);
+  return n >= 512 && n <= 65_536 && (n & (n - 1)) === 0 ? n : null;
+}
+
+/**
+ * Ruling a0db6719 rule 1: the -wal's size before each event, read from the trace as the worker measures it. The worker
+ * stats the FILE; with journal_size_limit = 0 the first commit after a WAL header write cuts the file to the frames
+ * written since (READ, wal.c sqlite3WalFrames), so the size is the furthest end of a WAL write since the last header
+ * write. Null before any header write, and after a WAL write whose offset the trace does not give (until the next
+ * header): the size is then unknown, never guessed.
+ */
+export function walSizes(events: readonly FsEvent[], labels: readonly Label[]): Array<WalSize | null> {
+  const out: Array<WalSize | null> = [];
+  let end: number | null = null;
+  let pageSize: number | null = null;
+  events.forEach((e, i) => {
+    out.push(end !== null && pageSize !== null ? { walBytes: end, pageSize } : null);
+    if (e.file !== "wal" || e.barrier || SYNCS.has(e.call)) return;
+    if (labels[i] === "wal-header") {
+      end = WAL_HEADER;
+      pageSize = walHeaderPageSize(e.head);
+      return;
+    }
+    if (end === null) return;
+    end = e.off === undefined || e.len === undefined ? null : Math.max(end, e.off + e.len);
+  });
+  return out;
+}
 
 /**
  * Labels every event of the stream, in strace's order (the classification looks ahead to the next relay-file event,
@@ -242,8 +286,10 @@ function labelSequence(events: readonly FsEvent[], partials: boolean): Label[] {
 /** Counts the labelled events whose stamp is inside [from, to] (seconds). */
 export function countWindow(events: readonly FsEvent[], labels: readonly Label[], from: number, to: number, mainTid?: number): Counts {
   const c = emptyCounts();
+  const sizes = walSizes(events, labels); // over the WHOLE stream: a window's first checkpoint has its size from before it
   events.forEach((e, i) => {
     if (e.t < from || e.t > to) return;
+    if (labels[i] === "checkpoint-wal" || labels[i] === "partial-checkpoint") c.checkpointStarts.push(sizes[i]);
     if (mainTid !== undefined && e.pid === mainTid && SYNCS.has(e.call)) {
       c.mainThread.total++;
       const l = labels[i];
@@ -307,33 +353,56 @@ export function countVerdict(measured: Record<string, Counts>, baseline: Baselin
     }
     if (c.commits !== b.commits) out.push(`${name}: ${c.commits} commits, the baseline is exactly ${b.commits} (${c.commits > b.commits ? "MORE" : "FEWER"})`);
     if (c.frames < b.frames.min || c.frames > b.frames.max) out.push(`${name}: ${c.frames} WAL frames, outside the baseline band [${b.frames.min}, ${b.frames.max}] (${c.frames > b.frames.max ? "MORE" : "FEWER"})`);
-    // Ruling b23e8ac3: partial checkpoints (the worker's PASSIVE stopped short) at most one more than the complete ones.
-    if (c.fsyncs.partialCheckpoint > c.checkpoints + 1) out.push(`${name}: ${c.fsyncs.partialCheckpoint} partial checkpoint(s), more than the ${c.checkpoints} complete one(s) + 1`);
     if (c.fsyncs.nonCheckpoint !== 0) out.push(`${name}: ${c.fsyncs.nonCheckpoint} non-checkpoint fsync(s), must be exactly 0 (an fsync outside a checkpoint: e.g. synchronous=FULL)`);
-    if (Math.abs(c.checkpoints - c.frames / AUTOCHECKPOINT_FRAMES) > 1) {
-      out.push(`${name}: ${c.checkpoints} checkpoint(s) for ${c.frames} WAL frames, inconsistent with one per ${AUTOCHECKPOINT_FRAMES} frames (|${c.checkpoints} - ${(c.frames / AUTOCHECKPOINT_FRAMES).toFixed(2)}| > 1)`);
-    }
-  }
-  // Each window may be one off, so a trigger that adds one checkpoint to EVERY window shows in the total only.
-  const windows = Object.values(measured);
-  const checkpoints = windows.reduce((n, c) => n + c.checkpoints, 0);
-  const frames = windows.reduce((n, c) => n + c.frames, 0);
-  if (Math.abs(checkpoints - frames / AUTOCHECKPOINT_FRAMES) > 1) {
-    out.push(`whole run: ${checkpoints} checkpoint(s) in all for ${frames} WAL frames, not one per ${AUTOCHECKPOINT_FRAMES} frames (|${checkpoints} - ${(frames / AUTOCHECKPOINT_FRAMES).toFixed(2)}| > 1)`);
   }
   return out;
 }
 
 /**
- * The CADENCE rules of countVerdict (ruling 11e9fcb4, amended d54b3dad/c6883a9c): the partial-checkpoint bound, the
- * checkpoint-consistency rule and the whole run's total. A period trigger is caught by one or another, never reliably by the same one
- * (MEASURED over 4 live runs), so the period-50 known-bad requires at least ONE of them, never a commits/frames reason
- * alone. Each is guarded by its own unit rows, so the OR cannot hide a dead rule.
+ * THE CADENCE RULES (ruling a0db6719), pure. They replace "one checkpoint per 1000 frames" (per window and over the whole
+ * run) and the partial-checkpoint bound: past the threshold the worker checkpoints again on every tick until a writer
+ * restarts the WAL, and under steady load that restart may not come, so a long window can rightly hold many.
+ *   1. No checkpoint, complete or partial, STARTS with the -wal under the worker's threshold (thresholdPages pages of
+ *      the page size the WAL header names; the size: walSizes). Red by name with the smallest size seen; a start whose
+ *      size the trace cannot give is red too.
+ *   2. Per window, complete + partial checkpoints at most ceil(seconds / tick) + 1, the tick the worker's own.
+ *   3. Over the whole run, complete checkpoints at least floor(frames / 1000).
+ * A window with no length has no ceiling, and is red.
+ */
+export function cadenceVerdict(measured: Record<string, Counts>, windowSecs: Record<string, number>, cfg: { tickMs: number; thresholdPages: number } = CHECKPOINT_WORKER_DEFAULTS): string[] {
+  const out: string[] = [];
+  for (const [name, c] of Object.entries(measured)) {
+    const unknown = c.checkpointStarts.filter((s) => s === null).length;
+    if (unknown > 0) out.push(`${name}: ${unknown} checkpoint start(s) whose -wal size the trace cannot give (no WAL header write before it, or a WAL write with no offset)`);
+    const under = c.checkpointStarts.filter((s): s is WalSize => s !== null && s.walBytes < cfg.thresholdPages * s.pageSize);
+    if (under.length > 0) {
+      const least = under.reduce((a, b) => (b.walBytes < a.walBytes ? b : a));
+      out.push(`${name}: ${under.length} checkpoint(s) started with the -wal under the threshold (smallest ${least.walBytes} bytes; the threshold is ${cfg.thresholdPages} pages = ${cfg.thresholdPages * least.pageSize} bytes)`);
+    }
+    const secs = windowSecs[name];
+    const started = c.checkpoints + c.fsyncs.partialCheckpoint;
+    if (secs === undefined) out.push(`${name}: no window length, so no checkpoint ceiling`);
+    else {
+      const ceiling = Math.ceil((secs * 1000) / cfg.tickMs) + 1;
+      if (started > ceiling) out.push(`${name}: ${started} checkpoints (${c.checkpoints} complete + ${c.fsyncs.partialCheckpoint} partial) in ${secs.toFixed(2)} s, over the ceiling ${ceiling} (one per ${cfg.tickMs} ms tick + 1)`);
+    }
+  }
+  const windows = Object.values(measured);
+  const complete = windows.reduce((n, c) => n + c.checkpoints, 0);
+  const frames = windows.reduce((n, c) => n + c.frames, 0);
+  const floor = Math.floor(frames / AUTOCHECKPOINT_FRAMES);
+  if (complete < floor) out.push(`whole run: ${complete} complete checkpoint(s) for ${frames} WAL frames, fewer than floor(${frames} / ${AUTOCHECKPOINT_FRAMES}) = ${floor}`);
+  return out;
+}
+
+/**
+ * The CADENCE rules by name (ruling a0db6719): which of cadenceVerdict's rules a reason is. The period-50 and
+ * autocheckpoint-100 known-bads must be red by rule 1, the threshold; each rule has its own unit rows.
  */
 export const CADENCE_RULES: ReadonlyArray<{ name: string; re: RegExp }> = [
-  { name: "the partial-checkpoint bound", re: /: \d+ partial checkpoint\(s\), more than the \d+ complete one\(s\) \+ 1$/ },
-  { name: "checkpoint consistency", re: /: \d+ checkpoint\(s\) for \d+ WAL frames, inconsistent with one per \d+ frames/ },
-  { name: "the whole run's checkpoint total", re: /^whole run: \d+ checkpoint\(s\) in all for \d+ WAL frames, not one per \d+ frames/ },
+  { name: "the threshold", re: /: \d+ checkpoint\(s\) started with the -wal under the threshold \(smallest \d+ bytes/ },
+  { name: "the ceiling per window", re: /: \d+ checkpoints \(\d+ complete \+ \d+ partial\) in [\d.]+ s, over the ceiling \d+/ },
+  { name: "the whole run's floor", re: /^whole run: \d+ complete checkpoint\(s\) for \d+ WAL frames, fewer than floor/ },
 ];
 export function cadenceReasons(reasons: readonly string[]): Array<{ rule: string; reason: string }> {
   return reasons.flatMap((reason) => CADENCE_RULES.filter((r) => r.re.test(reason)).map((r) => ({ rule: r.name, reason })));
@@ -471,7 +540,13 @@ export function frameBand(runs: readonly number[]): { min: number; max: number }
 }
 
 export function countLine(name: string, c: Counts): string {
-  return `FSYNC-COUNT ${name} | commits ${c.commits} | WAL frames ${c.frames} | checkpoints ${c.checkpoints} | fsyncs: checkpoint -wal ${c.fsyncs.checkpointWal}, checkpoint db ${c.fsyncs.checkpointDb}, WAL restart ${c.fsyncs.walRestart}, partial ${c.fsyncs.partialCheckpoint}, non-checkpoint ${c.fsyncs.nonCheckpoint}, barrier ${c.fsyncs.barrier} | main thread: ${c.mainThread.total} (checkpoint ${c.mainThread.checkpoint}, WAL restart ${c.mainThread.walRestart}, non-checkpoint ${c.mainThread.nonCheckpoint}, barrier ${c.mainThread.barrier})`;
+  return `FSYNC-COUNT ${name} | commits ${c.commits} | WAL frames ${c.frames} | checkpoints ${c.checkpoints} | fsyncs: checkpoint -wal ${c.fsyncs.checkpointWal}, checkpoint db ${c.fsyncs.checkpointDb}, WAL restart ${c.fsyncs.walRestart}, partial ${c.fsyncs.partialCheckpoint}, non-checkpoint ${c.fsyncs.nonCheckpoint}, barrier ${c.fsyncs.barrier} | main thread: ${c.mainThread.total} (checkpoint ${c.mainThread.checkpoint}, WAL restart ${c.mainThread.walRestart}, non-checkpoint ${c.mainThread.nonCheckpoint}, barrier ${c.mainThread.barrier}) | ${startsText(c.checkpointStarts)}`;
+}
+/** The checkpoint starts' -wal sizes for a count line (ruling a0db6719 rule 1): how many, the smallest, how many unknown. */
+function startsText(starts: ReadonlyArray<WalSize | null>): string {
+  const known = starts.filter((s): s is WalSize => s !== null).map((s) => s.walBytes);
+  const unknown = starts.length - known.length;
+  return `checkpoint starts ${starts.length}${known.length ? `, smallest -wal ${Math.min(...known)} bytes` : ""}${unknown ? `, ${unknown} of unknown size` : ""}`;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
