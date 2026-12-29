@@ -369,23 +369,78 @@ export function mainThreadVerdict(measured: Record<string, Counts>, workerEmptie
 }
 
 /**
- * THE BARRIER ROW (ADR-0056 PR-A; the spec's re-baseline: barrier syncs off the main thread, at most 1/s plus 1 per
- * coalesced batch), pure. The count bar's workloads make no effect wait on the barrier, so its only syncs are the
- * 1/s catch-up: per window at most ceil(seconds) + 1, and none on the main thread.
+ * How a window's barrier syncs are judged (ADR-0056 G-c1, ruling b5f4bad1 (a) 1):
+ * - "serial": calls one after another that each answer only after their save. Each answer needs a sync that began
+ *   after its commit, so at least one sync per call; at most commits + ceil(seconds) + 1.
+ * - "burst": calls at once (or bursts one after another) whose answers wait for their save. A sync covers every commit
+ *   before it began, so at least 1; at most commits + ceil(seconds) + 1.
+ * - "catch-up": the wrong-token windows (b) and (c): no answer of theirs waits, so only the 1/s catch-up syncs, at
+ *   most ceil(seconds) + 1 (unchanged).
  */
-export function barrierVerdict(measured: Record<string, Counts>, windowSecs: Record<string, number>): string[] {
+export type BarrierKind = "serial" | "burst" | "catch-up";
+export function barrierKind(w: Workload): BarrierKind {
+  if (w.wrongToken) return "catch-up";
+  return w.burst || w.burstsOf !== undefined ? "burst" : "serial";
+}
+
+/**
+ * THE BARRIER ROW (ADR-0056 PR-A; G-c1's rules per kind, ruling b5f4bad1 (a) 1), pure: each window's barrier syncs
+ * within its kind's floor and ceiling (barrierKind), and none on the main thread. A window with no length, or with no
+ * workload of its name, is red: its rule cannot be read.
+ */
+export function barrierVerdict(measured: Record<string, Counts>, windowSecs: Record<string, number>, workloads: readonly Workload[] = WORKLOADS): string[] {
   const out: string[] = [];
   for (const [name, c] of Object.entries(measured)) {
     const secs = windowSecs[name];
-    if (secs === undefined) {
-      out.push(`${name}: no window length`);
-      continue;
+    const w = workloads.find((x) => x.name === name);
+    if (secs === undefined) out.push(`${name}: no window length`);
+    else if (!w) out.push(`${name}: no workload of that name, so no barrier rule`);
+    else {
+      const syncs = c.fsyncs.barrier;
+      const catchUp = Math.ceil(secs) + 1;
+      const kind = barrierKind(w);
+      if (kind === "catch-up") {
+        if (syncs > catchUp) out.push(`${name}: ${syncs} barrier syncs in ${secs.toFixed(2)} s, over the catch-up ceiling ${catchUp} (1/s + 1)`);
+      } else {
+        const floor = kind === "serial" ? w.n : 1;
+        const ceiling = c.commits + catchUp;
+        if (syncs < floor) {
+          const why = kind === "serial" ? "one per call: each answer waits for a sync that began after its commit" : "the burst's answers wait for one";
+          out.push(`${name}: ${syncs} barrier syncs for ${w.n} ${kind} calls, at least ${floor} (${why})`);
+        }
+        if (syncs > ceiling) out.push(`${name}: ${syncs} barrier syncs in ${secs.toFixed(2)} s, over the ${kind} ceiling ${ceiling} (${c.commits} commits + ${catchUp}, 1/s + 1)`);
+      }
     }
-    const ceiling = Math.ceil(secs) + 1;
-    if (c.fsyncs.barrier > ceiling) out.push(`${name}: ${c.fsyncs.barrier} barrier syncs in ${secs.toFixed(2)} s, over the catch-up ceiling ${ceiling} (1/s + 1)`);
     if (c.mainThread.barrier !== 0) out.push(`${name}: ${c.mainThread.barrier} barrier sync(s) on the MAIN thread, must be 0`);
   }
   return out;
+}
+
+/** What one window's answers were: how many, each HTTP status (or "no answer (<error>)") with its count, and how many said SAVE_NOT_CONFIRMED. */
+export interface AnswerTally {
+  total: number;
+  statuses: Record<string, number>;
+  saveNotConfirmed: number;
+}
+/**
+ * THE ANSWER ROW (ruling b5f4bad1 (a) 0), pure: every answer of every window is HTTP 200 and none says
+ * SAVE_NOT_CONFIRMED. Each other status, and each SAVE_NOT_CONFIRMED, is red by name with its count: a refused call did
+ * nothing, so without this row it shows only as fewer commits.
+ */
+export function answerVerdict(answers: Record<string, AnswerTally>): string[] {
+  const out: string[] = [];
+  for (const [name, a] of Object.entries(answers)) {
+    for (const [status, count] of Object.entries(a.statuses)) {
+      if (status !== "200") out.push(`${name}: ${count} of ${a.total} answer(s) ${/^\d+$/.test(status) ? `HTTP ${status}` : status}, every answer must be HTTP 200`);
+    }
+    if (a.saveNotConfirmed !== 0) out.push(`${name}: ${a.saveNotConfirmed} of ${a.total} answer(s) SAVE_NOT_CONFIRMED, every save must be confirmed`);
+  }
+  return out;
+}
+/** One line per window: its answers' statuses (the CI log shows them, red or green). */
+export function answerLine(name: string, a: AnswerTally): string {
+  const statuses = Object.entries(a.statuses).map(([s, n]) => `${s} x${n}`).join(", ") || "none";
+  return `FSYNC-COUNT answers ${name} | ${a.total} answer(s): ${statuses} | SAVE_NOT_CONFIRMED ${a.saveNotConfirmed}`;
 }
 
 /**
@@ -431,6 +486,11 @@ export interface Workload {
   /** A fresh wrong token on every call. */
   wrongToken?: boolean;
   burst?: boolean;
+  /**
+   * The `n` calls as bursts of this many, one burst after another (ruling b5f4bad1 (a) 2: the every-fsync-held row's
+   * x200, whose serial calls would each wait 1.5 s). Judged by the burst rule (barrierKind).
+   */
+  burstsOf?: number;
 }
 /** The write-behind audit flushes AUTH_REJECTION_FLUSH_MS (1 s) after a refusal: the settle covers it with a margin. */
 export const SETTLE_MS = 2_000;
@@ -498,6 +558,12 @@ export const WORKLOADS: readonly Workload[] = [
   { name: "(c) wrong token, get_messages x20", n: 20, tool: "get_messages", args: { agent_name: "count-c" }, wrongToken: true, burst: true },
   { name: "control x200 serial", n: 200, tool: "register_agent", args: {} },
 ];
+/**
+ * Ruling b5f4bad1 (a) 2: the every-fsync-held row's workloads. With each fsync held 1.5 s, x200 serial would take 300 s
+ * and more (each answer waits for its own sync), so there it runs as 10 bursts of 20: still 200 commits, under the
+ * same window name and so the same baseline band, judged by the burst rule.
+ */
+export const HELD_WORKLOADS: readonly Workload[] = WORKLOADS.map((w) => (w.name === "control x200 serial" ? { ...w, burstsOf: 20 } : w));
 
 /** The known-bad injections (tests/_helpers/fsync-count-preload.mjs), into the daemon's OWN connection. */
 export type KnownBad = "extra-commit" | "full" | "autocheckpoint-100" | "period-50" | "barrier-spin";
@@ -522,6 +588,8 @@ export interface LiveRun {
   windowsAt: TraceWindow[];
   /** The daemon's stderr (its last STDERR_TAIL bytes): a known-bad row's proof that its injection landed. */
   daemonStderr: string;
+  /** Each workload window's answers (ruling b5f4bad1 (a) 0): judged by answerVerdict. */
+  answers: Record<string, AnswerTally>;
 }
 
 /** The distinct `-wal` paths written under `root` in a strace stream (writes only: any write call names it). */
@@ -595,13 +663,27 @@ async function liveRunIn(root: string, opts: LiveRunOptions): Promise<LiveRun> {
     env,
     wrapper: { program: "strace", args: ["-f", "-q", "-ttt", "-y", "-xx", "-s", "32", "--kill-on-exit", "-e", `trace=${TRACED_CALLS.join(",")}`, ...inject, "-o", trace] },
   });
-  const rpc = (tool: string, args: Record<string, unknown>, token?: string) =>
-    fetch(`${d.baseUrl}/mcp`, {
+  // Ruling b5f4bad1 (a) 0: every answer is looked at, its status and whether it says SAVE_NOT_CONFIRMED, counted in the
+  // window it belongs to. A call with no answer at all (a timeout, a reset) is counted by its error's name.
+  const answers: Record<string, AnswerTally> = {};
+  let tally: AnswerTally | null = null;
+  const count = (t: AnswerTally | null, status: string, text: string) => {
+    if (!t) return;
+    t.total++;
+    t.statuses[status] = (t.statuses[status] ?? 0) + 1;
+    if (text.includes("SAVE_NOT_CONFIRMED")) t.saveNotConfirmed++;
+  };
+  const rpc = (tool: string, args: Record<string, unknown>, token?: string): Promise<void> => {
+    const t = tally;
+    return fetch(`${d.baseUrl}/mcp`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(token ? { "X-Agent-Token": token } : {}) },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: args } }),
       signal: AbortSignal.timeout(10_000),
-    }).then((r) => r.text());
+    })
+      .then(async (r) => count(t, String(r.status), await r.text()))
+      .catch((e: unknown) => count(t, `no answer (${e instanceof Error ? e.name : "error"})`, ""));
+  };
   const windows: Array<{ name: string; from: number; to: number }> = [];
   let stop = "";
   const mainTid = tracedPid(d.child);
@@ -631,8 +713,12 @@ async function liveRunIn(root: string, opts: LiveRunOptions): Promise<LiveRun> {
       opts.onWindow?.(w.name);
       const from = Date.now() / 1000;
       const tok = (i: number) => (w.wrongToken ? `wrong-${i}-${Math.random().toString(36).slice(2)}` : undefined);
-      if (w.burst) await Promise.all(Array.from({ length: w.n }, (_, i) => rpc(w.tool, w.args, tok(i))));
+      tally = answers[w.name] = { total: 0, statuses: {}, saveNotConfirmed: 0 };
+      const burst = (from: number, k: number) => Promise.all(Array.from({ length: k }, (_, i) => rpc(w.tool, w.args, tok(from + i))));
+      if (w.burstsOf !== undefined) for (let i = 0; i < w.n; i += w.burstsOf) await burst(i, Math.min(w.burstsOf, w.n - i));
+      else if (w.burst) await burst(0, w.n);
       else for (let i = 0; i < w.n; i++) await rpc(w.tool, w.args, tok(i));
+      tally = null;
       windows.push({ name: w.name, from, to: await endWindow(w.name) });
     }
   } finally {
@@ -654,7 +740,7 @@ async function liveRunIn(root: string, opts: LiveRunOptions): Promise<LiveRun> {
   const lines = fs.readFileSync(trace, "utf8").split("\n");
   const analysed = analyzeTrace(lines, fs.realpathSync(root), windows, stop, dbPath, mainTid ?? undefined);
   const windowSecs = Object.fromEntries(windows.filter((w) => w.name !== "(idle)").map((w) => [w.name, w.to - w.from]));
-  return { ...analysed, stop, mainTid, workerEmptied: workerEmptiedFromLog(d.stderr()), windowSecs, windowsAt: windows, daemonStderr: d.stderr() };
+  return { ...analysed, stop, mainTid, workerEmptied: workerEmptiedFromLog(d.stderr()), windowSecs, windowsAt: windows, daemonStderr: d.stderr(), answers };
 }
 
 /** A workload's window on the trace's clock (seconds since the epoch). */
@@ -668,7 +754,7 @@ export interface TraceWindow {
  * The trace → each window's counts. Pure (a row feeds it lines). `stop` is how the traced daemon ended (liveRun's
  * reading); `configured` is RELAY_DB_PATH, named in a fault only.
  */
-export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid" | "workerEmptied" | "windowSecs" | "windowsAt" | "daemonStderr"> {
+export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid" | "workerEmptied" | "windowSecs" | "windowsAt" | "daemonStderr" | "answers"> {
   const fault = (why: string): never => {
     throw new Error(`INSTRUMENT FAULT (fsync-count): ${why}`);
   };

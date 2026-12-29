@@ -35,6 +35,10 @@ import {
   cadenceReasons,
   checkpointOwed,
   barrierVerdict,
+  barrierKind,
+  answerVerdict,
+  answerLine,
+  HELD_WORKLOADS,
   antiSpinVerdict,
   liveRun,
   parseStraceLine,
@@ -46,6 +50,8 @@ import {
   type Baseline,
   type Counts,
   type FsEvent,
+  type LiveRun,
+  type Workload,
 } from "./_helpers/fsync-count.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -350,18 +356,66 @@ describe("THE ANTI-SPIN ROW (ruling 1a9ce28a; pure; always runs)", () => {
   });
 });
 
-describe("THE BARRIER ROW (ADR-0056 PR-A: off the main thread, at most 1/s + 1; pure; always runs)", () => {
-  const b = (n: number, main = 0): Counts => ({ ...emptyCounts(), fsyncs: { ...emptyCounts().fsyncs, barrier: n }, mainThread: { ...emptyCounts().mainThread, barrier: main, total: main } });
-  it("CONTROL: at the ceiling (ceil(seconds) + 1), off the main thread: PASS", () => {
-    expect(barrierVerdict({ w: b(4) }, { w: 2.2 })).toEqual([]);
-    expect(barrierVerdict({ w: b(0) }, { w: 2.0 })).toEqual([]);
+describe("THE BARRIER ROW (ADR-0056 PR-A, G-c1's rules per kind, ruling b5f4bad1 (a) 1; off the main thread; pure; always runs)", () => {
+  const b = (n: number, commits: number, main = 0): Counts => ({ ...emptyCounts(), commits, fsyncs: { ...emptyCounts().fsyncs, barrier: n }, mainThread: { ...emptyCounts().mainThread, barrier: main, total: main } });
+  const serial: Workload = { name: "s", n: 20, tool: "register_agent", args: {} };
+  const burst: Workload = { name: "u", n: 20, tool: "register_agent", args: {}, burst: true };
+  const bursts: Workload = { name: "x", n: 200, tool: "register_agent", args: {}, burstsOf: 20 };
+  const wrong: Workload = { name: "c", n: 20, tool: "get_messages", args: {}, wrongToken: true, burst: true };
+  const ws = [serial, burst, bursts, wrong];
+  it("each window's kind: the wrong-token windows only catch up; a burst or bursts one after another is a burst; the rest is serial", () => {
+    expect(ws.map(barrierKind)).toEqual(["serial", "burst", "burst", "catch-up"]);
+    expect(WORKLOADS.map((w) => [w.name, barrierKind(w)])).toEqual([
+      ["control x20 serial", "serial"],
+      ["control x20 burst", "burst"],
+      ["(b) wrong token, register_agent x20", "catch-up"],
+      ["(c) wrong token, get_messages x20", "catch-up"],
+      ["control x200 serial", "serial"],
+    ]);
+    expect(barrierKind(HELD_WORKLOADS.find((w) => w.name === "control x200 serial")!), "the held row's x200: 10 bursts of 20").toBe("burst");
+    expect(HELD_WORKLOADS.map((w) => [w.name, w.n]), "the held row: the same windows and calls").toEqual(WORKLOADS.map((w) => [w.name, w.n]));
   });
-  it("KNOWN-BAD: one sync over the ceiling is red", () => {
-    expect(barrierVerdict({ w: b(5) }, { w: 2.2 }).join()).toMatch(/5 barrier syncs in 2\.20 s, over the catch-up ceiling 4/);
+  it("CONTROL: each kind at its floor and at its ceiling (commits + ceil(seconds) + 1; catch-up ceil(seconds) + 1), off the main thread: PASS", () => {
+    const secs = { s: 2.2, u: 2.2, x: 2.2, c: 2.2 };
+    expect(barrierVerdict({ s: b(20, 20), u: b(1, 20), x: b(1, 200), c: b(0, 1) }, secs, ws), "the floors").toEqual([]);
+    expect(barrierVerdict({ s: b(24, 20), u: b(24, 20), x: b(204, 200), c: b(4, 1) }, secs, ws), "the ceilings").toEqual([]);
   });
-  it("KNOWN-BAD: a barrier sync on the main thread is red; a window with no length is red", () => {
-    expect(barrierVerdict({ w: b(1, 1) }, { w: 2.0 }).join()).toMatch(/1 barrier sync\(s\) on the MAIN thread/);
-    expect(barrierVerdict({ w: b(0) }, {}).join()).toMatch(/w: no window length/);
+  it("KNOWN-BAD: serial with one sync too few (an answer that did not wait for its own) is red", () => {
+    expect(barrierVerdict({ s: b(19, 20) }, { s: 2.2 }, ws).join()).toMatch(/s: 19 barrier syncs for 20 serial calls, at least 20 \(one per call/);
+  });
+  it("KNOWN-BAD: a burst with no sync at all is red", () => {
+    expect(barrierVerdict({ u: b(0, 20) }, { u: 2.2 }, ws).join()).toMatch(/u: 0 barrier syncs for 20 burst calls, at least 1/);
+    expect(barrierVerdict({ x: b(0, 200) }, { x: 2.2 }, ws).join()).toMatch(/x: 0 barrier syncs for 200 burst calls, at least 1/);
+  });
+  it("KNOWN-BAD: each kind one over its ceiling is red", () => {
+    expect(barrierVerdict({ s: b(25, 20) }, { s: 2.2 }, ws).join()).toMatch(/s: 25 barrier syncs in 2\.20 s, over the serial ceiling 24 \(20 commits \+ 4/);
+    expect(barrierVerdict({ u: b(25, 20) }, { u: 2.2 }, ws).join()).toMatch(/u: 25 barrier syncs in 2\.20 s, over the burst ceiling 24/);
+    expect(barrierVerdict({ x: b(205, 200) }, { x: 2.2 }, ws).join()).toMatch(/x: 205 barrier syncs in 2\.20 s, over the burst ceiling 204/);
+    expect(barrierVerdict({ c: b(5, 1) }, { c: 2.2 }, ws).join()).toMatch(/c: 5 barrier syncs in 2\.20 s, over the catch-up ceiling 4 \(1\/s \+ 1\)/);
+  });
+  it("KNOWN-BAD: a barrier sync on the main thread is red; a window with no length, or no workload of its name, is red", () => {
+    expect(barrierVerdict({ s: b(20, 20, 1) }, { s: 2.0 }, ws).join()).toMatch(/1 barrier sync\(s\) on the MAIN thread/);
+    expect(barrierVerdict({ s: b(20, 20) }, {}, ws).join()).toMatch(/s: no window length/);
+    expect(barrierVerdict({ q: b(0, 0) }, { q: 2.0 }, ws).join()).toMatch(/q: no workload of that name, so no barrier rule/);
+  });
+});
+
+describe("THE ANSWER ROW (ruling b5f4bad1 (a) 0: every answer is looked at; pure; always runs)", () => {
+  const tally = (statuses: Record<string, number>, saveNotConfirmed = 0) => ({ total: Object.values(statuses).reduce((a, n) => a + n, 0), statuses, saveNotConfirmed });
+  it("CONTROL: every answer HTTP 200, none SAVE_NOT_CONFIRMED: PASS", () => {
+    expect(answerVerdict({ w: tally({ "200": 20 }), v: tally({ "200": 1 }) })).toEqual([]);
+  });
+  it("KNOWN-BAD: refused calls (HTTP 429) are red by name with their count, never only fewer commits", () => {
+    expect(answerVerdict({ w: tally({ "200": 10, "429": 10 }) })).toEqual(["w: 10 of 20 answer(s) HTTP 429, every answer must be HTTP 200"]);
+  });
+  it("KNOWN-BAD: a SAVE_NOT_CONFIRMED is red by name with its count, also inside an HTTP 200", () => {
+    expect(answerVerdict({ w: tally({ "200": 20 }, 2) })).toEqual(["w: 2 of 20 answer(s) SAVE_NOT_CONFIRMED, every save must be confirmed"]);
+  });
+  it("KNOWN-BAD: a call with no answer at all is red by its error's name", () => {
+    expect(answerVerdict({ w: tally({ "200": 19, "no answer (TimeoutError)": 1 }) }).join()).toMatch(/w: 1 of 20 answer\(s\) no answer \(TimeoutError\), every answer must be HTTP 200/);
+  });
+  it("the answers line names each status with its count", () => {
+    expect(answerLine("w", tally({ "200": 10, "429": 10 }, 1))).toBe("FSYNC-COUNT answers w | 20 answer(s): 200 x10, 429 x10 | SAVE_NOT_CONFIRMED 1");
   });
 });
 
@@ -482,9 +536,23 @@ const needInstrument = () => {
   const why = straceUnavailable();
   if (why !== null) throw new Error(`COUNT BAR NOT RUN: ${why}. RELAY_FSYNC_COUNT=1 requires the instrument; the bar never passes unmeasured.`);
 };
-const report = (counts: Record<string, Counts>) => {
-  for (const [name, c] of Object.entries(counts)) console.log(countLine(name, c));
+/** Each window's counts, then each window's answers (ruling b5f4bad1 (a) 0: a red bar names the statuses). */
+const report = (r: Pick<LiveRun, "counts" | "answers">) => {
+  for (const [name, c] of Object.entries(r.counts)) console.log(countLine(name, c));
+  for (const [name, a] of Object.entries(r.answers)) console.log(answerLine(name, a));
 };
+/**
+ * A judged run's four rules: every answer HTTP 200 with its save confirmed (first, so a refused call is named before
+ * the fewer commits it causes), the counts against the baseline, the main thread's fsyncs, the barrier's syncs per kind.
+ */
+const judged = (r: LiveRun, workloads: readonly Workload[] = WORKLOADS): string[] => [
+  ...answerVerdict(r.answers),
+  ...countVerdict(r.counts, baseline()),
+  ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid),
+  ...barrierVerdict(r.counts, r.windowSecs, workloads),
+];
+/** A known-bad row's precondition: its workloads ran in full (a refused call would change the counts it is judged by). */
+const allAnswered = (r: LiveRun) => expect(answerVerdict(r.answers), "every answer of this run is HTTP 200 with its save confirmed").toEqual([]);
 const LIVE_TIMEOUT = 180_000;
 /** The hold on each fsync: a checkpoint does two, and must end well inside the worker's 10 s hang limit. */
 const FSYNC_DELAY_MS = 1_500;
@@ -500,7 +568,7 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
       await pressure?.stop();
     }
     if (pressure) console.log(`FSYNC-COUNT io pressure: some avg10 max ${pressure.maxAvg10().toFixed(2)} over ${pressure.samples()} readings`);
-    report(r.counts);
+    report(r);
     console.log(countLine("(idle)", r.idleCounts));
     console.log(`FSYNC-COUNT stop: ${r.stop}; strace lines ${r.straceLines}; the database written: ${r.dbFile}`);
   }, LIVE_TIMEOUT);
@@ -510,11 +578,11 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     let reasons: string[] = ["not measured"];
     try {
       const r = await liveRun();
-      report(r.counts);
+      report(r);
       expect(r.idleCounts, "an idle daemon writes nothing").toEqual(emptyCounts());
-      // The three rules (rulings df893e97, b23e8ac3, and PR-A's barrier ceiling): the counts against the baseline, the
-      // main thread's fsyncs, the barrier's syncs.
-      reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid), ...barrierVerdict(r.counts, r.windowSecs)];
+      // The four rules (rulings df893e97, b23e8ac3, PR-A's barrier ceiling with G-c1's rules per kind, and b5f4bad1 (a) 0):
+      // every answer, the counts against the baseline, the main thread's fsyncs, the barrier's syncs.
+      reasons = judged(r);
       expect(reasons, reasons.join("\n")).toEqual([]);
     } finally {
       const out = process.env.RELAY_FSYNC_COUNT_VERDICT;
@@ -526,7 +594,8 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
   it.runIf(LIVE)("COUNT BAR KNOWN-BAD: one extra commit per operation is red on any disk", async () => {
     needInstrument();
     const r = await liveRun({ knownBad: "extra-commit" });
-    report(r.counts);
+    report(r);
+    allAnswered(r);
     const reasons = countVerdict(r.counts, baseline());
     expect(reasons.join("\n"), "the extra commit must be seen as MORE commits on the control windows").toMatch(/control x20 serial: \d+ commits, the baseline is exactly \d+ \(MORE\)/);
   }, LIVE_TIMEOUT);
@@ -534,14 +603,16 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
   it.runIf(LIVE)("COUNT BAR KNOWN-BAD: synchronous=FULL (an fsync per commit) is red", async () => {
     needInstrument();
     const r = await liveRun({ knownBad: "full" });
-    report(r.counts);
+    report(r);
+    allAnswered(r);
     expect(countVerdict(r.counts, baseline()).join("\n")).toMatch(/control x20 serial: \d+ non-checkpoint fsync\(s\), must be exactly 0/);
   }, LIVE_TIMEOUT);
 
   it.runIf(LIVE)("COUNT BAR KNOWN-BAD: wal_autocheckpoint lowered to 100 is red", async () => {
     needInstrument();
     const r = await liveRun({ knownBad: "autocheckpoint-100" });
-    report(r.counts);
+    report(r);
+    allAnswered(r);
     expect(countVerdict(r.counts, baseline()).join("\n")).toMatch(/control x200 serial: \d+ checkpoint\(s\) for \d+ WAL frames, inconsistent/);
   }, LIVE_TIMEOUT);
 
@@ -552,9 +623,10 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
   it.runIf(LIVE)("COUNT BAR KNOWN-BAD: a 50 ms PERIOD trigger restored on the checkpoint worker is red (ruling b23e8ac3; the rule that catches it is printed)", async () => {
     needInstrument();
     const r = await liveRun({ knownBad: "period-50" });
-    report(r.counts);
+    report(r);
+    allAnswered(r);
     expect(r.daemonStderr, "the injection landed on the worker's thread").toContain("KNOWN-BAD period-50 APPLIED to the checkpoint worker's thread");
-    const all = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid), ...barrierVerdict(r.counts, r.windowSecs)];
+    const all = judged(r);
     const cadence = cadenceReasons(all);
     console.log(`FSYNC-COUNT period-50 caught by:\n${all.join("\n") || "(nothing)"}\nFSYNC-COUNT period-50 cadence rule(s): ${cadence.map((c) => c.rule).join(", ") || "(none)"}`);
     // Ruling 11e9fcb4 (amended d54b3dad): at least ONE of the cadence rules, never only a commits/frames reason.
@@ -565,10 +637,11 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
   // still running when the fixed settle ends. Ordinary commits do no fsync, so only checkpoints slow down.
   it.runIf(LIVE)("COUNT BAR KNOWN-GOOD: every fsync held back gives the baseline's counts (a window waits for a checkpoint it is still owed)", async () => {
     needInstrument();
-    const r = await liveRun({ fsyncDelayMs: FSYNC_DELAY_MS });
-    report(r.counts);
+    // Ruling b5f4bad1 (a) 2: here x200 runs as 10 bursts of 20 (HELD_WORKLOADS): serial, each answer would wait 1.5 s.
+    const r = await liveRun({ fsyncDelayMs: FSYNC_DELAY_MS, workloads: HELD_WORKLOADS });
+    report(r);
     expect(r.idleCounts, "the start-up's own writes are over before the first window").toEqual(emptyCounts());
-    const reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid), ...barrierVerdict(r.counts, r.windowSecs)];
+    const reasons = judged(r, HELD_WORKLOADS);
     expect(reasons, reasons.join("\n")).toEqual([]);
   }, LIVE_TIMEOUT);
 
@@ -599,10 +672,10 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     } finally {
       await p.stop();
     }
-    report(r.counts);
+    report(r);
     console.log(`FSYNC-COUNT io pressure: some avg10 max ${p.maxAvg10().toFixed(2)} over ${p.samples()} readings`);
     if (p.maxAvg10() < IO_PRESSURE_LANDED) throw new Error(`FIXTURE_FAULT (io pressure): the injected writer never raised io "some avg10" to ${IO_PRESSURE_LANDED} (max ${p.maxAvg10().toFixed(2)}): the known-good was not under pressure, so it shows nothing`);
-    const reasons = [...countVerdict(r.counts, baseline()), ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid), ...barrierVerdict(r.counts, r.windowSecs)];
+    const reasons = judged(r);
     expect(reasons, reasons.join("\n")).toEqual([]);
   }, LIVE_TIMEOUT);
 });
