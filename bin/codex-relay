@@ -74,18 +74,33 @@ HOOKS_DIR="$SCRIPT_DIR/../hooks"
 # via get_messages/send_message, so the marker adds no new exposure. See
 # docs/agents/codex-autowake.md.
 unset RELAY_LAUNCH_SESSION
+# The same for RELAY_LAUNCH_REGISTRATION (the keyed mint, as ruled): it is exported ONLY when THIS launch sent a
+# register with no token and got no decision, never inherited.
+unset RELAY_LAUNCH_REGISTRATION
 
 # Set by register_at_launch on success → exported to Codex as the handoff marker.
 RELAY_LAUNCH_SESSION_MARKER=""
+# Set by register_at_launch when its first mint got no decision → exported to Codex as RELAY_LAUNCH_REGISTRATION.
+RELAY_LAUNCH_REGISTRATION_KEY=""
 
 # --- bounded-sync launch register (never aborts / long-delays the launch) ----
 register_at_launch() {
-  # Same allowlists as the hooks. Any rejection → silent no-op.
+  # The SAME rules as the Codex hook (codex-session-start.sh), each value matched WHOLE (a line-oriented grep passed a
+  # value with a newline): its own Codex's hook may retry this register with this launch's key, and a retry whose role
+  # or capabilities differ is refused (VALIDATION). Any rejection → silent no-op.
+  local re_name='^[A-Za-z0-9_.-]{1,64}$' re_caps='^[A-Za-z0-9_.,-]+$' re_host='^[A-Za-z0-9_.:-]{1,253}$' re_port='^[0-9]{1,5}$'
   [ -z "$AGENT_NAME" ] && return 0
-  echo "$AGENT_NAME" | grep -Eq '^[A-Za-z0-9_.-]{1,64}$' || return 0
-  echo "$AGENT_ROLE" | grep -Eq '^[A-Za-z0-9_.-]{1,64}$' || AGENT_ROLE="user"
-  echo "$HTTP_HOST"  | grep -Eq '^[A-Za-z0-9_.:-]{1,253}$' || return 0
-  echo "$HTTP_PORT"  | grep -Eq '^[0-9]{1,5}$' || return 0
+  [[ "$AGENT_NAME" =~ $re_name ]] || return 0
+  [[ "$AGENT_ROLE" =~ $re_name ]] || AGENT_ROLE="user"
+  if [ -n "$AGENT_CAPS" ]; then
+    if [ ${#AGENT_CAPS} -gt 256 ] || ! [[ "$AGENT_CAPS" =~ $re_caps ]]; then
+      AGENT_CAPS=""
+      # Said, never silent (a first register without capabilities keeps none): the variable and the rule, not the value.
+      echo "[relay] RELAY_AGENT_CAPABILITIES is not used: it must be names of letters, digits, '_', '.' and '-' separated by commas, with no space, at most 256 characters in all. This agent registers without capabilities." >&2
+    fi
+  fi
+  [[ "$HTTP_HOST" =~ $re_host ]] || return 0
+  [[ "$HTTP_PORT" =~ $re_port ]] || return 0
 
   [ -f "$HOOKS_DIR/_vault-helpers.sh" ] || return 0
   # shellcheck source=../hooks/_vault-helpers.sh
@@ -151,7 +166,7 @@ register_at_launch() {
   # a leading/interior invalid item can't produce invalid JSON like [,"x"].
   local caps_json="[]"
   if [ -n "$AGENT_CAPS" ]; then
-    caps_json=$(echo "$AGENT_CAPS" | awk -F',' '{
+    caps_json=$(printf '%s\n' "$AGENT_CAPS" | awk -F',' '{
       printf "[";
       n = 0;
       for (i = 1; i <= NF; i++) {
@@ -168,32 +183,64 @@ register_at_launch() {
 
   # NON-force, NO agent_pid. A live same-name session correctly rejects this
   # (duplicate-session protection intact) → no marker → hook fallback.
-  local args body reg_body
+  # The keyed mint (as ruled): a FIRST mint (no token) carries a registration key, kept in this shell's memory only.
+  # The launcher never retries: when its register got no decision, its key goes to its own Codex (exported at exec),
+  # whose hook sends it in place of a new one, so that hook's register re-issues the token the lost reply minted.
+  local key=""
+  if [ -z "$token" ] && command -v relay_new_registration_key >/dev/null 2>&1; then
+    key=$(relay_new_registration_key) || key=""
+  fi
+  local args body reg_body reg_data rc=0
   args="{\"name\":\"${AGENT_NAME}\",\"role\":\"${AGENT_ROLE}\",\"capabilities\":${caps_json}${title_val:+,\"terminal_title_ref\":\"${title_val}\"}${chain:+,\"host_shell_pids\":${chain}}${guid:+,\"host_id\":\"${guid}\"}}"
   if [ "$route" = door ]; then
-    # A sealed exchange: the token from the environment, the registration secret from its file, never argv.
+    # A sealed exchange: the token and the key from the environment of that ONE call, the registration secret from its
+    # file, never argv. A failed exchange is a register with no answer.
     relay_budget_for "the launch register" 2 margin || return 0
-    reg_body=$(RELAY_AGENT_TOKEN="$token" relay_owner_tool "$relay_cli" "$RELAY_STEP_SECS" register_agent "$args" 2>/dev/null) || return 0
+    reg_body=$(RELAY_AGENT_TOKEN="$token" RELAY_REGISTRATION_KEY="$key" relay_owner_tool "$relay_cli" "$RELAY_STEP_SECS" register_agent "$args" 2>/dev/null)
+    rc=$? # the owner tool's 7: nothing was sent (as curl's 7)
+    [ "$rc" -ne 0 ] && reg_body="${reg_body}
+HTTP_STATUS:000"
   else
+    [ -n "$key" ] && args="${args%?},\"registration_recovery\":\"${key}\"}"
     body="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":${args}}}"
-    # PR-D: the registration secret, and the token, ride curl's config on STDIN (never argv, never env).
-    reg_body=$({ command -v relay_mint_secret_curl_config >/dev/null 2>&1 && relay_mint_secret_curl_config || true; relay_curl_token_config "$token" || true; } | curl ${RELAY_CURL_REMOTE[@]+"${RELAY_CURL_REMOTE[@]}"} -fsS --connect-timeout 1 --max-time 2 -K - -X POST "http://${HTTP_HOST}:${HTTP_PORT}/mcp" \
+    # PR-D + the keyed mint: the registration secret, the token AND the body (it holds the key) ride curl's config on
+    # STDIN, never argv. A body the config line refuses is NOT sent: said loudly.
+    if ! command -v relay_curl_config_line >/dev/null 2>&1 || ! reg_data=$(relay_curl_config_line data "$body"); then
+      echo "[RELAY] the registration request could not be put in curl's config (it never goes on the command line): no request was sent." >&2
+      return 0
+    fi
+    reg_body=$({ command -v relay_mint_secret_curl_config >/dev/null 2>&1 && relay_mint_secret_curl_config || true; relay_curl_token_config "$token" || true; printf '%s\n' "$reg_data"; } | curl ${RELAY_CURL_REMOTE[@]+"${RELAY_CURL_REMOTE[@]}"} -sS --connect-timeout 1 --max-time 2 -w "\nHTTP_STATUS:%{http_code}\n" -K - -X POST "http://${HTTP_HOST}:${HTTP_PORT}/mcp" \
       "${reg_headers[@]}" \
-      --data "$body" 2>/dev/null) || return 0
+      2>/dev/null)
+    rc=$?
+    # A whole token in the reply is a decision whatever curl's exit code (a cut after it); only without one, any failure
+    # but 7 (a body cut in the middle: 18; a timeout: 28) got NO answer, whatever part of a body came.
+    [ "$rc" -ne 0 ] && [ "$rc" -ne 7 ] && ! relay_register_holds_token "$reg_body" && reg_body="${reg_body}
+HTTP_STATUS:000"
+  fi
+  # No decision (relay_register_no_decision): hand the key on, unless nothing reached the relay (a refused connection).
+  if [ -n "$key" ] && [ "$rc" -ne 7 ] && command -v relay_register_no_decision >/dev/null 2>&1 && relay_register_no_decision "$reg_body"; then
+    RELAY_LAUNCH_REGISTRATION_KEY="$key"
+    return 0
+  fi
+
+  # First register on a brand-new name mints a token — capture + vault it (same
+  # SSE-escaped shape + parser as codex-session-start.sh). A WHOLE token is stored
+  # even when the reply was cut after it, before its success envelope: it is the
+  # relay's mint, never thrown away.
+  if [ -z "$token" ] && command -v write_relay_token_to_vault >/dev/null 2>&1; then
+    local minted
+    minted=$(echo "$reg_body" | grep -oE '\\"agent_token\\":[[:space:]]*\\"[A-Za-z0-9_=.-]{8,128}\\"' | head -1 | sed -E 's/.*\\"([A-Za-z0-9_=.-]{8,128})\\"$/\1/')
+    # A token minted but not stored is TOLD (as ruled), never silent; the vault's own reason stays on stderr.
+    if [ -n "$minted" ] && ! write_relay_token_to_vault "$AGENT_NAME" "$minted" >/dev/null; then
+      echo "[relay] Bootstrap failed for $AGENT_NAME — register_agent succeeded but vault write failed. Run \`relay recover $AGENT_NAME\` and re-spawn." >&2
+    fi
   fi
 
   # A collision (live same-name session) or any error → not a success envelope →
   # no session_id captured → no marker → the hook registers normally. Only a
   # `"success": true` (SSE-escaped) envelope proceeds.
   echo "$reg_body" | grep -q '\\"success\\":[[:space:]]*true' || return 0
-
-  # First register on a brand-new name mints a token — capture + vault it (same
-  # SSE-escaped shape + parser as codex-session-start.sh).
-  if [ -z "$token" ] && command -v write_relay_token_to_vault >/dev/null 2>&1; then
-    local minted
-    minted=$(echo "$reg_body" | grep -oE '\\"agent_token\\":[[:space:]]*\\"[A-Za-z0-9_=.-]{8,128}\\"' | head -1 | sed -E 's/.*\\"([A-Za-z0-9_=.-]{8,128})\\"$/\1/')
-    [ -n "$minted" ] && write_relay_token_to_vault "$AGENT_NAME" "$minted" >/dev/null 2>&1 || true
-  fi
 
   # Capture the registered session_id (nested agent.session_id, SSE-escaped) as
   # the handoff marker. The hook skips its register ONLY if this equals the row's
@@ -211,6 +258,7 @@ register_at_launch || true
 # vault). Export the handoff marker only when the launch register actually
 # succeeded, so the hook can prove-and-skip (else it registers normally).
 [ -n "$RELAY_LAUNCH_SESSION_MARKER" ] && export RELAY_LAUNCH_SESSION="$RELAY_LAUNCH_SESSION_MARKER"
+[ -n "$RELAY_LAUNCH_REGISTRATION_KEY" ] && export RELAY_LAUNCH_REGISTRATION="$RELAY_LAUNCH_REGISTRATION_KEY"
 CODEX_LAUNCHER="${RELAY_CODEX_LAUNCHER:-npx @openai/codex}"
 # shellcheck disable=SC2086  # intentional word-split of the launcher command
 exec $CODEX_LAUNCHER -c "mcp_servers.bot-relay.env.RELAY_AGENT_NAME=\"${AGENT_NAME}\"" "$@"

@@ -772,6 +772,63 @@ relay_curl_token_config() {
   relay_curl_config_line header "X-Agent-Token: $1"
 }
 
+# relay_new_registration_key — the keyed mint's client key (src/types.ts REGISTRATION_KEY_PATTERN): 32 random bytes as
+# base64url, no padding, 43 characters, on stdout for a command substitution. It goes through pipes only (never argv);
+# the caller keeps it in a NON-exported shell variable (its memory only: never a file) and sends it on a first mint
+# only (no token), through the door's environment (RELAY_REGISTRATION_KEY on that one call) or curl's config on stdin.
+# Non-zero and nothing printed when the system gives no such value: the register then goes without a key, as before.
+relay_new_registration_key() {
+  local k
+  k=$(head -c 32 /dev/urandom 2>/dev/null | base64 2>/dev/null | tr '/+' '_-' | tr -d '=\n')
+  relay_whole_match "$k" '^[A-Za-z0-9_-]{43}$' || return 1
+  printf '%s' "$k"
+}
+
+# relay_register_no_decision REPLY — 0 when a register's REPLY (its trailing HTTP_STATUS:<code> line included) carries
+# NO decision, so the same request may be sent again with the same key: HTTP 000 (no answer: a timeout, a cut, a
+# refused connection), HTTP 5xx, CONCURRENT_UPDATE, or a 2xx body that is empty or that holds neither a token, an
+# error nor a success envelope (undecodable). Any other reply is a decision (1): a token, a success, any other error
+# code, an HTTP 4xx. As ruled: only an answer that decided nothing is ever retried.
+relay_register_no_decision() {
+  local reply="$1" status
+  status=$(printf '%s\n' "$reply" | grep -E '^HTTP_STATUS:[0-9]{3}$' | tail -n 1)
+  status="${status#HTTP_STATUS:}"
+  case "$status" in
+    000 | 5??) return 0 ;;
+    4??) return 1 ;;
+  esac
+  printf '%s\n' "$reply" | grep -qE '\\"agent_token\\":[[:space:]]*\\"[A-Za-z0-9_=.-]{8,128}\\"' && return 1
+  printf '%s' "$reply" | grep -qE 'error_code\\?"[[:space:]]*:[[:space:]]*\\?"CONCURRENT_UPDATE\\?"' && return 0
+  printf '%s' "$reply" | grep -qE '"isError":[[:space:]]*true|\\?"success\\?":[[:space:]]*(true|false)' && return 1
+  return 0
+}
+
+# relay_register_holds_token REPLY — 0 when REPLY holds a WHOLE minted token (its closing quote included). That is a
+# decision whatever the transfer's own exit code: a reply cut AFTER the token still gave it to us, and it is never
+# thrown away (only a reply without one, cut or timed out, is "no answer").
+relay_register_holds_token() {
+  local re='\\"agent_token\\":[[:space:]]*\\"[A-Za-z0-9_=.-]{8,128}\\"'
+  [[ "$1" =~ $re ]]
+}
+
+# relay_register_no_answer REPLY — 0 when the register got NO ANSWER at all (HTTP 000: a timeout, a cut; or nothing
+# came back), as opposed to an answer that decided nothing (a 5xx, CONCURRENT_UPDATE, an undecodable body).
+relay_register_no_answer() {
+  local status
+  status=$(printf '%s\n' "$1" | grep -E '^HTTP_STATUS:[0-9]{3}$' | tail -n 1)
+  case "${status#HTTP_STATUS:}" in 000) return 0 ;; esac
+  # No status line at all: no answer only when nothing came back.
+  [ -z "$status" ] && [ -z "$(printf '%s' "$1" | tr -d '[:space:]')" ] && return 0
+  return 1
+}
+
+# relay_register_error_code REPLY — the reply's error_code, allowlisted (relay_known_error_code), or "unknown-error".
+relay_register_error_code() {
+  local c
+  c=$(printf '%s' "$1" | grep -oE 'error_code\\?"[[:space:]]*:[[:space:]]*\\?"[A-Z][A-Z0-9_]{0,63}' | head -n 1 | sed -E 's/.*"//')
+  relay_known_error_code "$c"
+}
+
 # RELAY_REPLY_ERROR_CODES — the relay's error codes (src/error-codes.ts ERROR_CODES, pinned EQUAL by
 # tests/hook-token-argv.test.ts). The ONLY reply-derived words relay_reply_summary may print.
 RELAY_REPLY_ERROR_CODES="AUTH_FAILED CAP_DENIED NAME_COLLISION NAME_COLLISION_ACTIVE MINT_SECRET_REQUIRED SENDER_NOT_REGISTERED REDUCTION_NOT_ALLOWED NO_OP_EXPANSION NOT_FOUND ALREADY_EXISTS NOT_PARTY NOT_MEMBER VALIDATION PAYLOAD_TOO_LARGE BODY_STRUCTURE_LIMIT CONCURRENT_UPDATE FORCE_PRECONDITION_FAILED INVALID_STATE RATE_LIMITED SSRF_REFUSED SCHEMA_MISMATCH RESULT_SCHEMA_VIOLATION DAEMON_RUNNING TOOL_NOT_AVAILABLE INTERNAL IDEMPOTENCY_CONFLICT"
@@ -1659,6 +1716,14 @@ relay_premail_secs() {
 # would be no timeout at all), LOUDLY: a stderr line, RELAY_BUDGET_SKIPPED names
 # the first skipped step, and the hook's relay_budget_skipped (when it defines
 # one) raises DEGRADED "no time budget left for STEP". Returns 1 then.
+# relay_budget_left STEP [premail|margin] — the whole seconds relay_budget_for would grant STEP now before its own cap
+# (0 or more), with NO side effect: nothing printed, no verdict. For a caller that decides between two places for a
+# step, and names its own outcome (the registration retry: before the mail read, or after it). STEP is the name the
+# test seams match.
+relay_budget_left() {
+  if [ "${2:-premail}" = margin ]; then relay_margin_secs; else relay_premail_secs; fi
+}
+
 relay_budget_for() {
   local step="$1" own="$2" left
   case "$own" in ''|*[!0-9]*) own=0 ;; esac
