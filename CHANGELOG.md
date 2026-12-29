@@ -156,9 +156,9 @@
   other MCP requests (the tool and prompt lists, `resources/read`, subscribe). It waits at most 5 seconds, then answers
   `SAVE_NOT_CONFIRMED`. A statement a request starts without awaiting it (such as registration's CLI-profile probe) can
   commit after the answer and is not covered. An answer that ran no statement does not wait. A thrown answer waits too.
-  A call the client cancels while it waits, or by the time the wait is over, gets no answer. Not covered yet (they
-  follow in a later release): the MCP resource-updated pushes, the dashboard's websocket frames, webhook sends, the
-  wake-coverage status file and the agent token files other than `spawn_agent`'s.
+  A call the client cancels while it waits, or by the time the wait is over, gets no answer. Webhook sends, the board
+  push and the agent token files are covered by the next section. Not covered yet: the MCP resource-updated pushes,
+  the dashboard's websocket frames and the wake-coverage status file.
 - **Changed:** the same holds for every `/api` route (the dashboard's actions, `/api/snapshot` with its `304`,
   `/api/keyring`) and for the owner door's own reads (`/owner/v1/peek`, `/owner/v1/session`). A caller that goes away
   while its answer waits gets nothing written.
@@ -215,6 +215,42 @@
 - **Added:** the daemon logs one error line per method and route when an `/api` or owner-door answer went out after a
   statement without waiting for its save: `[durable] <METHOD> <route>: a statement ran in a request whose answer did
   not wait for its save`.
+
+### Webhooks, the board push and the agent token files wait for their save
+
+- **Changed:** on a daemon with a durability barrier, a webhook POST goes out only after everything committed up to its
+  check, just before the DNS step, is on disk: the event and the delivery's own log row (written before the first
+  attempt, as before) on a first send; the row and its claim on a retry, including a row another relay process wrote.
+  A commit made later, during the lookup or the POST, is not covered. The wait is at most 5 seconds and does not count
+  against `webhook_timeout_ms`: once the save is confirmed, the attempt gets its whole timeout. If the save cannot be
+  confirmed, nothing is posted and nothing is recorded: the delivery stays scheduled and is retried after its lease (at
+  least 60 seconds), by the next retry scan. Retry scans run with traffic, so on an idle relay the retry waits for the
+  next call. A save confirmed too late to keep the attempt inside its lease also sends nothing. The lease assumes a
+  wall clock that does not jump: a clock stepped forward while an attempt is out can let another relay process claim
+  the row and post it too. Receivers still dedupe on `delivery_id`: delivery stays at-least-once.
+- **Changed:** the board push (`dashboard_push_url`) waits for the save of what its snapshot read, after the snapshot
+  is built; if the save cannot be confirmed that push is skipped and the next one carries a fresh snapshot. One push
+  runs at a time: a push that comes due while one is still running is skipped. The board URL's DNS lookup now has its
+  own 5-second limit, so a lookup that never ends no longer stops every later push.
+- **Changed:** a push skipped because its save was not confirmed is counted per kind (webhook delivery, webhook retry,
+  board push), with one warning per outage, not one per push.
+- **Changed:** `relay mint-token` (with and without `--force`), `relay send`'s mint of a missing sender, and
+  `relay recover` commit their change with `synchronous = FULL` and `fullfsync = 1` (read back, then restored)
+  before they write or delete the agent's token file, so the database change is on disk first. When the connection
+  does not show both settings, they refuse before changing anything, with an error that names the two values. With the
+  wasm driver (`RELAY_SQLITE_DRIVER=wasm`) these commands commit as before: the two settings are the native driver's.
+- **Changed:** the agent token file's folder is synced after the file is put in place (not on Windows), and a folder
+  the write creates is synced into the folder above it, so the new file survives a power cut along with the change it
+  belongs to. A failed folder sync is one warning; the file stays in place. A power cut between a commit and its file
+  can still leave the two apart; nothing reported the operation done by then.
+- **Changed:** `revoke_token` removes the agent's token file only after the revoke's save is confirmed, and only while
+  the file still holds the token it held before the revoke was committed, so a name registered again meanwhile keeps
+  its new file. A refused revoke leaves the file, and so does a cancelled one on a daemon with a durability barrier. A
+  repeated revoke that changes nothing still removes a left-over file that holds a readable token. Before, the file
+  was removed before the save, and a power cut could bring the revoked token back with its file gone. There is no lock
+  across relay processes: if another process registers the name again just before the revoke is committed, its new
+  file (whose token that revoke also revokes) is left in place until a repeated revoke removes it; and another
+  process that replaces the file between the check and the removal is not seen.
 
 ### BREAKING: a managed rotation's grace window is 0 or at least 60 s, and its push message commits with it
 

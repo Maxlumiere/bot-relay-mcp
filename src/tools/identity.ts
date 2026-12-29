@@ -38,6 +38,7 @@ import { mintRefusalTake } from "../auth-throttle.js";
 import { authSource } from "../token-verify.js";
 import { updateCapturedSessionId, stampDetectedAgentLiveness } from "../transport/stdio.js";
 import { defaultTokenStore } from "../token-store.js";
+import { onAnswerConfirmed } from "../answer-after-save.js";
 import { PROTOCOL_VERSION } from "../protocol.js";
 import { ERROR_CODES } from "../error-codes.js";
 import type {
@@ -1175,6 +1176,16 @@ export function handleRevokeToken(input: RevokeTokenInput) {
     | "revoked"
     | "recovery_pending";
 
+  // ADR-0056 G-c2a (ruling e799d2f3 B1): the token file is read BEFORE the revoke's commit (its scrub, below, runs only
+  // after the save). Read after it, another process could re-register the name in between and the scrub would take
+  // the NEW file's token.
+  let heldBeforeRevoke: string | null = null;
+  try {
+    heldBeforeRevoke = defaultTokenStore().readSync(input.target_agent_name);
+  } catch (err) {
+    log.warn(`[auth] revoke_token: the token file of "${input.target_agent_name}" could not be read for its scrub (the revoke goes on): ${(err as Error).message}`);
+  }
+
   const { revoked, recoveryToken, wasReissue } = revokeAgentToken(
     input.target_agent_name,
     { issueRecovery: input.issue_recovery }
@@ -1219,29 +1230,33 @@ export function handleRevokeToken(input: RevokeTokenInput) {
         `Shown ONCE in the response — hand it to the operator out-of-band.`
       );
     }
-    // v2.6.2 R1 — scrub the per-instance vault file alongside the DB-side
-    // revoke. The security boundary already held via the auth_state check
-    // (resolveCallerByToken at src/server.ts:870-878 refuses any state
-    // other than 'active' or 'rotation_grace'), so a stale token in the
-    // vault was harmless. But ergonomically the mental model is cleaner
-    // when revoke_token leaves NO credential on disk for that agent —
-    // mirrors the recovery-CLI scrub at src/cli/recover.ts:300-301.
-    // Design decision recorded 2026-05-05.
-    //
-    // Best-effort: try/catch swallows IO errors. The revoke succeeded at
-    // the DB layer; failing here would be a worse experience than
-    // leaving a harmless stale file. Idempotent: ENOENT is a clean return
-    // inside FileTokenStore.delete (src/token-store.ts:198-206).
-    try {
-      // Sync to avoid cascading the handler to async (would propagate
-      // through the dispatcher + every revoke test). Single-file unlink is
-      // microseconds. ENOENT is swallowed inside deleteSync.
-      defaultTokenStore().deleteSync(input.target_agent_name);
-    } catch (err) {
-      log.warn(
-        `[auth] revoke_token: vault scrub for "${input.target_agent_name}" failed (DB-side revoke still applied): ${(err as Error).message}`
-      );
-    }
+  }
+
+  // v2.6.2 R1 — scrub the per-instance vault file alongside the DB-side revoke. The security boundary already held via
+  // the auth_state check (resolveCallerByToken refuses any state other than 'active' or 'rotation_grace'), so a stale
+  // token in the vault was harmless. But the mental model is cleaner when revoke_token leaves NO credential on disk for
+  // that agent; it mirrors the recovery CLI's scrub. Design decision recorded 2026-05-05.
+  // ADR-0056 G-c2a (ruling ff85f056 point 6): the vault scrub runs only AFTER the revoke's save is confirmed. Deleted
+  // first, a power cut before the save would bring the row back (active, its token valid) with its token file gone: a
+  // lockout until `relay recover`. So the handler read the file's token BEFORE the revoke's commit (above; ruling
+  // e799d2f3 B1), reads the row's state AFTER it, and registers a step that callTool runs after its wait succeeded
+  // (also when the caller has left; never on a refusal or a cancel). The step deletes the file only while it still holds
+  // THAT token: the name may be registered again during the wait, with a new file. It is registered whenever the row is
+  // revoked or recovery_pending after the call, changed or not, so a repeat cleans up a file a refused first answer
+  // left. Best-effort, as before: a stale file is harmless (the state check refuses it), so a failed scrub is one log
+  // line and the answer stands.
+  // Limits, named (ruling e799d2f3 B1, no cross-process lock): a name registered again by another process just before
+  // the commit has a new file that no longer matches, so it stays (harmless; a repeat cleans up); and another process
+  // replacing the file between the step's compare and its unlink is not seen.
+  // B2, as ruled: with no barrier (an in-process server, `relay test`) there is no wait, so a cancelled revoke still
+  // runs the step: nothing waited for a save that a cancel could interrupt. Left as it is.
+  const stateNow = getAgentAuthData(input.target_agent_name)?.auth_state;
+  if ((stateNow === "revoked" || stateNow === "recovery_pending") && heldBeforeRevoke !== null) {
+    const name = input.target_agent_name;
+    const token = heldBeforeRevoke;
+    onAnswerConfirmed(`revoke_token vault scrub of "${name}"`, () => {
+      defaultTokenStore().deleteIfHoldsSync(name, token);
+    });
   }
 
   return {

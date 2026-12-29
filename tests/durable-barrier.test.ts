@@ -916,6 +916,44 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
   const WORKER_SETS = ['db.pragma("checkpoint_fullfsync = 1");', 'db.pragma("fullfsync = 1");'];
   const LIMIT_FILE = "src/checkpoint-worker.ts";
   const LIMIT_STATEMENT = 'const now = Number(daemonDb.pragma("journal_size_limit = 0", { simple: true }));';
+  /**
+   * THE CLI COMMIT HELPER (ADR-0056 G-c2a, rulings ff85f056 points 3 and 5, be9880d2): the CLI has no barrier, so the
+   * commit it makes before a token file (the mint of mint-reuse.ts, relay recover's teardown) runs at FULL + fullfsync
+   * and gives the connection its own values back. Anchored: the file is exactly src/durable-cli-commit.ts; its setting
+   * lines are exactly the two sets and the two restores, each exactly once, on `db`; `db` is withDurableCommit's
+   * parameter, bound once, never reassigned; a non-native connection returns at once; `prev` (what the restores write)
+   * is declared exactly once, from the two reads, and bound once. Across files (cliCommitScope): the helper is imported
+   * only by src/mint-reuse.ts and src/cli/recover.ts (static or dynamic; an alias cannot get past an import pin), with
+   * exactly three call sites (two and one), and mint-reuse.ts is imported only from src/cli/, so this synchronous disk
+   * wait never runs on the server's event loop.
+   */
+  const CLI_FILE = "src/durable-cli-commit.ts";
+  const CLI_SETS = [
+    'db.pragma("synchronous = FULL");',
+    'db.pragma("fullfsync = 1");',
+    "db.pragma(`synchronous = ${prev.synchronous}`);",
+    "db.pragma(`fullfsync = ${prev.fullfsync}`);",
+  ];
+  const CLI_PREV = 'const prev = { synchronous: read("synchronous"), fullfsync: read("fullfsync") };';
+  const CLI_NATIVE_ONLY = 'if (driverOf(db) !== "native") return fn();';
+  const importsOf = (mod: string) => new RegExp(`(?:\\bfrom\\s*|\\bimport\\s*\\(\\s*)["'][^"']*/${mod}(?:\\.js)?["']`);
+  const cliCommitScope = (files: ReadonlyArray<{ rel: string; text: string }>): string[] => {
+    const v: string[] = [];
+    const importers = files.filter((f) => f.rel !== CLI_FILE && importsOf("durable-cli-commit").test(code(f.text))).map((f) => f.rel).sort();
+    if (JSON.stringify(importers) !== JSON.stringify(["src/cli/recover.ts", "src/mint-reuse.ts"])) {
+      v.push(`durable-cli-commit is imported by [${importers.join(", ")}]: only src/mint-reuse.ts and src/cli/recover.ts may`);
+    }
+    const calls = (rel: string) => (code(files.find((f) => f.rel === rel)?.text ?? "").match(/\bwithDurableCommit\(/g) ?? []).length;
+    if (calls("src/mint-reuse.ts") !== 2 || calls("src/cli/recover.ts") !== 1) {
+      v.push(`withDurableCommit is called ${calls("src/mint-reuse.ts")} times in src/mint-reuse.ts and ${calls("src/cli/recover.ts")} in src/cli/recover.ts (exactly 2 and 1)`);
+    }
+    for (const f of files) {
+      if (f.rel !== "src/mint-reuse.ts" && !f.rel.startsWith("src/cli/") && importsOf("mint-reuse").test(code(f.text))) {
+        v.push(`${f.rel} imports mint-reuse: only src/cli/ may (its synchronous disk wait stays off the server's event loop)`);
+      }
+    }
+    return v;
+  };
   /** How many times `name` is BOUND in the code: a declaration, a typed or arrow parameter, a catch, a destructured name. */
   const bindingsOf = (c: string, name: string): number =>
     [
@@ -949,8 +987,26 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
         if (bindings !== 1) violations.push(`${rel}: daemonDb is bound ${bindings} times (exactly once, as startCheckpointWorker's parameter)`);
         continue;
       }
+      if (rel === CLI_FILE) {
+        const lines = c.split("\n").map((l) => l.trim()).filter((l) => SETS.test(l));
+        for (const l of lines) if (!CLI_SETS.includes(l)) violations.push(`${rel}: "${l.slice(0, 100)}" is not one of the allowed statements`);
+        for (const w of CLI_SETS) {
+          const n = lines.filter((l) => l === w).length;
+          if (n !== 1) violations.push(`${rel}: "${w}" appears ${n} times, exactly once is allowed`);
+        }
+        if (!/export function withDurableCommit<T>\(db: CompatDatabase,/.test(c)) violations.push(`${rel}: db is not withDurableCommit's parameter`);
+        if (/\bdb\s*=(?!=)/.test(c)) violations.push(`${rel}: db is reassigned`);
+        const dbBindings = bindingsOf(c, "db");
+        if (dbBindings !== 1) violations.push(`${rel}: db is bound ${dbBindings} times (exactly once, as withDurableCommit's parameter)`);
+        if (c.split(CLI_NATIVE_ONLY).length !== 2) violations.push(`${rel}: the native-only return is not there exactly once`);
+        const prevAssigns = c.split("\n").map((l) => l.trim()).filter((l) => /\bprev\s*=(?!=)/.test(l));
+        if (prevAssigns.length !== 1 || prevAssigns[0] !== CLI_PREV) violations.push(`${rel}: prev is not declared exactly once from the two reads`);
+        const prevBindings = bindingsOf(c, "prev");
+        if (prevBindings !== 1) violations.push(`${rel}: prev is bound ${prevBindings} times (exactly once)`);
+        continue;
+      }
       if (rel !== WORKER_FILE) {
-        violations.push(`${rel}: sets a durability pragma (only src/daemon-durability.ts and the worker's own connection may)`);
+        violations.push(`${rel}: sets a durability pragma (only src/daemon-durability.ts, the checkpoint worker's own connection and its controller, and the CLI commit helper src/durable-cli-commit.ts may)`);
         continue;
       }
       const lines = c.split("\n").map((l) => l.trim()).filter((l) => SETS.test(l));
@@ -982,7 +1038,26 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     walk(path.join(REPO, "src"));
     const real = pragmaScope(files);
     expect(real.violations).toEqual([]);
-    expect(real.hits.sort(), "every allowance is used (none is stale)").toEqual(["src/checkpoint-worker-thread.ts", "src/checkpoint-worker.ts", "src/daemon-durability.ts"]);
+    expect(real.hits.sort(), "every allowance is used (none is stale)").toEqual(["src/checkpoint-worker-thread.ts", "src/checkpoint-worker.ts", "src/daemon-durability.ts", "src/durable-cli-commit.ts"]);
+    // The CLI commit helper (rulings ff85f056, be9880d2): KNOWN-BADS, each from the real file with ONE change.
+    const cli = files.find((f) => f.rel === CLI_FILE)!.text;
+    const badCli = (text: string) => pragmaScope([{ rel: CLI_FILE, text }]).violations;
+    expect(badCli(cli), "CONTROL: the real CLI commit helper").toEqual([]);
+    expect(badCli(cli.replace('db.pragma("fullfsync = 1");', 'db.pragma("fullfsync = 0");')), "KNOWN-BAD: fullfsync 0").not.toEqual([]);
+    expect(badCli(cli.replace('db.pragma("synchronous = FULL");', 'db.pragma("synchronous = NORMAL");')), "KNOWN-BAD: synchronous NORMAL").not.toEqual([]);
+    expect(badCli(cli.replace('db.pragma("fullfsync = 1");', 'db.pragma("fullfsync = 1");\n    db.pragma("checkpoint_fullfsync = 1");')), "KNOWN-BAD: another pragma").not.toEqual([]);
+    expect(pragmaScope([{ rel: "src/other-cli.ts", text: cli }]).violations, "KNOWN-BAD: the helper's statements in another file").not.toEqual([]);
+    expect(badCli(cli.replace(CLI_PREV, "const prev = { synchronous: 2, fullfsync: 1 };")), "KNOWN-BAD: prev built from a literal").not.toEqual([]);
+    expect(badCli(cli.replace(CLI_PREV, `${CLI_PREV}\n  prev.synchronous = 2;`)), "KNOWN-BAD: prev written again").not.toEqual([]);
+    expect(badCli(cli.replace('db.pragma("synchronous = FULL");', 'const set = (db: CompatDatabase) => db.pragma("synchronous = FULL");\n    set(other);')), "KNOWN-BAD: a shadowing parameter named db").not.toEqual([]);
+    expect(badCli(cli.replace(CLI_NATIVE_ONLY, "")), "KNOWN-BAD: no native-only return").not.toEqual([]);
+    // Across files: the importers, the call sites, and who imports mint-reuse.
+    expect(cliCommitScope(files), "CONTROL: the real importers and call sites").toEqual([]);
+    const plus = (rel: string, text: string) => [...files, { rel, text }];
+    expect(cliCommitScope(plus("src/tools/third.ts", 'import { withDurableCommit as w } from "../durable-cli-commit.js";\nw(db, "x", () => 1);')), "KNOWN-BAD: a third importer, through an alias").not.toEqual([]);
+    expect(cliCommitScope(plus("src/tools/third.ts", 'const m = await import("../durable-cli-commit.js");')), "KNOWN-BAD: a third importer, dynamic").not.toEqual([]);
+    expect(cliCommitScope(files.map((f) => (f.rel === "src/mint-reuse.ts" ? { rel: f.rel, text: `${f.text}\nconst z = withDurableCommit(getDb(), "x", () => 1);` } : f))), "KNOWN-BAD: a third call site").not.toEqual([]);
+    expect(cliCommitScope(plus("src/server-side.ts", 'const m = await import("./mint-reuse.js");')), "KNOWN-BAD: mint-reuse imported outside src/cli/").not.toEqual([]);
     expect(SETS.test(code(`db.exec("PRAGMA synchronous = NORMAL");`)), "KNOWN-BAD: an exec is seen").toBe(true);
     expect(SETS.test(code(`// db.exec("PRAGMA synchronous = NORMAL");`)), "a comment is not code").toBe(false);
     // KNOWN-BADS, each from the real worker file with ONE change.

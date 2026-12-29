@@ -22,6 +22,7 @@ import { validateWebhookUrl } from "./url-safety.js";
 import { hostOnly } from "./url-host.js";
 import { broadcastDashboardEvent, type DashboardEvent } from "./transport/websocket.js";
 import { deliverPinnedPost } from "./webhook-delivery.js";
+import { countDroppedAfterSave, saveBeforePush, type PushSite } from "./push-gate.js";
 
 export interface WebhookPayload {
   event: WebhookEvent;
@@ -226,6 +227,33 @@ export function fireWebhooks(
   processDueWebhookRetries();
 }
 
+/**
+ * ADR-0056 G-c2a (ruling ff85f056 point 1): wait for the save before an attempt, then give the attempt its OWN time.
+ * - A failed save: null. Nothing is sent and nothing written; the claimed row is due again when its lease ends.
+ * - A save confirmed later than claim + the barrier's deadline: null too, so an attempt never ends past
+ *   claim + deadline + timeout, which the lease (max(60 s, 2 x timeout)) is sized for.
+ * - Otherwise the attempt's deadline is NOW + timeoutMs: the wait never eats the attempt's time (a 4.9 s wait inside
+ *   the old deadline would leave 0.1 s of a 5 s timeout, and a retry would burn one of its attempts).
+ * - Ruling e799d2f3: the drops are counted under the site's fixed name (A1); the row's or hook's id (`ref`) goes only to
+ *   a debug line. A save confirmed too late is counted too, with no outage warning (A4).
+ */
+async function attemptDeadlineAfterSave(where: PushSite, ref: string, claim: string, timeoutMs: number): Promise<number | null> {
+  const gate = await saveBeforePush(where);
+  if (!gate.ok) {
+    log.debug(`[webhook] ${where} ${ref}: the save was not confirmed; nothing sent (the row is due again after its lease)`);
+    return null;
+  }
+  if (gate.deadlineMs !== null) {
+    const claimedAt = Date.parse(claim);
+    if (Date.now() > (Number.isFinite(claimedAt) ? claimedAt : 0) + gate.deadlineMs) {
+      countDroppedAfterSave(where);
+      log.debug(`[webhook] ${where} ${ref}: the save was confirmed after the claim's bound; nothing sent (the row is due again after its lease)`);
+      return null;
+    }
+  }
+  return Date.now() + timeoutMs;
+}
+
 async function deliverWebhook(
   webhookId: string,
   url: string,
@@ -235,10 +263,6 @@ async function deliverWebhook(
   deliveryId: string,
   timeoutMs: number
 ): Promise<void> {
-  // Review R1 (P2): ONE deadline for the whole first attempt, set BEFORE anything else: the DNS check, every hop and
-  // every failover attempt fit in `timeoutMs`, so the in-flight lease (max(60 s, 2 x timeout)) is a true bound.
-  const deadlineAt = Date.now() + timeoutMs;
-
   // Ruling (b): the delivery's row is written FIRST, as an already-scheduled retry (claimed while in flight): any
   // failure after this point (a DNS timeout, the POST, an outcome write that stays busy) leaves it due: at-least-once.
   // If this INSERT itself fails, NOTHING is posted (condition 1): the one remaining loss, counted and warned with a
@@ -251,6 +275,13 @@ async function deliverWebhook(
     warnWebhookFailure(`pre-log of delivery delivery_id=${deliveryId} webhook=${webhookId} (NOT posted)`, err);
     return;
   }
+
+  // ADR-0056 G-c2a (ruling ff85f056 point 1): the POST waits for the save of everything committed so far (the event's
+  // commit and this pre-log included). A failed save posts nothing and writes nothing: the row is already a claimed,
+  // scheduled retry, due again when its lease ends. Review R1 (P2)'s one deadline for the whole attempt (DNS, every hop
+  // and failover) starts once the save is confirmed, so the lease stays a true bound.
+  const deadlineAt = await attemptDeadlineAfterSave("webhook delivery", `webhook=${webhookId}`, row.claim, timeoutMs);
+  if (deadlineAt === null) return;
 
   // v2.1 Phase 4e (A): DNS-rebinding defense at fire time. Re-resolve the
   // hostname and re-run the all-IPs SSRF check. Register-time validation is
@@ -375,11 +406,14 @@ async function retryOne(
   // reclaimed the row and posted it meanwhile. A dispatch that starts after that deadline (a slow batch, a stalled
   // loop) sends nothing and writes nothing: the row is due again once its claim expires.
   const claimedAt = Date.parse(claim);
-  const deadlineAt = (Number.isFinite(claimedAt) ? claimedAt : 0) + timeoutMs;
-  if (Date.now() >= deadlineAt) {
+  if (Date.now() >= (Number.isFinite(claimedAt) ? claimedAt : 0) + timeoutMs) {
     log.debug(`[webhook-retry] log=${logId}: its claim (${claim}) is too old to start an attempt; nothing sent`);
     return;
   }
+  // ADR-0056 G-c2a (ruling ff85f056 point 1): the retry waits for the save of its row and its claim (another process's
+  // unsaved row included, through the barrier's foreign check). A failed save posts and writes nothing.
+  const deadlineAt = await attemptDeadlineAfterSave("webhook retry", `log=${logId}`, claim, timeoutMs);
+  if (deadlineAt === null) return;
   // v2.1 Phase 4e (A) + v2.2.0 Phase 4: re-validate DNS on every retry
   // (attacker-controlled nameserver could flip between attempts) AND pin
   // the TCP connection to the re-validated IP so native fetch can't

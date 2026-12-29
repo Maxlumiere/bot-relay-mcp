@@ -296,7 +296,10 @@ export async function run(argv: string[]): Promise<number> {
         structured
       );
     });
-    tx();
+    // ADR-0056 G-c2a (ruling ff85f056 point 5): the teardown is on disk before the token file is deleted (the CLI has
+    // no barrier): FULL + fullfsync, read back, else a refusal before the teardown.
+    const { withDurableCommit } = await import("../durable-cli-commit.js");
+    withDurableCommit(db, "relay recover", () => tx());
 
     // v2.6.1 — scrub the file-vault entry too. If recover ran while a stale
     // <instanceDir>/agents/<name>.token sat on disk, the next spawn would

@@ -124,6 +124,38 @@ export function runRefused(store: { onRefused?: (() => void)[] }, where: string,
 }
 
 /**
+ * ADR-0056 G-c2a (ruling ff85f056 point 6): register what runs only once this call's save is CONFIRMED (revoke's vault
+ * scrub). callTool opens the list on its own store and runs it after every wait that succeeded, also when the caller has
+ * left; never on a refusal or a cancel. Where no callTool opened one (a direct handler call, `relay test`), nothing would
+ * run it later, so it runs now: today's order.
+ */
+export function onAnswerConfirmed(where: string, fn: () => void): void {
+  const store = requestContext.getStore();
+  if (store?.onConfirmed) {
+    store.onConfirmed.push({ where, fn });
+    return;
+  }
+  runStep(where, fn);
+}
+
+/** ADR-0056 G-c2a: run what the call registered with onAnswerConfirmed, once its save is confirmed. Never throws. */
+export function runConfirmed(store: { onConfirmed?: { where: string; fn: () => void }[] }): void {
+  for (const step of (store.onConfirmed ?? []).splice(0)) runStep(step.where, step.fn);
+}
+
+function runStep(where: string, fn: () => void): void {
+  try {
+    fn();
+  } catch (err) {
+    try {
+      log.error(`[durable] ${where}: the step after the confirmed save failed: ${describeError(err)}; the answer stands`);
+    } catch {
+      /* the logger failed: the answer stands */
+    }
+  }
+}
+
+/**
  * spawn_agent's refusal BEFORE its launch (ruling 1edfabe5 Q3): the child's save was not confirmed, so it was rolled
  * back and nothing was launched. It is FINAL: callTool answers it as it is and does not gate it a second time (the
  * general text would replace the true one).
