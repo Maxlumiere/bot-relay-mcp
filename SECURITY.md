@@ -184,6 +184,12 @@ Sensitive columns are encrypted with AES-256-GCM under a keyring (v2.1 Phase 4b.
 | `tasks` | `description`, `result` | v1.7 |
 | `audit_log` | `params_json` | v1.7 |
 | `webhook_subscriptions` | `secret` | v2.1 Phase 4p |
+| `channel_messages` | `content` | v2.1.0 or earlier |
+| `webhook_delivery_log` | `payload` | the release after 4.0.0 |
+
+A `webhook_delivery_log` row written before that release keeps its payload as it was, and is read and sent as before. The 7-day purge of the delivery log deletes it: a delivered or failed row once its first attempt is 7 days old, a pending one only after its last attempt ends it. Deleting a webhook deletes its pending rows with it. A backup taken earlier still holds such a row, and a deleted row's bytes can stay in the database file until SQLite reuses its pages.
+
+A webhook delivery whose payload, or whose webhook's secret, does not open in the sending process (its key is not in that process's keyring) is not sent, and never sent unsigned in its place; the other webhooks of the event and the other deliveries of a retry batch go on. The attempt counts as failed on the normal retry ladder, with one fixed error text (no key id, no ciphertext): the delivery goes out if the key is back before its last attempt (signed when the webhook has a signing secret), and ends as failed otherwise.
 
 Ciphertext formats (both stable forever):
 - `enc:<key_id>:<iv>:<payload>` — v2 versioned. Emitted by every `encryptContent` call after v2.1 Phase 4b.3.

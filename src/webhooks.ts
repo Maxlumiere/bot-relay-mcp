@@ -12,6 +12,8 @@ import {
   claimDueWebhookRetries,
   recordWebhookRetryOutcome,
   terminateWebhookRetry,
+  UNOPENABLE_WEBHOOK_SECRET,
+  WEBHOOK_UNOPENABLE_ERROR,
   type WebhookRetryJob,
 } from "./db.js";
 import { loadConfig } from "./config.js";
@@ -219,6 +221,10 @@ export function fireWebhooks(
 
   for (const hook of webhooks) {
     log.debug(`[webhook] fire event=${event} → ${named(hook.id, hook.url)} delivery_id=${deliveryId}`);
+    if (hook.secret === UNOPENABLE_WEBHOOK_SECRET) {
+      recordUnopenableDelivery(hook.id, event, payloadStr, deliveryId, config.webhook_timeout_ms);
+      continue;
+    }
     deliverWebhook(hook.id, hook.url, hook.secret, event, payloadStr, deliveryId, config.webhook_timeout_ms).catch((err: unknown) =>
       warnWebhookFailure(`delivery delivery_id=${deliveryId} webhook=${hook.id}`, err),
     );
@@ -226,6 +232,28 @@ export function fireWebhooks(
   // v2.0 final: piggyback retry scan. CAS in claimDueWebhookRetries keeps
   // concurrent callers from double-dispatching the same job.
   processDueWebhookRetries();
+}
+
+/**
+ * A webhook whose secret this relay cannot open: NO POST (never an unsigned one in its place). Its delivery row is
+ * written as usual (the pre-log), then its first attempt is recorded as failed with WEBHOOK_UNOPENABLE_ERROR, on the
+ * normal ladder: if the key is back before the last attempt, the retry sends it signed; otherwise the row ends as
+ * failed. A pre-log that fails here is counted like the other one. Never throws.
+ */
+function recordUnopenableDelivery(webhookId: string, event: string, payloadStr: string, deliveryId: string, timeoutMs: number): void {
+  let row: { id: string; claim: string };
+  try {
+    row = prelogWebhookDelivery(webhookId, event, payloadStr, timeoutMs);
+  } catch (err) {
+    webhookPrelogFailures += 1;
+    warnWebhookFailure(`pre-log of delivery delivery_id=${deliveryId} webhook=${webhookId} (NOT posted)`, err);
+    return;
+  }
+  try {
+    recordFirstWebhookAttempt(row.id, row.claim, false, null, WEBHOOK_UNOPENABLE_ERROR);
+  } catch (err) {
+    warnWebhookFailure(`the failed attempt of delivery delivery_id=${deliveryId} webhook=${webhookId} (due again after its lease)`, err);
+  }
 }
 
 /**

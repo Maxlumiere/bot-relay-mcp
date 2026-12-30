@@ -14,7 +14,8 @@ The relay encrypts these columns when a keyring is configured:
 | `tasks` | `description`, `result` | v1.7 |
 | `audit_log` | `params_json` | v1.7 |
 | `webhook_subscriptions` | `secret` | v2.1 Phase 4p |
-| `channel_messages` | `content` | v2.0 |
+| `channel_messages` | `content` | v2.1.0 or earlier |
+| `webhook_delivery_log` | `payload` | the release after 4.0.0 |
 
 All use AES-256-GCM. Ciphertext is base64-encoded with a prefix that identifies the key used to produce it.
 
@@ -116,7 +117,7 @@ Restart the daemon. From this point on, every NEW write uses `k2`. Existing rows
 relay re-encrypt --from k1 --to k2 --yes
 ```
 
-Scans all 6 encrypted columns, decrypts rows tagged with `k1`, re-encrypts with `k2`. Resumable: if the process is interrupted, re-run the same command. An interrupted run is taken over only after 1 hour; until then a re-run skips the column that run was in and exits 3. After that it continues from the last row recorded in the `reencryption_progress` table.
+Scans all 7 encrypted columns, decrypts rows tagged with `k1`, re-encrypts with `k2`. Resumable: if the process is interrupted, re-run the same command. An interrupted run is taken over only after 1 hour; until then a re-run skips the column that run was in and exits 3. After that it continues from the last row recorded in the `reencryption_progress` table.
 
 Add `--dry-run` first to see the plan. It moves nothing, but opening the DB still runs the schema setup and the purge of expired rows:
 
@@ -132,7 +133,7 @@ relay re-encrypt --verify-clean k1
 
 Run it with the daemon's own key settings, `RELAY_ENCRYPTION_LEGACY_KEY_ID` included if the daemon has it. The first line names the DB it read: check that it is the daemon's.
 
-- **Exit 0**: no stored value needs `k1` any more, so it is safe to retire. It looks at every column of every table, not only at the 6 above.
+- **Exit 0**: no stored value needs `k1` any more, so it is safe to retire. It looks at every column of every table, not only at the 7 above.
 - **Exit 1**: not safe. The breakdown on stdout says what blocks: values or token digests still under `k1`, values in the old form whose key is unknown (these block every retirement), or `k1` being the current key.
 - **Exit 2**: no answer. The keys did not load, `k1` is not in the keyring, or there is no DB at that path. The reason is on stderr.
 

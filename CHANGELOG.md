@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### The webhook delivery log follows the encryption rule, and a value that does not open never stops the others
+
+- **Security:** with a keyring set, a webhook delivery's `payload` in `webhook_delivery_log` is now stored encrypted,
+  like the other message columns, and opened when a retry is claimed. Without a keyring, the stored bytes are the same
+  as before. `relay re-encrypt` moves the column, and SECURITY.md's table lists it, with `channel_messages.content`.
+  A row written before this release is read and sent as before, and goes away with the 7-day purge of the delivery log
+  (a pending one only after its last attempt ends it, or when its webhook is deleted); a backup taken earlier still
+  holds it.
+- **Upgrade:** with a keyring set, stop every relay process on this database, then start them all on this version.
+  Before a downgrade, let the pending deliveries end. Otherwise an older process sends the stored ciphertext as the
+  body, and that delivery then counts as delivered.
+- **Fixed:** one webhook whose secret does not open in this process (its key is not in the keyring) stopped every
+  webhook of the event. In the retry scan, which claims its rows one by one, such a secret stopped the scan: the rows
+  it had already claimed stayed claimed and unsent until their lease ended, and the rows after it were left for a later
+  scan. Now such a delivery, or one whose stored payload does not open, is not sent (never unsigned in its place), and
+  its attempt counts as failed on the normal ladder with one fixed error text, no key id and no ciphertext: it goes out
+  if the key is back before its last attempt (signed when the webhook has a signing secret), and ends as `failed`
+  otherwise. The others go on. One warning per key id per process, debug after that. A pre-log that fails for such a
+  delivery is counted in the pre-log failures.
+- **Fixed:** `list_webhooks` and the dashboard snapshot open no secret: they say only whether one is set
+  (`has_secret`). One webhook whose secret does not open made both fail, and `list_webhooks` is where the id of a
+  webhook to register again is found.
+- **Changed:** `webhook_timeout_ms` must be at most 2147483647, the largest delay a Node timer takes.
+- **Fixed:** with a keyring set, an empty value (e.g. a task completed with `result: ""`) was stored as the GCM tag
+  alone, and every later read of it threw "Malformed ciphertext" (`get_task`, and the task lists that hold it). A
+  tag-only value now opens again, rows already stored included; the tag still authenticates it, and a shorter payload
+  is still refused.
+
 ### A database file reached through a link: the side files are looked for where SQLite keeps them, on each system
 
 - **Fixed:** with the configured database file a symbolic link, SQLite keeps its `-wal`, `-shm` and `-journal` beside

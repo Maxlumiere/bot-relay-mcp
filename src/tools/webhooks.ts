@@ -79,7 +79,7 @@ export function handleListWebhooks() {
     url_host: hostOnly(w.url),
     event: w.event,
     filter: w.filter,
-    has_secret: !!w.secret,
+    has_secret: w.has_secret,
     created_at: w.created_at,
   }));
 

@@ -335,7 +335,8 @@ describe("SEC-23: restore refuses, before any mutation, an archive this keyring 
     db.closeDb();
     await db.initializeDb();
     expect(db.getMessages("beta", "all", 10, true).map((m: { content: string }) => m.content)).toEqual(["a private message body"]);
-    expect(db.listWebhooks().map((w: { secret: string | null }) => w.secret)).toEqual(["whsec-restored-secret"]);
+    // The secret through the path that opens it (the fire path's lookup): list_webhooks opens nothing.
+    expect(db.getWebhooksForEvent("message.sent", "alpha", "beta").map((w: { secret: unknown }) => w.secret)).toEqual(["whsec-restored-secret"]);
     expect(db.getAgents().map((a: { name: string }) => a.name), "the post-export agent is gone").not.toContain("after-export");
   });
 
