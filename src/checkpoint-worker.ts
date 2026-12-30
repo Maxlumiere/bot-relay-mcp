@@ -36,7 +36,7 @@ import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import { noteNativeHandleClosed, noteNativeHandleOpened, readDriverHeader, type HandleToken } from "./db-header.js";
 import { ownerLockHeldElsewhere } from "./db-owner-lock.js";
-import { sqliteSideFileBase } from "./db-real-path.js";
+import { sqliteMainFileOf } from "./db-real-path.js";
 import { isOpenNative, type CompatDatabase } from "./sqlite-compat.js";
 import { shuttingDown } from "./shutdown.js";
 import type { WorkerConfig, WorkerMessage, WorkerStats } from "./checkpoint-worker-thread.js";
@@ -100,6 +100,8 @@ export interface CheckpointWorker {
   backoffs(): readonly number[];
   /** The options in effect (the defaults, then the caller's): pins the defaults that reach a started worker. */
   config(): Readonly<CheckpointWorkerConfig>;
+  /** The -wal the worker stats, read from the daemon connection at the start (null when refused before that). */
+  walPath(): string | null;
   /**
    * Whether the daemon connection's wal_autocheckpoint is CONFIRMED: the last call that set it to a non-zero value
    * succeeded, or the last confirmed value stands. False when a restore failed: nothing confirms that anything
@@ -192,6 +194,8 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
   const statsWaiters: Array<(s: WorkerStats | null) => void> = [];
   let endWaiters: Array<() => void> = [];
   let closedFlag: Int32Array | null = null;
+  /** The -wal the worker stats (null until it is read at the start, or when the start was refused before it). */
+  let walPathKept: string | null = null;
   /** The current worker's end (its "closed", or its exit): the ONLY place its reservation is released (ruling 11e9fcb4 (1a)). */
   let endCurrent: ((reason: string) => void) | null = null;
 
@@ -245,11 +249,16 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
   // The file the DAEMON CONNECTION has open (better-sqlite3's own name for it), never a path resolved again here.
   const dbPath = (daemonDb as unknown as { name?: unknown }).name;
   if (typeof dbPath !== "string" || dbPath === "" || dbPath === ":memory:") return refuse("the daemon connection names no database file", "warn");
-  // The -wal where SQLite keeps it (G-c1a review M1; src/db-real-path.ts sqliteSideFileBase): beside the REAL file on
-  // POSIX, so through a symlinked database FILE the configured name's -wal never exists there and every tick would read
-  // an empty WAL; beside the configured name on Windows, where SQLite resolves no link. Resolved ONCE here, at the start,
-  // and kept across restarts; what the worker opens and the handle ledger's key stay the configured name.
-  const walPath = `${sqliteSideFileBase(dbPath)}-wal`;
+  // The -wal of the file the daemon connection has open, as SQLite names it (G-c1a review M1; src/db-real-path.ts
+  // sqliteMainFileOf, PRAGMA database_list): beside the REAL file on POSIX, so through a symlinked database FILE the
+  // configured name's -wal never exists there and every tick would read an empty WAL; beside the configured name on
+  // Windows, where SQLite resolves no link; never another file's when the configured link was moved after the open.
+  // Read ONCE here, at the start, and kept across restarts; what the worker opens and the handle ledger's key stay the
+  // configured name.
+  const mainFile = sqliteMainFileOf(daemonDb as unknown as Parameters<typeof sqliteMainFileOf>[0]);
+  if (mainFile === null) return refuse("the daemon connection names no database file (PRAGMA database_list)", "warn");
+  const walPath = `${mainFile}-wal`;
+  walPathKept = walPath;
   let header: ReturnType<typeof readDriverHeader>;
   try {
     header = readDriverHeader(dbPath); // the daemon holds the file natively: answered by its PRAGMA, never an fs read
@@ -420,6 +429,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
       lastStarvedAt: () => (reports.length ? reports[reports.length - 1].at : null),
       launches: () => launched,
       backoffs: () => scheduled,
+      walPath: () => walPathKept,
       config: () => ({ tickMs: cfg.tickMs, thresholdPages: cfg.thresholdPages, starveBytes: cfg.starveBytes, starveAttempts: cfg.starveAttempts, backoffMs: cfg.backoffMs, backoffCapMs: cfg.backoffCapMs, hangMs: cfg.hangMs, syncStopMs: cfg.syncStopMs }),
       autocheckpointConfirmed: () => confirmed,
       mainThreadCheckpoints: () => mainCheckpoints,

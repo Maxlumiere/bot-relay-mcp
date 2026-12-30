@@ -1387,7 +1387,7 @@ describe("G-c1a M1: the worker stats the -wal beside the database file's REAL pa
     expect(r.backfills, `a WAL past T through a symlinked file was never checkpointed: ${r.stats}`).toBeGreaterThanOrEqual(1);
   });
 
-  it.runIf(!UNIX)("Windows: a database FILE link with a WAL past T → the worker checkpoints it (the -wal is beside the LINK there; base: it looked beside the real file and read an empty WAL)", async (ctx) => {
+  it.runIf(!UNIX)("Windows, a database FILE link with a WAL past T → the worker checkpoints it (the -wal is beside the LINK there; base: it looked beside the real file and read an empty WAL)", async (ctx) => {
     let linked = true;
     const { db, real, configured } = linkedDb((dir, real) => {
       const link = path.join(dir, "alias", "relay.db");

@@ -22,7 +22,7 @@
  * wasm: nothing here applies (its write-back is its own durability, rev 3 §2.1): the process barrier resolves at once.
  */
 import { getDbPath, registerBeforeCloseDb } from "./db.js";
-import { realDbPath, sqliteSideFileBase } from "./db-real-path.js";
+import { realDbPath, sqliteMainFileOf, sqliteSideFileBase } from "./db-real-path.js";
 import { driverOf, type CompatDatabase } from "./sqlite-compat.js";
 import { installCommitAccounting, type CommitAccounting } from "./commit-accounting.js";
 import { DurabilityBarrier, getProcessBarrier, setProcessBarrier, walSyncPrimitive, type WalPrimitiveOptions } from "./durable-barrier.js";
@@ -48,11 +48,9 @@ export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean
   // PR-G follow-up d: a latch a previous run (of any server process on this DB) left is read once, here; the daemon
   // starts anyway, and only the operator removes the marker.
   // G-c1 (ruling 28 Dec 00:17): resolved once, here. The marker is named after the DB file's REAL path, whatever
-  // spelling the configuration uses. The barrier syncs the -wal where SQLite keeps it (sqliteSideFileBase): beside the
-  // real file on POSIX, beside the configured name on Windows (no link resolves there).
+  // spelling the configuration uses.
   const configured = getDbPath();
   const dbPath = realDbPath(configured);
-  const walBase = sqliteSideFileBase(configured);
   readDurabilityMarkerAtBoot(dbPath);
   if (driverOf(db) !== "native") {
     const barrier = new DurabilityBarrier({ commitSeq: () => 0, inTransaction: () => false, primitive: null });
@@ -61,6 +59,11 @@ export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean
     // Only if it is still this one: an older barrier's stop() never clears its successor.
     return { barrier, accounting: null, pragmas: null, stop: async () => (getProcessBarrier() === barrier ? setProcessBarrier(null) : undefined) };
   }
+  // The barrier syncs the -wal of the file THIS connection has open, as SQLite names it (PRAGMA database_list, read
+  // once, here): beside the real file on POSIX, beside the configured name on Windows (no link resolves there), and
+  // never another file's when the configured link was moved after the open. A connection that names none: where
+  // SQLite would keep it for the configured path (sqliteSideFileBase); a missing -wal there fails closed.
+  const walBase = sqliteMainFileOf(db as unknown as Parameters<typeof sqliteMainFileOf>[0]) ?? sqliteSideFileBase(configured);
   db.pragma("synchronous = NORMAL");
   db.pragma("fullfsync = 1");
   db.pragma("checkpoint_fullfsync = 1");

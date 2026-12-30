@@ -42,6 +42,9 @@ const { durabilityEarlierFailure } = await import("../src/durability-marker.js")
 const { log } = await import("../src/logger.js");
 const doctor = (await import("../src/cli/doctor.js")) as Record<string, any>;
 const { openRelayDbIfWritten } = await import("../src/doorbell-run.js");
+const { startCheckpointWorker } = await import("../src/checkpoint-worker.js");
+const BetterSqlite = (await import("better-sqlite3")).default;
+const DIST_WORKER = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "dist", "checkpoint-worker-thread.js");
 
 const UNIX = process.platform !== "win32";
 const cleanups: (() => unknown)[] = [];
@@ -194,6 +197,112 @@ describe.skipIf(!UNIX)("the doorbell's open looks for the WAL sidecars beside th
     });
     expect(r).toMatch(/^waiting: the relay DB path now resolves to another file/);
   });
+
+  it("the link resolved ONCE: moved between two resolutions, the doorbell never opens one DB on another's sidecars (base: it resolved twice and opened A on B's)", async () => {
+    // A (the real DB) has no sidecars: no writer holds it. B has both: a writer holds it.
+    layout();
+    const other = path.join(ROOT, "other", "relay.db");
+    fs.mkdirSync(path.dirname(other), { recursive: true });
+    const writer = new BetterSqlite(other);
+    cleanups.push(() => writer.close());
+    writer.pragma("journal_mode = WAL");
+    writer.exec("CREATE TABLE IF NOT EXISTS b (x)");
+    writer.prepare("INSERT INTO b VALUES (1)").run();
+    expect([fs.existsSync(`${REAL}-wal`), fs.existsSync(`${other}-wal`), fs.existsSync(`${other}-shm`)], "precondition").toEqual([false, true, true]);
+    // The link resolves to A at the first resolution, is then moved to B; a second resolution would see B, and the
+    // next swaps it back to A before the open.
+    const orig = fs.realpathSync.native;
+    let n = 0;
+    const spy = vi.spyOn(fs.realpathSync, "native").mockImplementation(((p: fs.PathLike, o?: unknown) => {
+      const out = orig(p, o as never);
+      if (String(p) === FILE_LINK) {
+        n += 1;
+        fs.unlinkSync(FILE_LINK);
+        fs.symlinkSync(n === 1 ? other : REAL, FILE_LINK);
+      }
+      return out;
+    }) as typeof fs.realpathSync.native);
+    cleanups.push(() => spy.mockRestore());
+    const r = await openRelayDbIfWritten(FILE_LINK);
+    if ("db" in r) r.db.close();
+    expect("db" in r ? "opened" : `waiting: ${r.waiting}`).toMatch(/^waiting: the relay DB has no -wal and -shm yet/);
+  });
+});
+
+/**
+ * Started by a link to A whose target then moves to B (which has its own -wal): the WAL sync and the checkpoint worker
+ * take the -wal of the file the daemon connection HAS OPEN (PRAGMA database_list, read once at the start), never the
+ * one the configured link names now. Where the system can make the link (a runner that cannot reports a gap).
+ */
+describe("a link moved after the open: the barrier and the worker keep the open file's -wal", () => {
+  it("RED: open by a link to A, point it at B, start both: they use A's -wal (base: the barrier synced B's)", async (ctx) => {
+    vi.spyOn(log, "info").mockImplementation(() => undefined);
+    vi.spyOn(log, "warn").mockImplementation(() => undefined);
+    cleanups.push(() => vi.restoreAllMocks());
+    fs.mkdirSync(REAL_DIR, { recursive: true });
+    fs.mkdirSync(path.dirname(FILE_LINK), { recursive: true });
+    process.env.RELAY_DB_PATH = REAL;
+    dbm.getDb();
+    dbm.closeDb();
+    try {
+      fs.symlinkSync(REAL, FILE_LINK, "file");
+    } catch (err) {
+      reportCoverageGap("durable-real-db-path (a moved link)", `this runner cannot make a file link: ${(err as NodeJS.ErrnoException).code}`, "a runner with the symlink privilege or developer mode");
+      return ctx.skip();
+    }
+    process.env.RELAY_DB_PATH = FILE_LINK;
+    const db = dbm.getDb() as any;
+    db.exec("CREATE TABLE IF NOT EXISTS real_path_rows (x)");
+    db.prepare("INSERT INTO real_path_rows VALUES (1)").run();
+    const aWal = `${(db.prepare("PRAGMA database_list").all() as { name: string; file: string }[]).find((r) => r.name === "main")!.file}-wal`;
+    expect(fs.existsSync(aWal), `A's -wal at ${aWal}`).toBe(true);
+    // B, with its own -wal, held by a writer; then the configured link is pointed at B.
+    const other = path.join(ROOT, "other", "relay.db");
+    fs.mkdirSync(path.dirname(other), { recursive: true });
+    const writer = new BetterSqlite(other);
+    cleanups.push(() => writer.close());
+    writer.pragma("journal_mode = WAL");
+    writer.exec("CREATE TABLE IF NOT EXISTS b (x)");
+    writer.prepare("INSERT INTO b VALUES (1)").run();
+    fs.unlinkSync(FILE_LINK);
+    fs.symlinkSync(other, FILE_LINK, "file");
+    const bWal = process.platform === "win32" ? `${other}-wal` : `${fs.realpathSync(other)}-wal`;
+    expect(fs.existsSync(bWal), `B's -wal at ${bWal}`).toBe(true);
+
+    // The -wal names the barrier resolves before its open (src/durable-barrier.ts memberRealpath): recorded, the call
+    // itself unchanged (`.native` kept for realDbPath). Its open is left alone: the suite's fs guard polices it.
+    const opened: string[] = [];
+    const origReal = fs.realpathSync;
+    (fs as { realpathSync: unknown }).realpathSync = Object.assign(
+      (p: fs.PathLike, o?: unknown) => {
+        if (String(p).endsWith("-wal")) opened.push(String(p));
+        return origReal(p, o as never);
+      },
+      { native: origReal.native },
+    );
+    cleanups.push(() => {
+      (fs as { realpathSync: unknown }).realpathSync = origReal;
+    });
+    const d = startDaemonDurability(db);
+    cleanups.push(() => d.stop(1_000));
+    db.prepare("INSERT INTO real_path_rows VALUES (2)").run();
+    const seq = d.accounting!.commitSeq();
+    const r = await Promise.race([
+      d.barrier.durable(seq).then(
+        () => "durable",
+        (e: { code?: string }) => `refused: ${e.code}`,
+      ),
+      sleep(10_000).then(() => "not durable within 10 s"),
+    ]);
+    const same = (a: string, b: string) => fs.statSync(a).ino === fs.statSync(b).ino && fs.statSync(a).dev === fs.statSync(b).dev;
+    expect(opened.length, "the barrier opened a -wal").toBeGreaterThan(0);
+    expect(opened.map((p) => (same(p, aWal) ? "A's -wal" : same(p, bWal) ? "B's -wal" : p)), "the -wal the barrier synced").toEqual(opened.map(() => "A's -wal"));
+    expect(r).toBe("durable");
+
+    const w = startCheckpointWorker(db, { workerUrl: DIST_WORKER, tickMs: 20, thresholdPages: 8, backoffMs: 60_000 });
+    cleanups.push(() => w.stop());
+    expect(w.walPath(), "the worker's -wal").toBe(aWal);
+  }, 30_000);
 });
 
 /**

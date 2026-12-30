@@ -7,10 +7,15 @@
 - **Fixed:** with the configured database file a symbolic link, SQLite keeps its `-wal`, `-shm` and `-journal` beside
   the REAL file on Linux and macOS (it resolves the link), and beside the LINK on Windows (it resolves no link there).
   The WAL sync, the checkpoint worker, the doorbell (with `relay doorbell status` and `relay watch --until-wake`) and
-  the boot's privacy step for a linked file looked beside the real file on every system. On Windows that meant: the WAL
-  sync found no `-wal`, so no save was ever confirmed; the checkpoint worker read the WAL as empty and never
-  checkpointed; the doorbell waited for a writer forever. They now look where SQLite keeps the files on each system.
-  The durability file keeps the database file's real path on every system, as `relay doctor` does.
+  the boot's privacy step for a linked file looked beside the real file on every system. On Windows, when no side
+  files lay beside the real file (no other program had opened it by that name), that meant: the WAL sync found no
+  `-wal`, so no save was ever confirmed; the checkpoint worker read the WAL as empty and never checkpointed; the
+  doorbell waited for a writer forever. Now the WAL sync and the checkpoint worker take the `-wal` of the file their
+  connection has open, as SQLite names it, read once at their start: never another file's, even when the configured
+  link is moved later. The doorbell and the privacy step, which hold no connection, look where SQLite keeps the files
+  on each system; the doorbell resolves the link once. The durability file keeps the database file's real path on
+  every system, as `relay doctor` does. A known limit on Windows: for a configured name that ends in a dot or a space,
+  the doorbell and the privacy step look under that name while SQLite drops the dot or space.
 - **Fixed:** before the wasm driver reads a database file (a backup, or an owned-wasm open), it refuses when a `-wal`,
   `-shm` or `-journal` file is beside it, because it reads only the main file. With the configured database file a
   symbolic link, those files may be beside either name (the real file's on Linux and macOS, the link's on Windows, and
@@ -26,9 +31,9 @@
   link into another folder, on Linux and macOS SQLite keeps them beside the real file, in a folder that was never
   narrowed or reported: side files left at a wider mode by an unclean stop stayed so on the next boot, and the relay
   said nothing. On Windows SQLite keeps them beside the link, in the configured folder. Now, only in that layout, after
-  the schema setup, once per boot and for the side files that exist then, the boot sets each `-wal` and `-shm` to 0600
-  (an owner-only ACL on Windows) where SQLite keeps it, and reports them and the real file's folder (which holds the
-  main file on every system) as DEGRADED when they are not private. Side files made later in the process's life are
+  the schema setup, once per boot and for the side files that exist then, the boot tries to set each `-wal` and `-shm`
+  to 0600 (an owner-only ACL on Windows) where SQLite keeps it, and reports them and the real file's folder (which
+  holds the main file on every system) as DEGRADED when they are not private, including when that setting failed. Side files made later in the process's life are
   not narrowed again until the next boot. The relay never changes that folder: it is the user's. The normal layout
   makes no extra restriction or privacy check.
 

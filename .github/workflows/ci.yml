@@ -556,13 +556,21 @@ jobs:
 
       # A database FILE reached through a file link: SQLite on Windows resolves no link, so its -wal and -shm lie beside
       # the LINK. Where the relay looks for them is pinned to SQLite's own name for the file, and the WAL sync, the
-      # doorbell and the checkpoint worker are run through a link. ONE command per step (pwsh reports only the last one).
+      # doorbell and the checkpoint worker are run through a link. ONE command per step (pwsh reports only the last one),
+      # and each run is followed by a step that fails unless its Windows rows PASSED (not skipped as a coverage gap, not
+      # filtered away by -t, not renamed).
       - name: A database file link, its side files where SQLite keeps them (Windows)
         if: ${{ !cancelled() }}
-        run: npx vitest run tests/sqlite-side-file-base.test.ts tests/durable-real-db-path.test.ts --reporter=verbose
+        run: npx vitest run tests/sqlite-side-file-base.test.ts tests/durable-real-db-path.test.ts --reporter=verbose --reporter=json --outputFile.json=side-files-win.json
+      - name: A database file link, its side files - the Windows rows PASSED
+        if: ${{ !cancelled() }}
+        run: node tools/ci/require-rows-passed.mjs side-files-win.json "without a link, it equals PRAGMA database_list" "through a FILE link, it equals PRAGMA database_list" "KNOWN-BAD, through a FILE link, the other system's rule" "a commit through the link becomes durable" "the doorbell, with a writer holding the DB through the link" "open by a link to A, point it at B"
       - name: A database file link, the checkpoint worker (Windows)
         if: ${{ !cancelled() }}
-        run: npx vitest run tests/checkpoint-worker.test.ts -t "Windows. a database FILE link" --reporter=verbose
+        run: npx vitest run tests/checkpoint-worker.test.ts -t "Windows. a database FILE link" --reporter=verbose --reporter=json --outputFile.json=ckpt-link-win.json
+      - name: A database file link, the checkpoint worker - the Windows row PASSED
+        if: ${{ !cancelled() }}
+        run: node tools/ci/require-rows-passed.mjs ckpt-link-win.json "Windows, a database FILE link with a WAL past T"
 
       # SEC-24 (the HTTP request body's structural bound), Windows parity: its black-box test runs the built daemon in a
       # child process, and a child's ESM import of an absolute path needs a file:// URL on Windows. Seen in the release

@@ -58,7 +58,7 @@ function fileLink(name: string): { real: string; link: string } | null {
 }
 
 describe("sqliteSideFileBase is where SQLite itself puts the side files", () => {
-  it("without a link: it equals PRAGMA database_list's file for main, and the -wal is beside it", () => {
+  it("without a link, it equals PRAGMA database_list's file for main, and the -wal is beside it", () => {
     const p = path.join(ROOT, "plain", "relay.db");
     fs.mkdirSync(path.dirname(p), { recursive: true });
     const s = sqliteMainFile(p);
@@ -66,7 +66,7 @@ describe("sqliteSideFileBase is where SQLite itself puts the side files", () => 
     expect(s.wal, `-wal beside ${s.file}`).toBe(true);
   });
 
-  it("through a FILE link: it equals PRAGMA database_list's file for main, and the -wal is beside it", (ctx) => {
+  it("through a FILE link, it equals PRAGMA database_list's file for main, and the -wal is beside it", (ctx) => {
     const l = fileLink("linked");
     if (!l) return ctx.skip();
     const s = sqliteMainFile(l.link);
@@ -75,7 +75,7 @@ describe("sqliteSideFileBase is where SQLite itself puts the side files", () => 
     expect(s.wal, `-wal beside ${s.file}`).toBe(true);
   });
 
-  it("KNOWN-BAD: through a FILE link, the other system's rule differs from what SQLite names", (ctx) => {
+  it("KNOWN-BAD, through a FILE link, the other system's rule differs from what SQLite names", (ctx) => {
     const l = fileLink("known-bad");
     if (!l) return ctx.skip();
     const s = sqliteMainFile(l.link);
