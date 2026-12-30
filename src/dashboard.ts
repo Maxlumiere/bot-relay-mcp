@@ -232,8 +232,8 @@ export function snapshotApi(req: Request, res: Response): Promise<void> {
     });
     const webhooks = listWebhooks().map((w) =>
       authed
-        ? { id: w.id, url: w.url, event: w.event, filter: w.filter, has_secret: !!w.secret, created_at: w.created_at }
-        : { id: w.id, url_host: hostOnly(w.url), event: w.event, has_secret: !!w.secret, created_at: w.created_at },
+        ? { id: w.id, url: w.url, event: w.event, filter: w.filter, has_secret: w.has_secret, created_at: w.created_at }
+        : { id: w.id, url_host: hostOnly(w.url), event: w.event, has_secret: w.has_secret, created_at: w.created_at },
     );
 
     const messages = db

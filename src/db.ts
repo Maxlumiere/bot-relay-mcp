@@ -833,7 +833,8 @@ function initSchema(db: CompatDatabase): void {
     --   to_key_id       Destination key_id (typically keyring.current).
     --   table_name      One of the encrypted-column tables:
     --                   messages | tasks_description | tasks_result |
-    --                   audit_log | webhook_subscriptions. Note the
+    --                   audit_log | webhook_subscriptions |
+    --                   channel_messages | webhook_delivery_log_payload. Note the
     --                   per-column split for tasks — the tool tracks each
     --                   encrypted column independently so a mid-run abort
     --                   can resume column-by-column, not row-by-row across
@@ -9720,12 +9721,18 @@ export function registerWebhook(
   };
 }
 
-export function listWebhooks(): WebhookRecord[] {
+/** A webhook as list_webhooks and the dashboard show it: whether it has a signing secret, never the secret. */
+export type WebhookListing = Omit<WebhookRecord, "secret"> & { has_secret: boolean };
+
+/**
+ * Every webhook, newest first. It opens NOTHING: a secret this relay holds no key for must not stop the list (it is
+ * where the id of a webhook to register again is found). Its callers need only whether a secret is set; the fire path
+ * opens secrets through getWebhooksForEvent.
+ */
+export function listWebhooks(): WebhookListing[] {
   const db = getDb();
   const rows = db.prepare("SELECT * FROM webhook_subscriptions ORDER BY created_at DESC").all() as WebhookRecord[];
-  // v2.1 Phase 4p: decrypt secret at the db.ts boundary so every caller
-  // gets plaintext regardless of at-rest state.
-  return rows.map((r) => ({ ...r, secret: r.secret ? decryptContent(r.secret) : null }));
+  return rows.map(({ secret, ...r }) => ({ ...r, has_secret: !!secret }));
 }
 
 export function deleteWebhook(webhookId: string): boolean {
@@ -9739,7 +9746,56 @@ export function deleteWebhook(webhookId: string): boolean {
   })();
 }
 
-export function getWebhooksForEvent(event: string, fromAgent: string, toAgent: string): WebhookRecord[] {
+/**
+ * The secret of a webhook that this relay holds no key to open. It is never given back as `secret: null` (that means
+ * "unsigned"): the type makes the caller handle it before it can deliver anything.
+ */
+export const UNOPENABLE_WEBHOOK_SECRET: unique symbol = Symbol("unopenable webhook secret");
+export type WebhookForEvent = Omit<WebhookRecord, "secret"> & { secret: string | null | typeof UNOPENABLE_WEBHOOK_SECRET };
+
+/**
+ * The error of a delivery attempt that was not made because a stored value (the delivery's payload, or its webhook's
+ * secret) does not open here. One text for the fire path and the retry claim; no key id and no ciphertext in it, and
+ * redactErrorMessage leaves it as it is. The attempt counts on the normal ladder: if the key comes back before the
+ * last attempt, the delivery goes out signed; otherwise the row ends as failed.
+ */
+export const WEBHOOK_UNOPENABLE_ERROR =
+  "not sent: this relay holds no key that opens this delivery or its webhook's secret. Restore the key and restart the relay. If the key is gone, register the webhook again with a new secret.";
+
+const unopenableWebhookKeyIdsWarned = new Set<string>();
+/** One warning per key id per process (its id and why, never the value), debug after that. */
+function noteUnopenableWebhookValue(what: string, stored: string): void {
+  let keyId = "(none)";
+  let reason = "malformed";
+  try {
+    const c = classifyStored(stored);
+    if (c.kind !== "plaintext") {
+      keyId = c.keyId;
+      reason = c.kind === "unverifiable" ? c.reason : "decrypt_failed";
+    }
+  } catch {
+    /* the classification itself failed: the defaults stand */
+  }
+  const line = `[webhook] ${what} cannot be opened (key id "${keyId}", ${reason}): not sent, counted as a failed attempt`;
+  if (unopenableWebhookKeyIdsWarned.has(keyId)) {
+    log.debug(line);
+  } else {
+    unopenableWebhookKeyIdsWarned.add(keyId);
+    log.warn(line);
+  }
+}
+
+/** Opens a stored value, or notes it (noteUnopenableWebhookValue) and gives back `undefined`. */
+function openWebhookValue(what: string, stored: string): string | undefined {
+  try {
+    return decryptContent(stored) ?? undefined;
+  } catch {
+    noteUnopenableWebhookValue(what, stored);
+    return undefined;
+  }
+}
+
+export function getWebhooksForEvent(event: string, fromAgent: string, toAgent: string): WebhookForEvent[] {
   const db = getDb();
   const hooks = db.prepare(
     "SELECT * FROM webhook_subscriptions WHERE event = ? OR event = '*'"
@@ -9751,8 +9807,13 @@ export function getWebhooksForEvent(event: string, fromAgent: string, toAgent: s
       return h.filter === fromAgent || h.filter === toAgent;
     })
     // v2.1 Phase 4p: decrypt secret before the row exits db.ts so HMAC
-    // signing in src/webhooks.ts sees plaintext.
-    .map((h) => ({ ...h, secret: h.secret ? decryptContent(h.secret) : null }));
+    // signing in src/webhooks.ts sees plaintext. A secret that does not open is given back as its marker, so one such
+    // webhook never stops the others of the event.
+    .map((h): WebhookForEvent => {
+      if (!h.secret) return { ...h, secret: null };
+      const secret = openWebhookValue(`the secret of webhook ${h.id}`, h.secret);
+      return { ...h, secret: secret === undefined ? UNOPENABLE_WEBHOOK_SECRET : secret };
+    });
 }
 
 /**
@@ -9805,7 +9866,8 @@ export function webhookInFlightLeaseMs(timeoutMs: number): number {
  * the in-flight lease, and claimed until then). Whatever happens after the POST (the process dies, an outcome write
  * fails), the row stays due, so the delivery is retried: at-least-once (receivers dedupe on delivery_id). An
  * unrecorded success is re-sent at most once more. Returns the row id and its claim token (the claimed_at it wrote:
- * the outcome must present it). Throws when the INSERT fails (the caller must then NOT POST).
+ * the outcome must present it). Throws when the INSERT fails (the caller must then NOT POST). The payload is stored
+ * through encryptContent, like the other message columns, and opened at the retry claim.
  */
 export function prelogWebhookDelivery(webhookId: string, event: string, payload: string, timeoutMs: number): { id: string; claim: string } {
   const db = getDb();
@@ -9816,7 +9878,7 @@ export function prelogWebhookDelivery(webhookId: string, event: string, payload:
     `INSERT INTO webhook_delivery_log
        (id, webhook_id, event, payload, status_code, error, attempted_at, retry_count, next_retry_at, terminal_status, claimed_at, claim_expires_at)
      VALUES (?, ?, ?, ?, NULL, NULL, ?, 1, ?, NULL, ?, ?)`
-  ).run(id, webhookId, event, payload, at, until, at, until);
+  ).run(id, webhookId, event, encryptContent(payload), at, until, at, until);
   return { id, claim: at };
 }
 
@@ -9861,7 +9923,8 @@ const WEBHOOK_RETRY_BACKOFF_SECONDS = [60, 300, 900];
 
 /**
  * Record a failed initial delivery so it will be retried later. Call this
- * from the webhook dispatcher when the first POST fails.
+ * from the webhook dispatcher when the first POST fails. The payload is stored through encryptContent, as the pre-log
+ * stores it.
  */
 export function scheduleWebhookRetry(webhookId: string, event: string, payload: string, initialError: string): void {
   const db = getDb();
@@ -9872,7 +9935,7 @@ export function scheduleWebhookRetry(webhookId: string, event: string, payload: 
     `INSERT INTO webhook_delivery_log
        (id, webhook_id, event, payload, status_code, error, attempted_at, retry_count, next_retry_at, terminal_status)
      VALUES (?, ?, ?, ?, NULL, ?, ?, 1, ?, NULL)`
-  ).run(id, webhookId, event, payload, redactErrorMessage(initialError), now(), nextAt);
+  ).run(id, webhookId, event, encryptContent(payload), redactErrorMessage(initialError), now(), nextAt);
 }
 
 /**
@@ -9955,16 +10018,24 @@ export function claimDueWebhookRetries(timeoutMs?: number): WebhookRetryJob[] {
   const claimed: WebhookRetryJob[] = [];
   for (const c of candidates) {
     const r = casClaim.run(nowIso, leaseExpiresAt, c.log_id, nowIso, nowIso);
-    if (r.changes === 1) {
-      // v2.1 Phase 4p: decrypt secret before handing the job to retryOne
-      // so HMAC signing sees plaintext regardless of at-rest encryption.
-      const jobWithPlaintextSecret: WebhookRetryJob = {
-        ...c,
-        secret: c.secret ? decryptContent(c.secret) : null,
-        claim_token: nowIso,
-      };
-      claimed.push(jobWithPlaintextSecret);
+    if (r.changes !== 1) continue;
+    // v2.1 Phase 4p: decrypt secret (and the payload) before handing the job to retryOne so HMAC signing and the body
+    // see plaintext regardless of at-rest encryption. A row whose secret or payload does not open here is a FAILED
+    // ATTEMPT on the normal ladder, recorded under this claim: it is not returned, never posted, and the other rows go
+    // on. If that write fails too, the row stays claimed until its lease ends, and the loop still goes on.
+    const secret = c.secret ? openWebhookValue(`the secret of webhook ${c.webhook_id} (delivery row ${c.log_id})`, c.secret) : null;
+    const payload = secret === undefined ? undefined : openWebhookValue(`the payload of delivery row ${c.log_id}`, c.payload);
+    if (secret === undefined || payload === undefined) {
+      try {
+        recordWebhookRetryOutcome(c.log_id, false, null, WEBHOOK_UNOPENABLE_ERROR, nowIso);
+      } catch (err) {
+        log.warn(
+          `[webhook-retry] the failed attempt of delivery row ${c.log_id} could not be recorded (${err instanceof Error ? err.message : String(err)}): it stays claimed until its lease ends`
+        );
+      }
+      continue;
     }
+    claimed.push({ ...c, secret, payload, claim_token: nowIso });
   }
   return claimed;
 }

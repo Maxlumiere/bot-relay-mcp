@@ -357,8 +357,9 @@ export function validateConfigAndEnv(config: RelayConfig): void {
   }
 
   // Webhook timeout
-  if (!Number.isInteger(config.webhook_timeout_ms) || config.webhook_timeout_ms < 1) {
-    errors.push(`webhook_timeout_ms must be a positive integer (got ${config.webhook_timeout_ms})`);
+  // Upper bound: 2147483647, the largest delay a Node timer takes (a larger one fires at once).
+  if (!Number.isInteger(config.webhook_timeout_ms) || config.webhook_timeout_ms < 1 || config.webhook_timeout_ms > 2147483647) {
+    errors.push(`webhook_timeout_ms must be an integer in [1, 2147483647] (got ${config.webhook_timeout_ms})`);
   }
 
   // HTTP secret — if set, must be at least 32 chars (security floor)

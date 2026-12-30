@@ -50,6 +50,7 @@ const TARGETS: ColumnTarget[] = [
   { table: "audit_log", col: "params_json", pkCol: "id", progressTableName: "audit_log" },
   { table: "webhook_subscriptions", col: "secret", pkCol: "id", progressTableName: "webhook_subscriptions" },
   { table: "channel_messages", col: "content", pkCol: "id", progressTableName: "channel_messages" },
+  { table: "webhook_delivery_log", col: "payload", pkCol: "id", progressTableName: "webhook_delivery_log_payload" },
 ];
 
 interface Args {

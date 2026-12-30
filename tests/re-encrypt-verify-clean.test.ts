@@ -483,4 +483,34 @@ describe("re-encrypt then --verify-clean: a key it calls safe can really be remo
       expect(read("webhook_subscriptions", "secret")).toEqual(["the secret"]);
     });
   });
+
+  it("a webhook delivery's payload under the old key: NOT clean before the run, moved by it, then SAFE, and it still reads", async () => {
+    await useKeys({ RELAY_ENCRYPTION_KEYRING: ring("old1", { old1: OLD }) });
+    const { encryptContent } = await import("../src/encryption.js");
+    await onDb((m) =>
+      m
+        .getDb()
+        .prepare(
+          "INSERT INTO webhook_delivery_log (id, webhook_id, event, payload, status_code, error, attempted_at, retry_count, next_retry_at, terminal_status) VALUES ('d1', 'w1', 'message.sent', ?, 200, NULL, ?, 1, NULL, 'delivered')"
+        )
+        .run(encryptContent('{"the":"delivery"}'), new Date().toISOString())
+    );
+    const before = verify("old1", { RELAY_ENCRYPTION_KEYRING: BOTH });
+    expect(before.stdout, before.stderr).toMatch(/webhook_delivery_log\.payload: 1[\s\S]*Retirement UNSAFE\./);
+    expect(before.status).toBe(1);
+
+    const moved = relay(["re-encrypt", "--from", "old1", "--to", "new1", "--yes"], { RELAY_ENCRYPTION_KEYRING: BOTH });
+    expect(moved.status, moved.stdout + moved.stderr).toBe(0);
+    const after = verify("old1", { RELAY_ENCRYPTION_KEYRING: BOTH });
+    expect(after.stdout, after.stderr).toMatch(/TOTAL: 0\. Retirement SAFE\./);
+    expect(after.status).toBe(0);
+
+    await useKeys({ RELAY_ENCRYPTION_KEYRING: ring("new1", { new1: NEW }) });
+    const { decryptContent } = await import("../src/encryption.js");
+    await onDb((m) => {
+      const { payload } = m.getDb().prepare("SELECT payload FROM webhook_delivery_log WHERE id = 'd1'").get() as { payload: string };
+      expect(payload.startsWith("enc:new1:")).toBe(true);
+      expect(decryptContent(payload)).toBe('{"the":"delivery"}');
+    });
+  });
 });

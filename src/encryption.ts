@@ -8,7 +8,8 @@
  * sensitive content fields at rest.
  *
  * Scope: messages.content, tasks.description, tasks.result,
- * audit_log.params_json, webhook_subscriptions.secret (Phase 4p).
+ * audit_log.params_json, webhook_subscriptions.secret (Phase 4p),
+ * channel_messages.content, webhook_delivery_log.payload.
  * NOT scope: agent names, tool names, timestamps, priorities, statuses.
  *
  * Storage formats (both recognized forever):
@@ -399,8 +400,11 @@ function splitEnvelope(stored: string): Envelope | { malformed: string } | null 
   return { keyId, iv: Buffer.from(rest.slice(0, sep), "base64"), payload: Buffer.from(rest.slice(sep + 1), "base64") };
 }
 
-/** The lengths decryption needs: a 12-byte IV, and a payload longer than the GCM tag. */
-const lengthsFit = (e: Envelope): boolean => e.iv.length === IV_LEN && e.payload.length > TAG_LEN;
+/**
+ * The lengths decryption needs: a 12-byte IV, and a payload that holds at least the GCM tag. An empty value encrypts to
+ * the tag alone (no ciphertext bytes), and must open again; the tag still authenticates it.
+ */
+const lengthsFit = (e: Envelope): boolean => e.iv.length === IV_LEN && e.payload.length >= TAG_LEN;
 
 /**
  * SEC-23: THE classifier of a stored value (one module: backup's secret count, restore's staged scan and its
