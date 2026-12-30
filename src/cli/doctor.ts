@@ -18,6 +18,7 @@ import { resolveInstance, configPathFor } from "../instance.js";
 import { withDeadline } from "../http-deadline.js";
 import { durabilityAdvice, durabilityMarkerPath, readDurabilityMarker } from "../durability-marker.js";
 import { realDbPath } from "../db-real-path.js";
+import { isLoopbackIp } from "../host-class.js";
 import { RelayClientError as RelayClientErrorClass } from "./relay-client.js";
 
 type Status = "PASS" | "WARN" | "FAIL";
@@ -386,12 +387,17 @@ async function checkDiskSpace(p: string): Promise<CheckResult> {
 
 /**
  * ADR-0056 §2.4 (ruling 11e9fcb4 (3)): the daemon's /health `checkpoints` field, judged. Only "worker", or no field (an
- * older daemon), PASSes. "starved" (a reader pins the WAL) and "main-thread" (the worker is not running: each
- * checkpoint's fsync stalls the daemon's loop again) WARN. "none" FAILs: nothing checkpoints, so the WAL grows without
- * bound. Any other value WARNs (a field this doctor does not know).
+ * older daemon), PASSes, and "main-thread" from a Windows daemon on this machine (below). "starved" (a reader pins the
+ * WAL) and "main-thread" (the worker is not running: each checkpoint's fsync stalls the daemon's loop again) WARN.
+ * "none" FAILs: nothing checkpoints, so the WAL grows without bound. Any other value WARNs (a field this doctor does
+ * not know).
+ * `local`: the daemon is on THIS machine, and the system it runs on. On Windows the checkpoint worker is not started in
+ * this version, so "main-thread" there PASSes, with that note. A remote relay's "main-thread" stays a WARN (this doctor
+ * does not know that machine's system), and "starved", "none" and unknown values are judged as above everywhere.
  */
-export function checkpointsVerdict(cp: unknown): { status: Status; note: string } {
+export function checkpointsVerdict(cp: unknown, local?: { platform: NodeJS.Platform }): { status: Status; note: string } {
   if (cp === undefined || cp === "worker") return { status: "PASS", note: "" };
+  if (cp === "main-thread" && local?.platform === "win32") return { status: "PASS", note: ": checkpoints run on the main thread on Windows in this version" };
   if (cp === "starved") return { status: "WARN", note: ": its checkpoint worker is STARVED (a reader keeps the WAL from being backfilled; see the daemon's log)" };
   if (cp === "main-thread") return { status: "WARN", note: ": checkpoints run on the daemon's main thread (its checkpoint worker is not running; see the daemon's log)" };
   if (cp === "none") return { status: "FAIL", note: ": NOTHING checkpoints the daemon's database (its checkpoint worker is not running and its own autocheckpoint could not be restored), so the WAL grows without bound; see the daemon's log, then restart the daemon" };
@@ -445,7 +451,9 @@ async function checkDaemon(): Promise<{ result: CheckResult; durability?: CheckR
     });
     if (probe.ok) {
       const cp = probe.data.checkpoints;
-      const verdict = checkpointsVerdict(cp);
+      // A daemon on THIS machine (a loopback address) runs on this doctor's system.
+      const local = host === "localhost" || isLoopbackIp(host) ? { platform: process.platform } : undefined;
+      const verdict = checkpointsVerdict(cp, local);
       const dv = durabilityVerdict(probe.data.durability);
       return {
         result: {

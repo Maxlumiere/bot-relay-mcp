@@ -552,7 +552,27 @@ jobs:
         run: npm run build
 
       - name: Registration secret + owner-only ACLs + the operator tripwire (Windows parity)
-        run: npx vitest run tests/instance-sqlite-driver.test.ts tests/db-driver-header.test.ts tests/inv-db-01-header-no-fs.test.ts tests/wasm-persist-no-loss.test.ts tests/sec-23-backup-secrets.test.ts tests/pr-d-stdio-perms.test.ts tests/pr-d-mint-gate.test.ts tests/pr-d-init-mint.test.ts tests/pr-d-no-open-mint-in-tests.test.ts tests/pr-d-pair-private-write.test.ts tests/operator-tripwire.test.ts tests/operator-path-scan.test.ts tests/vitest-configs-extend-base.test.ts tests/sec-22-system-binaries.test.ts tests/sec-22-clean-env.test.ts tests/backup-archive.test.ts tests/path-walk.test.ts tests/path-walk-verdict-scan.test.ts --reporter=verbose
+        run: npx vitest run tests/instance-sqlite-driver.test.ts tests/db-driver-header.test.ts tests/inv-db-01-header-no-fs.test.ts tests/wasm-persist-no-loss.test.ts tests/sec-23-backup-secrets.test.ts tests/pr-d-stdio-perms.test.ts tests/pr-d-mint-gate.test.ts tests/pr-d-init-mint.test.ts tests/pr-d-no-open-mint-in-tests.test.ts tests/pr-d-pair-private-write.test.ts tests/operator-tripwire.test.ts tests/operator-path-scan.test.ts tests/vitest-configs-extend-base.test.ts tests/sec-22-system-binaries.test.ts tests/sec-22-clean-env.test.ts tests/backup-archive.test.ts tests/path-walk.test.ts tests/path-walk-verdict-scan.test.ts tests/db-file-link-privacy.test.ts --reporter=verbose
+
+      # A database FILE reached through a file link: SQLite on Windows resolves no link, so its -wal and -shm lie beside
+      # the LINK. Where the relay looks for them is pinned to SQLite's own name for the file, and the WAL sync, the
+      # doorbell and the checkpoint worker are run through a link. ONE command per step (pwsh reports only the last one),
+      # and each run is followed by a step that fails unless its Windows rows PASSED (not skipped as a coverage gap, not
+      # filtered away by -t, not renamed).
+      - name: A database file link, its side files where SQLite keeps them (Windows)
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/sqlite-side-file-base.test.ts tests/durable-real-db-path.test.ts --reporter=verbose --reporter=json --outputFile.json=side-files-win.json
+      - name: A database file link, its side files - the Windows rows PASSED
+        if: ${{ !cancelled() }}
+        run: node tools/ci/require-rows-passed.mjs side-files-win.json "without a link, it equals PRAGMA database_list" "through a FILE link, it equals PRAGMA database_list" "KNOWN-BAD, through a FILE link, the other system's rule" "a commit through the link becomes durable" "the doorbell, with a writer holding the DB through the link" "open by a link to A, point it at B" "a daemon connection that names no file"
+      # The checkpoint worker is not started on Windows in this version: checkpoints stay on the main thread there. The
+      # Windows job runs the refusal (on the real runner, with no seam) and the long-form name rows.
+      - name: The checkpoint worker is refused on Windows (Windows)
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/checkpoint-worker-windows-refused.test.ts tests/checkpoint-worker-loaded-name.test.ts tests/doctor-checkpoints-windows.test.ts --reporter=verbose --reporter=json --outputFile.json=ckpt-worker-win.json
+      - name: The checkpoint worker is refused on Windows - the Windows rows PASSED
+        if: ${{ !cancelled() }}
+        run: node tools/ci/require-rows-passed.mjs ckpt-worker-win.json "on Windows the worker is refused with ONE info line" "on a real Windows runner, with no seam" "Windows, a drive name in the long form" "Windows, the list names the binary in the long form" "a daemon on THIS machine saying main-thread" "saying main-thread stays a WARN on every system"
 
       # SEC-24 (the HTTP request body's structural bound), Windows parity: its black-box test runs the built daemon in a
       # child process, and a child's ESM import of an absolute path needs a file:// URL on Windows. Seen in the release

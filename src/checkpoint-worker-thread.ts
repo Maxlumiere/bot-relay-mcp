@@ -69,8 +69,10 @@ export interface WorkerConfig {
   /** The name the worker OPENS: the daemon connection's own (better-sqlite3's `name`), as configured. */
   dbPath: string;
   /**
-   * The -wal the ticks stat: beside the database file's REAL path (src/db-real-path.ts), resolved once by the controller.
-   * SQLite keeps the -wal there, so through a symlinked database FILE `<dbPath>-wal` never exists (G-c1a review M1).
+   * The -wal the ticks stat: SQLite's own name for the daemon connection's file plus `-wal` (src/db-real-path.ts
+   * sqliteMainFileOf), read once by the controller. On POSIX that is beside the database file's REAL path, so through a
+   * symlinked database FILE `<dbPath>-wal` never exists there (G-c1a review M1); on Windows SQLite resolves no link, and
+   * it is beside the configured name.
    */
   walPath: string;
   header: DriverHeader;

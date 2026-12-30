@@ -149,6 +149,18 @@ export function isInHeldNativeFamily(p: string): boolean {
 export function nativeHandleCount(p: string): number {
   return heldIn(registry.native, p).length;
 }
+/**
+ * Does `name` still reach the file `handle` was opened on? The ledger entry whose handle IS this connection (the one
+ * native construction records it at its open), then the device + inode `name` reaches now against the one recorded
+ * then. Strict: no entry, no key recorded, or no key now = false. Not by path, and not nativeHandleCount, which also
+ * counts other handles and accepts a name by its path.
+ */
+export function nameReachesHeldFile(name: string, handle: object): boolean {
+  const h = [...registry.native].find((e) => e.handle === handle);
+  if (!h || h.key === null) return false;
+  const k = fileKey(name);
+  return k !== null && k === h.key;
+}
 /** An opaque registration, for noteNativeHandleClosed / endWasmUse. */
 export type HandleToken = object;
 /** The one native construction (sqlite-compat.ts openNativeDb) records a handle it opened. */

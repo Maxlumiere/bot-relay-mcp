@@ -16,11 +16,12 @@
  * THE -wal HANDLE: the one declared exception to INV-DB-01's "a native process never fs-opens a DB-family file"
  * (ruling b077d132). That rule exists because closing ANY descriptor drops all the process's fcntl locks on the inode;
  * SQLite holds none on the -wal (MEASURED; a CI row pins it on Linux and macOS: tests/durable-barrier-handle.test.ts).
- * - Opened ONCE, read-only and never following a link (O_RDONLY|O_NOFOLLOW; libuv adds O_CLOEXEC to every open; O_RDWR on
- *   Windows only, where a read-only handle cannot be flushed: MEASURED, WAL_OPEN_FLAGS), at the
- *   realpath of `${dbPath}-wal`, where the boot passes the DB FILE's real path (src/db-real-path.ts): SQLite keeps the
- *   -wal beside the real file, so a symlinked DB file's configured name has none. Never created: an absent -wal defers
- *   the open. This module issues no write of any kind
+ * - Opened ONCE, at the realpath of `${dbPath}-wal` (so a link at that name is followed by the realpath, never by the
+ *   open). On POSIX read-only and never following a link (O_RDONLY|O_NOFOLLOW; libuv adds O_CLOEXEC to every open); on
+ *   Windows O_RDWR, where a read-only handle cannot be flushed and there is no O_NOFOLLOW (MEASURED, WAL_OPEN_FLAGS). The
+ *   boot passes the daemon connection's file as SQLite names it (src/db-real-path.ts sqliteMainFileOf): on POSIX the DB
+ *   FILE's real path (a symlinked DB file's configured name has no -wal), on Windows the configured name (SQLite
+ *   resolves no link there). Never created: an absent -wal defers the open. This module issues no write of any kind
  *   (a static row pins it).
  * - Identity: the handle's (dev, ino) must equal the path's before and after every sync. A mismatch FAILS CLOSED: nothing
  *   is marked durable by a sync of another inode, and the barrier LATCHES (below): the daemon's connection still writes to
