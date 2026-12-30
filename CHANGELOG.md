@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### The process list is read once per pass
+
+- **Fixed:** a read of the agent list (`health_check`, `discover_agents`, the dashboard, the standup, the MCP
+  resources) judged each agent row on its own, and a row on this host whose process was not found by its pid ended in
+  its own full process list (`ps -axo command=`). The reads ran one after another and held the relay while they ran:
+  with N such rows, one read of the list cost N process lists. Now one pass reads the process list at most once, when
+  its first row needs it, and every row of that pass is judged against the same text. The rules of the verdict and the
+  5 s probe caches are unchanged. All rows of a pass are judged against one moment, so a list that cannot be read counts
+  for all of them. The start-time read stays one per row whose pid is alive, that has a recorded start and is not in
+  the cache.
+- `whoami` judges only the caller's own row, and `broadcast` reads the recipients' names without judging their
+  processes.
+
 ### The webhook delivery log follows the encryption rule, and a value that does not open never stops the others
 
 - **Security:** with a keyring set, a webhook delivery's `payload` in `webhook_delivery_log` is now stored encrypted,

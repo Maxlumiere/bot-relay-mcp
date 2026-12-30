@@ -166,7 +166,9 @@ const ASYNC_HANDLERS: Record<string, { writesAfterAwait: string[]; bodySha256: s
     // (publicHealthFields: the mint secret file, an env flag; loadConfig): no write after the await.
     // Re-reviewed for the webhook delivery fix: the authenticated detail gains webhook_prelog_failures, a READ of an
     // in-memory counter (getWebhookPrelogFailures): no write, no new await.
-    bodySha256: "91c5dae1251b40a95658cb8fc8f82fdcdfc4bedc15bc30b197627e8c73e12067",
+    // Re-reviewed for the process list read once per pass: the snapshot moved after the check; it adds no database
+    // write and no await.
+    bodySha256: "d66a5ba8993f48fd1d4a834ccfd7cb9ad32ebb9a8f5858f581dde8a4e8778f61",
     why: "a no-auth tool: its optional token diagnostic goes through authorizeAgentToken + revalidate (status.ts checkToken)",
   },
 };

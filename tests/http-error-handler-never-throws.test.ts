@@ -49,6 +49,9 @@ const { startHttpServer, _setHealthPartialReplyThrowForTests } = await import(".
 const { _resetDashboardWsForTests } = await import("../src/transport/websocket.js");
 const { log } = await import("../src/logger.js");
 const db = await import("../src/db.js");
+/** A valid agent token: the rows below reach the snapshot seam through a health_check that shows its counts. */
+let holderTokenValue: string | null = null;
+const holderToken = (): string => (holderTokenValue ??= db.registerAgent("err-handler-holder", "tester", []).plaintext_token);
 
 let server: http.Server;
 let port: number;
@@ -318,7 +321,7 @@ describe("the HTTP app's last error handler never throws (a hostile thrown value
 describe("over MCP, a tool handler's hostile rejection still reaches the caller as 'internal error (ref …)'", () => {
   const MCP = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
   const call = () =>
-    request("POST", "/mcp", MCP, JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "health_check", arguments: {} } }));
+    request("POST", "/mcp", MCP, JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "health_check", arguments: { agent_token: holderToken() } } }));
   function rpcError(r: Seen): { code: number; message: string } {
     const text = r.body.trim().startsWith("{") ? r.body : (/^data: (.*)$/m.exec(r.body)?.[1] ?? r.body);
     return (JSON.parse(text) as { error: { code: number; message: string } }).error;
@@ -374,7 +377,7 @@ describe("over MCP, a tool handler's hostile rejection still reaches the caller 
         method: "tools/call",
         params: {
           name: "health_check",
-          arguments: {},
+          arguments: { agent_token: holderToken() },
           _meta: { "io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "never-throw-test", version: "0" } },
         },
       }),
