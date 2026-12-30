@@ -34,7 +34,7 @@
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
-import { noteNativeHandleClosed, noteNativeHandleOpened, readDriverHeader, type HandleToken } from "./db-header.js";
+import { nameReachesHeldFile, noteNativeHandleClosed, noteNativeHandleOpened, readDriverHeader, type HandleToken } from "./db-header.js";
 import { ownerLockHeldElsewhere } from "./db-owner-lock.js";
 import { sqliteMainFileOf } from "./db-real-path.js";
 import { isOpenNative, type CompatDatabase } from "./sqlite-compat.js";
@@ -100,8 +100,6 @@ export interface CheckpointWorker {
   backoffs(): readonly number[];
   /** The options in effect (the defaults, then the caller's): pins the defaults that reach a started worker. */
   config(): Readonly<CheckpointWorkerConfig>;
-  /** The -wal the worker stats, read from the daemon connection at the start (null when refused before that). */
-  walPath(): string | null;
   /**
    * Whether the daemon connection's wal_autocheckpoint is CONFIRMED: the last call that set it to a non-zero value
    * succeeded, or the last confirmed value stands. False when a restore failed: nothing confirms that anything
@@ -194,8 +192,6 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
   const statsWaiters: Array<(s: WorkerStats | null) => void> = [];
   let endWaiters: Array<() => void> = [];
   let closedFlag: Int32Array | null = null;
-  /** The -wal the worker stats (null until it is read at the start, or when the start was refused before it). */
-  let walPathKept: string | null = null;
   /** The current worker's end (its "closed", or its exit): the ONLY place its reservation is released (ruling 11e9fcb4 (1a)). */
   let endCurrent: ((reason: string) => void) | null = null;
 
@@ -258,7 +254,6 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
   const mainFile = sqliteMainFileOf(daemonDb as unknown as Parameters<typeof sqliteMainFileOf>[0]);
   if (mainFile === null) return refuse("the daemon connection names no database file (PRAGMA database_list)", "warn");
   const walPath = `${mainFile}-wal`;
-  walPathKept = walPath;
   let header: ReturnType<typeof readDriverHeader>;
   try {
     header = readDriverHeader(dbPath); // the daemon holds the file natively: answered by its PRAGMA, never an fs read
@@ -277,9 +272,28 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
   }
 
   const url = opts.workerUrl ?? new URL("./checkpoint-worker-thread.js", import.meta.url);
+  /**
+   * The worker opens the configured NAME, so it must open the file the daemon connection has open, or nothing: a
+   * database link moved to another file since the daemon's open would have it checkpoint (and, on Windows, write)
+   * another database. Checked on every launch, at its top (before the reservation) and in the identity answer (just
+   * before "go"), through the handle ledger (src/db-header.ts nameReachesHeldFile): by device + inode, never by path.
+   */
+  const movedReason = `the configured database name '${dbPath}' no longer reaches the file the daemon connection has open (a link moved to another file): the worker would open another database`;
+  /** A refusal leaves SQLite's own checkpoints on, also after a restart where a failed restore had left them off. */
+  const checkpointsBackOn = () => {
+    if (!mainCheckpoints || !confirmed) autocheckpoint(AUTOCHECKPOINT_DEFAULT);
+  };
   const launch = () => {
     restartTimer = null;
     if (stopping || isShuttingDown()) return; // never a new worker once the process is stopping (review R1 A3)
+    if (!nameReachesHeldFile(dbPath, daemonDb)) {
+      checkpointsBackOn();
+      stopping = true;
+      state = "refused";
+      why = movedReason;
+      log.warn(`[checkpoint-worker] ${movedReason}: refused, the database never opened`);
+      return;
+    }
     launched.push(Date.now());
     state = launched.length === 1 ? "starting" : "restarting";
     token = noteNativeHandleOpened(dbPath, standIn); // RESERVE before the worker can open (ruling (2))
@@ -337,6 +351,12 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
         if (maps === null) return refuseIdentity("this process's loaded objects could not be enumerated after the worker loaded its SQLite binary, so one SQLite in the process cannot be proved");
         if (maps.length !== 1) return refuseIdentity(`this process maps ${maps.length} better-sqlite3 binaries after the worker loaded its own (exactly one is required: two SQLite copies do not share POSIX lock state): ${maps.join(", ")}`);
         if (m.sourceId !== sourceId) return refuseIdentity(`the worker loaded another SQLite than the daemon's (source id ${m.sourceId}, the daemon's ${sourceId})`);
+        // The second look, just before "go" (the first is at the top of launch()): the name the worker opens must still
+        // reach the daemon connection's file. A link moved since is refused here too, with SQLite's own checkpoints on.
+        if (!nameReachesHeldFile(dbPath, daemonDb)) {
+          checkpointsBackOn();
+          return refuseIdentity(movedReason);
+        }
         w.postMessage("go");
       } else if (m.type === "open") {
         pragmas = m.pragmas;
@@ -429,7 +449,6 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
       lastStarvedAt: () => (reports.length ? reports[reports.length - 1].at : null),
       launches: () => launched,
       backoffs: () => scheduled,
-      walPath: () => walPathKept,
       config: () => ({ tickMs: cfg.tickMs, thresholdPages: cfg.thresholdPages, starveBytes: cfg.starveBytes, starveAttempts: cfg.starveAttempts, backoffMs: cfg.backoffMs, backoffCapMs: cfg.backoffCapMs, hangMs: cfg.hangMs, syncStopMs: cfg.syncStopMs }),
       autocheckpointConfirmed: () => confirmed,
       mainThreadCheckpoints: () => mainCheckpoints,

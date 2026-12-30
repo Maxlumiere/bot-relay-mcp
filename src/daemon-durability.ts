@@ -22,7 +22,7 @@
  * wasm: nothing here applies (its write-back is its own durability, rev 3 §2.1): the process barrier resolves at once.
  */
 import { getDbPath, registerBeforeCloseDb } from "./db.js";
-import { realDbPath, sqliteMainFileOf, sqliteSideFileBase } from "./db-real-path.js";
+import { realDbPath, sqliteMainFileOf } from "./db-real-path.js";
 import { driverOf, type CompatDatabase } from "./sqlite-compat.js";
 import { installCommitAccounting, type CommitAccounting } from "./commit-accounting.js";
 import { DurabilityBarrier, getProcessBarrier, setProcessBarrier, walSyncPrimitive, type WalPrimitiveOptions } from "./durable-barrier.js";
@@ -61,9 +61,15 @@ export function startDaemonDurability(db: CompatDatabase, opts: { diag?: boolean
   }
   // The barrier syncs the -wal of the file THIS connection has open, as SQLite names it (PRAGMA database_list, read
   // once, here): beside the real file on POSIX, beside the configured name on Windows (no link resolves there), and
-  // never another file's when the configured link was moved after the open. A connection that names none: where
-  // SQLite would keep it for the configured path (sqliteSideFileBase); a missing -wal there fails closed.
-  const walBase = sqliteMainFileOf(db as unknown as Parameters<typeof sqliteMainFileOf>[0]) ?? sqliteSideFileBase(configured);
+  // never another file's when the configured link was moved after the open. A connection that names none is refused
+  // HERE, before any pragma is changed or the process barrier is set: no guess at another file's -wal.
+  const walBase = sqliteMainFileOf(db as unknown as Parameters<typeof sqliteMainFileOf>[0]);
+  if (walBase === null) {
+    throw new Error(
+      `[durable] the daemon connection names no database file (PRAGMA database_list), so the -wal its saves are synced in ` +
+        `cannot be named: the durability barrier is not started, and no save could be confirmed`,
+    );
+  }
   db.pragma("synchronous = NORMAL");
   db.pragma("fullfsync = 1");
   db.pragma("checkpoint_fullfsync = 1");

@@ -36,15 +36,13 @@ delete process.env.RELAY_AGENT_TOKEN;
 delete process.env.RELAY_AGENT_NAME;
 
 const dbm = await import("../src/db.js");
-const { setProcessBarrier } = await import("../src/durable-barrier.js");
+const { setProcessBarrier, getProcessBarrier } = await import("../src/durable-barrier.js");
 const { startDaemonDurability } = await import("../src/daemon-durability.js");
 const { durabilityEarlierFailure } = await import("../src/durability-marker.js");
 const { log } = await import("../src/logger.js");
 const doctor = (await import("../src/cli/doctor.js")) as Record<string, any>;
 const { openRelayDbIfWritten } = await import("../src/doorbell-run.js");
-const { startCheckpointWorker } = await import("../src/checkpoint-worker.js");
 const BetterSqlite = (await import("better-sqlite3")).default;
-const DIST_WORKER = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "dist", "checkpoint-worker-thread.js");
 
 const UNIX = process.platform !== "win32";
 const cleanups: (() => unknown)[] = [];
@@ -230,12 +228,13 @@ describe.skipIf(!UNIX)("the doorbell's open looks for the WAL sidecars beside th
 });
 
 /**
- * Started by a link to A whose target then moves to B (which has its own -wal): the WAL sync and the checkpoint worker
- * take the -wal of the file the daemon connection HAS OPEN (PRAGMA database_list, read once at the start), never the
- * one the configured link names now. Where the system can make the link (a runner that cannot reports a gap).
+ * Started by a link to A whose target then moves to B (which has its own -wal): the WAL sync takes the -wal of the file
+ * the daemon connection HAS OPEN (PRAGMA database_list, read once at the start), never the one the configured link names
+ * now. Where the system can make the link (a runner that cannot reports a gap). A connection that names no file is
+ * refused before anything changes.
  */
-describe("a link moved after the open: the barrier and the worker keep the open file's -wal", () => {
-  it("RED: open by a link to A, point it at B, start both: they use A's -wal (base: the barrier synced B's)", async (ctx) => {
+describe("a link moved after the open: the barrier keeps the open file's -wal", () => {
+  it("RED: open by a link to A, point it at B, start the barrier: it uses A's -wal (base: it synced B's)", async (ctx) => {
     vi.spyOn(log, "info").mockImplementation(() => undefined);
     vi.spyOn(log, "warn").mockImplementation(() => undefined);
     cleanups.push(() => vi.restoreAllMocks());
@@ -294,15 +293,39 @@ describe("a link moved after the open: the barrier and the worker keep the open 
       ),
       sleep(10_000).then(() => "not durable within 10 s"),
     ]);
-    const same = (a: string, b: string) => fs.statSync(a).ino === fs.statSync(b).ino && fs.statSync(a).dev === fs.statSync(b).dev;
+    // Device + inode as bigints: a Windows file number does not fit a Number.
+    const id = (p: string) => {
+      const st = fs.statSync(p, { bigint: true });
+      return `${st.dev}:${st.ino}`;
+    };
+    const same = (a: string, b: string) => id(a) === id(b);
     expect(opened.length, "the barrier opened a -wal").toBeGreaterThan(0);
     expect(opened.map((p) => (same(p, aWal) ? "A's -wal" : same(p, bWal) ? "B's -wal" : p)), "the -wal the barrier synced").toEqual(opened.map(() => "A's -wal"));
     expect(r).toBe("durable");
-
-    const w = startCheckpointWorker(db, { workerUrl: DIST_WORKER, tickMs: 20, thresholdPages: 8, backoffMs: 60_000 });
-    cleanups.push(() => w.stop());
-    expect(w.walPath(), "the worker's -wal").toBe(aWal);
+    // The worker on the same moved link: tests/checkpoint-worker.test.ts ("a database FILE link moved from A to B").
   }, 30_000);
+
+  it("a daemon connection that names no file (PRAGMA database_list fails): the barrier refuses to start, before any pragma, and leaves no process barrier", () => {
+    vi.spyOn(log, "info").mockImplementation(() => undefined);
+    cleanups.push(() => vi.restoreAllMocks());
+    layout();
+    process.env.RELAY_DB_PATH = REAL;
+    const db = dbm.getDb() as any;
+    setProcessBarrier(null);
+    const before = Number(db.prepare("PRAGMA synchronous").pluck().get());
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = (sql: string) => {
+      if (/database_list/.test(sql)) throw new Error("injected: database_list fails");
+      return origPrepare(sql);
+    };
+    try {
+      expect(() => startDaemonDurability(db)).toThrow(/names no database file \(PRAGMA database_list\)/);
+    } finally {
+      db.prepare = origPrepare;
+    }
+    expect(getProcessBarrier(), "no process barrier left behind").toBeNull();
+    expect(Number(db.prepare("PRAGMA synchronous").pluck().get()), "synchronous unchanged").toBe(before);
+  });
 });
 
 /**

@@ -166,9 +166,10 @@ export async function openRelayDbIfWritten(dbPath: string, afterFirstRead?: () =
   // G-c1a review (the M1 sweep): the sidecars are looked for where SQLite keeps them (src/db-real-path.ts
   // sqliteSideFileBase): beside the DB file's REAL path on POSIX, where through a symlinked DB FILE `<dbPath>-wal` never
   // exists and this would wait for a writer forever; beside the configured name on Windows, where SQLite resolves no
-  // link. The link is resolved ONCE: on POSIX the sidecars' base IS that real path (a second resolution could see the
-  // link moved, and check another file's sidecars than the one opened). Both reads of the sidecars below use this same
-  // name, and a path that resolves to another file after the open is closed at once (it waits).
+  // link. To choose the sidecars, the link is resolved once: on POSIX their base IS that real path (a second resolution
+  // could see the link moved, and check another file's sidecars than the one opened). The open itself resolves the name
+  // again (its owner-lock check, then SQLite), so both reads of the sidecars below use this same name, and a path that
+  // resolves to another file after the open is closed at once (it waits).
   const real = realDbPath(dbPath);
   const sides = process.platform === "win32" ? sqliteSideFileBase(dbPath) : real;
   const before = sidecarIds(sides);

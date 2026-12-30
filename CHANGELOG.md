@@ -12,8 +12,11 @@
   `-wal`, so no save was ever confirmed; the checkpoint worker read the WAL as empty and never checkpointed; the
   doorbell waited for a writer forever. Now the WAL sync and the checkpoint worker take the `-wal` of the file their
   connection has open, as SQLite names it, read once at their start: never another file's, even when the configured
-  link is moved later. The doorbell and the privacy step, which hold no connection, look where SQLite keeps the files
-  on each system; the doorbell resolves the link once. The durability file keeps the database file's real path on
+  link is moved later. A daemon connection that names no file stops the WAL sync's start, by name, before it changes
+  anything. The checkpoint worker opens the configured name, so on every start and restart it first checks that the
+  name still reaches the file the daemon has open (by device and inode); when it does not (the link was moved), it
+  refuses, never opens the database, and SQLite's own checkpoints stay on. The doorbell and the privacy step, which hold no connection, look where SQLite keeps the files
+  on each system; the doorbell resolves the link once to choose the side files. The durability file keeps the database file's real path on
   every system, as `relay doctor` does. A known limit on Windows: for a configured name that ends in a dot or a space,
   the doorbell and the privacy step look under that name while SQLite drops the dot or space.
 - **Fixed:** before the wasm driver reads a database file (a backup, or an owned-wasm open), it refuses when a `-wal`,
