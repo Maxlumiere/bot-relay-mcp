@@ -567,7 +567,7 @@ jobs:
         run: node tools/ci/require-rows-passed.mjs side-files-win.json "without a link, it equals PRAGMA database_list" "through a FILE link, it equals PRAGMA database_list" "KNOWN-BAD, through a FILE link, the other system's rule" "a commit through the link becomes durable" "the doorbell, with a writer holding the DB through the link" "open by a link to A, point it at B" "a daemon connection that names no file"
       - name: A database file link, the checkpoint worker (Windows)
         if: ${{ !cancelled() }}
-        run: npx vitest run tests/checkpoint-worker.test.ts -t "Windows. a database FILE link" --reporter=verbose --reporter=json --outputFile.json=ckpt-link-win.json
+        run: npx vitest run tests/checkpoint-worker.test.ts -t "a database FILE link" --reporter=verbose --reporter=json --outputFile.json=ckpt-link-win.json
       - name: A database file link, the checkpoint worker - the Windows rows PASSED
         if: ${{ !cancelled() }}
         run: node tools/ci/require-rows-passed.mjs ckpt-link-win.json "Windows, a database FILE link with a WAL past T" "moved from A to B before the start" "moved from A to B before a restart" "a database FILE link not moved"
