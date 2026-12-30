@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE for full terms.
 
-import { setAgentStatus, getHealthSnapshot, getAgents, getDb, getLocalEdgeId, getAgentAuthData, setAgentLivenessAnchor, findAgentRowByToken, markAgentAuthenticated } from "../db.js";
+import { setAgentStatus, getHealthSnapshot, getAgentWithStatus, getDb, getLocalEdgeId, getAgentAuthData, setAgentLivenessAnchor, findAgentRowByToken, markAgentAuthenticated } from "../db.js";
 import type { SetStatusInput, HealthCheckInput, ReportLivenessInput, WhoamiResult } from "../types.js";
 import { resolveActiveInstanceId, resolveInstanceDbPath } from "../instance.js";
 import { VERSION } from "../version.js";
@@ -266,7 +266,6 @@ async function checkToken(token: string): Promise<TokenCheckResult> {
 }
 
 export async function handleHealthCheck(input: HealthCheckInput) {
-  const snapshot = getHealthSnapshot();
   const uptime_seconds = Math.floor((Date.now() - PROCESS_STARTED_AT) / 1000);
 
   const presentedToken = resolveTokenForHealthCheck(input);
@@ -295,6 +294,8 @@ export async function handleHealthCheck(input: HealthCheckInput) {
       ],
     };
   }
+  // The counts are built only for a caller they are shown to.
+  const snapshot = getHealthSnapshot();
 
   return {
     content: [
@@ -353,7 +354,7 @@ export function handleWhoami() {
       isError: true,
     };
   }
-  const row = getAgents().find((a) => a.name === callerName);
+  const row = getAgentWithStatus(callerName);
   if (!row) {
     return {
       content: [{ type: "text" as const, text: JSON.stringify({ success: false, error: `Agent "${callerName}" is not registered.`, error_code: ERROR_CODES.NOT_FOUND }, null, 2) }],

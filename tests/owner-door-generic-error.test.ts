@@ -42,6 +42,9 @@ const { startHttpServer, _setDoorSealThrowForTests } = await import("../src/tran
 const { _resetDashboardWsForTests } = await import("../src/transport/websocket.js");
 const { log } = await import("../src/logger.js");
 const db = await import("../src/db.js");
+/** A valid agent token: the rows below reach the snapshot seam through a health_check that shows its counts. */
+let holderTokenValue: string | null = null;
+const holderToken = (): string => (holderTokenValue ??= db.registerAgent("od-holder", "tester", []).plaintext_token);
 
 let server: http.Server;
 let port: number;
@@ -107,7 +110,7 @@ async function doorHealth(): Promise<{ status: number; raw: string; reply: Recor
   const nonce = crypto.randomBytes(16).toString("hex");
   const env = sealed(hkdf(rec.key, "req"), Buffer.from(`req\n${p}\n${ts}\n${nonce}\n${rec.instance_id}\n${rec.db_path}`), {
     agent_name: "od-agent",
-    args: { rpc: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "health_check", arguments: {} } } },
+    args: { rpc: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "health_check", arguments: { agent_token: holderToken() } } } },
   });
   const lines: string[] = [];
   vi.spyOn(log, "error").mockImplementation((...a: unknown[]) => void lines.push(a.map(String).join(" ")));

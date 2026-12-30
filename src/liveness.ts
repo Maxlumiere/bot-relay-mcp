@@ -675,14 +675,30 @@ export function anchorLivenessVerdict(
  *     register; we re-validate here belt-and-suspenders and bail on a bad name.
  * Matches ARGV only (ps `command=`), never the environment, so this is exactly
  * the argv-advertised case. Cost is one `ps` — the caller gates it behind the
- * liveness probe cache and only reaches it when the pid probes miss.
+ * liveness probe cache and only reaches it when the pid probes miss. A caller that
+ * judges many rows in one pass hands every row the SAME `list` (processListOnce),
+ * so the pass reads the process list at most once.
  */
-export function agentProcessAdvertised(name: string, run: CommandRunner = defaultRunner): boolean {
+export function agentProcessAdvertised(name: string, run: CommandRunner = defaultRunner, list?: ProcessListOnce): boolean {
   if (!/^[A-Za-z0-9_.-]{1,64}$/.test(name)) return false; // belt-and-suspenders
   const needle = `RELAY_AGENT_NAME="${name}"`;
-  const out = run("ps", ["-axo", "command="]);
+  const out = list ? list() : run("ps", ["-axo", "command="]);
   if (!out) return false;
   return out.split("\n").some((line) => line.includes(needle));
+}
+
+/** One pass's process list (`ps -axo command=`), read on its first use and kept for that pass only. */
+export type ProcessListOnce = () => string;
+
+/**
+ * A process list for ONE pass over many rows: `ps -axo command=` runs at most once, and only when a row first needs
+ * it; every later row of the pass reads the same text. An empty read stays empty for the pass (every row then reads
+ * "not advertised", as each row's own empty read did). The text is never logged or kept past the pass: the caller
+ * drops the closure when its pass ends.
+ */
+export function processListOnce(run: CommandRunner = defaultRunner): ProcessListOnce {
+  let out: string | undefined;
+  return () => (out ??= run("ps", ["-axo", "command="]));
 }
 
 /**

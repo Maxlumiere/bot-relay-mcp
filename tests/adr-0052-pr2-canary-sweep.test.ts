@@ -49,7 +49,23 @@ delete process.env.RELAY_AGENT_TOKEN;
 delete process.env.RELAY_HTTP_SECRET;
 delete process.env.RELAY_DASHBOARD_SECRET;
 
+/** A fault in what builds the public fields (the answer every health_check caller can get), set by one row. */
+const publicFault = vi.hoisted(() => ({ make: null as (() => unknown) | null }));
+vi.mock("../src/public-health.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../src/public-health.js")>();
+  return {
+    ...real,
+    publicHealthFields: (opts: Parameters<typeof real.publicHealthFields>[0]) => {
+      if (publicFault.make) throw publicFault.make();
+      return real.publicHealthFields(opts);
+    },
+  };
+});
+
 const db = await import("../src/db.js");
+/** A valid agent token: the rows below reach the snapshot seam through a health_check that shows its counts. */
+let holderTokenValue: string | null = null;
+const holderToken = (): string => (holderTokenValue ??= db.registerAgent("canary-holder", "tester", []).plaintext_token);
 db.getDb();
 
 afterAll(() => {
@@ -322,12 +338,13 @@ describe("boot A: a dashboard secret set, default limits", () => {
     );
   });
 
-  // G2: a NON-validation exception inside a tool an unauthenticated caller can reach. The error's message names the
-  // instance path (as an fs error would). The reply carries a generic message and a correlation id; the daemon's own
-  // log carries the detail under the same id.
+  // G2: a NON-validation exception inside health_check. The error's message names the instance path (as an fs error
+  // would). The reply carries a generic message and a correlation id; the daemon's own log carries the detail under the
+  // same id. Two places: building the counts (a caller holding an agent token), and building the public fields (the
+  // answer of the row below, which sends none).
   const logged: string[] = [];
   row(
-    "tools/call health_check, the handler throws an error naming the instance path",
+    "tools/call health_check with an agent token, building its counts throws an error naming the instance path",
     async () => {
       const { log } = await import("../src/logger.js");
       const spy = vi.spyOn(log, "error").mockImplementation((...a: unknown[]) => void logged.push(a.map(String).join(" ")));
@@ -335,7 +352,7 @@ describe("boot A: a dashboard secret set, default limits", () => {
         throw new Error(`ENOENT: no such file or directory, open '${path.join(INST_DIR, "relay.db")}'`);
       });
       try {
-        return await raw(port(), "POST", "/mcp", MCP, JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "health_check", arguments: {} } }));
+        return await raw(port(), "POST", "/mcp", MCP, JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "health_check", arguments: { agent_token: holderToken() } } }));
       } finally {
         db._setHealthSnapshotThrowForTests(null);
         spy.mockRestore();
@@ -349,6 +366,31 @@ describe("boot A: a dashboard secret set, default limits", () => {
       expect(ref, err.message).toBeTruthy();
       const line = logged.find((l) => l.includes(`ref ${ref}`));
       expect(line, logged.join("\n")).toBeTruthy();
+      expect(line).toContain(INST_DIR);
+    },
+  );
+  const loggedPublic: string[] = [];
+  row(
+    "tools/call health_check, building its public fields throws an error naming the instance path",
+    async () => {
+      const { log } = await import("../src/logger.js");
+      const spy = vi.spyOn(log, "error").mockImplementation((...a: unknown[]) => void loggedPublic.push(a.map(String).join(" ")));
+      publicFault.make = () => new Error(`ENOENT: no such file or directory, open '${path.join(INST_DIR, "relay.db")}'`);
+      try {
+        return await raw(port(), "POST", "/mcp", MCP, JSON.stringify({ jsonrpc: "2.0", id: 17, method: "tools/call", params: { name: "health_check", arguments: {} } }));
+      } finally {
+        publicFault.make = null;
+        spy.mockRestore();
+      }
+    },
+    200,
+    (s) => {
+      const err = JSON.parse(s.body).error;
+      expect(err.code).toBe(-32603);
+      const ref = /internal error \(ref ([0-9a-f]{8})\)/.exec(err.message)?.[1];
+      expect(ref, err.message).toBeTruthy();
+      const line = loggedPublic.find((l) => l.includes(`ref ${ref}`));
+      expect(line, loggedPublic.join("\n")).toBeTruthy();
       expect(line).toContain(INST_DIR);
     },
   );

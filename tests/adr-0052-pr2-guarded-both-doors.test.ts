@@ -51,6 +51,9 @@ const { startHttpServer } = await import("../src/transport/http.js");
 const { _resetDashboardWsForTests } = await import("../src/transport/websocket.js");
 const { log } = await import("../src/logger.js");
 const db = await import("../src/db.js");
+/** A valid agent token: the rows below reach the snapshot seam through a health_check that shows its counts. */
+let holderTokenValue: string | null = null;
+const holderToken = (): string => (holderTokenValue ??= db.registerAgent("gd-holder", "tester", []).plaintext_token);
 
 let server: http.Server;
 let port: number;
@@ -135,7 +138,7 @@ describe("an unexpected throw is -32603 'internal error (ref …)' on BOTH doors
       db._setHealthSnapshotThrowForTests(() => {
         throw new Error(`ENOENT: no such file or directory, open '${SECRET_PATH}'`);
       });
-      expectOneRef(await mcp(door, "tools/call", 11, { name: "health_check", arguments: {} }), lines, `${door} tools/call`);
+      expectOneRef(await mcp(door, "tools/call", 11, { name: "health_check", arguments: { agent_token: holderToken() } }), lines, `${door} tools/call`);
     });
     it(`${door}: tools/list throws an error naming a path`, async () => {
       const lines = captureErrors();
@@ -199,7 +202,7 @@ describe("the owner door's in-process client.callTool: a tool fault answers a ge
     const nonce = crypto.randomBytes(16).toString("hex");
     const env = sealed(hkdf(rec.key, "req"), Buffer.from(`req\n${p}\n${ts}\n${nonce}\n${rec.instance_id}\n${rec.db_path}`), {
       agent_name: "gd-door-agent",
-      args: { rpc: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "health_check", arguments: {} } } },
+      args: { rpc: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "health_check", arguments: { agent_token: holderToken() } } } },
     });
     const lines = captureErrors();
     db._setHealthSnapshotThrowForTests(() => {

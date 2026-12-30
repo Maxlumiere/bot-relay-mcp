@@ -14,6 +14,8 @@ import {
   getOwnHostId,
   agentProcessState,
   agentProcessAdvertised,
+  processListOnce,
+  type ProcessListOnce,
   anchorLivenessVerdict,
   probePid,
   type PidState,
@@ -6397,7 +6399,8 @@ export function getDashboardAgentSnapshots(
   }>;
   // v2.15.0 — compute the liveness verdict PURELY (in-memory probe + caches,
   // zero DB writes) and feed it to the dashboard state machine, same as
-  // getAgents(). No read-path mutation.
+  // getAgents(). No read-path mutation. One process list for the pass.
+  const list = processListOnce();
   return rows.map((r) => ({
     name: r.name,
     pending_count: Number(r.pending_count),
@@ -6412,7 +6415,7 @@ export function getDashboardAgentSnapshots(
       unregisteredAt: null,
       pendingCount: Number(r.pending_count_old),
       lastDispatchedAt: r.last_dispatched_at,
-      liveness: computeLivenessVerdict(r),
+      liveness: computeLivenessVerdict(r, list),
     },
   }));
 }
@@ -6690,13 +6693,16 @@ export type LivenessVerdict = "alive" | "dead" | "unknown";
  * start-time missing/unreadable ⇒ alive, not dead). Positive + negative caches
  * (both in-memory) suppress re-probes within LIVENESS_PROBE_CACHE_MS.
  */
-export function computeLivenessVerdict(row: {
-  name: string;
-  host_id?: string | null;
-  agent_pid?: number | null;
-  agent_pid_start?: string | null;
-  host_shell_pids?: string | null;
-}): LivenessVerdict {
+export function computeLivenessVerdict(
+  row: {
+    name: string;
+    host_id?: string | null;
+    agent_pid?: number | null;
+    agent_pid_start?: string | null;
+    host_shell_pids?: string | null;
+  },
+  list?: ProcessListOnce,
+): LivenessVerdict {
   // Host-scope FIRST (was AFTER the agent_pid gate — the bug: a missing agent_pid
   // short-circuited to `unknown` before we could try the other host-local
   // signals). A daemon can only PID-probe agents on its OWN host; cross-host /
@@ -6732,7 +6738,7 @@ export function computeLivenessVerdict(row: {
   // process, without that false-alive. (Flagged to Victra — deviation from spec.)
   _livenessProbeCount++;
   const anchorState = hasAnchor ? agentProcessState(row.agent_pid as number, row.agent_pid_start ?? null) : null;
-  const alive = anchorState === "alive" || agentProcessAdvertised(row.name);
+  const alive = anchorState === "alive" || agentProcessAdvertised(row.name, undefined, list);
 
   if (alive) {
     _positiveProbeCache.set(row.name, nowMs);
@@ -6777,8 +6783,10 @@ export function getAgents(role?: string): AgentWithStatus[] {
   }
 
   // v2.15.0 — compute the liveness verdict PURELY (in-memory probe + caches,
-  // zero DB writes) and derive status from it. No read-path mutation.
-  return rows.map((row) => toAgentWithStatus(row, computeLivenessVerdict(row)));
+  // zero DB writes) and derive status from it. No read-path mutation. The pass
+  // reads the process list at most once, for all its rows.
+  const list = processListOnce();
+  return rows.map((row) => toAgentWithStatus(row, computeLivenessVerdict(row, list)));
 }
 
 /**
@@ -8600,7 +8608,12 @@ export function broadcastMessage(
   const db = getDb();
   touchAgent(from);
 
-  const agents = getAgents(role);
+  // The recipients need names, not liveness verdicts: the same rows and order as getAgents(role), read plainly.
+  const agents = (
+    role
+      ? db.prepare("SELECT name FROM agents WHERE role = ? ORDER BY last_seen DESC").all(role)
+      : db.prepare("SELECT name FROM agents ORDER BY last_seen DESC").all()
+  ) as Array<{ name: string }>;
   const recipients = agents.filter((a) => a.name !== from);
 
   const sentTo: string[] = [];
