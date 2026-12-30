@@ -924,7 +924,9 @@ describe("ORDER (ruling c4a0e9d8 (b)): every daemon-close path stops the worker 
     expect(await sequence(false), "KNOWN-BAD: the close path without the stop").toEqual(["daemon-close:worker-running"]);
   });
 
-  it("EXECUTED WIRING (B8): a spawned daemon reports checkpoints=worker on /health, and its shutdown stops the worker before the database closes", async () => {
+  // SIGTERM is a POSIX stop: on Windows Node ends the child at once (no handler runs), so this row is POSIX's; the next
+  // row is the same check on every system, by the stop a stdio client makes.
+  it.runIf(process.platform !== "win32")("EXECUTED WIRING (B8): a spawned daemon reports checkpoints=worker on /health, and its shutdown stops the worker before the database closes", async () => {
     const dir = tempDir("ckpt-daemon-");
     const d = await spawnDaemonReady({
       args: [path.join(REPO, "dist", "index.js")],
@@ -945,6 +947,60 @@ describe("ORDER (ruling c4a0e9d8 (b)): every daemon-close path stops the worker 
     const closeAt = err.indexOf("[shutdown] database closed");
     expect(stopAt, err.slice(-1500)).toBeGreaterThan(-1);
     expect(closeAt).toBeGreaterThan(stopAt);
+  });
+
+  // The worker's first live run on Windows (it never opened there before the binary's name was made plain): the real
+  // daemon on a plain database, on every system. Two processes, because on Windows another process cannot stop an HTTP
+  // daemon cleanly (Node's kill there ends it at once, no handler runs; a "both" daemon keeps serving HTTP after its
+  // stdin closes). So: an HTTP daemon for /health, and a stdio server, whose client closing stdin is the clean stop on
+  // every system. Windows cannot delete a file another connection still holds: a worker left open at the close would
+  // leave the -wal behind.
+  it("EVERY SYSTEM, THE REAL DAEMON on a plain database: /health says checkpoints=worker; and a stdio server with its worker running stops cleanly when its client closes stdin (exit 0, the worker stopped before the database closes), leaving no -wal", async () => {
+    const http = tempDir("ckpt-daemon-http-");
+    const d = await spawnDaemonReady({
+      args: [path.join(REPO, "dist", "index.js")],
+      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HOME: http, RELAY_DB_PATH: path.join(http, "relay.db"), RELAY_CONFIG_PATH: path.join(http, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
+    });
+    const httpExited = new Promise((r) => d.child.once("exit", r));
+    cleanups.push(async () => {
+      if (d.child.exitCode === null && d.child.signalCode === null) {
+        d.child.kill("SIGKILL");
+        await httpExited;
+      }
+    });
+    await until(async () => (await (await fetch(`${d.baseUrl}/health`)).json()).checkpoints === "worker", 10_000, "/health checkpoints=worker");
+
+    const dir = tempDir("ckpt-daemon-stdio-");
+    const dbPath = path.join(dir, "relay.db");
+    const child = spawn(process.execPath, [path.join(REPO, "dist", "index.js")], {
+      env: { ...process.env, RELAY_TRANSPORT: "stdio", RELAY_HOME: dir, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: path.join(dir, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let err = "";
+    child.stderr!.setEncoding("utf8");
+    child.stderr!.on("data", (s: string) => (err += s));
+    child.stdout!.resume();
+    const exited = new Promise<number | null>((r) => child.once("exit", (code) => r(code)));
+    cleanups.push(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await exited;
+      }
+    });
+    // A client speaks first (a stdio server waits for its first byte), as every MCP client does.
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "ckpt-row", version: "1" } } })}\n`);
+    await until(() => err.includes("[checkpoint-worker] running"), 15_000, () => `the stdio server's worker running:\n${err.slice(-1500)}`);
+    expect(fs.existsSync(`${dbPath}-wal`), "precondition: the running server's -wal exists").toBe(true);
+    child.stdin!.end();
+    let timer: NodeJS.Timeout | undefined;
+    const code = await Promise.race([exited, new Promise<"no exit in 20 s">((r) => (timer = setTimeout(() => r("no exit in 20 s"), 20_000)))]);
+    clearTimeout(timer);
+    expect(code, err.slice(-1500)).toBe(0);
+    const stopAt = err.indexOf("[shutdown] checkpoint worker stopped");
+    const closeAt = err.indexOf("[shutdown] database closed");
+    expect(stopAt, err.slice(-1500)).toBeGreaterThan(-1);
+    expect(closeAt, err.slice(-1500)).toBeGreaterThan(stopAt);
+    expect(fs.existsSync(`${dbPath}-wal`), `no -wal left behind (the folder holds: ${fs.readdirSync(dir).join(", ")})`).toBe(false);
   });
 });
 
