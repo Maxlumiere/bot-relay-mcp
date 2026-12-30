@@ -423,7 +423,7 @@ export async function handleSpawnAgent(input: SpawnAgentInput) {
             auth_note: plaintextToken
               ? "Parent-issued agent_token has been written to the per-instance file vault (v2.6.1). The spawned terminal's SessionStart hook resolves identity from disk on first turn — no operator paste required. Shown once; the server stores only a bcrypt hash."
               : null,
-            note: `Spawning agent "${input.name}" (role: ${input.role}) via ${result.driverName} on ${result.platform}. Pre-registered parent-side with token passthrough.`,
+            note: `Spawning agent "${input.name}" (role: ${input.role}) via ${result.driverName} on ${result.platform}. Pre-registered parent-side with token passthrough. The answer does not say that the agent is already working: it may be waiting for a permission yes in its own window.`,
             has_initial_message: initialMessageQueued,
             ...(initialMessageError ? { initial_message_error: initialMessageError } : {}),
             brief_file_path: validatedBriefPath ?? null,

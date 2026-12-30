@@ -184,7 +184,7 @@ Tether is the bot-relay-mcp VS Code extension. It spawns the agent process in a 
          "agentName": "builder",
          "role": "builder",
          "capabilities": ["build", "tasks"],
-         "spawnCommand": "claude --name builder --permission-mode bypassPermissions --effort high",
+         "spawnCommand": "claude --name builder --effort high",
          "autoInjectInbox": true,
          "notificationLevel": "event"
        }

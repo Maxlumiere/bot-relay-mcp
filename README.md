@@ -721,12 +721,12 @@ Full install requirements per platform + manual smoke-test checklists + troubles
 
 **Env-var propagation** is minimal by default (principle of least authority): system essentials + anything prefixed `RELAY_*`. Secrets like `AWS_SECRET_ACCESS_KEY` are NOT passed to spawned agents unless explicitly prefixed.
 
-**Plug-and-play defaults (v2.1.2):** spawned terminals are configured for autonomous work out of the box — they auto-pull mail from their inbox on first turn instead of idling, run with `--permission-mode bypassPermissions` so they don't ask the operator to approve every tool call, get an iTerm2 / session-picker title set to the agent name, and run at `--effort high` to cap token spend (parent terminals doing strategic work may use `xhigh`; spawned children doing mechanical work shouldn't inherit it). Every default has an env override for the rare case the legacy behavior is wanted:
+**Spawn defaults (macOS):** spawned terminals auto-pull mail from their inbox on first turn instead of idling, get an iTerm2 / session-picker title set to the agent name, and run at `--effort high` to cap token spend (parent terminals doing strategic work may use `xhigh`; spawned children doing mechanical work shouldn't inherit it). Since 5.0.0 a macOS spawn starts with Claude Code's permission prompts on (`--permission-mode default`; the allow rules in its Claude Code settings still apply): the first mail the new agent acts on can wait for your yes. The Linux and Windows drivers name no mode, so there the person's own Claude Code settings decide (they can name another default mode). To let macOS spawns work without asking, as before 5.0.0, use `RELAY_SPAWN_PERMISSION_MODE=bypassPermissions`. The relay process that handles `spawn_agent` reads `RELAY_SPAWN_PERMISSION_MODE` and hands it to the spawn: set it in that process's environment, then restart it (the HTTP daemon: the daemon's own environment; a stdio server: the environment its Claude Code session starts it with, from the shell that started `claude` or the `env` of its MCP entry). Every default has an env override:
 
 | Default | Env override | Notes |
 |---|---|---|
 | Kickstart prompt sent as positional arg | `RELAY_SPAWN_KICKSTART="custom"` / `RELAY_SPAWN_NO_KICKSTART=1` | The default tells the spawned agent to pull `get_messages` and act on inbox. |
-| `--permission-mode bypassPermissions` | `RELAY_SPAWN_PERMISSION_MODE=<mode>` | Allowlist: `acceptEdits`, `auto`, `bypassPermissions`, `default`, `dontAsk`, `plan`. |
+| `--permission-mode default` (macOS) | `RELAY_SPAWN_PERMISSION_MODE=<mode>` | Allowlist: `acceptEdits`, `auto`, `bypassPermissions`, `default`, `dontAsk`, `plan`. `bypassPermissions` was the default before 5.0.0. |
 | `--name <agent>` | `RELAY_SPAWN_DISPLAY_NAME="custom"` | Shows up as the iTerm2 tab + Claude Code session title. |
 | `--effort high` | `RELAY_SPAWN_EFFORT=<level>` | Allowlist: `low`, `medium`, `high`, `xhigh`, `max`. |
 

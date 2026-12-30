@@ -156,8 +156,9 @@ const ASYNC_HANDLERS: Record<string, { writesAfterAwait: string[]; bodySha256: s
   "src/tools/spawn.ts:handleSpawnAgent": {
     writesAfterAwait: ["src/spawn/dispatcher.ts:spawnAgent"],
     // Re-reviewed for the cwd check at the handler's start (validateSpawnCwd): it only READS its input and may return
-    // VALIDATION before the first write and before any await; no new write, no new await.
-    bodySha256: "fdd1220269eb8baa63474a9d9f9d09d064673c8ede6fabc76b1ed62307ef1501",
+    // VALIDATION before the first write and before any await; no new write, no new await. Re-reviewed for the answer's
+    // `note` (one sentence added: the agent may be waiting for a permission yes): a string only, no write, no await.
+    bodySha256: "e8964721816eb39426a71f47a28ef52a90713e64b8413fe7cb7adf882ab2de1c",
     why: "awaits the save of the child's row (ADR-0056 G-c1, ruling 1edfabe5 Q3; refused = rolled back, nothing launched), checks the child is still its own (same session, token hash, auth_state 'active': ruling ae878117 A2) and rechecks the caller, awaits the token-vault write (which asks the same check synchronously right before its rename: ruling ae878117 A3; no = refused, the vault file untouched), checks and rechecks again (ruling 7c99584c C: a replaced child = refused, only our own token file removed), then launches the child (its row and its hash read were done before any await)",
   },
   "src/tools/status.ts:handleHealthCheck": {
