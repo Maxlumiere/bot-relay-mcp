@@ -569,10 +569,10 @@ jobs:
       # Windows job runs the refusal (on the real runner, with no seam) and the long-form name rows.
       - name: The checkpoint worker is refused on Windows (Windows)
         if: ${{ !cancelled() }}
-        run: npx vitest run tests/checkpoint-worker-windows-refused.test.ts tests/checkpoint-worker-loaded-name.test.ts --reporter=verbose --reporter=json --outputFile.json=ckpt-worker-win.json
+        run: npx vitest run tests/checkpoint-worker-windows-refused.test.ts tests/checkpoint-worker-loaded-name.test.ts tests/doctor-checkpoints-windows.test.ts --reporter=verbose --reporter=json --outputFile.json=ckpt-worker-win.json
       - name: The checkpoint worker is refused on Windows - the Windows rows PASSED
         if: ${{ !cancelled() }}
-        run: node tools/ci/require-rows-passed.mjs ckpt-worker-win.json "on Windows the worker is refused with ONE info line" "on a real Windows runner, with no seam" "Windows, a drive name in the long form" "Windows, the list names the binary in the long form"
+        run: node tools/ci/require-rows-passed.mjs ckpt-worker-win.json "on Windows the worker is refused with ONE info line" "on a real Windows runner, with no seam" "Windows, a drive name in the long form" "Windows, the list names the binary in the long form" "a daemon on THIS machine saying main-thread" "saying main-thread stays a WARN on every system"
 
       # SEC-24 (the HTTP request body's structural bound), Windows parity: its black-box test runs the built daemon in a
       # child process, and a child's ESM import of an absolute path needs a file:// URL on Windows. Seen in the release

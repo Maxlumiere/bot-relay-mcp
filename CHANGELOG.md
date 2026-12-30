@@ -22,11 +22,14 @@
   doorbell and the privacy step look under that name while SQLite drops the dot or space.
 - **Changed:** on Windows the checkpoint worker is not started in this version: checkpoints stay on the main thread
   there, as before the worker, and the start says so in one info line ("checkpoints stay on the main thread on
-  Windows"). The worker runs on Linux and macOS; on Windows it follows in a later version. Before, it was started there
-  and failed on each start, with a warning on each retry (then one a minute): it was handed the SQLite binary this
-  process loaded by the name the process's list of loaded files gives, which on Windows is the long form
-  (`\\?\D:\...`), and Node cannot load that form. That name is now the plain form (`D:\...`, and `\\server\share\...`
-  for `\\?\UNC\server\share\...`), on both sides of the check that the process maps exactly one SQLite binary.
+  Windows"). The worker runs on Linux and macOS; on Windows it follows in a later version. `relay doctor` reports a
+  daemon on this machine, on Windows, whose checkpoints run on the main thread as PASS, with the note "checkpoints run
+  on the main thread on Windows in this version"; for a remote relay that stays a WARN (doctor does not know that
+  machine's system). Before, it was started there and failed on each start, with a warning on each retry (then one a
+  minute): it was handed the SQLite binary this process loaded by the name the process's list of loaded files gives,
+  which on Windows is the long form (`\\?\D:\...`), and Node cannot load that form. That name is now the plain form
+  (`D:\...`, and `\\server\share\...` for `\\?\UNC\server\share\...`), on both sides of the check that the process maps
+  exactly one SQLite binary.
 - **Fixed:** before the wasm driver reads a database file (a backup, or an owned-wasm open), it refuses when a `-wal`,
   `-shm` or `-journal` file is beside it, because it reads only the main file. With the configured database file a
   symbolic link, those files may be beside either name (the real file's on Linux and macOS, the link's on Windows, and

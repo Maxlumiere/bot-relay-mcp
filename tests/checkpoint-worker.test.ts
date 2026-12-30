@@ -16,7 +16,7 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openNativeDb, openReadOnly, type CompatDatabase } from "../src/sqlite-compat.js";
 import { nativeHandleCount, readDriverHeader } from "../src/db-header.js";
 import { CHECKPOINT_WORKER_DEFAULTS, checkpointHealth, loadedSqliteBinary, setProcessCheckpointWorker, startCheckpointWorker, STARVED_WINDOW_MS, type CheckpointWorker } from "../src/checkpoint-worker.js";
@@ -35,6 +35,17 @@ const FAST = { workerUrl: DIST_WORKER, tickMs: 20, thresholdPages: 8, backoffMs:
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c();
+});
+/**
+ * The checkpoint worker is not started on Windows in this version (tests/checkpoint-worker-windows-refused.test.ts).
+ * There every row that needs it is skipped BY NAME, with the reason, as a coverage gap; these rows need no worker and
+ * run on every system.
+ */
+const NO_WORKER_ROWS = [/^the build carries the worker's thread body/, /main-thread ONLY when the daemon connection's autocheckpoint is CONFIRMED/, /^checkpoints=/, /^none names what it means/, /^READ AT OPEN/];
+beforeEach((ctx) => {
+  if (process.platform !== "win32" || NO_WORKER_ROWS.some((re) => re.test(ctx.task.name))) return;
+  reportCoverageGap(`checkpoint-worker (${ctx.task.name})`, "the checkpoint worker is not started on Windows in this version", "the worker on Windows, in a later version");
+  ctx.skip();
 });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until(f: () => boolean | Promise<boolean>, ms = 10_000, what: string | (() => string) = "condition"): Promise<void> {
