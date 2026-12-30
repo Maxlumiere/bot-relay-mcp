@@ -14,13 +14,16 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openNativeDb, openReadOnly, type CompatDatabase } from "../src/sqlite-compat.js";
 import { nativeHandleCount, readDriverHeader } from "../src/db-header.js";
 import { CHECKPOINT_WORKER_DEFAULTS, checkpointHealth, loadedSqliteBinary, setProcessCheckpointWorker, startCheckpointWorker, STARVED_WINDOW_MS, type CheckpointWorker } from "../src/checkpoint-worker.js";
 import { checkpointsVerdict } from "../src/cli/doctor.js";
 import { publicHealthFields } from "../src/public-health.js";
 import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
+import { reportCoverageGap } from "./_helpers/coverage-gap.js";
 import { log } from "../src/logger.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -32,6 +35,17 @@ const FAST = { workerUrl: DIST_WORKER, tickMs: 20, thresholdPages: 8, backoffMs:
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c();
+});
+/**
+ * The checkpoint worker is not started on Windows in this version (tests/checkpoint-worker-windows-refused.test.ts).
+ * There every row that needs it is skipped BY NAME, with the reason, as a coverage gap; these rows need no worker and
+ * run on every system.
+ */
+const NO_WORKER_ROWS = [/^the build carries the worker's thread body/, /main-thread ONLY when the daemon connection's autocheckpoint is CONFIRMED/, /^checkpoints=/, /^none names what it means/, /^READ AT OPEN/];
+beforeEach((ctx) => {
+  if (process.platform !== "win32" || NO_WORKER_ROWS.some((re) => re.test(ctx.task.name))) return;
+  reportCoverageGap(`checkpoint-worker (${ctx.task.name})`, "the checkpoint worker is not started on Windows in this version", "the worker on Windows, in a later version");
+  ctx.skip();
 });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until(f: () => boolean | Promise<boolean>, ms = 10_000, what: string | (() => string) = "condition"): Promise<void> {
@@ -84,20 +98,24 @@ const reportedOpen = (w: CheckpointWorker) =>
 function plantPragma(db: CompatDatabase, refused: RegExp): { db: CompatDatabase; on: () => void; off: () => void; calls: string[] } {
   let refusing = false;
   const calls: string[] = [];
-  const wrapped = new Proxy(db as object, {
-    get(target, prop, recv) {
-      if (prop === "pragma") {
-        return (src: string, o?: unknown) => {
-          calls.push(src);
-          if (refusing && refused.test(src)) throw new Error(`planted: ${src} fails`);
-          return (target as CompatDatabase).pragma(src, o);
-        };
-      }
-      const v = Reflect.get(target, prop, recv);
-      return typeof v === "function" ? v.bind(target) : v;
-    },
-  }) as CompatDatabase;
-  return { db: wrapped, on: () => void (refusing = true), off: () => void (refusing = false), calls };
+  // `pragma` is patched on the SAME object, never a Proxy around it: the worker checks, through the handle ledger,
+  // that it opens the file THIS connection was opened on (src/db-header.ts nameReachesHeldFile), by the object's
+  // identity. So every pragma through this connection is seen here, the ledger's own reads (readDriverHeader) too:
+  // rows that read `calls` filter them by name. Restored in cleanup, before the database closes (cleanups run in
+  // reverse, and daemonDb's close was pushed first).
+  const target = db as unknown as { pragma: CompatDatabase["pragma"] };
+  const own = Object.prototype.hasOwnProperty.call(target, "pragma");
+  const orig = target.pragma;
+  target.pragma = ((src: string, o?: unknown) => {
+    calls.push(src);
+    if (refusing && refused.test(src)) throw new Error(`planted: ${src} fails`);
+    return orig.call(db, src, o as never);
+  }) as CompatDatabase["pragma"];
+  cleanups.push(() => {
+    if (own) target.pragma = orig;
+    else delete (target as { pragma?: unknown }).pragma;
+  });
+  return { db, on: () => void (refusing = true), off: () => void (refusing = false), calls };
 }
 /** Every log line at `level` while `fn` runs (the logger's own calls, spied). */
 function spyLog(level: "warn" | "info"): { lines: () => string[]; restore: () => void } {
@@ -458,13 +476,14 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     // pragma call, with the handle count at that moment), never polled against a deadline.
     const at: Array<{ src: string; count: number }> = [];
     const p = plantPragma(raw, /^$/);
-    const db = new Proxy(p.db as object, {
-      get(target, prop, recv) {
-        if (prop === "pragma") return (src: string, o?: unknown) => (at.push({ src, count: nativeHandleCount(file) }), (target as CompatDatabase).pragma(src, o));
-        const v = Reflect.get(target, prop, recv);
-        return typeof v === "function" ? v.bind(target) : v;
-      },
-    }) as CompatDatabase;
+    // Each pragma, with the handle count at that moment: patched on the same object, over plantPragma's (restored first:
+    // cleanups run in reverse).
+    const planted = (raw as unknown as { pragma: CompatDatabase["pragma"] }).pragma;
+    (raw as unknown as { pragma: CompatDatabase["pragma"] }).pragma = ((src: string, o?: unknown) => (at.push({ src, count: nativeHandleCount(file) }), planted.call(raw, src, o as never))) as CompatDatabase["pragma"];
+    cleanups.push(() => {
+      (raw as unknown as { pragma: CompatDatabase["pragma"] }).pragma = planted;
+    });
+    const db = p.db;
     const w = started(db, { backoffMs: 400 });
     await until(() => w.state() === "running");
     await w._killForTests();
@@ -602,22 +621,11 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
 
   it("A2 A FAILED RESTORE is not hidden: the state is 'unprotected' and the health field says none", async () => {
     const { db } = daemonDb();
-    let refuseRestore = false;
-    const wrapped = new Proxy(db as object, {
-      get(target, prop, recv) {
-        if (prop === "pragma") {
-          return (src: string, o?: unknown) => {
-            if (refuseRestore && /wal_autocheckpoint = 1000/.test(src)) throw new Error("planted: the restore fails");
-            return (target as CompatDatabase).pragma(src, o);
-          };
-        }
-        const v = Reflect.get(target, prop, recv);
-        return typeof v === "function" ? v.bind(target) : v;
-      },
-    }) as CompatDatabase;
-    const w = started(wrapped, { backoffMs: 60_000 });
+    // The restore (and only it) is refused once switched on: planted on the same object (plantPragma).
+    const p = plantPragma(db, /^wal_autocheckpoint = 1000$/);
+    const w = started(p.db, { backoffMs: 60_000 });
     await until(() => w.state() === "running");
-    refuseRestore = true;
+    p.on();
     await w._killForTests();
     await until(() => w.state() === "unprotected", 5_000, "unprotected");
     setProcessCheckpointWorker(w);
@@ -625,7 +633,7 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
       expect(checkpointHealth()).toBe("none");
     } finally {
       setProcessCheckpointWorker(null);
-      refuseRestore = false;
+      p.off();
     }
   });
 
@@ -931,7 +939,9 @@ describe("ORDER (ruling c4a0e9d8 (b)): every daemon-close path stops the worker 
     expect(await sequence(false), "KNOWN-BAD: the close path without the stop").toEqual(["daemon-close:worker-running"]);
   });
 
-  it("EXECUTED WIRING (B8): a spawned daemon reports checkpoints=worker on /health, and its shutdown stops the worker before the database closes", async () => {
+  // SIGTERM is a POSIX stop: on Windows Node ends the child at once (no handler runs), so this row is POSIX's; the next
+  // row is the same check on every system, by the stop a stdio client makes.
+  it.runIf(process.platform !== "win32")("EXECUTED WIRING (B8): a spawned daemon reports checkpoints=worker on /health, and its shutdown stops the worker before the database closes", async () => {
     const dir = tempDir("ckpt-daemon-");
     const d = await spawnDaemonReady({
       args: [path.join(REPO, "dist", "index.js")],
@@ -952,6 +962,61 @@ describe("ORDER (ruling c4a0e9d8 (b)): every daemon-close path stops the worker 
     const closeAt = err.indexOf("[shutdown] database closed");
     expect(stopAt, err.slice(-1500)).toBeGreaterThan(-1);
     expect(closeAt).toBeGreaterThan(stopAt);
+  });
+
+  // The worker's first live run on Windows (it never opened there before the binary's name was made plain): the real
+  // daemon on a plain database, on every system. Two processes, because on Windows another process cannot stop an HTTP
+  // daemon cleanly (Node's kill there ends it at once, no handler runs; a "both" daemon keeps serving HTTP after its
+  // stdin closes). So: an HTTP daemon for /health, and a stdio server, whose client closing stdin is the clean stop on
+  // every system. Windows cannot delete a file another connection still holds: a worker left open at the close would
+  // leave the -wal behind.
+  // Not on Windows in this version: the worker is refused there (tests/checkpoint-worker-windows-refused.test.ts).
+  it.runIf(process.platform !== "win32")("LINUX AND MACOS, THE REAL DAEMON on a plain database: /health says checkpoints=worker; and a stdio server with its worker running stops cleanly when its client closes stdin (exit 0, the worker stopped before the database closes), leaving no -wal", async () => {
+    const http = tempDir("ckpt-daemon-http-");
+    const d = await spawnDaemonReady({
+      args: [path.join(REPO, "dist", "index.js")],
+      env: { ...process.env, RELAY_TRANSPORT: "http", RELAY_HOME: http, RELAY_DB_PATH: path.join(http, "relay.db"), RELAY_CONFIG_PATH: path.join(http, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
+    });
+    const httpExited = new Promise((r) => d.child.once("exit", r));
+    cleanups.push(async () => {
+      if (d.child.exitCode === null && d.child.signalCode === null) {
+        d.child.kill("SIGKILL");
+        await httpExited;
+      }
+    });
+    await until(async () => (await (await fetch(`${d.baseUrl}/health`)).json()).checkpoints === "worker", 10_000, "/health checkpoints=worker");
+
+    const dir = tempDir("ckpt-daemon-stdio-");
+    const dbPath = path.join(dir, "relay.db");
+    const child = spawn(process.execPath, [path.join(REPO, "dist", "index.js")], {
+      env: { ...process.env, RELAY_TRANSPORT: "stdio", RELAY_HOME: dir, RELAY_DB_PATH: dbPath, RELAY_CONFIG_PATH: path.join(dir, "config.json"), RELAY_AGENT_TOKEN: "", RELAY_AGENT_NAME: "" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let err = "";
+    child.stderr!.setEncoding("utf8");
+    child.stderr!.on("data", (s: string) => (err += s));
+    child.stdout!.resume();
+    const exited = new Promise<number | null>((r) => child.once("exit", (code) => r(code)));
+    cleanups.push(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await exited;
+      }
+    });
+    // A client speaks first (a stdio server waits for its first byte), as every MCP client does.
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "ckpt-row", version: "1" } } })}\n`);
+    await until(() => err.includes("[checkpoint-worker] running"), 15_000, () => `the stdio server's worker running:\n${err.slice(-1500)}`);
+    expect(fs.existsSync(`${dbPath}-wal`), "precondition: the running server's -wal exists").toBe(true);
+    child.stdin!.end();
+    let timer: NodeJS.Timeout | undefined;
+    const code = await Promise.race([exited, new Promise<"no exit in 20 s">((r) => (timer = setTimeout(() => r("no exit in 20 s"), 20_000)))]);
+    clearTimeout(timer);
+    expect(code, err.slice(-1500)).toBe(0);
+    const stopAt = err.indexOf("[shutdown] checkpoint worker stopped");
+    const closeAt = err.indexOf("[shutdown] database closed");
+    expect(stopAt, err.slice(-1500)).toBeGreaterThan(-1);
+    expect(closeAt, err.slice(-1500)).toBeGreaterThan(stopAt);
+    expect(fs.existsSync(`${dbPath}-wal`), `no -wal left behind (the folder holds: ${fs.readdirSync(dir).join(", ")})`).toBe(false);
   });
 });
 
@@ -1337,10 +1402,12 @@ describe("REVIEW R2 (ruling 11e9fcb4): ONE SQLite in the process, proved before 
 });
 
 /**
- * G-c1a review M1 (28 Dec 2026): SQLite keeps the -wal beside the database file's REAL path. Through a symlinked
- * database FILE, `<configured>-wal` does not exist, so a worker that stats it reads an EMPTY WAL (ENOENT) on every tick
- * and never checkpoints. The thread's -wal path is the real one (src/db-real-path.ts); what it OPENS stays the configured
- * name. Symlinks need privileges on Windows: these rows run on Linux and macOS.
+ * G-c1a review M1 (28 Dec 2026): on Linux and macOS SQLite keeps the -wal beside the database file's REAL path.
+ * Through a symlinked database FILE, `<configured>-wal` does not exist there, so a worker that stats it reads an EMPTY
+ * WAL (ENOENT) on every tick and never checkpoints. On Windows SQLite resolves no link and keeps it beside the LINK.
+ * The thread's -wal path is where SQLite keeps it (src/db-real-path.ts sqliteSideFileBase); what it OPENS stays the
+ * configured name. The POSIX rows run on Linux and macOS; the Windows row needs a runner that can make a file link
+ * (else a coverage gap, skipped).
  */
 describe("G-c1a M1: the worker stats the -wal beside the database file's REAL path", { timeout: 60_000 }, () => {
   const UNIX = process.platform !== "win32";
@@ -1386,6 +1453,124 @@ describe("G-c1a M1: the worker stats the -wal beside the database file's REAL pa
     await until(() => w.state() === "running");
     const r = await backfillsWithin(w, 5_000);
     expect(r.backfills, `a WAL past T through a symlinked file was never checkpointed: ${r.stats}`).toBeGreaterThanOrEqual(1);
+  });
+
+  it.runIf(!UNIX)("Windows, a database FILE link with a WAL past T → the worker checkpoints it (the -wal is beside the LINK there; base: it looked beside the real file and read an empty WAL)", async (ctx) => {
+    let linked = true;
+    const { db, real, configured } = linkedDb((dir, real) => {
+      const link = path.join(dir, "alias", "relay.db");
+      fs.mkdirSync(path.dirname(link));
+      try {
+        fs.symlinkSync(real, link, "file");
+      } catch (err) {
+        reportCoverageGap("checkpoint-worker (Windows file link)", `this runner cannot make a file link: ${(err as NodeJS.ErrnoException).code}`, "a runner with the symlink privilege or developer mode");
+        linked = false;
+        return real;
+      }
+      return link;
+    });
+    if (!linked) return ctx.skip();
+    // The premise, MEASURED in the row: SQLite resolves no link on Windows, so the WAL lives beside the link only.
+    expect([fs.existsSync(`${real}-wal`), fs.statSync(`${configured}-wal`).size > 8 * 4096]).toEqual([false, true]);
+    const w = started(db);
+    await until(() => w.state() === "running");
+    const r = await backfillsWithin(w, 5_000);
+    expect(r.backfills, `a WAL past T through a file link was never checkpointed: ${r.stats}`).toBeGreaterThanOrEqual(1);
+  });
+
+  /**
+   * The worker opens the configured NAME. A database link moved from A (the file the daemon connection has open) to B
+   * would have it open B: checkpoint B with A's -wal size, and on Windows (where the -wal is named after the link) mix
+   * the two (INFERRED). So it checks, on every launch, that the name still reaches the daemon's file. B is another
+   * database with its own -wal, held by a plain writer (not through the relay's open, so this row may hash its files).
+   */
+  function movedLinkLayout(what: string): { db: CompatDatabase; a: string; b: string; moveToB: () => void; hashB: () => string } | null {
+    const dir = fs.realpathSync(tempDir("ckpt-moved-"));
+    const a = path.join(dir, "real", "relay.db");
+    const link = path.join(dir, "alias", "relay.db");
+    const b = path.join(dir, "other", "relay.db");
+    for (const p of [a, link, b]) fs.mkdirSync(path.dirname(p));
+    const first = openNativeDb(a, {}, readDriverHeader(a)) as unknown as CompatDatabase;
+    first.pragma("journal_mode = WAL");
+    first.close();
+    try {
+      fs.symlinkSync(a, link, "file");
+    } catch (err) {
+      reportCoverageGap(`checkpoint-worker (${what})`, `this runner cannot make a file link: ${(err as NodeJS.ErrnoException).code}`, "a runner with the symlink privilege or developer mode");
+      return null;
+    }
+    const db = openNativeDb(link, {}, readDriverHeader(link)) as unknown as CompatDatabase;
+    cleanups.push(() => {
+      if ((db as unknown as { open: boolean }).open) db.close();
+    });
+    db.exec("CREATE TABLE t (x)");
+    write(db, 50);
+    const writer = new (createRequire(import.meta.url)("better-sqlite3"))(b);
+    cleanups.push(() => writer.close());
+    writer.pragma("journal_mode = WAL");
+    writer.pragma("wal_autocheckpoint = 0");
+    writer.exec("CREATE TABLE b (x)");
+    for (let i = 0; i < 30; i++) writer.prepare("INSERT INTO b VALUES (?)").run(i);
+    const hashB = () =>
+      [b, `${b}-wal`].map((f) => (fs.existsSync(f) ? createHash("sha256").update(fs.readFileSync(f)).digest("hex") : "absent")).join(" ");
+    const moveToB = () => {
+      fs.unlinkSync(link);
+      fs.symlinkSync(b, link, "file");
+    };
+    return { db, a, b, moveToB, hashB };
+  }
+  /** A, written past SQLite's own autocheckpoint (1000 pages) in one commit: its main file grows when SQLite checkpoints it. */
+  function aCheckpointedBySqlite(db: CompatDatabase, a: string): { before: number; after: number } {
+    const before = fs.statSync(a).size;
+    db.exec("CREATE TABLE IF NOT EXISTS big (x)");
+    db.transaction(() => {
+      const ins = db.prepare("INSERT INTO big VALUES (randomblob(4000))");
+      for (let i = 0; i < 1_200; i++) ins.run();
+    })();
+    return { before, after: fs.statSync(a).size };
+  }
+
+  it("a database FILE link moved from A to B before the start: the worker refuses, never touches B, and SQLite's own checkpoints stay on A", async (ctx) => {
+    const l = movedLinkLayout("moved before the start");
+    if (!l) return ctx.skip();
+    l.moveToB();
+    const b0 = l.hashB();
+    const w = started(l.db, { backoffMs: 60_000 });
+    await sleep(500);
+    expect.soft([w.state(), w.why()], "refused, naming the moved link").toEqual(["refused", expect.stringMatching(/no longer reaches the file the daemon connection has open/)]);
+    expect.soft(autockpt(l.db), "SQLite's own checkpoints are on").toBe(1000);
+    expect.soft(l.hashB(), "B's main file and -wal, byte for byte").toBe(b0);
+    const g = aCheckpointedBySqlite(l.db, l.a);
+    expect.soft(g.after, `A checkpointed by SQLite itself (main file ${g.before} → ${g.after} bytes)`).toBeGreaterThan(g.before + 1_000_000);
+    expect.soft(l.hashB(), "B, after A's checkpoint").toBe(b0);
+  });
+
+  it("a database FILE link moved from A to B before a restart after a dead worker: the restart refuses, never touches B, and SQLite's own checkpoints stay on A", async (ctx) => {
+    const l = movedLinkLayout("moved before a restart");
+    if (!l) return ctx.skip();
+    const w = started(l.db, { backoffMs: 300 });
+    await until(() => w.state() === "running", 10_000, () => `the first worker running (state ${w.state()}, why ${w.why()})`);
+    l.moveToB();
+    const b0 = l.hashB();
+    await w._killForTests();
+    await until(() => w.state() === "refused" || w.launches().length > 1, 10_000, () => `the restart decided (state ${w.state()})`);
+    await sleep(500);
+    expect.soft([w.state(), w.why(), w.launches().length], "the restart refused, naming the moved link").toEqual(["refused", expect.stringMatching(/no longer reaches the file the daemon connection has open/), 1]);
+    expect.soft(autockpt(l.db), "SQLite's own checkpoints are on").toBe(1000);
+    expect.soft(l.hashB(), "B's main file and -wal, byte for byte").toBe(b0);
+    const g = aCheckpointedBySqlite(l.db, l.a);
+    expect.soft(g.after, `A checkpointed by SQLite itself (main file ${g.before} → ${g.after} bytes)`).toBeGreaterThan(g.before + 1_000_000);
+    expect.soft(l.hashB(), "B, after A's checkpoint").toBe(b0);
+  });
+
+  it("KNOWN-GOOD: a database FILE link not moved: running, also after a restart", async (ctx) => {
+    const l = movedLinkLayout("not moved");
+    if (!l) return ctx.skip();
+    const w = started(l.db, { backoffMs: 300 });
+    await until(() => w.state() === "running", 10_000, () => `the first worker running (state ${w.state()}, why ${w.why()})`);
+    await w._killForTests();
+    await until(() => w.launches().length === 2 && w.state() === "running", 10_000, () => `the restart running (state ${w.state()}, why ${w.why()}, launches ${w.launches().length})`);
+    expect(autockpt(l.db), "the worker checkpoints, SQLite's own are off").toBe(0);
   });
 
   it.runIf(UNIX)("KNOWN-GOOD: a symlinked DIRECTORY (both names reach the same -wal) → the worker checkpoints it", async () => {

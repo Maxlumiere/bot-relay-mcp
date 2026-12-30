@@ -2,6 +2,55 @@
 
 ## Unreleased
 
+### A database file reached through a link: the side files are looked for where SQLite keeps them, on each system
+
+- **Fixed:** with the configured database file a symbolic link, SQLite keeps its `-wal`, `-shm` and `-journal` beside
+  the REAL file on Linux and macOS (it resolves the link), and beside the LINK on Windows (it resolves no link there).
+  The WAL sync, the checkpoint worker, the doorbell (with `relay doorbell status` and `relay watch --until-wake`) and
+  the boot's privacy step for a linked file looked beside the real file on every system. On Windows, when no side
+  files lay beside the real file (no other program had opened it by that name), that meant: the WAL sync found no
+  `-wal`, so no save was ever confirmed; the doorbell waited for a writer forever; the checkpoint worker would have
+  read the WAL as empty (it never started on Windows: see the next entry). Now the WAL sync and the checkpoint worker
+  take the `-wal` of the file their connection has open, as SQLite names it, read once at their start: never another
+  file's, even when the configured link is moved later. A daemon connection that names no file stops the WAL sync's
+  start, by name, before it changes anything. The checkpoint worker opens the configured name, so on every start and
+  restart it first checks that the name still reaches the file the daemon has open (by device and inode); when it does
+  not (the link was moved), it refuses, never opens the database, and SQLite's own checkpoints stay on. The doorbell
+  and the privacy step, which hold no connection, look where SQLite keeps the files on each system; the doorbell
+  resolves the link once to choose the side files. The durability file keeps the database file's real path on every
+  system, as `relay doctor` does. A known limit on Windows: for a configured name that ends in a dot or a space, the
+  doorbell and the privacy step look under that name while SQLite drops the dot or space.
+- **Changed:** on Windows the checkpoint worker is not started in this version: checkpoints stay on the main thread
+  there, as before the worker, and the start says so in one info line ("checkpoints stay on the main thread on
+  Windows"). The worker runs on Linux and macOS; on Windows it follows in a later version. `relay doctor` reports a
+  daemon on this machine, on Windows, whose checkpoints run on the main thread as PASS, with the note "checkpoints run
+  on the main thread on Windows in this version"; for a remote relay that stays a WARN (doctor does not know that
+  machine's system). Before, it was started there and failed on each start, with a warning on each retry (then one a
+  minute): it was handed the SQLite binary this process loaded by the name the process's list of loaded files gives,
+  which on Windows is the long form (`\\?\D:\...`), and Node cannot load that form. That name is now the plain form
+  (`D:\...`, and `\\server\share\...` for `\\?\UNC\server\share\...`), on both sides of the check that the process maps
+  exactly one SQLite binary.
+- **Fixed:** before the wasm driver reads a database file (a backup, or an owned-wasm open), it refuses when a `-wal`,
+  `-shm` or `-journal` file is beside it, because it reads only the main file. With the configured database file a
+  symbolic link, those files may be beside either name (the real file's on Linux and macOS, the link's on Windows, and
+  another program may have opened the database by the other name). The check looked beside the configured name only:
+  on Linux and macOS a backup made while another process wrote natively was reported as made and missed every commit
+  still in the `-wal`. The check now looks beside both names, and a side file it cannot check (any error but "not
+  found") refuses too, naming the error.
+
+### A database file linked into another folder: its -wal and -shm are restricted and reported
+
+- **Fixed:** a new `-wal` or `-shm` takes the database file's mode on POSIX and its folder's ACL on Windows, so in the
+  normal layout the boot's narrowing of the database file and folder covers them. With the database file a symbolic
+  link into another folder, on Linux and macOS SQLite keeps them beside the real file, in a folder that was never
+  narrowed or reported: side files left at a wider mode by an unclean stop stayed so on the next boot, and the relay
+  said nothing. On Windows SQLite keeps them beside the link, in the configured folder. Now, only in that layout, after
+  the schema setup, once per boot and for the side files that exist then, the boot tries to set each `-wal` and `-shm`
+  to 0600 (an owner-only ACL on Windows) where SQLite keeps it, and reports them and the real file's folder (which
+  holds the main file on every system) as DEGRADED when they are not private, including when that setting failed.
+  Side files made later in the process's life are not narrowed again until the next boot. The relay never changes that
+  folder: it is the user's. The normal layout makes no extra restriction or privacy check.
+
 ### A message the relay cannot open no longer fails the drain after its marks
 
 - **Fixed:** `get_messages` marked the rows it selected as read (and resolved them, with `ack`), and only then
@@ -406,15 +455,16 @@
   shows a WARN row, with advice for its code, when the file is there, also with the daemon down. `relay doctor --remote`
   judges a hub's `durability` and `checkpoints` the same way (before, a hub saying `failed` was reported healthy).
 - **Fixed:** a WAL sync that the relay's own shutdown ended no longer logs a warning that it "will be retried".
-- **Fixed:** through a symlinked database FILE, the WAL sync and the durability file used the link's path: the sync
-  found no `-wal` there, and the file could be written under one name and missed under the other. The relay (at its
-  start) and `relay doctor` now use the database file's real path for both. A database with several hard links still
-  has one durability file per link name (see `docs/deployment.md`).
-- **Fixed:** through a symlinked database FILE, the checkpoint worker looked for the `-wal` under the link's name,
-  found none, and never checkpointed. It now reads the `-wal` beside the database file's real path. The doorbell, its
-  `relay doorbell status` and `relay watch --until-wake` waited for a writer forever there, for the same reason: they
-  now look for the WAL files beside the real file, and a path that resolves to another file after the open closes it
-  and waits.
+- **Fixed:** through a symlinked database FILE on Linux and macOS, the WAL sync and the durability file used the
+  link's path: the sync found no `-wal` there, and the file could be written under one name and missed under the
+  other. The relay (at its start) and `relay doctor` now use the database file's real path for the durability file, and
+  the WAL sync looks where SQLite keeps the `-wal` (beside the real file there; beside the link on Windows). A database
+  with several hard links still has one durability file per link name (see `docs/deployment.md`).
+- **Fixed:** through a symlinked database FILE on Linux and macOS, the checkpoint worker looked for the `-wal` under
+  the link's name, found none, and never checkpointed. It now reads the `-wal` where SQLite keeps it (beside the real
+  file there; beside the link on Windows). The doorbell, its `relay doorbell status` and `relay watch --until-wake`
+  waited for a writer forever there, for the same reason: they now look for the WAL files in the same place, and a
+  path that resolves to another file after the open closes it and waits.
 
 ### BREAKING: the webhook tools name a webhook by its host
 

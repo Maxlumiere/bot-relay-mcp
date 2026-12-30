@@ -21,6 +21,7 @@ import { reportDeadHandle } from "./dead-handle.js";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import { realDbPath } from "./db-real-path.js";
 import { log } from "./logger.js";
 import { checkPrivatePath } from "./approved-roots.js";
 import { InvalidConfigError, instanceSqliteDriverProblem, readInstanceSqliteDriver, readSqliteDriverAt, getConfigPath } from "./config.js";
@@ -1676,12 +1677,28 @@ export function fileSha256(p: string): string {
  * another process may have it open or commits may sit outside the main file (MEASURED: the wasm read silently missed
  * them); a -journal means a rollback may be pending. Each is refused by name. The WAL header alone is NOT (ruled): a
  * native DB whose last connection closed cleanly holds every commit in its main file (MEASURED).
+ * Where SQLite keeps its side files depends on the system (src/db-real-path.ts sqliteSideFileBase): beside the REAL
+ * file on POSIX, so with a symlinked DB FILE not beside the configured name; beside the configured name on Windows,
+ * where it resolves no link. And another program may have opened the DB by the other name. So both names are looked at
+ * (the configured one and realDbPath), as restore and convert do. lstat, not existsSync:
+ * a side file that cannot be checked (any error but ENOENT) refuses too, naming its code.
  */
 export function assertWasmSourceReadable(dbPath: string, what = "backup refused (wasm driver)"): void {
-  for (const side of ["-wal", "-shm", "-journal"]) {
-    if (fs.existsSync(dbPath + side)) {
+  const real = realDbPath(dbPath);
+  for (const base of real === dbPath ? [dbPath] : [dbPath, real]) {
+    for (const side of ["-wal", "-shm", "-journal"]) {
+      try {
+        fs.lstatSync(base + side);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") continue;
+        throw new Error(
+          `${what}: a ${side} file beside the DB at '${base}' could not be checked: ${code ?? "an unknown error"}. ` +
+            `The wasm driver reads only the main file, so the DB is not read while that is unknown.`
+        );
+      }
       throw new Error(
-        `${what}: a ${side} file is beside the DB at '${dbPath}', so another process may have it open ` +
+        `${what}: a ${side} file is beside the DB at '${base}', so another process may have it open ` +
           `or its last transaction is not in the main file, and the wasm driver reads only the main file. Back up with ` +
           `the native driver, or once no other process has the DB open.`
       );

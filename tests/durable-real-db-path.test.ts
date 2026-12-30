@@ -7,18 +7,21 @@
  * ADR-0056 PR-G, G-c1's first commit (the ruling of 28 Dec 2026, 00:17 SGT): the DB FILE's real path for the
  * barrier's -wal and for the durability marker's name, in the boot and in `relay doctor` (src/db-real-path.ts).
  *
- * SQLite keeps the -wal beside the REAL file. With a symlinked DB FILE the configured name has no -wal, so a barrier
- * looking there ends every sync "wal-absent" and nothing ever becomes durable; and a marker named after one spelling
- * lives in another directory than one named after the other.
+ * On Linux and macOS SQLite keeps the -wal beside the REAL file. With a symlinked DB FILE the configured name has no
+ * -wal there, so a barrier looking there ends every sync "wal-absent" and nothing ever becomes durable; and a marker
+ * named after one spelling lives in another directory than one named after the other.
  * - RED: a DB reached through a symlinked file becomes durable; a marker beside the real file is seen through the link,
  *   by the boot and by doctor; a latch under the link's spelling writes its marker beside the real file.
  * - KNOWN-GOOD: a plain path; a symlinked directory (both names already reach the same -wal and the same marker).
- * Symlinks need privileges on Windows: these rows run on Linux and macOS.
+ * The rows above the Windows section run on Linux and macOS, where SQLite keeps the -wal beside the REAL file. On
+ * Windows SQLite resolves no link and keeps it beside the LINK (src/db-real-path.ts sqliteSideFileBase): the Windows
+ * section's rows run through a file link there (a runner that cannot make one reports a coverage gap and skips).
  */
 import { describe, it, expect, afterEach, afterAll, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { reportCoverageGap } from "./_helpers/coverage-gap.js";
 
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "durable-real-db-path-")));
 const REAL_DIR = path.join(ROOT, "real");
@@ -33,12 +36,13 @@ delete process.env.RELAY_AGENT_TOKEN;
 delete process.env.RELAY_AGENT_NAME;
 
 const dbm = await import("../src/db.js");
-const { setProcessBarrier } = await import("../src/durable-barrier.js");
+const { setProcessBarrier, getProcessBarrier } = await import("../src/durable-barrier.js");
 const { startDaemonDurability } = await import("../src/daemon-durability.js");
 const { durabilityEarlierFailure } = await import("../src/durability-marker.js");
 const { log } = await import("../src/logger.js");
 const doctor = (await import("../src/cli/doctor.js")) as Record<string, any>;
 const { openRelayDbIfWritten } = await import("../src/doorbell-run.js");
+const BetterSqlite = (await import("better-sqlite3")).default;
 
 const UNIX = process.platform !== "win32";
 const cleanups: (() => unknown)[] = [];
@@ -191,4 +195,183 @@ describe.skipIf(!UNIX)("the doorbell's open looks for the WAL sidecars beside th
     });
     expect(r).toMatch(/^waiting: the relay DB path now resolves to another file/);
   });
+
+  it("the link resolved ONCE: moved between two resolutions, the doorbell never opens one DB on another's sidecars (base: it resolved twice and opened A on B's)", async () => {
+    // A (the real DB) has no sidecars: no writer holds it. B has both: a writer holds it.
+    layout();
+    const other = path.join(ROOT, "other", "relay.db");
+    fs.mkdirSync(path.dirname(other), { recursive: true });
+    const writer = new BetterSqlite(other);
+    cleanups.push(() => writer.close());
+    writer.pragma("journal_mode = WAL");
+    writer.exec("CREATE TABLE IF NOT EXISTS b (x)");
+    writer.prepare("INSERT INTO b VALUES (1)").run();
+    expect([fs.existsSync(`${REAL}-wal`), fs.existsSync(`${other}-wal`), fs.existsSync(`${other}-shm`)], "precondition").toEqual([false, true, true]);
+    // The link resolves to A at the first resolution, is then moved to B; a second resolution would see B, and the
+    // next swaps it back to A before the open.
+    const orig = fs.realpathSync.native;
+    let n = 0;
+    const spy = vi.spyOn(fs.realpathSync, "native").mockImplementation(((p: fs.PathLike, o?: unknown) => {
+      const out = orig(p, o as never);
+      if (String(p) === FILE_LINK) {
+        n += 1;
+        fs.unlinkSync(FILE_LINK);
+        fs.symlinkSync(n === 1 ? other : REAL, FILE_LINK);
+      }
+      return out;
+    }) as typeof fs.realpathSync.native);
+    cleanups.push(() => spy.mockRestore());
+    const r = await openRelayDbIfWritten(FILE_LINK);
+    if ("db" in r) r.db.close();
+    expect("db" in r ? "opened" : `waiting: ${r.waiting}`).toMatch(/^waiting: the relay DB has no -wal and -shm yet/);
+  });
+});
+
+/**
+ * Started by a link to A whose target then moves to B (which has its own -wal): the WAL sync takes the -wal of the file
+ * the daemon connection HAS OPEN (PRAGMA database_list, read once at the start), never the one the configured link names
+ * now. Where the system can make the link (a runner that cannot reports a gap). A connection that names no file is
+ * refused before anything changes.
+ */
+describe("a link moved after the open: the barrier keeps the open file's -wal", () => {
+  it("RED: open by a link to A, point it at B, start the barrier: it uses A's -wal (base: it synced B's)", async (ctx) => {
+    vi.spyOn(log, "info").mockImplementation(() => undefined);
+    vi.spyOn(log, "warn").mockImplementation(() => undefined);
+    cleanups.push(() => vi.restoreAllMocks());
+    fs.mkdirSync(REAL_DIR, { recursive: true });
+    fs.mkdirSync(path.dirname(FILE_LINK), { recursive: true });
+    process.env.RELAY_DB_PATH = REAL;
+    dbm.getDb();
+    dbm.closeDb();
+    try {
+      fs.symlinkSync(REAL, FILE_LINK, "file");
+    } catch (err) {
+      reportCoverageGap("durable-real-db-path (a moved link)", `this runner cannot make a file link: ${(err as NodeJS.ErrnoException).code}`, "a runner with the symlink privilege or developer mode");
+      return ctx.skip();
+    }
+    process.env.RELAY_DB_PATH = FILE_LINK;
+    const db = dbm.getDb() as any;
+    db.exec("CREATE TABLE IF NOT EXISTS real_path_rows (x)");
+    db.prepare("INSERT INTO real_path_rows VALUES (1)").run();
+    const aWal = `${(db.prepare("PRAGMA database_list").all() as { name: string; file: string }[]).find((r) => r.name === "main")!.file}-wal`;
+    expect(fs.existsSync(aWal), `A's -wal at ${aWal}`).toBe(true);
+    // B, with its own -wal, held by a writer; then the configured link is pointed at B.
+    const other = path.join(ROOT, "other", "relay.db");
+    fs.mkdirSync(path.dirname(other), { recursive: true });
+    const writer = new BetterSqlite(other);
+    cleanups.push(() => writer.close());
+    writer.pragma("journal_mode = WAL");
+    writer.exec("CREATE TABLE IF NOT EXISTS b (x)");
+    writer.prepare("INSERT INTO b VALUES (1)").run();
+    fs.unlinkSync(FILE_LINK);
+    fs.symlinkSync(other, FILE_LINK, "file");
+    const bWal = process.platform === "win32" ? `${other}-wal` : `${fs.realpathSync(other)}-wal`;
+    expect(fs.existsSync(bWal), `B's -wal at ${bWal}`).toBe(true);
+
+    // The -wal names the barrier resolves before its open (src/durable-barrier.ts memberRealpath): recorded, the call
+    // itself unchanged (`.native` kept for realDbPath). Its open is left alone: the suite's fs guard polices it.
+    const opened: string[] = [];
+    const origReal = fs.realpathSync;
+    (fs as { realpathSync: unknown }).realpathSync = Object.assign(
+      (p: fs.PathLike, o?: unknown) => {
+        if (String(p).endsWith("-wal")) opened.push(String(p));
+        return origReal(p, o as never);
+      },
+      { native: origReal.native },
+    );
+    cleanups.push(() => {
+      (fs as { realpathSync: unknown }).realpathSync = origReal;
+    });
+    const d = startDaemonDurability(db);
+    cleanups.push(() => d.stop(1_000));
+    db.prepare("INSERT INTO real_path_rows VALUES (2)").run();
+    const seq = d.accounting!.commitSeq();
+    const r = await Promise.race([
+      d.barrier.durable(seq).then(
+        () => "durable",
+        (e: { code?: string }) => `refused: ${e.code}`,
+      ),
+      sleep(10_000).then(() => "not durable within 10 s"),
+    ]);
+    // Device + inode as bigints: a Windows file number does not fit a Number.
+    const id = (p: string) => {
+      const st = fs.statSync(p, { bigint: true });
+      return `${st.dev}:${st.ino}`;
+    };
+    const same = (a: string, b: string) => id(a) === id(b);
+    expect(opened.length, "the barrier opened a -wal").toBeGreaterThan(0);
+    expect(opened.map((p) => (same(p, aWal) ? "A's -wal" : same(p, bWal) ? "B's -wal" : p)), "the -wal the barrier synced").toEqual(opened.map(() => "A's -wal"));
+    expect(r).toBe("durable");
+    // The worker on the same moved link: tests/checkpoint-worker.test.ts ("a database FILE link moved from A to B").
+  }, 30_000);
+
+  it("a daemon connection that names no file (PRAGMA database_list fails): the barrier refuses to start, before any pragma, and leaves no process barrier", () => {
+    vi.spyOn(log, "info").mockImplementation(() => undefined);
+    cleanups.push(() => vi.restoreAllMocks());
+    layout();
+    process.env.RELAY_DB_PATH = REAL;
+    const db = dbm.getDb() as any;
+    setProcessBarrier(null);
+    const before = Number(db.prepare("PRAGMA synchronous").pluck().get());
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = (sql: string) => {
+      if (/database_list/.test(sql)) throw new Error("injected: database_list fails");
+      return origPrepare(sql);
+    };
+    try {
+      expect(() => startDaemonDurability(db)).toThrow(/names no database file \(PRAGMA database_list\)/);
+    } finally {
+      db.prepare = origPrepare;
+    }
+    expect(getProcessBarrier(), "no process barrier left behind").toBeNull();
+    expect(Number(db.prepare("PRAGMA synchronous").pluck().get()), "synchronous unchanged").toBe(before);
+  });
+});
+
+/**
+ * Windows: SQLite resolves no link, so through a file link the -wal and -shm lie beside the LINK (the configured name),
+ * never beside the real file. The barrier and the doorbell must look there. The real DB is made through its real
+ * path and closed (its side files go with the close); everything after is through the link, as a configured daemon
+ * would.
+ */
+describe.runIf(process.platform === "win32")("Windows: through a FILE link the side files are beside the link", () => {
+  /** The real DB, then FILE_LINK as a file link to it; false (a coverage gap) when this runner cannot make one. */
+  function winLayout(what: string): boolean {
+    fs.mkdirSync(REAL_DIR, { recursive: true });
+    fs.mkdirSync(path.dirname(FILE_LINK), { recursive: true });
+    process.env.RELAY_DB_PATH = REAL;
+    dbm.getDb();
+    dbm.closeDb();
+    try {
+      fs.symlinkSync(REAL, FILE_LINK, "file");
+    } catch (err) {
+      reportCoverageGap(`durable-real-db-path (${what})`, `this runner cannot make a file link: ${(err as NodeJS.ErrnoException).code}`, "a runner with the symlink privilege or developer mode");
+      return false;
+    }
+    return true;
+  }
+
+  it("RED: a commit through the link becomes durable (before: the barrier looked beside the real file: 'wal-absent')", async (ctx) => {
+    if (!winLayout("durable")) return ctx.skip();
+    const { d, seq } = bootAndCommit(FILE_LINK);
+    expect([fs.existsSync(`${FILE_LINK}-wal`), fs.existsSync(`${REAL}-wal`)], "where SQLite put the -wal: [beside the link, beside the real file]").toEqual([true, false]);
+    const r = await Promise.race([
+      d.barrier.durable(seq).then(
+        () => "durable",
+        (e: { code?: string }) => `refused: ${e.code}`,
+      ),
+      sleep(10_000).then(() => "not durable within 10 s"),
+    ]);
+    expect(r).toBe("durable");
+  }, 30_000);
+
+  it("RED: the doorbell, with a writer holding the DB through the link, opens it (before: 'no -wal and -shm yet', forever)", async (ctx) => {
+    if (!winLayout("doorbell")) return ctx.skip();
+    process.env.RELAY_DB_PATH = FILE_LINK;
+    dbm.getDb();
+    expect([fs.existsSync(`${FILE_LINK}-wal`), fs.existsSync(`${FILE_LINK}-shm`), fs.existsSync(`${REAL}-wal`)], "where SQLite put the side files").toEqual([true, true, false]);
+    const r = await openRelayDbIfWritten(FILE_LINK);
+    if ("db" in r) r.db.close();
+    expect("db" in r ? "opened" : `waiting: ${r.waiting}`).toBe("opened");
+  }, 30_000);
 });

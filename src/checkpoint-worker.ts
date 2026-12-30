@@ -34,9 +34,9 @@
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
-import { noteNativeHandleClosed, noteNativeHandleOpened, readDriverHeader, type HandleToken } from "./db-header.js";
+import { nameReachesHeldFile, noteNativeHandleClosed, noteNativeHandleOpened, readDriverHeader, type HandleToken } from "./db-header.js";
 import { ownerLockHeldElsewhere } from "./db-owner-lock.js";
-import { realDbPath } from "./db-real-path.js";
+import { sqliteMainFileOf } from "./db-real-path.js";
 import { isOpenNative, type CompatDatabase } from "./sqlite-compat.js";
 import { shuttingDown } from "./shutdown.js";
 import type { WorkerConfig, WorkerMessage, WorkerStats } from "./checkpoint-worker-thread.js";
@@ -64,6 +64,8 @@ export interface CheckpointWorkerOptions {
   shuttingDown?: () => boolean;
   /** How long stopSync() waits for the worker's close (default 2 s). */
   syncStopMs?: number;
+  /** TESTS ONLY: the system the start judges (default: process.platform). */
+  _platformForTests?: NodeJS.Platform;
   /** TESTS ONLY: the worker skips its read at open (the read row's KNOWN-BAD). */
   _skipReadAtOpenForTests?: boolean;
   /** TESTS ONLY: a period trigger restored (the SPARSE row's KNOWN-BAD). */
@@ -149,22 +151,38 @@ const standIn = {
 };
 
 /**
- * The better-sqlite3 native objects this PROCESS maps (every thread's: the loaded-object list is process-wide), by the
- * loaded-object enumeration (process.report's sharedObjects); `also` counts a path given to a worker under another name.
- * Null when the process cannot enumerate them: then no worker starts (it could load a second SQLite unseen).
+ * A loaded object's name in the form Node can load. On Windows the loaded-object list names a DLL in its long form,
+ * "\\?\D:\...\better_sqlite3.node" or "\\?\UNC\server\share\...", and Node cannot load that form: its realpath step
+ * looks at the root "\\?\D:" (no last backslash), and the worker's open died with "EISDIR: illegal operation on a
+ * directory, lstat 'D:'". "\\?\UNC\" becomes "\\" and "\\?\" is cut, only on win32; every other name, and every name on
+ * another system, is returned untouched. Used for the name given to the worker and on both sides of the comparison.
  */
-export function loadedSqliteBinaries(also?: string | null): string[] | null {
+export function plainLoadedName(name: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform !== "win32") return name;
+  if (name.startsWith("\\\\?\\UNC\\")) return `\\\\${name.slice("\\\\?\\UNC\\".length)}`;
+  if (name.startsWith("\\\\?\\")) return name.slice("\\\\?\\".length);
+  return name;
+}
+
+/**
+ * The better-sqlite3 native objects this PROCESS maps (every thread's: the loaded-object list is process-wide), by the
+ * loaded-object enumeration (process.report's sharedObjects), each in its plain form (plainLoadedName); `also` counts a
+ * path given to a worker under another name. Null when the process cannot enumerate them: then no worker starts (it
+ * could load a second SQLite unseen).
+ */
+export function loadedSqliteBinaries(also?: string | null, platform: NodeJS.Platform = process.platform): string[] | null {
   try {
     const objects = (process.report.getReport() as { sharedObjects?: string[] }).sharedObjects;
     if (!Array.isArray(objects)) return null;
-    return objects.filter((p) => /better[-_]sqlite3.*\.node$/i.test(p) || (also !== undefined && also !== null && p === also));
+    const other = also === undefined || also === null ? null : plainLoadedName(also, platform);
+    return objects.map((p) => plainLoadedName(p, platform)).filter((p) => /better[-_]sqlite3.*\.node$/i.test(p) || p === other);
   } catch {
     return null;
   }
 }
-/** The better-sqlite3 binary this process has loaded (the main thread's), or null when none can be named. */
-export function loadedSqliteBinary(): string | null {
-  const libs = loadedSqliteBinaries();
+/** The better-sqlite3 binary this process has loaded (the main thread's), plain, or null when none can be named. */
+export function loadedSqliteBinary(platform: NodeJS.Platform = process.platform): string | null {
+  const libs = loadedSqliteBinaries(undefined, platform);
   return libs !== null && libs.length === 1 ? libs[0] : null;
 }
 
@@ -244,13 +262,21 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
   };
 
   if (!isOpenNative(daemonDb)) return refuse("the daemon connection is not native (wasm keeps its own write-back): SQLite's own autocheckpoint stays");
+  // On Windows the worker is not started in this version: checkpoints stay on the main thread, as before the worker.
+  // ONE info line per start, never a warning; nothing is set on the daemon connection.
+  if ((opts._platformForTests ?? process.platform) === "win32") return refuse("checkpoints stay on the main thread on Windows");
   // The file the DAEMON CONNECTION has open (better-sqlite3's own name for it), never a path resolved again here.
   const dbPath = (daemonDb as unknown as { name?: unknown }).name;
   if (typeof dbPath !== "string" || dbPath === "" || dbPath === ":memory:") return refuse("the daemon connection names no database file", "warn");
-  // The -wal beside the REAL file (G-c1a review M1): SQLite keeps it there, so through a symlinked database FILE the
-  // configured name's -wal never exists and every tick would read an empty WAL. Resolved ONCE here, at the start, and kept
-  // across restarts; what the worker opens and the handle ledger's key stay the configured name.
-  const walPath = `${realDbPath(dbPath)}-wal`;
+  // The -wal of the file the daemon connection has open, as SQLite names it (G-c1a review M1; src/db-real-path.ts
+  // sqliteMainFileOf, PRAGMA database_list): beside the REAL file on POSIX, so through a symlinked database FILE the
+  // configured name's -wal never exists there and every tick would read an empty WAL; beside the configured name on
+  // Windows, where SQLite resolves no link; never another file's when the configured link was moved after the open.
+  // Read ONCE here, at the start, and kept across restarts; what the worker opens and the handle ledger's key stay the
+  // configured name.
+  const mainFile = sqliteMainFileOf(daemonDb as unknown as Parameters<typeof sqliteMainFileOf>[0]);
+  if (mainFile === null) return refuse("the daemon connection names no database file (PRAGMA database_list)", "warn");
+  const walPath = `${mainFile}-wal`;
   let header: ReturnType<typeof readDriverHeader>;
   try {
     header = readDriverHeader(dbPath); // the daemon holds the file natively: answered by its PRAGMA, never an fs read
@@ -259,7 +285,8 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
   }
   if (header.kind !== "native" && header.kind !== "legacy") return refuse(`the database's header is ${header.kind}, not native: SQLite's own autocheckpoint stays`);
   if (ownerLockHeldElsewhere(dbPath)) return refuse("the database's single-owner lock is held by another process (a conversion or a wasm owner): SQLite's own autocheckpoint stays", "warn");
-  const binary = opts.nativeBinding === undefined ? loadedSqliteBinary() : opts.nativeBinding;
+  const named = opts.nativeBinding === undefined ? loadedSqliteBinary() : opts.nativeBinding;
+  const binary = named ? plainLoadedName(named) : named; // the form Node can load (Windows: never the "\\?\" form)
   if (!binary) return refuse("this process's better-sqlite3 binary could not be named, so the worker could load another SQLite copy", "warn");
   let sourceId: string;
   try {
@@ -269,9 +296,28 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
   }
 
   const url = opts.workerUrl ?? new URL("./checkpoint-worker-thread.js", import.meta.url);
+  /**
+   * The worker opens the configured NAME, so it must open the file the daemon connection has open, or nothing: a
+   * database link moved to another file since the daemon's open would have it checkpoint (and, on Windows, write)
+   * another database. Checked on every launch, at its top (before the reservation) and in the identity answer (just
+   * before "go"), through the handle ledger (src/db-header.ts nameReachesHeldFile): by device + inode, never by path.
+   */
+  const movedReason = `the configured database name '${dbPath}' no longer reaches the file the daemon connection has open (a link moved to another file): the worker would open another database`;
+  /** A refusal leaves SQLite's own checkpoints on, also after a restart where a failed restore had left them off. */
+  const checkpointsBackOn = () => {
+    if (!mainCheckpoints || !confirmed) autocheckpoint(AUTOCHECKPOINT_DEFAULT);
+  };
   const launch = () => {
     restartTimer = null;
     if (stopping || isShuttingDown()) return; // never a new worker once the process is stopping (review R1 A3)
+    if (!nameReachesHeldFile(dbPath, daemonDb)) {
+      checkpointsBackOn();
+      stopping = true;
+      state = "refused";
+      why = movedReason;
+      log.warn(`[checkpoint-worker] ${movedReason}: refused, the database never opened`);
+      return;
+    }
     launched.push(Date.now());
     state = launched.length === 1 ? "starting" : "restarting";
     token = noteNativeHandleOpened(dbPath, standIn); // RESERVE before the worker can open (ruling (2))
@@ -329,6 +375,12 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
         if (maps === null) return refuseIdentity("this process's loaded objects could not be enumerated after the worker loaded its SQLite binary, so one SQLite in the process cannot be proved");
         if (maps.length !== 1) return refuseIdentity(`this process maps ${maps.length} better-sqlite3 binaries after the worker loaded its own (exactly one is required: two SQLite copies do not share POSIX lock state): ${maps.join(", ")}`);
         if (m.sourceId !== sourceId) return refuseIdentity(`the worker loaded another SQLite than the daemon's (source id ${m.sourceId}, the daemon's ${sourceId})`);
+        // The second look, just before "go" (the first is at the top of launch()): the name the worker opens must still
+        // reach the daemon connection's file. A link moved since is refused here too, with SQLite's own checkpoints on.
+        if (!nameReachesHeldFile(dbPath, daemonDb)) {
+          checkpointsBackOn();
+          return refuseIdentity(movedReason);
+        }
         w.postMessage("go");
       } else if (m.type === "open") {
         pragmas = m.pragmas;
@@ -433,7 +485,9 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
           worker.postMessage("stats");
         }),
       stop: async () => {
-        const wasRefused = state === "refused"; // a refusal never set anything on the daemon connection
+        // A refused worker keeps its state and its reason. A refusal never turns the daemon connection's own
+        // checkpoints off: it leaves them on, or turns them back on when a failed restore had left them off.
+        const wasRefused = state === "refused";
         stopping = true;
         if (restartTimer !== null) clearTimeout(restartTimer);
         restartTimer = null;

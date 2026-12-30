@@ -22,11 +22,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openNativeDb, type CompatDatabase } from "../src/sqlite-compat.js";
 import { readDriverHeader } from "../src/db-header.js";
 import { startCheckpointWorker, type CheckpointWorker, type WorkerStats } from "../src/checkpoint-worker.js";
 import { log } from "../src/logger.js";
+import { reportCoverageGap } from "./_helpers/coverage-gap.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DIST_WORKER = path.join(REPO, "dist", "checkpoint-worker-thread.js");
@@ -37,6 +38,15 @@ const STARVE = 512 * 1024;
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c();
+});
+/**
+ * The checkpoint worker is not started on Windows in this version (tests/checkpoint-worker-windows-refused.test.ts).
+ * Every row here needs it, so there each is skipped BY NAME, with the reason, as a coverage gap.
+ */
+beforeEach((ctx) => {
+  if (process.platform !== "win32") return;
+  reportCoverageGap(`checkpoint-worker-restart (${ctx.task.name})`, "the checkpoint worker is not started on Windows in this version", "the worker on Windows, in a later version");
+  ctx.skip();
 });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until(f: () => boolean | Promise<boolean>, ms = 10_000, what: string | (() => string) = "condition"): Promise<void> {
