@@ -20,12 +20,13 @@
   resolves the link once to choose the side files. The durability file keeps the database file's real path on every
   system, as `relay doctor` does. A known limit on Windows: for a configured name that ends in a dot or a space, the
   doorbell and the privacy step look under that name while SQLite drops the dot or space.
-- **Fixed:** on Windows the checkpoint worker never started: it was handed the SQLite binary this process loaded by
-  the name the process's list of loaded files gives, which there is the long form (`\\?\D:\...`), and Node cannot load
-  that form, so each start failed (a warning on each retry, then one a minute) and SQLite's own checkpoints stayed on
-  the main thread. The worker is now handed the plain form (`D:\...`, and `\\server\share\...` for
-  `\\?\UNC\server\share\...`), and the check that the process maps exactly one SQLite binary compares the plain forms
-  on both sides.
+- **Changed:** on Windows the checkpoint worker is not started in this version: checkpoints stay on the main thread
+  there, as before the worker, and the start says so in one info line ("checkpoints stay on the main thread on
+  Windows"). The worker runs on Linux and macOS; on Windows it follows in a later version. Before, it was started there
+  and failed on each start, with a warning on each retry (then one a minute): it was handed the SQLite binary this
+  process loaded by the name the process's list of loaded files gives, which on Windows is the long form
+  (`\\?\D:\...`), and Node cannot load that form. That name is now the plain form (`D:\...`, and `\\server\share\...`
+  for `\\?\UNC\server\share\...`), on both sides of the check that the process maps exactly one SQLite binary.
 - **Fixed:** before the wasm driver reads a database file (a backup, or an owned-wasm open), it refuses when a `-wal`,
   `-shm` or `-journal` file is beside it, because it reads only the main file. With the configured database file a
   symbolic link, those files may be beside either name (the real file's on Linux and macOS, the link's on Windows, and

@@ -955,7 +955,8 @@ describe("ORDER (ruling c4a0e9d8 (b)): every daemon-close path stops the worker 
   // stdin closes). So: an HTTP daemon for /health, and a stdio server, whose client closing stdin is the clean stop on
   // every system. Windows cannot delete a file another connection still holds: a worker left open at the close would
   // leave the -wal behind.
-  it("EVERY SYSTEM, THE REAL DAEMON on a plain database: /health says checkpoints=worker; and a stdio server with its worker running stops cleanly when its client closes stdin (exit 0, the worker stopped before the database closes), leaving no -wal", async () => {
+  // Not on Windows in this version: the worker is refused there (tests/checkpoint-worker-windows-refused.test.ts).
+  it.runIf(process.platform !== "win32")("LINUX AND MACOS, THE REAL DAEMON on a plain database: /health says checkpoints=worker; and a stdio server with its worker running stops cleanly when its client closes stdin (exit 0, the worker stopped before the database closes), leaving no -wal", async () => {
     const http = tempDir("ckpt-daemon-http-");
     const d = await spawnDaemonReady({
       args: [path.join(REPO, "dist", "index.js")],

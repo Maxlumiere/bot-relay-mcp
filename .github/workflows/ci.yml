@@ -565,22 +565,14 @@ jobs:
       - name: A database file link, its side files - the Windows rows PASSED
         if: ${{ !cancelled() }}
         run: node tools/ci/require-rows-passed.mjs side-files-win.json "without a link, it equals PRAGMA database_list" "through a FILE link, it equals PRAGMA database_list" "KNOWN-BAD, through a FILE link, the other system's rule" "a commit through the link becomes durable" "the doorbell, with a writer holding the DB through the link" "open by a link to A, point it at B" "a daemon connection that names no file"
-      # The checkpoint worker on Windows, its files WHOLE (no name filter): it is handed the SQLite binary by the name
-      # Node can load (never the "\\?\" form), the real daemon reports it on /health, a stdio server stops cleanly with
-      # it running and leaves no -wal, and the file-link rows run.
-      - name: The checkpoint worker, whole files (Windows)
+      # The checkpoint worker is not started on Windows in this version: checkpoints stay on the main thread there. The
+      # Windows job runs the refusal (on the real runner, with no seam) and the long-form name rows.
+      - name: The checkpoint worker is refused on Windows (Windows)
         if: ${{ !cancelled() }}
-        run: npx vitest run tests/checkpoint-worker.test.ts tests/checkpoint-worker-loaded-name.test.ts --reporter=verbose --reporter=json --outputFile.json=ckpt-worker-win.json
-      - name: The checkpoint worker - the Windows rows PASSED
+        run: npx vitest run tests/checkpoint-worker-windows-refused.test.ts tests/checkpoint-worker-loaded-name.test.ts --reporter=verbose --reporter=json --outputFile.json=ckpt-worker-win.json
+      - name: The checkpoint worker is refused on Windows - the Windows rows PASSED
         if: ${{ !cancelled() }}
-        run: node tools/ci/require-rows-passed.mjs ckpt-worker-win.json "Windows, a drive name in the long form" "Windows, a share name in the long form" "Windows, the list names the binary in the long form" "EVERY SYSTEM, THE REAL DAEMON on a plain database" "Windows, a database FILE link with a WAL past T" "moved from A to B before the start" "moved from A to B before a restart" "a database FILE link not moved"
-      # The worker's RESTART rows, WHOLE, once their file is in the tree (it comes with the restart change).
-      - name: The checkpoint worker's RESTART, whole file (Windows)
-        if: ${{ !cancelled() && hashFiles('tests/checkpoint-worker-restart.test.ts') != '' }}
-        run: npx vitest run tests/checkpoint-worker-restart.test.ts --reporter=verbose --reporter=json --outputFile.json=ckpt-restart-win.json
-      - name: The checkpoint worker's RESTART - the Windows rows PASSED
-        if: ${{ !cancelled() && hashFiles('tests/checkpoint-worker-restart.test.ts') != '' }}
-        run: node tools/ci/require-rows-passed.mjs ckpt-restart-win.json "a steady writer of 1600 commits" "a READER on the last snapshot" "a held WRITE lock" "a quiet relay with a SMALL WAL" "the stop line names the RESTART counts"
+        run: node tools/ci/require-rows-passed.mjs ckpt-worker-win.json "on Windows the worker is refused with ONE info line" "on a real Windows runner, with no seam" "Windows, a drive name in the long form" "Windows, the list names the binary in the long form"
 
       # SEC-24 (the HTTP request body's structural bound), Windows parity: its black-box test runs the built daemon in a
       # child process, and a child's ESM import of an absolute path needs a file:// URL on Windows. Seen in the release

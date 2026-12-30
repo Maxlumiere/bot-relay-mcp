@@ -64,6 +64,8 @@ export interface CheckpointWorkerOptions {
   shuttingDown?: () => boolean;
   /** How long stopSync() waits for the worker's close (default 2 s). */
   syncStopMs?: number;
+  /** TESTS ONLY: the system the start judges (default: process.platform). */
+  _platformForTests?: NodeJS.Platform;
   /** TESTS ONLY: the worker skips its read at open (the read row's KNOWN-BAD). */
   _skipReadAtOpenForTests?: boolean;
   /** TESTS ONLY: a period trigger restored (the SPARSE row's KNOWN-BAD). */
@@ -258,6 +260,9 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
   };
 
   if (!isOpenNative(daemonDb)) return refuse("the daemon connection is not native (wasm keeps its own write-back): SQLite's own autocheckpoint stays");
+  // On Windows the worker is not started in this version: checkpoints stay on the main thread, as before the worker.
+  // ONE info line per start, never a warning; nothing is set on the daemon connection.
+  if ((opts._platformForTests ?? process.platform) === "win32") return refuse("checkpoints stay on the main thread on Windows");
   // The file the DAEMON CONNECTION has open (better-sqlite3's own name for it), never a path resolved again here.
   const dbPath = (daemonDb as unknown as { name?: unknown }).name;
   if (typeof dbPath !== "string" || dbPath === "" || dbPath === ":memory:") return refuse("the daemon connection names no database file", "warn");
