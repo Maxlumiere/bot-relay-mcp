@@ -111,9 +111,9 @@ From your primary terminal:
 > Spawn a new agent called "reviewer-1" with role "reviewer" and capabilities ["review","testing"]. Queue the message: "Review the latest commit and report findings."
 ```
 
-A new iTerm2 window opens, already registered, already carrying the instruction. It gets to work without you touching it.
+A new iTerm2 window opens, already registered, already carrying the instruction. It starts on it by itself; a tool call that needs your permission waits for your yes in that window.
 
-As of v2.1.2, the spawned terminal is plug-and-play out of the box: it auto-pulls its inbox on the first turn (no manual "check your messages" prompt needed), runs with `--permission-mode bypassPermissions` so it doesn't pause for approval on every tool call, has its iTerm2 / session-picker title set to the agent's name, and runs at `--effort high` to cap token spend on mechanical work. Override any default per-spawn by setting `RELAY_SPAWN_KICKSTART`, `RELAY_SPAWN_NO_KICKSTART=1`, `RELAY_SPAWN_PERMISSION_MODE`, `RELAY_SPAWN_DISPLAY_NAME`, or `RELAY_SPAWN_EFFORT` in the parent terminal's environment.
+The spawned terminal auto-pulls its inbox on the first turn (no manual "check your messages" prompt needed), has its iTerm2 / session-picker title set to the agent's name, and runs at `--effort high` to cap token spend on mechanical work. Since 5.0.0 a macOS spawn starts with Claude Code's permission prompts on (the allow rules in its Claude Code settings still apply), so its first action on that mail can wait for your yes in the new window. On Linux and Windows the spawn names no mode: your own Claude Code settings decide. To let macOS spawns work without asking, as before 5.0.0, use `RELAY_SPAWN_PERMISSION_MODE=bypassPermissions`. The other defaults change with `RELAY_SPAWN_KICKSTART`, `RELAY_SPAWN_NO_KICKSTART=1`, `RELAY_SPAWN_DISPLAY_NAME` and `RELAY_SPAWN_EFFORT`. The relay process that handles `spawn_agent` reads all of these and hands them to the spawn: set them in that process's environment, then restart it (the HTTP daemon: the daemon's own environment; a stdio server: the environment its Claude Code session starts it with, from the shell that started `claude` or the `env` of its MCP entry).
 
 ## Step 7 — Dashboard
 

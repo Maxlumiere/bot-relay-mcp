@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### A spawned agent starts with its permission prompts on (BREAKING)
+
+- **Changed (BREAKING):** `spawn_agent` on macOS started the new `claude` with `--permission-mode bypassPermissions`,
+  so an agent whose own permission prompts were on could open one that may do everything without asking, and that
+  acts on its mail at once. It now starts with `--permission-mode default`: Claude Code's prompts are on (the allow
+  rules in its settings still apply), and the first mail the new agent acts on can wait for a yes in its window. Who
+  is touched: anyone who spawns agents on macOS with `RELAY_SPAWN_PERMISSION_MODE` unset or empty. To get the old way
+  back: `RELAY_SPAWN_PERMISSION_MODE=bypassPermissions`. The relay process that handles `spawn_agent` reads it: set
+  it in that process's environment, then restart it (the HTTP daemon: the daemon's own environment; a stdio server:
+  the environment its Claude Code session starts it with). The list of allowed values is unchanged. On Linux and
+  Windows nothing changes: their drivers name no permission mode, so the person's own Claude Code settings decide.
+
 ### The process list is read once per pass
 
 - **Fixed:** a read of the agent list (`health_check`, `discover_agents`, the dashboard, the standup, the MCP

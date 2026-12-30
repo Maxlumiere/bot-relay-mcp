@@ -308,12 +308,18 @@ fi
 # prompt tells the agent to pull + act on it. Override behavior by exporting
 # RELAY_SPAWN_KICKSTART to the prompt you want (or RELAY_SPAWN_NO_KICKSTART=1
 # to disable entirely).
-# v2.1.2 fix: permission mode default. Spawned agents exist to work
-# autonomously. Default to bypassPermissions so they don't idle waiting for
-# operator approval on every tool call. Override per-spawn via
+# Permission mode: `default`, so a spawned agent starts with Claude Code's own
+# permission prompts ON. (Before 5.0.0 it was bypassPermissions: an agent whose
+# own prompts were on could open one that may do everything without asking, and
+# that acts on its mail at once.) Choose another mode per spawn with
 # RELAY_SPAWN_PERMISSION_MODE (choices: acceptEdits, auto, bypassPermissions,
-# default, dontAsk, plan) or set to 'default' to restore interactive prompts.
-PERMISSION_MODE="${RELAY_SPAWN_PERMISSION_MODE:-bypassPermissions}"
+# default, dontAsk, plan); RELAY_SPAWN_PERMISSION_MODE=bypassPermissions brings
+# the old way back. An empty value gives `default` too. The relay process that
+# handles spawn_agent hands the variable on (its own environment's RELAY_*). The
+# allow rules in Claude Code's settings still apply. Only this macOS script
+# names a mode: the Linux and Windows drivers name none, so the person's own
+# Claude Code settings decide there.
+PERMISSION_MODE="${RELAY_SPAWN_PERMISSION_MODE:-default}"
 # Allowlist permission mode to prevent arg injection via env.
 case "$PERMISSION_MODE" in
   acceptEdits|auto|bypassPermissions|default|dontAsk|plan) ;;

@@ -219,7 +219,7 @@ describe("spawn-agent.sh integration — attack payloads blocked", () => {
 // RELAY_SPAWN_* knobs without sharing state across tests.
 function runSpawnWithEnv(
   args: string[],
-  env: Record<string, string>,
+  env: Record<string, string | undefined>, // undefined: not passed (Node skips it), so an inherited value is dropped
 ): Promise<SpawnResult> {
   return new Promise((resolve, reject) => {
     const child = cp.spawn(SCRIPT, args, {
@@ -234,11 +234,12 @@ function runSpawnWithEnv(
   });
 }
 
-describe("spawn-agent.sh — v2.1.2 plug-and-play defaults", () => {
-  it("default invocation includes kickstart + bypassPermissions + --name + --effort high", async () => {
-    const r = await runSpawn(["builder-1", "builder", "", "/tmp"]);
+describe("spawn-agent.sh — spawn defaults", () => {
+  it("default invocation includes kickstart + --permission-mode default (prompts on, since 5.0.0) + --name + --effort high", async () => {
+    const r = await runSpawnWithEnv(["builder-1", "builder", "", "/tmp"], { RELAY_SPAWN_PERMISSION_MODE: undefined });
     expect(r.code).toBe(0);
-    expect(r.stdout).toContain("--permission-mode bypassPermissions");
+    expect(r.stdout).toContain("--permission-mode default");
+    expect(r.stdout).not.toContain("bypassPermissions");
     expect(r.stdout).toContain("--effort high");
     expect(r.stdout).toContain("--name builder-1");
     // Default kickstart phrase must reach the claude invocation as a
@@ -258,10 +259,11 @@ describe("spawn-agent.sh — v2.1.2 plug-and-play defaults", () => {
   it("RELAY_SPAWN_NO_KICKSTART=1 omits kickstart prompt but keeps flags", async () => {
     const r = await runSpawnWithEnv(["builder-1", "builder", "", "/tmp"], {
       RELAY_SPAWN_NO_KICKSTART: "1",
+      RELAY_SPAWN_PERMISSION_MODE: undefined,
     });
     expect(r.code).toBe(0);
     expect(r.stdout).not.toContain("mcp__bot-relay__get_messages");
-    expect(r.stdout).toContain("--permission-mode bypassPermissions");
+    expect(r.stdout).toContain("--permission-mode default");
     expect(r.stdout).toContain("--effort high");
     expect(r.stdout).toContain("--name builder-1");
   });
@@ -275,7 +277,7 @@ describe("spawn-agent.sh — v2.1.2 plug-and-play defaults", () => {
     expect(r.stdout).toContain("doSomethingSpecific");
   });
 
-  it("RELAY_SPAWN_PERMISSION_MODE=default restores interactive ask-everything", async () => {
+  it("RELAY_SPAWN_PERMISSION_MODE=default keeps the permission prompts on (the default since 5.0.0)", async () => {
     const r = await runSpawnWithEnv(["builder-1", "builder", "", "/tmp"], {
       RELAY_SPAWN_PERMISSION_MODE: "default",
     });
