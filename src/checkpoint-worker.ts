@@ -147,22 +147,38 @@ const standIn = {
 };
 
 /**
- * The better-sqlite3 native objects this PROCESS maps (every thread's: the loaded-object list is process-wide), by the
- * loaded-object enumeration (process.report's sharedObjects); `also` counts a path given to a worker under another name.
- * Null when the process cannot enumerate them: then no worker starts (it could load a second SQLite unseen).
+ * A loaded object's name in the form Node can load. On Windows the loaded-object list names a DLL in its long form,
+ * "\\?\D:\...\better_sqlite3.node" or "\\?\UNC\server\share\...", and Node cannot load that form: its realpath step
+ * looks at the root "\\?\D:" (no last backslash), and the worker's open died with "EISDIR: illegal operation on a
+ * directory, lstat 'D:'". "\\?\UNC\" becomes "\\" and "\\?\" is cut, only on win32; every other name, and every name on
+ * another system, is returned untouched. Used for the name given to the worker and on both sides of the comparison.
  */
-export function loadedSqliteBinaries(also?: string | null): string[] | null {
+export function plainLoadedName(name: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform !== "win32") return name;
+  if (name.startsWith("\\\\?\\UNC\\")) return `\\\\${name.slice("\\\\?\\UNC\\".length)}`;
+  if (name.startsWith("\\\\?\\")) return name.slice("\\\\?\\".length);
+  return name;
+}
+
+/**
+ * The better-sqlite3 native objects this PROCESS maps (every thread's: the loaded-object list is process-wide), by the
+ * loaded-object enumeration (process.report's sharedObjects), each in its plain form (plainLoadedName); `also` counts a
+ * path given to a worker under another name. Null when the process cannot enumerate them: then no worker starts (it
+ * could load a second SQLite unseen).
+ */
+export function loadedSqliteBinaries(also?: string | null, platform: NodeJS.Platform = process.platform): string[] | null {
   try {
     const objects = (process.report.getReport() as { sharedObjects?: string[] }).sharedObjects;
     if (!Array.isArray(objects)) return null;
-    return objects.filter((p) => /better[-_]sqlite3.*\.node$/i.test(p) || (also !== undefined && also !== null && p === also));
+    const other = also === undefined || also === null ? null : plainLoadedName(also, platform);
+    return objects.map((p) => plainLoadedName(p, platform)).filter((p) => /better[-_]sqlite3.*\.node$/i.test(p) || p === other);
   } catch {
     return null;
   }
 }
-/** The better-sqlite3 binary this process has loaded (the main thread's), or null when none can be named. */
-export function loadedSqliteBinary(): string | null {
-  const libs = loadedSqliteBinaries();
+/** The better-sqlite3 binary this process has loaded (the main thread's), plain, or null when none can be named. */
+export function loadedSqliteBinary(platform: NodeJS.Platform = process.platform): string | null {
+  const libs = loadedSqliteBinaries(undefined, platform);
   return libs !== null && libs.length === 1 ? libs[0] : null;
 }
 
@@ -262,7 +278,8 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
   }
   if (header.kind !== "native" && header.kind !== "legacy") return refuse(`the database's header is ${header.kind}, not native: SQLite's own autocheckpoint stays`);
   if (ownerLockHeldElsewhere(dbPath)) return refuse("the database's single-owner lock is held by another process (a conversion or a wasm owner): SQLite's own autocheckpoint stays", "warn");
-  const binary = opts.nativeBinding === undefined ? loadedSqliteBinary() : opts.nativeBinding;
+  const named = opts.nativeBinding === undefined ? loadedSqliteBinary() : opts.nativeBinding;
+  const binary = named ? plainLoadedName(named) : named; // the form Node can load (Windows: never the "\\?\" form)
   if (!binary) return refuse("this process's better-sqlite3 binary could not be named, so the worker could load another SQLite copy", "warn");
   let sourceId: string;
   try {
@@ -461,7 +478,9 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
           worker.postMessage("stats");
         }),
       stop: async () => {
-        const wasRefused = state === "refused"; // a refusal never set anything on the daemon connection
+        // A refused worker keeps its state and its reason. A refusal never turns the daemon connection's own
+        // checkpoints off: it leaves them on, or turns them back on when a failed restore had left them off.
+        const wasRefused = state === "refused";
         stopping = true;
         if (restartTimer !== null) clearTimeout(restartTimer);
         restartTimer = null;

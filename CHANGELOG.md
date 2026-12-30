@@ -9,16 +9,23 @@
   The WAL sync, the checkpoint worker, the doorbell (with `relay doorbell status` and `relay watch --until-wake`) and
   the boot's privacy step for a linked file looked beside the real file on every system. On Windows, when no side
   files lay beside the real file (no other program had opened it by that name), that meant: the WAL sync found no
-  `-wal`, so no save was ever confirmed; the checkpoint worker read the WAL as empty and never checkpointed; the
-  doorbell waited for a writer forever. Now the WAL sync and the checkpoint worker take the `-wal` of the file their
-  connection has open, as SQLite names it, read once at their start: never another file's, even when the configured
-  link is moved later. A daemon connection that names no file stops the WAL sync's start, by name, before it changes
-  anything. The checkpoint worker opens the configured name, so on every start and restart it first checks that the
-  name still reaches the file the daemon has open (by device and inode); when it does not (the link was moved), it
-  refuses, never opens the database, and SQLite's own checkpoints stay on. The doorbell and the privacy step, which hold no connection, look where SQLite keeps the files
-  on each system; the doorbell resolves the link once to choose the side files. The durability file keeps the database file's real path on
-  every system, as `relay doctor` does. A known limit on Windows: for a configured name that ends in a dot or a space,
-  the doorbell and the privacy step look under that name while SQLite drops the dot or space.
+  `-wal`, so no save was ever confirmed; the doorbell waited for a writer forever; the checkpoint worker would have
+  read the WAL as empty (it never started on Windows: see the next entry). Now the WAL sync and the checkpoint worker
+  take the `-wal` of the file their connection has open, as SQLite names it, read once at their start: never another
+  file's, even when the configured link is moved later. A daemon connection that names no file stops the WAL sync's
+  start, by name, before it changes anything. The checkpoint worker opens the configured name, so on every start and
+  restart it first checks that the name still reaches the file the daemon has open (by device and inode); when it does
+  not (the link was moved), it refuses, never opens the database, and SQLite's own checkpoints stay on. The doorbell
+  and the privacy step, which hold no connection, look where SQLite keeps the files on each system; the doorbell
+  resolves the link once to choose the side files. The durability file keeps the database file's real path on every
+  system, as `relay doctor` does. A known limit on Windows: for a configured name that ends in a dot or a space, the
+  doorbell and the privacy step look under that name while SQLite drops the dot or space.
+- **Fixed:** on Windows the checkpoint worker never started: it was handed the SQLite binary this process loaded by
+  the name the process's list of loaded files gives, which there is the long form (`\\?\D:\...`), and Node cannot load
+  that form, so each start failed (a warning on each retry, then one a minute) and SQLite's own checkpoints stayed on
+  the main thread. The worker is now handed the plain form (`D:\...`, and `\\server\share\...` for
+  `\\?\UNC\server\share\...`), and the check that the process maps exactly one SQLite binary compares the plain forms
+  on both sides.
 - **Fixed:** before the wasm driver reads a database file (a backup, or an owned-wasm open), it refuses when a `-wal`,
   `-shm` or `-journal` file is beside it, because it reads only the main file. With the configured database file a
   symbolic link, those files may be beside either name (the real file's on Linux and macOS, the link's on Windows, and
@@ -36,9 +43,9 @@
   said nothing. On Windows SQLite keeps them beside the link, in the configured folder. Now, only in that layout, after
   the schema setup, once per boot and for the side files that exist then, the boot tries to set each `-wal` and `-shm`
   to 0600 (an owner-only ACL on Windows) where SQLite keeps it, and reports them and the real file's folder (which
-  holds the main file on every system) as DEGRADED when they are not private, including when that setting failed. Side files made later in the process's life are
-  not narrowed again until the next boot. The relay never changes that folder: it is the user's. The normal layout
-  makes no extra restriction or privacy check.
+  holds the main file on every system) as DEGRADED when they are not private, including when that setting failed.
+  Side files made later in the process's life are not narrowed again until the next boot. The relay never changes that
+  folder: it is the user's. The normal layout makes no extra restriction or privacy check.
 
 ### A checkpoint worker's late "open" and "beat" are ignored once it is condemned, stopped or ended
 
