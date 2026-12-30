@@ -671,6 +671,9 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     cleanups.push(() => {
       if (reader.inTransaction) reader.exec("COMMIT");
     });
+    // Frames past the snapshot BEFORE the worker starts (ruling 404a3b1b b): its first checkpoint can never find the
+    // WAL ending at the snapshot and write all of it back, whenever the loop's first write comes.
+    write(db, 20);
     const w = started(db, { starveBytes: 16 * 4096, starveAttempts: 3 });
     await until(() => w.state() === "running");
     let slowest = 0;

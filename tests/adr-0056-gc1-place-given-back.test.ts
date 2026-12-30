@@ -163,6 +163,8 @@ async function burst(door: string): Promise<{ answers: Answer[]; refusedWhileHel
   expect(warm.status, `precondition: the warm-up call is answered: ${warm.body}`).toBe(200);
   const h = heldBarrier();
   const answers = Array.from({ length: BURST }, () => make());
+  // Until the burst has asked for its save (ruling 404a3b1b b), never a fixed time from its start; then the 500 ms.
+  await until(() => h.calls.length > 0, 5_000);
   await sleep(500);
   const refusedWhileHeld = answers.filter((a) => a.settled && a.status === 429).length;
   const asked = h.calls.length;
