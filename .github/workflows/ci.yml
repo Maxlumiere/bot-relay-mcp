@@ -214,6 +214,13 @@ jobs:
         run: npm run build
       - name: Type check
         run: npx tsc --noEmit
+      # On a REAL Linux (real ps, real /proc): a Claude whose kernel file is the native installer's versions/<n.n.n>,
+      # started through a link named claude, is the agent for both walks (the TS one and the hooks'). Required by
+      # name: a filter that selects nothing, or a skip, fails the step.
+      - name: A Claude known by its installed file, on a real Linux (required row)
+        run: |
+          npx vitest run tests/executable-identity.test.ts -t "on a REAL Linux, a copy of node at" --reporter=default --reporter=json --outputFile.json=linux-claude.json
+          node tools/ci/require-rows-passed.mjs linux-claude.json "on a REAL Linux, a copy of node at <tmp>/claude/versions/9.9.9"
       # v2.15.2: the esbuild BUNDLE, not the tsc per-module compile: the extension unit suite's VSIX/bundle
       # guards (v0-1-4-vsix-contents V10 + v0-1-4-bundle) inspect the real shipped artifact. `npm run
       # typecheck` keeps the extension's type safety.
