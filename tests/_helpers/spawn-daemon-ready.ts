@@ -76,6 +76,8 @@ export interface SpawnDaemonReadyOptions {
    * and exit with its status, and a kill of the wrapper must end the daemon (strace: --kill-on-exit). Default: none.
    */
   wrapper?: { program: string; args: string[] };
+  /** The child's stdin: "ignore" (the default) or "pipe" (a `both` daemon whose stdio side the test drives). */
+  stdin?: "ignore" | "pipe";
 }
 
 export interface ReadyDaemon {
@@ -257,7 +259,7 @@ function attemptOnce(opts: SpawnDaemonReadyOptions, host: string, port: number, 
     const [program, args] = opts.wrapper ? [opts.wrapper.program, [...opts.wrapper.args, process.execPath, ...opts.args]] : [process.execPath, opts.args];
     const child = spawn(program, args, {
       env: { ...opts.env, RELAY_HTTP_PORT: String(port), RELAY_HTTP_HOST: host },
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [opts.stdin ?? "ignore", "pipe", "pipe"],
     });
     const tail = new ByteTail(STDERR_TAIL);
     const decoder = new StringDecoder("utf8");
