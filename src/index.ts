@@ -31,6 +31,20 @@ import { VERSION } from "./version.js";
 import type { Server as HttpServer } from "http";
 import { PassThrough } from "node:stream";
 
+// A reader of this process's output may go away while it runs (a closed terminal, a client that quit). Without a
+// listener, the stream's error would be an uncaught exception, whose handler logs it to the same stream: a loop that
+// holds the event loop until the shutdown's deadline, with the database still open.
+// - stderr: any error means the line is lost. Nothing is written in its place, retried or ended.
+// - stdout: in stdio mode nobody reads the answers any more, so the client is gone: the same stop as stdin EOF (wired
+//   in main(), which also checks a failure that came before it). For HTTP, and `both` with its listener up, nothing.
+let stdoutFailed = false;
+let onStdoutFailed: (() => void) | null = null;
+process.stderr.on("error", () => {});
+process.stdout.on("error", () => {
+  stdoutFailed = true;
+  onStdoutFailed?.();
+});
+
 function checkNodeVersion(): void {
   const err = nodeVersionError(process.versions.node);
   if (err) {
@@ -321,7 +335,7 @@ async function main(): Promise<void> {
         log.warn(`[owner-endpoint] could not open the owner-peek listener (${(e as Error).message}): the hooks read no mail from this stdio owner.`);
       }
     }
-    if (mcpInput?.readableEnded) void shutdown(0, "EOF");
+    if (mcpInput && (mcpInput.readableEnded || stdoutFailed)) void shutdown(0, "EOF");
   };
   let ownerPeekServer: HttpServer | null = null;
   let mcpInput: import("node:stream").Readable | null = null;
@@ -402,7 +416,9 @@ async function main(): Promise<void> {
     };
     mcpInput.once("end", onEof);
     mcpInput.once("close", onEof);
-    if (mcpInput.readableEnded) onEof();
+    // a stdout nobody reads: the client is gone, as at EOF
+    onStdoutFailed = onEof;
+    if (mcpInput.readableEnded || stdoutFailed) onEof();
   }
 }
 
