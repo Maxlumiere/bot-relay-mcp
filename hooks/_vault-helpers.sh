@@ -1435,8 +1435,11 @@ relay_ps() {
 }
 
 relay_agent_pid() {
-  local pid ppid comm exe args depth=0 pat linux=0 rc
+  local pid ppid comm exe args depth=0 pat linux=0 rc claude_file
   pat='claude|codex|node|bun|deno'
+  # A Claude's installed file (the native installer's .../claude/versions/<n.n.n>, a -suffix allowed; the npm package's
+  # .../claude.exe) reads "claude": the SAME expression as executableIdentity (src/proc-exe.ts).
+  claude_file='/claude/versions/[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$|/claude\.exe$'
   [ -n "${RELAY_AGENT_PROCESS_PATTERN:-}" ] && pat="${pat}|${RELAY_AGENT_PROCESS_PATTERN}"
   case "$RELAY_UNAME" in
     MINGW*|MSYS*|CYGWIN*) return ;;
@@ -1455,6 +1458,7 @@ relay_agent_pid() {
       exe=$(relay_ps_run readlink "/proc/$pid/exe"); rc=$?
       [ "$rc" -eq 124 ] && return
       exe="${exe% (deleted)}"
+      [[ "$exe" =~ $claude_file ]] && exe=claude
       [ -n "$exe" ] && comm="${exe##*/}"
     fi
     if printf '%s' "$comm" | grep -qiE "^(${pat})$"; then

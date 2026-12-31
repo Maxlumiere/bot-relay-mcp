@@ -10,7 +10,8 @@
  * "MainThread" for a node process; /proc/<pid>/exe still names the binary. macOS is unaffected: ps's comm there is the
  * executable path.
  *   - Linux: readlink /proc/<pid>/exe, a trailing " (deleted)" stripped (the binary was replaced while the process
- *     runs: a Node upgrade, a rebuild). Unreadable (another user's process, gone) → undefined.
+ *     runs: a Node upgrade, a rebuild). A Claude's installed file reads "claude" (CLAUDE_INSTALLED_FILE). Unreadable
+ *     (another user's process, gone) → undefined.
  *   - Elsewhere: undefined; callers keep ps's comm, which there IS the executable.
  * Callers judge `exe ?? comm`. When the exe is unreadable the safe side is the CALLER's: agent detection reads a
  * non-matching comm as "not an agent"; the fleet classifier reads a runtime THREAD name as UNKNOWN (isRuntimeThreadName).
@@ -25,12 +26,20 @@ export interface ExeOpts {
 
 const DELETED_SUFFIX = " (deleted)";
 
+/**
+ * A Claude's installed file, which the kernel names instead of the link it was started through: the native installer's
+ * `.../claude/versions/<n.n.n>` (a `-suffix` allowed) and the npm package's `.../claude.exe` (its bin on every system).
+ * Either reads "claude". The SAME expression is in the hooks' relay_agent_pid (hooks/_vault-helpers.sh).
+ */
+const CLAUDE_INSTALLED_FILE = /\/claude\/versions\/[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$|\/claude\.exe$/;
+
 export function executableIdentity(pid: number, opts: ExeOpts = {}): string | undefined {
   if ((opts.platform ?? process.platform) !== "linux") return undefined;
   if (!Number.isInteger(pid) || pid <= 0) return undefined;
   try {
     let target = (opts.readlink ?? ((p: string) => fs.readlinkSync(p)))(`/proc/${pid}/exe`);
     if (target.endsWith(DELETED_SUFFIX)) target = target.slice(0, -DELETED_SUFFIX.length);
+    if (CLAUDE_INSTALLED_FILE.test(target)) return "claude";
     return target.length > 0 ? target : undefined;
   } catch {
     return undefined;
