@@ -18,12 +18,13 @@ import { describe, it, expect } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { execFileSync, spawnSync } from "child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
 import { executableIdentity, isRuntimeThreadName } from "../src/proc-exe.js";
 import { buildProcessTable, findAgentProcess, agreedProfileOf, executableJudgeOf } from "../src/liveness.js";
 import { classifyProcess } from "../src/fleet-verdicts.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
+import { stopAndRemove } from "./_helpers/stop-and-remove.js";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const START = "Mon Nov 24 10:00:00 2026";
@@ -267,4 +268,168 @@ describe("consumer 1: the hooks' relay_agent_pid (real processes)", () => {
     expect(withExe).toBeGreaterThan(0);
     expect(fs.existsSync("/proc/self/exe")).toBe(true);
   });
+});
+
+/**
+ * A CLAUDE IS KNOWN BY ITS INSTALLED FILE TOO (Linux). The kernel's file of a Claude is not always named "claude": the
+ * native installer runs `.../claude/versions/<n.n.n>` (a `-suffix` allowed) through a link named claude, and the npm
+ * package's bin is `.../claude.exe` on every system. executableIdentity (and the hooks' relay_agent_pid) read both
+ * as "claude". ONE table of paths feeds the TS and the bash walk, so the two cannot drift.
+ */
+const CLAUDE_FILES: Array<{ target: string; claude: boolean }> = [
+  { target: "/home/u/.local/share/claude/versions/2.1.358", claude: true },
+  { target: "/home/u/.local/share/claude/versions/2.1.358 (deleted)", claude: true },
+  { target: "/home/u/.npm-global/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe", claude: true },
+  { target: "/home/u/.npm-global/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe (deleted)", claude: true },
+  { target: "/home/u/.local/share/claude/versions/2.1.358-beta.1", claude: true },
+  { target: "/home/u/.local/share/other/versions/2.1.358", claude: false },
+  { target: "/home/u/.local/share/notclaude/versions/2.1.358", claude: false },
+  { target: "/home/u/.local/share/claude/versions/latest", claude: false },
+  { target: "/home/u/.npm-global/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe.bak", claude: false },
+];
+const NATIVE = CLAUDE_FILES[0]!.target;
+
+/** One faked Linux box: pid -> its ps fields and its /proc/<pid>/exe. */
+interface FakeProc { pid: number; ppid: number; comm: string; args: string; exe: string }
+const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+/**
+ * The hooks' relay_agent_pid over a faked Linux box: the REAL walk, with its one reader seam (relay_ps_run, which runs
+ * ps and readlink) answering from `procs`. `first` is the hook shell's parent.
+ */
+function bashWalk(procs: FakeProc[], first: number): string {
+  const ps: string[] = [`"ppid=|self") echo ${first} ;;`];
+  const rl: string[] = [];
+  for (const p of procs) {
+    ps.push(`"ppid=|${p.pid}") echo ${p.ppid} ;;`, `"comm=|${p.pid}") printf '%s\\n' ${sq(p.comm)} ;;`, `"args=|${p.pid}") printf '%s\\n' ${sq(p.args)} ;;`);
+    rl.push(`/proc/${p.pid}/exe) printf '%s\\n' ${sq(p.exe)} ;;`);
+  }
+  const fake = [
+    "relay_ps_run() {",
+    '  local kind="$1"; shift',
+    '  if [ "$kind" = readlink ]; then',
+    '    case "$1" in',
+    ...rl.map((l) => `      ${l}`),
+    "      *) return 1 ;;",
+    "    esac",
+    "    return 0",
+    "  fi",
+    '  local f="$2" p="$4"',
+    '  [ "$p" = "$$" ] && p=self',
+    '  case "$f|$p" in',
+    ...ps.map((l) => `    ${l}`),
+    "    *) return 1 ;;",
+    "  esac",
+    "}",
+  ].join("\n");
+  const helper = path.join(REPO, "hooks", "_vault-helpers.sh");
+  const r = spawnSync("bash", ["-c", `. "$1"; RELAY_UNAME=Linux\n${fake}\nprintf '%s' "$(relay_agent_pid)"`, "walk", helper], { encoding: "utf8", timeout: 20_000 });
+  expect(r.status, r.stderr).toBe(0);
+  return r.stdout;
+}
+/** The same faked box for the TS walk: buildProcessTable through a faked ps and a faked /proc. */
+function tsTable(procs: FakeProc[]) {
+  const byPid = new Map(procs.map((p) => [p.pid, p]));
+  const run = (_cmd: string, args: string[]) =>
+    args.includes("pid=,comm=") ? procs.map((p) => `${p.pid} ${p.comm}`).join("\n") : procs.map((p) => `${p.pid} ${p.ppid} ${START} ${p.args}`).join("\n");
+  const readlink = (p: string) => {
+    const e = byPid.get(Number(p.split("/")[2]))?.exe;
+    if (e === undefined) throw new Error("ENOENT");
+    return e;
+  };
+  return buildProcessTable(run as never, { platform: "linux", readlink });
+}
+
+describe("on Linux a Claude is known by its installed file too: the native installer's versions/<n.n.n> and the package's claude.exe", () => {
+  it("executableIdentity: the table's Claude files read \"claude\"; every other file is its own path (\" (deleted)\" stripped)", () => {
+    for (const { target, claude } of CLAUDE_FILES) {
+      const got = executableIdentity(42, { platform: "linux", readlink: (p: string) => (p === "/proc/42/exe" ? target : (() => { throw new Error("ENOENT"); })()) });
+      expect(got, target).toBe(claude ? "claude" : target.replace(/ \(deleted\)$/, ""));
+    }
+  });
+  const box = (target: string): FakeProc[] => [
+    { pid: 10, ppid: 1, comm: "bash", args: "bash", exe: "/usr/bin/bash" },
+    { pid: 20, ppid: 10, comm: "claude", args: "claude --resume", exe: target },
+    { pid: 30, ppid: 20, comm: "MainThread", args: "node /r/dist/index.js", exe: "/opt/node/bin/node" },
+  ];
+  it("the TS walk (findAgentProcess) over the ONE table: a Claude file is the agent, with the claude profile; any other file is no agent", () => {
+    for (const { target, claude } of CLAUDE_FILES) {
+      const found = findAgentProcess(30, tsTable(box(target)));
+      expect(found, target).toEqual(claude ? { pid: 20, startedAt: `${START} UTC`, profile: "claude" } : null);
+    }
+  });
+  it.skipIf(process.platform === "win32")("the hooks' walk (relay_agent_pid) over the ONE table: a Claude file is the agent's pid; any other file gives no pid", () => {
+    for (const { target, claude } of CLAUDE_FILES) {
+      expect(bashWalk(box(target).slice(0, 2), 20), target).toBe(claude ? "20" : "");
+    }
+  });
+  it("the TS walk does not go on past a native Claude: a Codex ABOVE it is not taken, the relay gets the Claude's pid and profile", () => {
+    const procs: FakeProc[] = [
+      { pid: 100, ppid: 1, comm: "codex", args: "/usr/local/bin/codex", exe: "/usr/local/bin/codex" },
+      { pid: 200, ppid: 100, comm: "claude", args: "claude", exe: NATIVE },
+      { pid: 300, ppid: 200, comm: "MainThread", args: "node /r/dist/index.js", exe: "/opt/node/bin/node" },
+    ];
+    expect(findAgentProcess(300, tsTable(procs))).toEqual({ pid: 200, startedAt: `${START} UTC`, profile: "claude" });
+  });
+  it.skipIf(process.platform === "win32")("the hooks' walk does not go on past a native Claude: a node ABOVE it (an editor's server) is not taken, the walk gives the Claude's pid", () => {
+    const procs: FakeProc[] = [
+      { pid: 10, ppid: 1, comm: "MainThread", args: "node /home/u/.editor/server.js", exe: "/usr/bin/node" },
+      { pid: 20, ppid: 10, comm: "claude", args: "claude", exe: NATIVE },
+    ];
+    expect(bashWalk(procs, 20)).toBe("20");
+  });
+  it("agreedProfileOf with the native installer's file (read by executableJudgeOf) = claude", async () => {
+    const run = async (_args: string[]) => `4242 ${START}`;
+    const judge = await executableJudgeOf(run as never, 4242, START, 500, { platform: "linux", readlink: (p: string) => (p === "/proc/4242/exe" ? NATIVE : (() => { throw new Error("ENOENT"); })()) });
+    expect(agreedProfileOf("claude --resume", judge ?? undefined)).toBe("claude");
+  });
+  it.runIf(process.platform === "linux")("on a REAL Linux, a copy of node at <tmp>/claude/versions/9.9.9 started through a link named claude is the agent for both walks", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-"));
+    // The teardown, when the clean end did not happen (the copy kills its sleeper and exits): the sleeper first, by its
+    // recorded pid; then the copy, stopped and AWAITED before its folder (which holds its binary) is removed.
+    let c: ChildProcess | undefined;
+    let sleeper: number | undefined;
+    let cleanEnd = false;
+    try {
+      const bin = path.join(tmp, "claude", "versions", "9.9.9");
+      fs.mkdirSync(path.dirname(bin), { recursive: true });
+      fs.copyFileSync(process.execPath, bin);
+      fs.chmodSync(bin, 0o755);
+      const link = path.join(tmp, "bin", "claude");
+      fs.mkdirSync(path.dirname(link));
+      fs.symlinkSync(bin, link);
+      const helper = path.join(REPO, "hooks", "_vault-helpers.sh");
+      // The "Claude": starts a sleeper (the real node, standing where the relay would), runs the hooks' walk from a bash
+      // child, says both, and waits for its stdin to close. The hooks' walk gets a wide TOTAL budget (a slow runner must
+      // not end it early); each lookup keeps its own production second.
+      const script = `
+        const cp = require("child_process");
+        const s = cp.spawn(${JSON.stringify(process.execPath)}, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+        const b = cp.execFileSync("bash", ["-c", '. "$1"; printf "%s" "$(relay_agent_pid)"', "walk", ${JSON.stringify(helper)}], { encoding: "utf8", env: { ...process.env, RELAY_HOOK_BUDGET_SECS: "60" } });
+        process.stdout.write(JSON.stringify({ self: process.pid, sleeper: s.pid, bash: b }) + "\\n");
+        process.stdin.on("end", () => { s.kill(); process.exit(0); });
+        process.stdin.resume();`;
+      const copy = spawn(link, ["-e", script], { stdio: ["pipe", "pipe", "inherit"] });
+      c = copy;
+      const line = await new Promise<string>((resolve, reject) => {
+        let out = "";
+        copy.stdout.on("data", (d: Buffer) => { out += d.toString(); if (out.includes("\n")) resolve(out.split("\n")[0]!); });
+        copy.on("exit", (code) => reject(new Error(`the copy exited ${code} before it answered: ${out}`)));
+      });
+      const got = JSON.parse(line) as { self: number; sleeper: number; bash: string };
+      sleeper = got.sleeper;
+      expect(fs.readlinkSync(`/proc/${got.self}/exe`), "precondition: the kernel names the versions file").toBe(bin);
+      expect(got.bash, "the hooks' walk").toBe(String(got.self));
+      const found = findAgentProcess(got.sleeper, buildProcessTable());
+      expect(found && { pid: found.pid, profile: found.profile }, "the TS walk").toEqual({ pid: got.self, profile: "claude" });
+      const exited = new Promise((r) => copy.once("exit", r));
+      copy.stdin.end();
+      await exited;
+      cleanEnd = true;
+    } finally {
+      if (!cleanEnd && sleeper !== undefined) {
+        try { process.kill(sleeper); } catch { /* gone */ }
+      }
+      await stopAndRemove([c], tmp);
+    }
+  }, 30_000);
 });
