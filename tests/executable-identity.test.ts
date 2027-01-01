@@ -296,12 +296,12 @@ const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
  * The hooks' relay_agent_pid over a faked Linux box: the REAL walk, with its one reader seam (relay_ps_run, which runs
  * ps and readlink) answering from `procs`. `first` is the hook shell's parent.
  */
-function bashWalk(procs: FakeProc[], first: number): string {
+function bashWalk(procs: FakeProc[], first: number, uname = "Linux"): string {
   const ps: string[] = [`"ppid=|self") echo ${first} ;;`];
   const rl: string[] = [];
   for (const p of procs) {
     ps.push(`"ppid=|${p.pid}") echo ${p.ppid} ;;`, `"comm=|${p.pid}") printf '%s\\n' ${sq(p.comm)} ;;`, `"args=|${p.pid}") printf '%s\\n' ${sq(p.args)} ;;`);
-    rl.push(`/proc/${p.pid}/exe) printf '%s\\n' ${sq(p.exe)} ;;`);
+    if (p.exe !== "") rl.push(`/proc/${p.pid}/exe) printf '%s\\n' ${sq(p.exe)} ;;`);
   }
   const fake = [
     "relay_ps_run() {",
@@ -322,21 +322,21 @@ function bashWalk(procs: FakeProc[], first: number): string {
     "}",
   ].join("\n");
   const helper = path.join(REPO, "hooks", "_vault-helpers.sh");
-  const r = spawnSync("bash", ["-c", `. "$1"; RELAY_UNAME=Linux\n${fake}\nprintf '%s' "$(relay_agent_pid)"`, "walk", helper], { encoding: "utf8", timeout: 20_000 });
+  const r = spawnSync("bash", ["-c", `. "$1"; RELAY_UNAME=${uname}\n${fake}\nprintf '%s' "$(relay_agent_pid)"`, "walk", helper], { encoding: "utf8", timeout: 20_000 });
   expect(r.status, r.stderr).toBe(0);
   return r.stdout;
 }
 /** The same faked box for the TS walk: buildProcessTable through a faked ps and a faked /proc. */
-function tsTable(procs: FakeProc[]) {
+function tsTable(procs: FakeProc[], platform: "linux" | "darwin" = "linux") {
   const byPid = new Map(procs.map((p) => [p.pid, p]));
   const run = (_cmd: string, args: string[]) =>
     args.includes("pid=,comm=") ? procs.map((p) => `${p.pid} ${p.comm}`).join("\n") : procs.map((p) => `${p.pid} ${p.ppid} ${START} ${p.args}`).join("\n");
   const readlink = (p: string) => {
     const e = byPid.get(Number(p.split("/")[2]))?.exe;
-    if (e === undefined) throw new Error("ENOENT");
+    if (e === undefined || e === "") throw new Error("ENOENT");
     return e;
   };
-  return buildProcessTable(run as never, { platform: "linux", readlink });
+  return buildProcessTable(run as never, { platform, readlink });
 }
 
 describe("on Linux a Claude is known by its installed file too: the native installer's versions/<n.n.n> and the package's claude.exe", () => {
@@ -432,4 +432,85 @@ describe("on Linux a Claude is known by its installed file too: the native insta
       await stopAndRemove([c], tmp);
     }
   }, 30_000);
+});
+
+/**
+ * THE RELAY'S ENTRY ON AN AGENT'S COMMAND LINE. Both walks pass over a process whose command line names dist/index.js,
+ * so that the relay's own server is never taken for the agent. An agent's command line can name it too: a Codex given
+ * the relay entry by -c (`-c mcp_servers.bot-relay.args=[".../dist/index.js"]`), a Claude given it by --mcp-config. The
+ * pass-over never applies to a process whose OWN executable is named claude or codex: the relay's server runs in node,
+ * bun or deno. ONE table per case feeds the hooks' walk (relay_agent_pid, from the agent) and the TS walk
+ * (findAgentProcess, from the relay server below it), so the two cannot drift.
+ */
+describe("the relay's entry named on an agent's own command line: the agent is still the agent, in both walks", () => {
+  const ENTRY = '-c mcp_servers.bot-relay.command="/usr/bin/node" -c mcp_servers.bot-relay.args=["/r/dist/index.js"]';
+  const SERVER = (pid: number, ppid: number): FakeProc => ({ pid, ppid, comm: "MainThread", args: "node /r/dist/index.js", exe: "/opt/node/bin/node" });
+  const SHELL: FakeProc = { pid: 10, ppid: 1, comm: "bash", args: "bash", exe: "/usr/bin/bash" };
+  const CODEX = "/opt/codex/bin/codex";
+  const VENDOR = "/p/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex";
+  // name, the table, the hooks' walk starts at `agentSide` (the hook's parent), the TS walk at `serverSide`, and the answer.
+  const cases: Array<{ name: string; procs: FakeProc[]; agentSide: number; serverSide: number; want: { pid: number; profile: string } }> = [
+    {
+      name: "a native Codex given the relay entry by -c is the agent",
+      procs: [SHELL, { pid: 100, ppid: 10, comm: "codex", args: `${CODEX} --no-daemon ${ENTRY}`, exe: CODEX }, SERVER(300, 100)],
+      agentSide: 100, serverSide: 300, want: { pid: 100, profile: "codex" },
+    },
+    {
+      name: "a native Claude given the relay by --mcp-config is the agent",
+      procs: [SHELL, { pid: 200, ppid: 10, comm: "claude", args: 'claude --mcp-config {"mcpServers":{"bot-relay":{"command":"node","args":["/r/dist/index.js"]}}}', exe: NATIVE }, SERVER(300, 200)],
+      agentSide: 200, serverSide: 300, want: { pid: 200, profile: "claude" },
+    },
+    {
+      name: "npm's Codex wrapper above the native Codex, both naming the entry: the native one is the agent",
+      procs: [
+        SHELL,
+        { pid: 100, ppid: 10, comm: "MainThread", args: `node /p/node_modules/@openai/codex/bin/codex.js --no-daemon ${ENTRY}`, exe: "/opt/node/bin/node" },
+        { pid: 150, ppid: 100, comm: "codex", args: `${VENDOR} --no-daemon ${ENTRY}`, exe: VENDOR },
+        SERVER(300, 150),
+      ],
+      agentSide: 150, serverSide: 300, want: { pid: 150, profile: "codex" },
+    },
+    {
+      name: "KNOWN-GOOD: the relay's own server in node is still passed over (a Claude above it is the agent)",
+      procs: [SHELL, { pid: 200, ppid: 10, comm: "claude", args: "claude", exe: NATIVE }, SERVER(300, 200), { pid: 400, ppid: 300, comm: "sh", args: "sh -c true", exe: "/bin/sh" }],
+      agentSide: 300, serverSide: 400, want: { pid: 200, profile: "claude" },
+    },
+    {
+      name: "KNOWN-GOOD: an executable that cannot be read (comm MainThread) naming the entry is passed over, as today",
+      procs: [SHELL, { pid: 200, ppid: 10, comm: "claude", args: "claude", exe: NATIVE }, { pid: 250, ppid: 200, comm: "MainThread", args: `codex --no-daemon ${ENTRY}`, exe: "" }, SERVER(300, 250)],
+      agentSide: 250, serverSide: 300, want: { pid: 200, profile: "claude" },
+    },
+  ];
+  for (const c of cases) {
+    it(`the TS walk (findAgentProcess): ${c.name}`, () => {
+      expect(findAgentProcess(c.serverSide, tsTable(c.procs))).toEqual({ pid: c.want.pid, startedAt: `${START} UTC`, profile: c.want.profile });
+    });
+    it.skipIf(process.platform === "win32")(`the hooks' walk (relay_agent_pid): ${c.name}`, () => {
+      expect(bashWalk(c.procs, c.agentSide)).toBe(String(c.want.pid));
+    });
+  }
+
+  // macOS: ps's comm is the executable's whole path; no /proc. The same two Codex cases.
+  const mac = (procs: FakeProc[]): FakeProc[] => procs.map((p) => ({ ...p, comm: p.exe || p.comm, exe: "" }));
+  it("macOS form, both walks: a native Codex given the relay entry by -c, and the native Codex below npm's wrapper, are the agent", () => {
+    const one = mac(cases[0]!.procs);
+    expect(findAgentProcess(300, tsTable(one, "darwin"))).toMatchObject({ pid: 100, profile: "codex" });
+    const three = mac(cases[2]!.procs);
+    expect(findAgentProcess(300, tsTable(three, "darwin"))).toMatchObject({ pid: 150, profile: "codex" });
+    if (process.platform !== "win32") {
+      expect(bashWalk(one, 100, "Darwin")).toBe("100");
+      expect(bashWalk(three, 150, "Darwin")).toBe("150");
+    }
+  });
+
+  it("classifyProcess: npm's Codex wrapper naming the entry in a -c value is NOT a relay process, and not unknown (it feeds the deploy check)", () => {
+    const fsx = { isFile: (f: string) => f === "/r/dist/index.js", realpath: (f: string) => f, packageName: () => "bot-relay-mcp" } as never;
+    const value = 'mcp_servers.bot-relay.args=["/r/dist/index.js"]';
+    const base = { pid: 77, ppid: 1, start: START, cwd: "/work", comm: "/usr/local/bin/node", exe: "/usr/local/bin/node" };
+    const command = `/usr/local/bin/node /p/node_modules/@openai/codex/bin/codex.js --no-daemon -c ${value}`;
+    const byPs = classifyProcess({ ...base, command } as never, new Set(), fsx);
+    expect(byPs.kind, JSON.stringify(byPs)).toBe("not-relay");
+    const byArgv = classifyProcess({ ...base, command, argv: ["/usr/local/bin/node", "/p/node_modules/@openai/codex/bin/codex.js", "--no-daemon", "-c", value] } as never, new Set(), fsx);
+    expect(byArgv.kind, JSON.stringify(byArgv)).toBe("not-relay");
+  });
 });

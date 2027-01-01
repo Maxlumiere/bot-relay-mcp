@@ -1435,7 +1435,7 @@ relay_ps() {
 }
 
 relay_agent_pid() {
-  local pid ppid comm exe args depth=0 pat linux=0 rc claude_file
+  local pid ppid comm exe args depth=0 pat linux=0 rc claude_file own
   pat='claude|codex|node|bun|deno'
   # A Claude's installed file (the native installer's .../claude/versions/<n.n.n>, a -suffix allowed; the npm package's
   # .../claude.exe) reads "claude": the SAME expression as executableIdentity (src/proc-exe.ts).
@@ -1465,7 +1465,12 @@ relay_agent_pid() {
       args=$(relay_ps -o args= -p "$pid") || return
       # An UNREAD command line never passes the relay-entrypoint exclusion.
       [ -n "$args" ] || return
-      case "$args" in *dist/index.js*) ;; *) printf '%s' "$pid"; return ;; esac
+      # An agent's OWN executable (claude or codex, any case) is the agent even when its command line names the relay's
+      # entry (a Codex given it by -c, a Claude by --mcp-config): the relay's own server runs in node, bun or deno.
+      # findAgentProcess (src/liveness.ts, AGENT_OWN_EXECUTABLE) keeps the SAME rule. No extra process: a case.
+      own=0
+      case "$comm" in [Cc][Ll][Aa][Uu][Dd][Ee]|[Cc][Oo][Dd][Ee][Xx]) own=1 ;; esac
+      if [ "$own" = 1 ] || [[ "$args" != *dist/index.js* ]]; then printf '%s' "$pid"; return; fi
     fi
     ppid=$(relay_ps -o ppid= -p "$pid" | tr -d ' ')
     case "$ppid" in ''|*[!0-9]*) break ;; esac
