@@ -355,17 +355,33 @@ function readClaim(dir: string, launchId: string): { codex_pid: unknown; codex_s
 const claimNames = (c: { codex_pid: unknown; codex_start: unknown }, me: Me): boolean => c.codex_pid === me.pid && c.codex_start === me.startedAt;
 
 /**
+ * How long a claim that finds its record aside waits for the pruner's last look to put it back, and its steps. The
+ * wait is read on a clock (a sleep can wake late): for up to 500 ms, plus at most the one sleep that wakes late.
+ */
+const CLAIM_RECORD_WAIT_MS = 500;
+const CLAIM_RECORD_STEP_MS = 20;
+
+/** A synchronous wait (the claim is synchronous): Atomics.wait on a private buffer, nothing else is blocked on it. */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
  * Claim a launch for this Codex: the first claim wins (link() fails when one exists), the same Codex again (its hook
- * and its connection) is accepted, another Codex never replaces it. A claim whose record went away by the time it is
- * linked (a pruner took it) is no claim: its file goes again. The claim carries the record's host (pruning a claim left
- * without its record is this host's alone). `ops.link` is a test seam.
+ * and its connection) is accepted, another Codex never replaces it. A claim that finds its record gone once it is
+ * linked STAYS and looks again, in short steps, for up to CLAIM_RECORD_WAIT_MS by the clock, plus at most the one
+ * sleep that wakes late: a pruner takes a record aside BEFORE its last look for a claim (pruneLaunchRecords), and that
+ * look, seeing this claim, puts the record back = accepted. A record not back in that time (the pruner removed it, its
+ * look came before this claim) = no claim: its file goes again, refused. The claim carries the record's host (pruning
+ * a claim left without its record is this host's alone). `ops.link`, `ops.sleep` and `ops.now` (a monotonic clock in
+ * ms, default performance.now) are test seams.
  */
 export function claimLaunch(
   dir: string,
   launchId: string,
   me: Me,
   by: "hook" | "connection",
-  ops: { link?: (src: string, dst: string) => void } = {},
+  ops: { link?: (src: string, dst: string) => void; sleep?: (ms: number) => void; now?: () => number } = {},
   hostId: string | null = null,
 ): { verdict: "accepted" } | { verdict: "refused"; reason: LaunchRefusalReason } {
   const decide = (): { verdict: "accepted" } | { verdict: "refused"; reason: LaunchRefusalReason } => {
@@ -380,11 +396,19 @@ export function claimLaunch(
   writeTempFile(tmp, body);
   try {
     link(tmp, dst);
-    // The record must still be there now that the claim is: a pruner takes a record BEFORE its last look for a claim
-    // (pruneLaunchRecords), so a claim it did not see finds the record gone here, and is no claim.
-    if (!fs.existsSync(path.join(dir, `${launchId}.json`))) {
-      unlinkIfThere(dst);
-      return { verdict: "refused", reason: "no launch record" };
+    // The record must still be there now that the claim is. A pruner takes a record aside BEFORE its last look for a
+    // claim (pruneLaunchRecords): the claim stays while that look may still come, and the record put back = accepted.
+    const recordFile = path.join(dir, `${launchId}.json`);
+    if (!fs.existsSync(recordFile)) {
+      const sleep = ops.sleep ?? sleepSync;
+      const now = ops.now ?? (() => performance.now());
+      // The clock, not the sum of the steps: a sleep can wake late. The look after the loop is the last one.
+      const deadline = now() + CLAIM_RECORD_WAIT_MS;
+      for (let left = deadline - now(); left > 0 && !fs.existsSync(recordFile); left = deadline - now()) sleep(Math.min(CLAIM_RECORD_STEP_MS, left));
+      if (!fs.existsSync(recordFile)) {
+        unlinkIfThere(dst);
+        return { verdict: "refused", reason: "no launch record" };
+      }
     }
     return { verdict: "accepted" };
   } catch (err) {
@@ -435,8 +459,10 @@ const TEMP_FILE_MAX_AGE_MS = 60 * 60 * 1000;
  * Remove the records (and claims) of launches that are over: the recorded process AND the claim's Codex gone (or no
  * claim), each a KERNEL fact (`state`); "unknown" keeps it. Only this host's records: an unknown host (no host id)
  * equals nothing, so it prunes no record and no claim. The record is TAKEN first (renamed aside), then the claim looked
- * at again: a claim that landed meanwhile keeps the record (it is put back), and a claim linked after the take finds no
- * record and is no claim (claimLaunch). Also: a claim left without its record, of this host, whose Codex is gone; and
+ * at again: a claim that landed meanwhile keeps the record (it is put back). A claim linked after the take finds no
+ * record and waits for it (claimLaunch, up to CLAIM_RECORD_WAIT_MS): this look, when it sees that claim, puts the record
+ * back; a claim linked after this look finds it never back, and goes. Also: a claim left without its record, of this
+ * host, whose Codex is gone; and
  * this user's temp files of this folder older than an hour (a write killed before it could clear its own). Returns the
  * removed launch ids. `afterLook` is a test seam: what lands between the look and the take.
  */
