@@ -112,8 +112,11 @@ function printUsage(requested = false): void {
       "in its own session because its safety monitor blocks the\n" +
       "register-then-use sequence as a credential handoff. The minted token\n" +
       "is exported into the agent's environment BEFORE the CLI launches; the\n" +
-      "agent authenticates via env on its first MCP call without ever\n" +
-      "invoking register_agent.\n\n" +
+      "agent authenticates on its first MCP call without ever invoking\n" +
+      "register_agent. A Codex starts with codex-relay <name> (macOS, Linux):\n" +
+      "its relay connection reads the token this command saves for the name.\n" +
+      "A plain codex with the name and token in its environment gets no relay\n" +
+      "identity.\n\n" +
       "Behavior:\n" +
       "  - New name: INSERT a fresh agent row with role + caps from flags.\n" +
       "  - Existing name + --force: rotate token (caps PRESERVED per\n" +
@@ -364,6 +367,9 @@ export async function run(argv: string[]): Promise<number> {
         "Set in your CLI's environment before launching:\n\n" +
         `  export RELAY_AGENT_NAME=${args.name}\n` +
         `  export RELAY_AGENT_TOKEN=${token}\n\n` +
+        `A Codex (macOS, Linux): start it with codex-relay ${args.name}; its relay\n` +
+        `connection reads the token saved here for "${args.name}". A plain codex with\n` +
+        "these variables gets no relay identity.\n\n" +
         "See docs/agents/external-cli-setup.md for the full setup walkthrough\n" +
         "and token storage best practices.\n"
     );

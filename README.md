@@ -684,7 +684,13 @@ Set in your CLI's environment before launching:
 
   export RELAY_AGENT_NAME=codex
   export RELAY_AGENT_TOKEN=<43-char-base64url-token>
+
+A Codex (macOS, Linux): start it with codex-relay codex; its relay
+connection reads the token saved here for "codex". A plain codex with
+these variables gets no relay identity.
 ```
+
+A Codex's relay connection does not take the two variables from its shell: started with `codex-relay codex`, it reads the token `mint-token` saved on this machine. A plain `codex` with these variables registers nothing and gets no relay identity; only a token given in a call still works. On Windows, start Codex without a relay name and register from the conversation.
 
 Other forms:
 
