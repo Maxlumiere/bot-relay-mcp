@@ -92,8 +92,8 @@ const HANG_MS = 3_000;
 const reportedOpen = (w: CheckpointWorker) =>
   until(() => w.state() === "running", 10_000, () => `the hanging body reported open (state ${w.state()}, why ${w.why()}, ${Date.now() - w.launches()[0]} ms since the first launch)`);
 /**
- * The daemon connection behind a proxy that can REFUSE chosen pragma statements (a planted failure), and that records
- * every pragma statement it was given, in order.
+ * The daemon connection with its `pragma` patched so that it can REFUSE chosen pragma statements (a planted failure),
+ * and records every pragma statement it was given, in order.
  */
 function plantPragma(db: CompatDatabase, refused: RegExp): { db: CompatDatabase; on: () => void; off: () => void; calls: string[] } {
   let refusing = false;
@@ -543,30 +543,42 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
       si.mockRestore();
       sw.mockRestore();
     });
-    const w = started(p.db, { workerUrl: path.join(FIX, "thread-late-open.mjs"), hangMs: HANG_MS, backoffMs: 60_000 });
-    await until(() => fs.existsSync(path.join(dir, "waiting")), 10_000, () => `FIXTURE_FAULT: the late body never got "go" (state ${w.state()}, why ${w.why()}, ${Date.now() - w.launches()[0]} ms since the launch)`);
+    // Each look counts at most one period of the time since the previous look, so holding this thread no longer
+    // condemns a worker: the hold is mostly not counted, and no order is promised between the look after it and the
+    // queued messages. The condemnation that the late messages must follow is therefore driven on FAKE clocks (Date,
+    // which is also the watchdog's clock here through its seam, and the watchdog's setInterval): the row advances them
+    // while this thread holds the queued messages unread, so every look comes on time and counts. The waits below use
+    // the real performance clock, and the fake clocks stay until the messages have been read: a late beat accepted then
+    // would read the fake now, which is heldUntil, and fail its row.
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    cleanups.push(() => vi.useRealTimers());
+    const realUntil = async (f: () => boolean, ms: number, what: () => string) => {
+      const end = performance.now() + ms;
+      while (!f()) {
+        if (performance.now() > end) throw new Error(`timed out after ${ms} ms waiting for: ${what()}`);
+        await sleep(10);
+      }
+    };
+    const w = started(p.db, { workerUrl: path.join(FIX, "thread-late-open.mjs"), hangMs: HANG_MS, backoffMs: 60_000, _monotonicNowForTests: () => Date.now() });
+    await realUntil(() => fs.existsSync(path.join(dir, "waiting")), 10_000, () => `FIXTURE_FAULT: the late body never got "go" (state ${w.state()}, why ${w.why()})`);
     expect(w.state(), "FIXTURE_FAULT: the body was condemned before its late messages were posted").toBe("starting");
-    // Hold THIS thread inside a setImmediate callback (the loop's check phase): the body posts its beat and open, and they
-    // wait in the queue while the watchdog falls due. The next pass of the loop updates its clock and runs the timers (the
-    // watchdog) BEFORE it polls for the queued messages. (Held in a timer callback instead, the same pass goes on to poll
-    // with its old clock, and the messages are read first: measured.)
+    // Hold THIS thread inside a setImmediate callback: the body posts its beat and open, and they wait in the queue while
+    // the fake clocks advance past the limit, one look at a time (the watchdog runs inside advanceTimersByTime, here).
     let heldUntil = 0;
     await new Promise<void>((resolve) =>
       setImmediate(() => {
         fs.writeFileSync(path.join(dir, "post"), "");
-        const t = Date.now();
-        while (!fs.existsSync(path.join(dir, "posted")) && Date.now() - t < 10_000) {
+        const t = performance.now();
+        while (!fs.existsSync(path.join(dir, "posted")) && performance.now() - t < 10_000) {
           /* held: the body posts */
         }
-        while (Date.now() - (w.lastBeatAt() ?? 0) <= HANG_MS + 200) {
-          /* held: the watchdog falls due */
-        }
+        vi.advanceTimersByTime(HANG_MS + HANG_MS / 4 + 10);
         heldUntil = Date.now();
         resolve();
       }),
     );
     expect(fs.existsSync(path.join(dir, "posted")), "FIXTURE_FAULT: the body never posted its late beat and open").toBe(true);
-    await until(() => nativeHandleCount(file) === 1, 10_000, () => `the condemned thread gone, its reservation released (state ${w.state()}, why ${w.why()})`);
+    await realUntil(() => nativeHandleCount(file) === 1, 10_000, () => `the condemned thread gone, its reservation released (state ${w.state()}, why ${w.why()})`);
     const hung = seen.findIndex((l) => l.includes(`no heartbeat for ${HANG_MS} ms`));
     const running = seen.findIndex((l) => l.includes("[checkpoint-worker] running:"));
     expect(hung, `the watchdog condemned it; the lines: ${JSON.stringify(seen)}`).toBeGreaterThanOrEqual(0);

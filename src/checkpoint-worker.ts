@@ -78,6 +78,8 @@ export interface CheckpointWorkerOptions {
   _slowPassiveMsForTests?: number;
   /** TESTS ONLY, a KNOWN-BAD: stopSync releases the reservation and reports ready at once (the reviewed behaviour). */
   _releaseBeforeExitForTests?: boolean;
+  /** TESTS ONLY: the watchdog's monotonic clock in ms (default: this thread's performance.now()). */
+  _monotonicNowForTests?: () => number;
 }
 export interface StarvationReport {
   at: number;
@@ -198,7 +200,14 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
   let backoff = cfg.backoffMs;
   let restartTimer: NodeJS.Timeout | null = null;
   let watchdog: NodeJS.Timeout | null = null;
+  /** The last beat's arrival by the wall clock, for lastBeatAt() and the health field (the watchdog never reads it). */
   let lastBeat: number | null = null;
+  /**
+   * The watchdog's own clock: the MAIN thread's monotonic clock, read when a beat ARRIVES here, never a stamp from the
+   * worker. A wall clock set back or forward moves none of its sums.
+   */
+  const monotonicNow = opts._monotonicNowForTests ?? (() => performance.now());
+  let beatMono: number | null = null;
   /** The daemon connection checkpoints itself (its wal_autocheckpoint is not 0), as last CONFIRMED. */
   let mainCheckpoints = true;
   /** False once a call that set it to a non-zero value FAILED: nothing then confirms that anything checkpoints. */
@@ -333,6 +342,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
     }
     worker = w;
     lastBeat = Date.now();
+    beatMono = monotonicNow();
     let ended = false;
     // Set when the watchdog condemns THIS thread. A thread that is condemned, being stopped (a stop, or a refused
     // identity) or already ended can still have an "open" or "beat" in the queue, read only afterwards: it is ignored,
@@ -359,7 +369,10 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
     };
     w.on("message", (m: WorkerMessage) => {
       if ((condemned || stopping || ended) && (m.type === "open" || m.type === "beat")) return;
-      if (m.type === "beat") lastBeat = Date.now();
+      if (m.type === "beat") {
+        lastBeat = Date.now();
+        beatMono = monotonicNow();
+      }
       else if (m.type === "identity") {
         // Ruling 11e9fcb4 (8): the worker has loaded its binding and opened ONLY an in-memory connection. PROOF before
         // any database open: this process still maps exactly ONE better-sqlite3 (one code copy, whatever its path: two
@@ -415,8 +428,21 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
     });
     w.on("error", (err: unknown) => end(`the worker failed (${err instanceof Error ? err.message : String(err)})`));
     w.on("exit", exited);
+    // Each look counts at most one period of the time since the previous look. While the main thread stands still (a
+    // long synchronous step), a healthy worker's beats wait in the message queue, and no order is promised between
+    // them and the look right after: the look can come before they are read, or after. So each look moves the last
+    // beat forward by the time it came late (`away`), never past now: a beat read after the stall but before this look
+    // already says "now", and must not be put in the future (a worker that then really hangs would be found late by the
+    // stall's length). A worker that stopped beating is condemned once the counted time passes hangMs. A machine
+    // asleep is the same case (its worker does not beat either). All of it on the monotonic clock above.
+    const period = Math.max(50, Math.floor(cfg.hangMs / 4));
+    let lastLook = monotonicNow();
     watchdog = setInterval(() => {
-      if (lastBeat !== null && Date.now() - lastBeat > cfg.hangMs) {
+      const now = monotonicNow();
+      const away = Math.max(0, now - lastLook - period);
+      lastLook = now;
+      if (beatMono !== null && away > 0) beatMono = Math.min(now, beatMono + away);
+      if (beatMono !== null && now - beatMono > cfg.hangMs) {
         log.warn(`[checkpoint-worker] no heartbeat for ${cfg.hangMs} ms: the worker is hung; it is terminated`);
         condemned = true;
         if (watchdog !== null) clearInterval(watchdog);
@@ -428,7 +454,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
         why = restored ? "the worker is hung (no heartbeat): terminated" : `the worker is hung (no heartbeat), and wal_autocheckpoint could not be restored to ${AUTOCHECKPOINT_DEFAULT}: NOTHING checkpoints this database`;
         void w.terminate();
       }
-    }, Math.max(50, Math.floor(cfg.hangMs / 4)));
+    }, period);
     watchdog.unref();
   };
   /**

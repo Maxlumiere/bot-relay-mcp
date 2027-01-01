@@ -11,6 +11,31 @@
   migrations, the seed and the version run in one `BEGIN IMMEDIATE` transaction, so a second opener waits for the
   first one's setup and then finds it done. The wasm driver has one owner; its setup is unchanged.
 
+### The start-up foreign key audit's marker runs with a 100 ms busy timeout
+
+- **Fixed:** after it starts listening, the relay audits its database's foreign keys once, on its main thread. Its
+  last step, the marker that says the audit ran, waited for the write lock for the connection's whole busy timeout
+  (5 s asked) when another process held it. That took 5.3 s on a Mac, and 9.7 and 10.3 s on a CI runner, and the
+  relay answered nobody in that time. The marker's UPDATE now runs with a busy timeout of 100 ms, set just before it
+  (the check keeps the connection's own) and put back after it (a put-back that fails is logged), also when setting
+  it failed after it took effect. It is a busy timeout, not a bound on the UPDATE's time: SQLite counts the sleeps it
+  asks for, not the clock, and a checkpoint or a slow disk inside the commit is not covered. When the connection's
+  timeout cannot be read, nothing is set and the marker is not written. A marker not written is tried again at the
+  next start, or by `relay doctor`, which keeps the connection's own timeout; the check's report stands either way.
+
+### The checkpoint watchdog counts at most one period per look, on a monotonic clock
+
+- **Fixed:** the watchdog called the checkpoint worker hung when it heard no heartbeat for its limit (10 s). A
+  healthy worker keeps beating while the relay's main thread stands still (a long synchronous step), but those beats
+  wait unread until the thread runs again, and the watchdog could look before reading them. So a stall longer than the
+  limit ended a healthy worker (seen in a CI log after the start-up audit's wait). Each look now counts at most one
+  period (a quarter of the limit) of the time since the previous look: it moves the last heartbeat forward by the time
+  the look came late, never past now. A worker that stopped beating is ended once the counted time passes the limit.
+  A machine asleep is the same case: its worker does not beat either.
+- **Fixed:** the watchdog's sums used the wall clock, so a clock set back by some minutes kept a hung worker running
+  for those minutes. They now use the main thread's monotonic clock, read when a heartbeat arrives. The last heartbeat
+  shown by the health field keeps the wall clock.
+
 ### A spawned agent starts with its permission prompts on (BREAKING)
 
 - **Changed (BREAKING):** `spawn_agent` on macOS started the new `claude` with `--permission-mode bypassPermissions`,
