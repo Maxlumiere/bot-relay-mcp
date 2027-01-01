@@ -79,6 +79,13 @@
   prints one line ("mail not read: ... Mail may be waiting: call get_messages.") and no notice; Stop says DEGRADED and
   never blocks. A normal run prints the same as before, about 15 to 20 ms later.
 
+### `relay generate-hooks --codex` quotes the hook's path
+
+- **Fixed:** the Codex fragment wrote the hook's path bare in `command`, and Codex runs that command through a shell.
+  From an install folder with a space (or a quote) in its name the shell split the path, and the hook never ran. The
+  path is now in single quotes inside the TOML string, as the Claude hooks' command already is. A fragment pasted
+  before still breaks in such a folder: generate it again.
+
 ### Processes that open one database at the same moment all start
 
 - **Fixed:** a daemon, stdio servers and CLI commands often open one database together, after a reboot or an upgrade,

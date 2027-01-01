@@ -156,9 +156,13 @@ matcher = "startup|resume"
 
 [[hooks.SessionStart.hooks]]
 type = "command"
-command = "/path/to/bot-relay-mcp/hooks/codex/codex-session-start.sh"
+command = "'/path/to/bot-relay-mcp/hooks/codex/codex-session-start.sh'"
 statusMessage = "Registering with bot-relay"
 ```
+
+Codex runs the command through a shell, so the path is in single quotes inside
+the TOML string: a folder name with a space (or a quote) stays one path.
+`relay generate-hooks --codex` writes it this way.
 
 > **Do NOT add a `Stop` hook.** The removed keep-alive poller is what burned
 > tokens and blocked input. A register-only `SessionStart` is all that's needed —
