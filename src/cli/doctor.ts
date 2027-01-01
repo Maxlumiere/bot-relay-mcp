@@ -77,9 +77,12 @@ async function checkConfig(configPath: { path: string } | { fault: string }): Pr
  *
  * `claudeJsonPath` is injectable so tests exercise fixtures, never a real config.
  */
+/** Claude Code's home root: RELAY_CLAUDE_HOME when set (as `relay init` reads it), else this user's home. */
+function claudeHomeRoot(): string {
+  return process.env.RELAY_CLAUDE_HOME || os.homedir();
+}
 function resolveClaudeJsonPath(): string {
-  const home = process.env.RELAY_CLAUDE_HOME || os.homedir();
-  return path.join(home, ".claude.json");
+  return path.join(claudeHomeRoot(), ".claude.json");
 }
 
 export function checkMcpServerPath(claudeJsonPath: string = resolveClaudeJsonPath()): CheckResult {
@@ -524,9 +527,10 @@ async function checkWebhookPrelogFailures(daemonUp: boolean): Promise<CheckResul
 }
 
 function checkHooks(): CheckResult {
-  const p = path.join(os.homedir(), ".claude", "settings.json");
+  // The same settings file `relay init` writes the hooks into: under RELAY_CLAUDE_HOME when it is set.
+  const p = path.join(claudeHomeRoot(), ".claude", "settings.json");
   if (!fs.existsSync(p)) {
-    return { name: "Claude Code hooks", status: "WARN", detail: `~/.claude/settings.json not found — run: relay generate-hooks --full > ${p}` };
+    return { name: "Claude Code hooks", status: "WARN", detail: `${p} not found — run: relay generate-hooks --full > ${p}` };
   }
   try {
     const raw = fs.readFileSync(p, "utf-8");

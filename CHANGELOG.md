@@ -116,6 +116,13 @@
   whole number of seconds (after trimming spaces) now gets the default of 900 s, with one warning line naming the
   variable. An unset or empty value is 900 with no line, as before; a whole number is read as before.
 
+### `relay doctor` checks the hooks where `relay init` wrote them
+
+- **Fixed:** with `RELAY_CLAUDE_HOME` set, `relay init` writes the hooks into that folder's `.claude/settings.json`,
+  and doctor's `.claude.json` check reads that folder too, but its hooks check read `~/.claude/settings.json`: it could
+  say the hooks were missing when they were there, or present when the ones in use were not. It now reads the same
+  file as init, and a "not found" names that file.
+
 ### Processes that open one database at the same moment all start
 
 - **Fixed:** a daemon, stdio servers and CLI commands often open one database together, after a reboot or an upgrade,

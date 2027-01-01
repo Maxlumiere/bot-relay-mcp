@@ -257,6 +257,27 @@ describe("v2.1 Phase 4h — unified relay CLI", () => {
     expect(bare.stdout).toBe("");
   });
 
+  it("(8g) `relay doctor`'s hooks check reads RELAY_CLAUDE_HOME's settings, as `relay init` writes them, not HOME's", () => {
+    // HOME has NO settings; RELAY_CLAUDE_HOME has all three hooks: the check must read the second.
+    const claudeHome = path.join(TEST_HOME, "claude-home");
+    fs.mkdirSync(path.join(claudeHome, ".claude"), { recursive: true });
+    const hooks = JSON.parse(runRelay(["generate-hooks", "--full"]).stdout) as Record<string, unknown>;
+    fs.writeFileSync(path.join(claudeHome, ".claude", "settings.json"), JSON.stringify(hooks));
+    const r = runRelay(["doctor"], { RELAY_CLAUDE_HOME: claudeHome });
+    const line = (r.stdout + r.stderr).split("\n").find((l) => l.includes("Claude Code hooks")) ?? "";
+    expect(line, r.stdout + r.stderr).toMatch(/PASS/);
+    expect(line).toContain("SessionStart + PostToolUse + Stop");
+    // and the other way round: HOME has them, RELAY_CLAUDE_HOME does not -> not found, naming the RELAY_CLAUDE_HOME path
+    fs.mkdirSync(path.join(TEST_HOME, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(TEST_HOME, ".claude", "settings.json"), JSON.stringify(hooks));
+    const empty = path.join(TEST_HOME, "empty-claude-home");
+    fs.mkdirSync(empty, { recursive: true });
+    const r2 = runRelay(["doctor"], { RELAY_CLAUDE_HOME: empty });
+    const line2 = (r2.stdout + r2.stderr).split("\n").find((l) => l.includes("Claude Code hooks")) ?? "";
+    expect(line2).toMatch(/WARN/);
+    expect(line2).toContain(path.join(empty, ".claude", "settings.json"));
+  });
+
   it("(8c) v2.17.0 P1 — `generate-hooks --all` — split both labeled payloads; Claude JSON + Codex TOML each parse; Codex register-only", () => {
     const r = runRelay(["generate-hooks", "--all"]);
     expect(r.status).toBe(0);
