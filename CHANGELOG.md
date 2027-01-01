@@ -49,6 +49,19 @@
   and paragraph separators and the bidirectional controls as `\uHHHH`. A backslash is not escaped (Windows paths
   stay readable). An error's stack is now one line, with its line breaks shown as `\n`.
 
+### `relay mint-token` refuses an invalid agent name before it writes
+
+- **Fixed:** `relay mint-token` did not check the agent name. A name the register tool refuses (a space, a slash, a
+  letter outside ASCII, more than 64 characters) was saved as an agent row, and then the token file could not be
+  written: the command failed and the new token was lost, while the row stayed. Now the name is checked first, by the
+  same rule as `register_agent`, and nothing is written: `relay mint-token: "a b" is not a valid agent name (letters,
+  digits, "_", "." and "-", 1 to 64)`, exit 2, with `--force` and `--json` too. The two functions every registration
+  ends in refuse such a name as well, so an existing row with one is left as it is (`relay recover` still removes it).
+- **Fixed:** its notice "Daemon currently running ... Token mint applied to live DB" was printed when anything
+  listened on `RELAY_HTTP_PORT`, whichever DB it held. It is now printed only when this DB's owner record names a
+  relay daemon and its port is listening, and it says only that (a stopped daemon's record outlives it); otherwise no
+  port is probed and nothing is said.
+
 ### Processes that open one database at the same moment all start
 
 - **Fixed:** a daemon, stdio servers and CLI commands often open one database together, after a reboot or an upgrade,

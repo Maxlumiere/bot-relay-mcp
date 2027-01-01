@@ -292,9 +292,9 @@ describe("v2.6 — relay mint-token CLI", () => {
   // v2.6 R1 — codex audit P2 #2 regression. The daemon-running advisory
   // must reach stderr regardless of --json; the prior `!args.json` exclusion
   // suppressed it for scripted callers, defeating the brief Item 3.7 safety
-  // signal. Both subtests bind a real TCP listener on the configured probe
-  // port so the CLI's daemonListening() returns true, then assert the
-  // verbatim stderr phrase.
+  // signal. Both subtests bind a real TCP listener and write THIS DB's owner
+  // record naming it (the advisory speaks only of a daemon the DB's record
+  // names, not of whatever listens on a port), then assert the verbatim phrase.
 
   // Listens on port 0 and returns the port the OS gave: a fixed port in the ephemeral range can already be held by
   // anything on the host (main went red once on EADDRINUSE).
@@ -319,9 +319,10 @@ describe("v2.6 — relay mint-token CLI", () => {
     const listener = await bindListener();
     const port = listener.port;
     try {
-      const r = runMint(["json-warn-check", "--role", "agent", "--json"], {
-        RELAY_HTTP_PORT: String(port),
-      });
+      expect(runMint(["record-seed-12", "--role", "agent"]).status).toBe(0);
+      const { writeOwnerEndpoint } = await import("../src/owner-endpoint.js");
+      writeOwnerEndpoint(TEST_DB_PATH, port, "http", "");
+      const r = runMint(["json-warn-check", "--role", "agent", "--json"]);
       expect(r.status).toBe(0);
       // stdout MUST still parse as a single JSON line — no warn pollution.
       const trimmed = r.stdout.trim();
@@ -329,8 +330,7 @@ describe("v2.6 — relay mint-token CLI", () => {
       expect(parsed.success).toBe(true);
       expect(parsed.token).toMatch(/^[A-Za-z0-9_-]{43}$/);
       // stderr MUST carry the verbatim phrase from src/cli/mint-token.ts.
-      expect(r.stderr).toContain(`Daemon currently running on 127.0.0.1:${port}`);
-      expect(r.stderr).toContain("Token mint applied to live DB.");
+      expect(r.stderr).toContain(`This DB's owner record names a relay daemon on 127.0.0.1:${port}, and something is listening on that port. If it is that daemon:`);
     } finally {
       await listener.close();
     }
@@ -340,12 +340,13 @@ describe("v2.6 — relay mint-token CLI", () => {
     const listener = await bindListener();
     const port = listener.port;
     try {
-      const r = runMint(["human-warn-check", "--role", "agent"], {
-        RELAY_HTTP_PORT: String(port),
-      });
+      expect(runMint(["record-seed-13", "--role", "agent"]).status).toBe(0);
+      const { writeOwnerEndpoint } = await import("../src/owner-endpoint.js");
+      writeOwnerEndpoint(TEST_DB_PATH, port, "http", "");
+      const r = runMint(["human-warn-check", "--role", "agent"]);
       expect(r.status).toBe(0);
       expect(r.stdout).toMatch(/Minted token for new agent/);
-      expect(r.stderr).toContain(`Daemon currently running on 127.0.0.1:${port}`);
+      expect(r.stderr).toContain(`This DB's owner record names a relay daemon on 127.0.0.1:${port}, and something is listening on that port. If it is that daemon:`);
       expect(r.stderr).toContain("agent process");
       expect(r.stderr).toContain("must be restarted with the new RELAY_AGENT_TOKEN");
     } finally {

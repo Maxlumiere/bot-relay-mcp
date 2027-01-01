@@ -72,6 +72,22 @@ const TerminalTitleRefField = z
 // bypass the reserved-name guard. Every real agent name is already ASCII.
 export const AGENT_NAME_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
 
+/** The agent-name rule in words, for a refusal (the same rule as AGENT_NAME_PATTERN). */
+export const AGENT_NAME_RULE = 'letters, digits, "_", "." and "-", 1 to 64';
+/** THE ONE CHECK of an agent name: the register tool's rule. */
+export const isAgentName = (name: unknown): name is string => typeof name === "string" && AGENT_NAME_PATTERN.test(name);
+/** An agent name outside AGENT_NAME_PATTERN, refused before anything is read or written. */
+export class InvalidAgentNameError extends Error {
+  constructor(readonly agentName: string) {
+    super(`${JSON.stringify(agentName)} is not a valid agent name (${AGENT_NAME_RULE})`);
+    this.name = "InvalidAgentNameError";
+  }
+}
+/** Throws InvalidAgentNameError for a name outside AGENT_NAME_PATTERN. */
+export function assertAgentName(name: string): void {
+  if (!isAgentName(name)) throw new InvalidAgentNameError(name);
+}
+
 export const RegisterAgentSchema = z.object({
   name: z
     .string()

@@ -42,7 +42,7 @@ import type {
   WebhookRecord,
   WebhookDeliveryRecord,
 } from "./types.js";
-import { VALID_TRANSITIONS, ACTION_TO_STATUS, AGENT_NAME_PATTERN, ROTATION_GRACE_MIN_SECONDS, ROTATION_GRACE_MAX_SECONDS, rotationGraceRefusal } from "./types.js";
+import { VALID_TRANSITIONS, ACTION_TO_STATUS, AGENT_NAME_PATTERN, ROTATION_GRACE_MIN_SECONDS, ROTATION_GRACE_MAX_SECONDS, rotationGraceRefusal, assertAgentName } from "./types.js";
 import { generateToken, hashToken } from "./auth.js";
 import { registerPersistedSecret } from "./secret-registry.js";
 import type { AuthStateInput } from "./auth.js";
@@ -5391,6 +5391,9 @@ export function mintAgentToken(
     force?: boolean;
   } = {}
 ): { agent: AgentWithStatus; plaintext_token: string; created: boolean } {
+  // The register tool's name rule, before anything is read or made: a name outside it can have no token file, so a
+  // mint (or a rotation of an existing such row) would save a row and lose its token.
+  assertAgentName(name);
   const db = getDb();
   const timestamp = now();
   const existing = db.prepare("SELECT * FROM agents WHERE name = ?").get(name) as
@@ -5573,6 +5576,8 @@ export function registerAgent(
     keyedRetry?: { handleHash: string; tokenHash: string | null; key: string };
   } = {}
 ): { agent: AgentWithStatus; plaintext_token: string | null; auto_assigned: QueuedAssignment[]; registration_recovery: string | null; observed_gen: string } {
+  // The register tool's name rule, before anything is read or made (every caller, not only the tool's schema).
+  assertAgentName(name);
   const db = getDb();
   // Doorbell PR 8b (Codex #448 R2 P2-a): this registration's observation GENERATION, written by the SAME statement that
   // writes the agent row (with the observed profile reset to NULL). SQLite orders those writes across relay processes,
