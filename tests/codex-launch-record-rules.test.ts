@@ -322,6 +322,97 @@ describe("the record and the claim", () => {
     expect(fs.readdirSync(dir).sort(), "no temp file left").toEqual([`${r.launchId}.claim`, `${r.launchId}.json`].sort());
   });
 
+  /** A link() that lets the claim land, then takes the record aside (the pruner's take, before its last look). */
+  const linkThenTake = (id: string, aside: string) => (src: string, dst: string) => {
+    fs.linkSync(src, dst);
+    fs.renameSync(path.join(dir, `${id}.json`), aside);
+  };
+
+  it.runIf(POSIX)("the pruner's take, then its last look: a claim that finds the record aside WAITS, and the record put back = accepted, claim and record there", async () => {
+    const { writeLaunchRecord, claimLaunch } = await lib();
+    const r = writeLaunchRecord(dir, { agentName: "agent-a", launcherPid: 4242, launcherStart: S1, hostId: "host-1" });
+    const aside = path.join(dir, "aside-for-the-last-look");
+    let sleeps = 0;
+    // The pruner's second look sees the claim and puts the record back: here, during the claimant's first wait.
+    const sleep = () => {
+      if (sleeps++ === 0) fs.renameSync(aside, path.join(dir, `${r.launchId}.json`));
+    };
+    expect(claimLaunch(dir, r.launchId, { pid: 5000, startedAt: S2 }, "hook", { link: linkThenTake(r.launchId, aside), sleep })).toEqual({ verdict: "accepted" });
+    expect(sleeps, "it waited").toBeGreaterThan(0);
+    expect(fs.existsSync(path.join(dir, `${r.launchId}.json`)), "the record is there").toBe(true);
+    expect(readFileJson(path.join(dir, `${r.launchId}.claim`))).toMatchObject({ codex_pid: 5000, codex_start: S2 });
+  });
+
+  it.runIf(POSIX)("the record never put back: refused (no launch record), no claim left, within the bound (500 ms)", async () => {
+    const { writeLaunchRecord, claimLaunch } = await lib();
+    const r = writeLaunchRecord(dir, { agentName: "agent-a", launcherPid: 4242, launcherStart: S1, hostId: "host-1" });
+    const aside = path.join(dir, "aside-for-good");
+    let waited = 0;
+    // The fake clock goes with the fake sleep: each sleep moves it by what was asked.
+    const sleep = (ms: number) => {
+      waited += ms;
+    };
+    const now = () => waited;
+    expect(claimLaunch(dir, r.launchId, { pid: 5000, startedAt: S2 }, "hook", { link: linkThenTake(r.launchId, aside), sleep, now })).toEqual({ verdict: "refused", reason: R.noRecord });
+    expect(waited, "it looked again").toBeGreaterThan(0);
+    expect(waited, "at most 500 ms").toBeLessThanOrEqual(500);
+    expect(fs.existsSync(path.join(dir, `${r.launchId}.claim`)), "no claim left").toBe(false);
+    // the same with the real wait: it ends by itself
+    fs.renameSync(aside, path.join(dir, `${r.launchId}.json`));
+    const aside2 = path.join(dir, "aside-for-good-2");
+    const t0 = Date.now();
+    expect(claimLaunch(dir, r.launchId, { pid: 5000, startedAt: S2 }, "hook", { link: linkThenTake(r.launchId, aside2) })).toEqual({ verdict: "refused", reason: R.noRecord });
+    const ms = Date.now() - t0;
+    expect(ms, "the real wait ends near its bound").toBeGreaterThanOrEqual(400);
+    expect(ms, "the real wait ends near its bound").toBeLessThan(3_000);
+    expect(fs.existsSync(path.join(dir, `${r.launchId}.claim`)), "no claim left").toBe(false);
+  });
+
+  it.runIf(POSIX)("each sleep wakes late (126 ms for 20): the wait is read on the clock, 500 ms plus at most the one late sleep, refused, no claim left", async () => {
+    const { writeLaunchRecord, claimLaunch } = await lib();
+    const r = writeLaunchRecord(dir, { agentName: "agent-a", launcherPid: 4242, launcherStart: S1, hostId: "host-1" });
+    let clock = 1_000;
+    let sleeps = 0;
+    const sleep = () => {
+      sleeps++;
+      clock += 126;
+    };
+    const now = () => clock;
+    expect(claimLaunch(dir, r.launchId, { pid: 5000, startedAt: S2 }, "hook", { link: linkThenTake(r.launchId, path.join(dir, "aside-late")), sleep, now })).toEqual({ verdict: "refused", reason: R.noRecord });
+    expect(clock - 1_000, "500 ms plus at most one late sleep").toBeLessThanOrEqual(500 + 126);
+    expect(clock - 1_000, "it waited its 500 ms").toBeGreaterThanOrEqual(500);
+    expect(sleeps, "four late sleeps, then the clock says the time is up").toBe(4);
+    expect(fs.existsSync(path.join(dir, `${r.launchId}.claim`)), "no claim left").toBe(false);
+  });
+
+  it.runIf(POSIX)("the record put back DURING the last sleep, which wakes after the deadline: the look after it sees the record, accepted", async () => {
+    const { writeLaunchRecord, claimLaunch } = await lib();
+    const r = writeLaunchRecord(dir, { agentName: "agent-a", launcherPid: 4242, launcherStart: S1, hostId: "host-1" });
+    const aside = path.join(dir, "aside-until-late");
+    let clock = 1_000;
+    let sleeps = 0;
+    const sleep = () => {
+      sleeps++;
+      clock += 126;
+      // The pruner's last look puts the record back while this sleep runs; the sleep wakes past the deadline.
+      if (clock - 1_000 > 500) fs.renameSync(aside, path.join(dir, `${r.launchId}.json`));
+    };
+    const now = () => clock;
+    expect(claimLaunch(dir, r.launchId, { pid: 5000, startedAt: S2 }, "hook", { link: linkThenTake(r.launchId, aside), sleep, now })).toEqual({ verdict: "accepted" });
+    expect(clock - 1_000, "the last sleep woke after the deadline").toBeGreaterThan(500);
+    expect(sleeps).toBe(4);
+    expect(fs.existsSync(path.join(dir, `${r.launchId}.json`)), "the record is there").toBe(true);
+    expect(readFileJson(path.join(dir, `${r.launchId}.claim`))).toMatchObject({ codex_pid: 5000, codex_start: S2 });
+  });
+
+  it.runIf(POSIX)("the normal claim (the record there) never waits", async () => {
+    const { writeLaunchRecord, claimLaunch } = await lib();
+    const r = writeLaunchRecord(dir, { agentName: "agent-a", launcherPid: 4242, launcherStart: S1, hostId: "host-1" });
+    let sleeps = 0;
+    expect(claimLaunch(dir, r.launchId, { pid: 5000, startedAt: S2 }, "hook", { sleep: () => void sleeps++ })).toEqual({ verdict: "accepted" });
+    expect(sleeps).toBe(0);
+  });
+
   it("pruning: only when the recorded process AND the claim's Codex are gone (or there is no claim), as kernel facts", async () => {
     const { writeLaunchRecord, claimLaunch, pruneLaunchRecords } = await lib();
     const w = (pid: number, host = "host-1") => writeLaunchRecord(dir, { agentName: "agent-a", launcherPid: pid, launcherStart: S1, hostId: host }).launchId;
