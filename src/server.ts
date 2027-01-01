@@ -153,6 +153,7 @@ import {
   handleListChannels,
 } from "./tools/channels.js";
 import { handleSetStatus, handleHealthCheck, handleReportLiveness, handleWhoami } from "./tools/status.js";
+import { launchGateLine } from "./stdio-launch-gate.js";
 import { handleGetStandup } from "./tools/standup.js";
 import { handleSetDashboardTheme } from "./tools/dashboard.js";
 import { handlePeekInboxVersion } from "./tools/peek-inbox-version.js";
@@ -284,6 +285,29 @@ export interface RelayServerOptions {
 }
 
 /** The legacy (v1 SDK) server for stdio and HTTP legacy clients. */
+/**
+ * ADR-0060 C0b: a refused call's answer, with the one line added: a `not_registered` field in its JSON object, else the
+ * line before its text. An answer that did not fail is returned as it is.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function withNotRegisteredLine(result: any, line: string): any {
+  const content = result?.content;
+  if (!Array.isArray(content) || content.length === 0 || content[0]?.type !== "text") return result;
+  const text = String(content[0].text ?? "");
+  let obj: unknown = null;
+  try {
+    obj = JSON.parse(text);
+  } catch {
+    /* not JSON */
+  }
+  const isObj = obj !== null && typeof obj === "object" && !Array.isArray(obj);
+  const o = obj as Record<string, unknown>;
+  const failed = result.isError === true || (isObj && (o.success === false || Boolean(o.auth_error) || (o.error !== undefined && o.error !== null)));
+  if (!failed) return result;
+  const newText = isObj ? JSON.stringify({ ...o, not_registered: line }, null, 2) : `${line}\n${text}`;
+  return { ...result, content: [{ ...content[0], text: newText }, ...content.slice(1)] };
+}
+
 export function createServer(opts: RelayServerOptions = {}): Server {
   return createRelayServer(opts).server;
 }
@@ -1064,6 +1088,9 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     // network callers. The env-token oracle + vault oracle are both
     // closed by this single transport gate (Codex audit).
     if (ctx.transport !== "stdio") return null;
+    // ADR-0060 C0b: items 3 and 4 are this connection's identity, used only once its launch gate is open (a Codex the
+    // launch record does not allow gets neither the environment's token nor the vault's).
+    if (launchGateLine() !== null) return null;
     // Item 3 — daemon's RELAY_AGENT_TOKEN env (stdio: agent's own identity).
     const envTok = process.env.RELAY_AGENT_TOKEN;
     if (envTok && envTok.length > 0) return envTok;
@@ -1613,7 +1640,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
       return await requestContext.run(callStore, async () => {
         let outcome: { ok: true; value: unknown } | { ok: false; err: unknown };
         try {
-          outcome = { ok: true, value: await runCall(request) };
+          outcome = { ok: true, value: await runGatedCall(request) };
         } catch (err) {
           outcome = { ok: false, err };
         }
@@ -1690,6 +1717,23 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     // SEC-20: the handler runs under its verdict, so an async handler can re-derive it after its own awaits
     // (src/authorization-scope.ts recheckAuthorization). Still ONE synchronous block from revalidate to the start.
     return runAuthorized(verdict, TOOL_CAPABILITY[name], () => dispatch(name, args));
+  }
+
+  /**
+   * ADR-0060 C0b: a stdio connection whose launch gate is closed (src/stdio-launch-gate.ts) refuses register_agent for
+   * EVERY name, and every call it refuses carries the one line (a `not_registered` field in the error's JSON). A call
+   * that presents its own token works as before.
+   */
+  async function runGatedCall(request: { params: { name: string; arguments?: any } }): Promise<any> {
+    const line = currentContext().transport === "stdio" ? launchGateLine() : null;
+    if (line === null) return runCall(request);
+    if (request.params?.name === "register_agent") {
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify({ success: false, error: line, error_code: ERROR_CODES.AUTH_FAILED, not_registered: line }, null, 2) }],
+        isError: true,
+      };
+    }
+    return withNotRegisteredLine(await runCall(request), line);
   }
 
   async function runCall(request: { params: { name: string; arguments?: any } }): Promise<any> {

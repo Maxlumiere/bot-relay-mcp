@@ -31,6 +31,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { spawnSync } from "child_process";
+import { asLaunchedCodex, withLaunch } from "./helpers/launched-codex.js";
 import { fileURLToPath, pathToFileURL } from "url";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { AGENT_NAME_PATTERN } from "../src/types.js";
@@ -613,7 +614,10 @@ describe("SessionStart: an answer's text never starts a line of its own on stdou
         "stop-check.sh": [`printf '%s' "$F1_ERR"`, `printf '%s' "$F1_OUT"`, `printf '%s' "$RELAY_OWNER_OUT"`],
       }],
       ["the Codex hook's stdout, which Codex parses: the context object bash writes itself, its value escaped (backslash, double quote; every control character a space)", {
-        "codex/codex-session-start.sh": [`printf '{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "%s"}}' "$ctx"`],
+        "codex/codex-session-start.sh": [`printf '{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "%s"}}' "$ctx"`, `printf '{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "%s"}}' "$line"`],
+      }],
+      ["the Codex hook's launch-record line on stderr: a fixed text of the hook's own, built from a reason of its fixed list (the check gives only the reason); printed before the helpers that hold relay_say are known to be there", {
+        "codex/codex-session-start.sh": [`printf '%s\\n' "$line" >&2`],
       }],
       ["DATA a function returns to its caller: byte for byte, never sanitised", {
         "_vault-helpers.sh": [`printf '%s' "$k"`, `printf '%s = "%s"\\n' "$1" "$v"`, `printf '%s%s' "$t" "$RELAY_START_TOKEN_UTC_SUFFIX"`, `printf '%s' "$left"`, `printf '%s' "$left"`, `printf '%s' "$left"`, `printf '%s' "$p"`, `printf '%s' "$pid"`, "printf '%s/bin/relay' \"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")/..\" 2>/dev/null && pwd)\"", "printf '%s\\n' \"$(dirname \"$db_path\")/agents/${RELAY_VAULT_SCOPE}/${name}.token\"", "printf '%s\\n' \"$(dirname \"$db_path\")/agents/${RELAY_VAULT_SCOPE}/mint.secret\"", "printf '%s\\n' \"$(dirname \"$db_path\")/agents/${name}.spawn-manifest\"", "printf '%s\\n' \"$(dirname \"$db_path\")/agents/${name}.token\"", `printf '%s\\n' "$(dirname "$db_path")/secrets/mint.secret"`, `printf '%s\\n' "$RELAY_RES_DB_PATH"`, `printf '%s\\n' "$count"`, `printf '%s\\n' "$cur"`, `printf '%s\\n' "$token"`, `printf '[%s]' "$chain"`, `printf 'header = "X-Relay-Secret: %s"\\n' "$secret"`, `printf 'name=%s;role=%s\\n' "$mname" "$mrole"`, `printf 'name=%s\\nrole=%s\\nspawn_pid=%s\\nspawned_at=%s\\n_' "$name" "$role" "$$" "$now"`],
@@ -640,8 +644,13 @@ describe("SessionStart: an answer's text never starts a line of its own on stdou
 });
 
 describe("KNOWN-GOOD: the relay's own answers still print", () => {
-  /** The Codex start hook in a folder of its own, its registration refused. No relay is reached: a curl stub answers. */
-  const codexRefused = (helpers: Record<string, string>) => {
+  /**
+   * The Codex start hook in a folder of its own, its registration refused. No relay is reached: a curl stub answers.
+   * The launch-record check runs first and needs the helpers' budget and watchdog: `withCheck` gives the stub helper file
+   * a plain stand-in for each, a link to the real relay CLI, and runs the hook below a launched stand-in Codex, so the
+   * real check passes and the row reaches the registration it is about.
+   */
+  const codexRefused = (helpers: Record<string, string>, withCheck = true) => {
     const d = fs.mkdtempSync(path.join(ROOT, "alone-"));
     const hook = path.join(d, "hooks", "codex", "start.sh");
     fs.mkdirSync(path.dirname(hook), { recursive: true });
@@ -650,14 +659,24 @@ describe("KNOWN-GOOD: the relay's own answers still print", () => {
     for (const [f, text] of Object.entries(helpers)) fs.writeFileSync(path.join(d, "hooks", f), text);
     const answer = JSON.stringify({ result: { isError: true, content: [{ type: "text", text: '{"error_code": "MINT_SECRET_REQUIRED"}' }] } });
     fs.writeFileSync(path.join(d, "bin", "curl"), `#!/bin/bash\nprintf '%s\\n' 'data: ${answer}'\n`, { mode: 0o755 });
-    const r = spawnSync("bash", [hook], { env: { HOME: d, RELAY_HOME: path.join(d, "r"), PATH: `${path.join(d, "bin")}:${process.env.PATH}`, RELAY_AGENT_NAME: AGENT, RELAY_HTTP_PORT: "9" }, input: "", encoding: "utf-8", timeout: 30_000 });
+    const env = { HOME: d, RELAY_HOME: path.join(d, "r"), PATH: `${path.join(d, "bin")}:${process.env.PATH}`, RELAY_AGENT_NAME: AGENT, RELAY_HTTP_PORT: "9" };
+    if (withCheck) {
+      fs.appendFileSync(path.join(d, "hooks", "_vault-helpers.sh"), `\nrelay_budget_for() { RELAY_STEP_SECS=10; }\nrelay_run_capture() { shift 2; "$@"; }\n`);
+      fs.symlinkSync(path.join(REPO_ROOT, "bin", "relay"), path.join(d, "bin", "relay"));
+    }
+    const [prog, args] = withCheck ? asLaunchedCodex("bash", [hook]) : ["bash", [hook]];
+    const r = spawnSync(prog, args, { env: withCheck ? withLaunch(env) : env, input: "", encoding: "utf-8", timeout: 30_000 });
     expect(r.status, r.stderr).toBe(0);
     const context = /"additionalContext": ("(?:[^"\\]|\\.)*")/.exec(r.stdout)?.[1];
     expect(context, `the agent's context is there: ${r.stdout}`).toBeDefined();
     return JSON.parse(context!) as string;
   };
 
-  it("31. the Codex start hook without its helper files, and a refused registration: the agent still gets its context, with the reason", () => {
+  it("31. the Codex start hook without its helper files: the agent still gets its context, with the reason (the launch-record check did not run)", () => {
+    expect(codexRefused({}, false)).toBe(`Not registered with the relay (check did not run). Tell your user to start this agent with codex-relay ${AGENT}.`);
+  });
+
+  it("31b. the Codex start hook with no helper but the check's, and a refused registration: the agent still gets its context, with the reason", () => {
     expect(codexRefused({})).toContain("REGISTRATION FAILED: you can read mail but CANNOT SEND.");
     expect(codexRefused({})).toContain("read from <relay instance dir>/secrets/mint.secret");
   });

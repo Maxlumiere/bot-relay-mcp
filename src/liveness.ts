@@ -502,6 +502,23 @@ export function detectAgentProcess(
 }
 
 /**
+ * detectAgentProcess on a process list already read (null: the read failed → null, as detectAgentProcess answers then).
+ * The stdio connection reads the list ONCE at its start and judges both its window and its launch gate on it.
+ */
+export function detectAgentProcessIn(
+  table: ProcessTable | null,
+  selfPid: number = process.pid,
+  agentPattern: RegExp = resolveAgentPattern(),
+): AgentProcess | null {
+  if (!table) return null;
+  try {
+    return findAgentProcess(selfPid, table, agentPattern);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * What a read of a process's start token found (INV-LIVE-01, architect ruling 476e65f1). UNREADABLE IS
  * NOT GONE: `ps` times out (a SIGSTOP or a sleep mid-read counts against its 2 s timeout), fails or
  * prints nothing for a process that still runs, and none of that says the process ended.

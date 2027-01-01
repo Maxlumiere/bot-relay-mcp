@@ -20,6 +20,7 @@ import { spawn, spawnSync } from "child_process";
 import { pathToFileURL } from "url";
 import type { Server as HttpServer } from "http";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
+import { asLaunchedCodex, withLaunch } from "./helpers/launched-codex.js";
 import { startArgvSampler, argvSamplerProbe, argvVerdict } from "./_helpers/argv-sampler.js";
 import { reportCoverageGap } from "./_helpers/coverage-gap.js";
 import { STAGE_TAG, describeRacer, raceNoteSpawn, raceNotesIn, raceReport } from "./_helpers/race-note.mjs";
@@ -886,13 +887,14 @@ describe("a window launched WITHOUT a name (architect 7964396c; fd2f6b9f Q-C)", 
     }
   }, 40_000);
 
-  it("CODEX SessionStart, the secret MISSING: never HEALTHY; REGISTER_FAILED names the secret, and the model is told it cannot send", async () => {
+  it.skipIf(process.platform === "win32")("CODEX SessionStart, the secret MISSING (macOS and Linux; on Windows the Codex hook registers nothing yet, the next row): never HEALTHY; REGISTER_FAILED names the secret, and the model is told it cannot send", async () => {
     // MEASURED before the fix: the Codex hook upgraded to HEALTHY ("registered with the relay over HTTP") on ANY
     // non-empty register reply, so a refused new name read as connected: the silent class this install must not add.
     const runCodexHook = (port: number, name: string) =>
       new Promise<{ stdout: string; stderr: string; status: number | null }>((resolve) => {
-        const p = spawn("bash", [path.resolve("hooks/codex/codex-session-start.sh")], {
-          env: {
+        // Run as a launched Codex runs it (tests/helpers/launched-codex.ts: RELAY_LAUNCH_ID added only).
+        const p = spawn(...asLaunchedCodex("bash", [path.resolve("hooks/codex/codex-session-start.sh")]), {
+          env: withLaunch({
             HOME: ROOT,
             RELAY_HOME: ROOT,
             PATH: process.env.PATH || "/usr/bin:/bin",
@@ -901,7 +903,7 @@ describe("a window launched WITHOUT a name (architect 7964396c; fd2f6b9f Q-C)", 
             RELAY_HTTP_PORT: String(port),
             RELAY_AGENT_NAME: name,
             RELAY_AGENT_ROLE: "auditor",
-          },
+          }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         let stdout = "";
@@ -933,6 +935,22 @@ describe("a window launched WITHOUT a name (architect 7964396c; fd2f6b9f Q-C)", 
       }
     });
     expect(db.getAgentAuthData("codex-no-secret"), "nothing registered without the secret").toBeNull();
+  }, 60_000);
+
+  it.runIf(process.platform === "win32")("CODEX SessionStart on Windows: the one line (not on Windows yet) as the whole context, and nothing is registered", async () => {
+    await withDaemon(async (port) => {
+      const r = spawnSync("bash", [path.resolve("hooks/codex/codex-session-start.sh")], {
+        env: { HOME: ROOT, RELAY_HOME: ROOT, PATH: process.env.PATH || "", RELAY_DB_PATH: path.join(ROOT, "relay.db"), RELAY_HTTP_HOST: "127.0.0.1", RELAY_HTTP_PORT: String(port), RELAY_AGENT_NAME: "codex-on-windows", RELAY_AGENT_ROLE: "auditor" },
+        input: "{}",
+        encoding: "utf-8",
+        timeout: 25_000,
+      });
+      expect(r.status, r.stderr).toBe(0);
+      expect(JSON.parse(r.stdout).hookSpecificOutput.additionalContext).toBe(
+        "Not registered with the relay (not on Windows yet). Tell your user to start Codex without a relay name and to register from the conversation.",
+      );
+    });
+    expect(db.getAgentAuthData("codex-on-windows"), "nothing registered").toBeNull();
   }, 60_000);
 
   it("NAMED, a name COLLISION (the control): the collision guidance is unchanged, and the secret is never blamed", async () => {

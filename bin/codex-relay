@@ -91,6 +91,10 @@ HOOKS_DIR="$SCRIPT_DIR/../hooks"
 # via get_messages/send_message, so the marker adds no new exposure. See
 # docs/agents/codex-autowake.md.
 unset RELAY_LAUNCH_SESSION
+# The same for RELAY_LAUNCH_ID and RELAY_LAUNCH_DIR (the launch record, ADR-0060 C0b): typed in another agent's window,
+# this shell carries THAT launch's id and folder. They are dropped here, at the entry, and exported again ONLY when THIS
+# launch wrote its own record.
+unset RELAY_LAUNCH_ID RELAY_LAUNCH_DIR
 # The same for RELAY_LAUNCH_REGISTRATION (the keyed mint, as ruled): it is exported ONLY when THIS launch sent a
 # register with no token and got no decision, never inherited.
 unset RELAY_LAUNCH_REGISTRATION
@@ -267,7 +271,46 @@ HTTP_STATUS:000"
   [ -n "$sid" ] && RELAY_LAUNCH_SESSION_MARKER="$sid"
   return 0
 }
-register_at_launch || true
+# --- the launch record (ADR-0060 C0b): written FIRST, before any register ------------------------------------------
+# A private record of THIS launch (a random id, the name, this process's own number and start time) in the instance
+# folder's launches/. Only its id and that folder go on to Codex (environment and -c). Codex's start hook and its relay
+# connection then accept only the Codex below this process (src/codex-launch-record.ts), and only when the folder is the
+# one they would use themselves: a relay entry that names another instance is refused with its own reason (the launcher
+# never overrules what the entry says). No record = no identity for this start: no
+# register here, the line on stderr, and Codex starts anyway. $$ is this launcher's number, which exec hands on to npm
+# or Codex. Windows cannot read a process's start time: nothing is recorded or registered there, and that is said.
+LAUNCH_ID=""
+LAUNCH_DIR=""
+launch_record_line() { echo "Not registered with the relay ($1). Codex starts without a relay identity." >&2; }
+case "$(uname -s 2>/dev/null)" in
+  MINGW* | MSYS* | CYGWIN*) [ -n "$AGENT_NAME" ] && launch_record_line "not on Windows yet" ;;
+  *)
+    if [ -n "$AGENT_NAME" ]; then
+      # Bounded like every relay call of the hooks (the shared watchdog): a hung write never holds the launch.
+      # shellcheck source=../hooks/_vault-helpers.sh
+      [ -f "$HOOKS_DIR/_vault-helpers.sh" ] && . "$HOOKS_DIR/_vault-helpers.sh"
+      if [[ "$AGENT_NAME" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] && command -v node >/dev/null 2>&1 && command -v relay_run_capture >/dev/null 2>&1 \
+        && relay_budget_for "the launch record" 3 margin; then
+        # Two lines: the launch id, then the records' folder (its real path).
+        LAUNCH_OUT=$(relay_run_capture "$RELAY_STEP_SECS" /dev/null node "$SCRIPT_DIR/relay" launch-record write "$AGENT_NAME" "$$") || LAUNCH_OUT=""
+        LAUNCH_ID="${LAUNCH_OUT%%$'\n'*}"
+        [ "$LAUNCH_ID" != "$LAUNCH_OUT" ] && LAUNCH_DIR="${LAUNCH_OUT#*$'\n'}"
+        if ! [[ "$LAUNCH_ID" =~ ^[0-9a-f]{32}$ ]] || [[ "$LAUNCH_DIR" != /* ]] || [[ "$LAUNCH_DIR" == *[[:cntrl:]]* ]]; then
+          LAUNCH_ID=""
+          LAUNCH_DIR=""
+        fi
+        unset LAUNCH_OUT
+      fi
+      if [ -n "$LAUNCH_ID" ]; then
+        export RELAY_LAUNCH_ID="$LAUNCH_ID"
+        export RELAY_LAUNCH_DIR="$LAUNCH_DIR"
+        register_at_launch || true
+      else
+        launch_record_line "launch record not written"
+      fi
+    fi
+    ;;
+esac
 
 # --- exec Codex with the per-agent -c identity override (MCP auth) -----------
 # The override injects RELAY_AGENT_NAME into the bot-relay MCP server's env so
@@ -282,5 +325,14 @@ CODEX_LAUNCHER="${RELAY_CODEX_LAUNCHER:-npx @openai/codex}"
 # so they would carry that window's name. Given once, also when the caller already passed it.
 NO_DAEMON=(--no-daemon)
 for _arg in "$@"; do [ "$_arg" = "--no-daemon" ] && NO_DAEMON=(); done
+# The launch id and its folder reach the relay connection the same way as the name: Codex hands an MCP server only a
+# short list of its own environment, plus the entry's env (which -c sets). The folder is a TOML string: its backslashes
+# and double quotes escaped (it holds no control character: checked above).
+LAUNCH_ID_ARG=()
+if [ -n "$LAUNCH_ID" ]; then
+  LAUNCH_DIR_VALUE="${LAUNCH_DIR//\\/\\\\}"
+  LAUNCH_DIR_VALUE="${LAUNCH_DIR_VALUE//\"/\\\"}"
+  LAUNCH_ID_ARG=(-c "mcp_servers.bot-relay.env.RELAY_LAUNCH_ID=\"${LAUNCH_ID}\"" -c "mcp_servers.bot-relay.env.RELAY_LAUNCH_DIR=\"${LAUNCH_DIR_VALUE}\"")
+fi
 # shellcheck disable=SC2086  # intentional word-split of the launcher command
-exec $CODEX_LAUNCHER ${NO_DAEMON[@]+"${NO_DAEMON[@]}"} -c "mcp_servers.bot-relay.env.RELAY_AGENT_NAME=\"${AGENT_NAME}\"" "$@"
+exec $CODEX_LAUNCHER ${NO_DAEMON[@]+"${NO_DAEMON[@]}"} -c "mcp_servers.bot-relay.env.RELAY_AGENT_NAME=\"${AGENT_NAME}\"" ${LAUNCH_ID_ARG[@]+"${LAUNCH_ID_ARG[@]}"} "$@"

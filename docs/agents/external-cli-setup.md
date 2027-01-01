@@ -46,8 +46,15 @@ Then:
 ```bash
 export RELAY_AGENT_NAME=codex
 export RELAY_AGENT_TOKEN=Xy9...token...
-codex   # or whichever launcher invokes your client
+codex-relay codex   # for Codex; for another client, whichever launcher invokes it
 ```
+
+**Codex: start it with `codex-relay`.** A Codex uses a relay name only when `bin/codex-relay` launched it (macOS,
+Linux): the launcher writes a launch record, and the Codex hook and the relay connection check their process chain
+against it. A plain `codex` with `RELAY_AGENT_NAME` (and a token) in its environment registers nothing and gets one
+line: "Not registered with the relay (no launch record). Tell your user to start this agent with codex-relay codex."
+On Windows Codex registers nothing yet: start it without a relay name and register from the conversation. See
+[codex-autowake.md](codex-autowake.md#the-launch-record-a-codex-uses-a-relay-name-only-when-codex-relay-started-it).
 
 ## Worked example — Codex
 
@@ -64,8 +71,8 @@ export RELAY_AGENT_NAME="$(jq -r .name /tmp/codex.json)"
 export RELAY_AGENT_TOKEN="$(jq -r .token /tmp/codex.json)"
 rm -f /tmp/codex.json   # wipe before launch
 
-# 3. Launch Codex
-codex
+# 3. Launch Codex through its launcher (a plain `codex` with a relay name registers nothing)
+/path/to/bot-relay-mcp/bin/codex-relay "$RELAY_AGENT_NAME"
 ```
 
 On Codex's first MCP tool call (`mcp__bot-relay__get_messages`), the relay authenticates via env-resolved `RELAY_AGENT_TOKEN`. No `register_agent` in the trace, no safety-monitor cancellation.

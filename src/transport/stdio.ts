@@ -9,7 +9,8 @@ import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import type { Readable, Writable } from "node:stream";
 import { createServer } from "../server.js";
 import { endAgentSessionOnSignal, getAgentSessionId, logAudit, recordOwnConnector, setAgentLivenessAnchor, scheduleForeignKeyAudit, withBusyDeadline, NoBudgetLeftError } from "../db.js";
-import { detectAgentProcess, setOwnDetectedAgent, type AgentProcess } from "../liveness.js";
+import { buildProcessTable, detectAgentProcess, detectAgentProcessIn, setOwnDetectedAgent, type AgentProcess, type ProcessTable } from "../liveness.js";
+import { initLaunchGate, launchGateClientKnown, launchGateOpen } from "../stdio-launch-gate.js";
 import { LOADED_BUILD } from "../loaded-build.js";
 import { log } from "../logger.js";
 import { broadcastDashboardEdge } from "./websocket.js";
@@ -70,6 +71,7 @@ let capturedSessionId: string | null = null;
  * Either failure → do not call this setter.
  */
 export function updateCapturedSessionId(sid: string | null): void {
+  if (!launchGateOpen()) return; // ADR-0060 C0b: a refused (or not yet judged) connection captures no session
   capturedSessionId = sid;
   log.debug(`[stdio] re-captured session_id=${sid ?? "<null>"}`);
 }
@@ -102,6 +104,7 @@ export function stampDetectedAgentLiveness(name: string | undefined): void {
   try {
     const ownName = process.env.RELAY_AGENT_NAME;
     if (!name || !ownName || ownName !== name) return;
+    if (!launchGateOpen()) return; // ADR-0060 C0b: a refused (or not yet judged) connection stamps nothing
     if (!detectedAgentProcess) return;
     setAgentLivenessAnchor(name, detectedAgentProcess.pid, detectedAgentProcess.startedAt);
   } catch {
@@ -310,7 +313,6 @@ export async function startStdioServer(
   const transport = stdin
     ? new StdioServerTransport(stdin, stdout ?? process.stdout)
     : new StdioServerTransport();
-  captureSessionId();
   // v2.13.0 — identify the agent's own process once (zero-token: a single `ps`
   // at startup, no loop) and stamp it as the liveness anchor if our row already
   // exists (hook-first registration). The on-register re-stamp in
@@ -320,13 +322,41 @@ export async function startStdioServer(
   // loaded from, the build it LOADED), so the board can compare what it runs with
   // what is installed. Best-effort: a failed stamp leaves the window UNKNOWN, the
   // safe direction, and never blocks startup, but it is never silent.
-  detectedAgentProcess = detectAgentProcess();
+  // ADR-0060 C0b: ONE read of the process list at start, for the window and for the launch gate alike.
+  let startTable: ProcessTable | null;
+  try {
+    startTable = buildProcessTable();
+  } catch {
+    startTable = null;
+  }
+  const startTableRead = startTable !== null && startTable.size > 0;
+  detectedAgentProcess = detectAgentProcessIn(startTable);
   setOwnDetectedAgent(detectedAgentProcess); // PR 8b: register_agent on this server derives cli_profile_observed from it
   stampOwnConnector(detectedAgentProcess, LOADED_BUILD);
-  const name = process.env.RELAY_AGENT_NAME;
-  if (name && name !== "default") {
-    stampDetectedAgentLiveness(name);
-  }
+  // ADR-0060 C0b: the identity this environment names (its session captured, its liveness anchor stamped) is used only
+  // once the launch gate opens (src/stdio-launch-gate.ts): at once when no check is needed or the launch is accepted;
+  // later when the gate could not judge yet; never when it refused.
+  initLaunchGate({
+    clientName: () => server.getClientVersion()?.name,
+    table: startTable,
+    onOpen: () => {
+      captureSessionId();
+      const name = process.env.RELAY_AGENT_NAME;
+      if (name && name !== "default") {
+        if (!detectedAgentProcess && !startTableRead) {
+          // The first look could not read the process list: look again now that the gate opened.
+          detectedAgentProcess = detectAgentProcess();
+          setOwnDetectedAgent(detectedAgentProcess);
+        }
+        stampDetectedAgentLiveness(name);
+      }
+    },
+  });
+  const onInitialized = server.oninitialized;
+  server.oninitialized = () => {
+    onInitialized?.();
+    launchGateClientKnown();
+  };
   installAutoUnregister();
   // A request the transport drops (it fails the JSON-RPC schema, e.g. a params that is not an object): the intake answers
   // it once (src/transport/stdio-params-intake.ts). Review R1 P2-1: it is installed BEFORE the transport starts, with
