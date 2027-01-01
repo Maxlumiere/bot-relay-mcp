@@ -52,7 +52,8 @@ import {
   canQuoteForHookCommand,
   migrateRawHookCommand,
 } from "./config-merge.js";
-import { installDaemon, type InstallDeps, type HealthProbe } from "./launchd.js";
+import { installDaemon, lookAfterStart, startLookText, knownBindHost, placesToAsk, askInOrder, thisComputersAddresses, initEnding, type InstallDeps, type HealthProbe, type PlistRead, type ConfigHostRead } from "./launchd.js";
+import { VERSION } from "../version.js";
 
 function defaultBotRelayDir(): string {
   // v2.4.0 Part E — honor RELAY_HOME override (test harnesses + ops sandboxes).
@@ -295,6 +296,11 @@ export function installHook(hookScript: string, settingsPath: string = claudeSet
  * EADDRNOTAVAIL — if loopback itself is broken, refusing to install is correct.
  */
 export async function probeHealth(port: number): Promise<HealthProbe> {
+  return probeHealthAt("127.0.0.1", port);
+}
+
+/** probeHealth at another address (an IP literal): the address the daemon binds, when it is known. */
+export async function probeHealthAt(host: string, port: number): Promise<HealthProbe> {
   const timeoutMs = Math.max(1, parseInt(process.env.RELAY_HEALTH_PROBE_TIMEOUT_MS || "3000", 10));
   // NOT A BUG FIX — behaviour here was already correct, and deliberately so: the
   // timer stayed live across the body read (see the note below), which MEASURES
@@ -302,12 +308,12 @@ export async function probeHealth(port: number): Promise<HealthProbe> {
   // to remove a dependency on undici honouring abort mid-body, which was not
   // verified on Node 20 — the version `engines` allows and CI exercises.
   try {
-    return await withDeadline(timeoutMs, `health probe on 127.0.0.1:${port}`, async (signal) => {
+    return await withDeadline(timeoutMs, `health probe on ${host}:${port}`, async (signal) => {
       // #434 R1 P2-5: relay-client's healthGet (pinned; a 3xx is its status, never followed; no credential).
       const { healthGetHost } = await import("./relay-client.js");
       let res: { status: number; text: string };
       try {
-        res = await healthGetHost("127.0.0.1", port, timeoutMs, signal);
+        res = await healthGetHost(host, port, timeoutMs, signal);
       } catch (err) {
         const code = (err as { code?: string } | null)?.code;
         if (code === "ECONNREFUSED") {
@@ -336,9 +342,10 @@ export async function probeHealth(port: number): Promise<HealthProbe> {
 }
 
 /** Real launchd deps — the only place init shells out to launchctl / fetch. */
-function realDaemonDeps(log: (l: string) => void): InstallDeps {
+function realDaemonDeps(log: (l: string) => void, bind: string | null = null): InstallDeps {
   return {
-    fetchHealth: probeHealth,
+    // The first look (is a relay already there?): 127.0.0.1 always, then the known address when it is this computer's.
+    fetchHealth: (port) => askInOrder(placesToAsk(bind, thisComputersAddresses(), { firstLook: true }), port, probeHealthAt),
     launchctlList: () => {
       try {
         return execSystem("launchctl", ["list"]);
@@ -359,6 +366,14 @@ function realDaemonDeps(log: (l: string) => void): InstallDeps {
         /* best-effort start */
       }
     },
+    readPlist: (plistPath): PlistRead => {
+      try {
+        return { kind: "text", text: fs.readFileSync(plistPath, "utf-8") };
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code === "ENOENT" ? { kind: "absent" } : { kind: "unreadable" };
+      }
+    },
+    uid: process.getuid?.() ?? 0,
     writePlist: (plistPath, contents) => {
       const dir = path.dirname(plistPath);
       fs.mkdirSync(dir, { recursive: true });
@@ -744,12 +759,39 @@ export async function run(argv: string[], rootOverride?: string): Promise<number
   }
 
   // ---- 4. macOS launchd daemon (collision-safe) ----------------------------
+  // A kept plist, or no answer after the start: init ends with no relay running = exit 1 (initEnding).
+  let relayNotRunning = false;
   // RELAY_SKIP_DAEMON=1 is a belt-and-suspenders guard so test/CI harnesses
   // never shell out to real launchctl even under --transport both.
   if (!args.skipDaemon && process.env.RELAY_SKIP_DAEMON !== "1") {
     const wantsHttp = transport === "http" || transport === "both";
     if (process.platform === "darwin" && wantsHttp) {
       const { root } = installPaths(rootOverride);
+      const daemonLog = path.join(os.tmpdir(), `relay-${port}.log`);
+      // The address the job it writes binds: its plist sets no path setting, so known only when this shell sets none
+      // either (case 3 of knownBindHost): the default config file's http_host. Else not known: 127.0.0.1 is asked.
+      // Both looks (before the install and after the start) take their places from placesToAsk.
+      const noSections = { "inherited environment": new Map<string, string[]>(), "default environment": new Map<string, string[]>(), environment: new Map<string, string[]>() };
+      const bind = knownBindHost({
+        job: { ok: true, sections: noSections, pid: null, plistPath: null, state: null, program: null, stderrPath: null, args: null, strayResolverKeyLines: [] },
+        shellEnv: process.env,
+        sameHome: true,
+        readConfig: (file): ConfigHostRead => {
+          try {
+            const j = JSON.parse(fs.readFileSync(file, "utf-8")) as { http_host?: unknown };
+            return { ok: true, host: typeof j.http_host === "string" && j.http_host !== "" ? j.http_host : null };
+          } catch (err) {
+            return (err as NodeJS.ErrnoException).code === "ENOENT" ? { ok: true, host: null } : { ok: false };
+          }
+        },
+        defaultConfigPath: () => {
+          try {
+            return getConfigPath();
+          } catch {
+            return null;
+          }
+        },
+      });
       const res = await installDaemon(
         {
           nodePath: process.execPath,
@@ -757,9 +799,9 @@ export async function run(argv: string[], rootOverride?: string): Promise<number
           workingDir: root,
           port,
           transport,
-          logPath: path.join(os.tmpdir(), `relay-${port}.log`),
+          logPath: daemonLog,
         },
-        realDaemonDeps((l) => process.stdout.write(`  ${l}\n`)),
+        realDaemonDeps((l) => process.stdout.write(`  ${l}\n`), bind),
       );
       if (res.decision.versionDrift) {
         // LOUD (audit HIGH #3): the running daemon is STALE. Never auto-restart
@@ -780,12 +822,33 @@ export async function run(argv: string[], rootOverride?: string): Promise<number
         // we could not read its health — we did NOT install (a competing daemon
         // would be worse). The operator must investigate; we never report clean.
         process.stdout.write(`\n⚠️  DAEMON STATE UNKNOWN — refusing to change it.\n   ${res.decision.reason}\n\n`);
+      } else if (res.kept) {
+        // A plist with settings of its own (or one that cannot be read) was KEPT: nothing replaced, nothing started.
+        process.stderr.write(`\n⚠️  LAUNCHD DAEMON NOT INSTALLED — ${res.kept.split("\n").join("\n   ")}\n\n`);
+        relayNotRunning = true;
+      } else if (res.installed) {
+        // launchd was only ASKED to start it: look at /health before any claim (never "started" unseen).
+        let hosts: string[] = [];
+        const places = (): string[] => (hosts = placesToAsk(bind, thisComputersAddresses()));
+        const look = await lookAfterStart({ port, places, version: VERSION, probe: probeHealthAt });
+        const said = startLookText({
+          label: res.plistPath ? path.basename(res.plistPath, ".plist") : "the daemon",
+          port,
+          look,
+          version: VERSION,
+          stderrPath: daemonLog,
+          okLine: `✓ launchd daemon installed (KeepAlive); it answers on :${port} as bot-relay-mcp ${VERSION}`,
+          hosts,
+          bind,
+          known: bind !== null,
+        });
+        if (said.ok) process.stdout.write(`${said.text}\n`);
+        else {
+          process.stderr.write(`\n⚠️  ${said.text}\n\n`);
+          relayNotRunning = true;
+        }
       } else {
-        process.stdout.write(
-          res.installed
-            ? `✓ launchd daemon installed + started (KeepAlive) on :${port}\n`
-            : `• launchd daemon: ${res.decision.reason}\n`,
-        );
+        process.stdout.write(`• launchd daemon: ${res.decision.reason}\n`);
       }
     } else if (process.platform !== "darwin") {
       process.stdout.write(
@@ -803,8 +866,9 @@ export async function run(argv: string[], rootOverride?: string): Promise<number
       `    default agent name above).\n` +
       `  • For hands-free wake on new mail, install Tether:\n` +
       `      code --install-extension lumiere-ventures.bot-relay-tether\n` +
-      `    then set bot-relay.tether.autoInjectInbox=true (endpoint http://127.0.0.1:${port}).\n` +
-      `\nDone. Re-running \`relay init\` is always safe.\n`,
+      `    then set bot-relay.tether.autoInjectInbox=true (endpoint http://127.0.0.1:${port}).\n`,
   );
-  return 0;
+  const ending = initEnding(relayNotRunning);
+  (ending.code === 0 ? process.stdout : process.stderr).write(`\n${ending.last}\n`);
+  return ending.code;
 }

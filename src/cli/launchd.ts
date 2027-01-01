@@ -30,6 +30,7 @@
 import path from "path";
 import os from "os";
 import { VERSION } from "../version.js";
+import type { LaunchctlParse } from "../deploy-gate.js";
 
 /** Public-clean canonical LaunchAgent label. Deliberately generic — NEVER a
  *  private/persona name (a stranger's machine gets this). */
@@ -287,6 +288,341 @@ export function chooseRestartTarget(input: {
   };
 }
 
+/** What is at the plist path before an install: nothing, its text, or a file that cannot be read. */
+export type PlistRead = { kind: "absent" } | { kind: "text"; text: string } | { kind: "unreadable" };
+
+/** The two EnvironmentVariables the installer itself writes (buildLaunchdPlist). */
+const INSTALLER_ENV = new Set(["RELAY_TRANSPORT", "RELAY_HTTP_PORT"]);
+
+/**
+ * The settings a plist's EnvironmentVariables holds BEYOND the two the installer writes, by NAME (a value is never
+ * looked at): [] = none (or no EnvironmentVariables); null = the file cannot be read as such (not an XML plist, the
+ * key twice, not a flat dict). A name that is not a plain variable name is shown as a placeholder. Pure.
+ */
+export function extraPlistSettings(text: string): string[] | null {
+  if (!/<plist[\s>]/.test(text)) return null;
+  const keys = text.match(/<key>\s*EnvironmentVariables\s*<\/key>/g);
+  if (!keys) return [];
+  if (keys.length > 1) return null;
+  const m = /<key>\s*EnvironmentVariables\s*<\/key>\s*(?:<dict\s*\/>|<dict>([\s\S]*?)<\/dict>)/.exec(text);
+  if (!m) return null;
+  const body = m[1] ?? "";
+  if (/<dict[\s>/]/.test(body) || /<!--/.test(body)) return null;
+  const read = [...body.matchAll(/<key>([^<]*)<\/key>/g)];
+  // A key whose text is not a plain name (CDATA, say) would be skipped: the file cannot be read as such.
+  if (read.length !== (body.match(/<key[\s>]/g) ?? []).length) return null;
+  return read
+    .map((k) => k[1]!.trim())
+    .filter((n) => !INSTALLER_ENV.has(n))
+    .map((n) => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(n) ? n : "(a name that is not a plain variable name)"));
+}
+
+/**
+ * Whether the installer may replace what is at the plist path: yes when nothing is there, or the file sets nothing
+ * beyond the two the installer writes. A file with settings of its own (put there by hand: an opening setting, say),
+ * or one that cannot be read as such, is KEPT: replacing it would lose those settings and their values. Pure.
+ */
+export function existingPlistVerdict(read: PlistRead): { replace: true } | { replace: false; names: string[] | null } {
+  if (read.kind === "absent") return { replace: true };
+  if (read.kind === "unreadable") return { replace: false, names: null };
+  const extra = extraPlistSettings(read.text);
+  if (extra !== null && extra.length === 0) return { replace: true };
+  return { replace: false, names: extra };
+}
+
+/** The installer's words when it keeps a plist: which file, the setting NAMES (never a value), and the two ways. */
+export function keptPlistText(target: string, names: string[] | null, uid: number): string {
+  const what =
+    names === null
+      ? `${target} already exists and cannot be read as a plist whose EnvironmentVariables holds only RELAY_TRANSPORT and RELAY_HTTP_PORT`
+      : `${target} already exists and sets ${names.join(", ")} in EnvironmentVariables (values not shown)`;
+  return (
+    `${what}: it was NOT replaced and nothing was started. Either load it as it is:\n` +
+    `  launchctl bootstrap gui/${uid} "${target}"\n` +
+    `or move it away and run \`relay init\` again.`
+  );
+}
+
+/**
+ * What a look at /health after a start found. With the job's print (restart), the LAST print decides at the deadline:
+ * `still-old` = its pid is the one from before; `no-process` = it shows no pid; `not-checked` = it cannot be read and
+ * no new pid was ever seen. `not-ours` = in the last round there was no place to ask (the job binds an address this
+ * computer does not have).
+ */
+export type StartLook =
+  | { kind: "this-version" }
+  | { kind: "other-version"; version: string }
+  | { kind: "no-answer" }
+  | { kind: "still-old" }
+  | { kind: "no-process" }
+  | { kind: "not-checked" }
+  | { kind: "not-ours" };
+
+/** How long a start is given to answer /health (restart and init). */
+export const START_LOOK_MS = 30_000;
+
+/**
+ * Ask /health at each of `places()` (looked up again each round; default 127.0.0.1) on `port` until a relay answers
+ * with `version`, or the deadline passes: then the last relay version seen (named as that), else no answer; no place
+ * in the last round = not-ours. With `job` (restart): each round prints the job FIRST, and an answer counts only once
+ * a print has shown a pid other than the one before the kickstart (no process before = any pid); at the deadline the
+ * LAST print decides first (see StartLook). Probe, print, sleep and clock are injected.
+ */
+export async function lookAfterStart(o: {
+  port: number;
+  places?: () => string[];
+  version: string;
+  probe: (host: string, port: number) => Promise<HealthProbe>;
+  job?: { print: () => LaunchctlParse; pidBefore: number | null };
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  deadlineMs?: number;
+}): Promise<StartLook> {
+  const now = o.now ?? Date.now;
+  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const end = now() + (o.deadlineMs ?? START_LOOK_MS);
+  const places = o.places ?? (() => ["127.0.0.1"]);
+  let other: string | null = null;
+  let freshSeen = !o.job;
+  let last: LaunchctlParse | null = null;
+  let asked: string[] = [];
+  for (;;) {
+    if (o.job) {
+      last = o.job.print();
+      if (last.ok && last.pid !== null && last.pid !== o.job.pidBefore) freshSeen = true;
+    }
+    asked = places();
+    if (freshSeen) {
+      for (const host of asked) {
+        let probe: HealthProbe | null = null;
+        try {
+          probe = await o.probe(host, o.port);
+        } catch {
+          probe = null;
+        }
+        if (probe && classifyHealthProbe(probe) === "relay") {
+          const v = (probe.body as { version: string }).version;
+          if (v === o.version) return { kind: "this-version" };
+          other = v;
+        }
+      }
+    }
+    if (now() >= end) {
+      if (o.job && last) {
+        if (last.ok && last.pid !== null && last.pid === o.job.pidBefore) return { kind: "still-old" };
+        if (last.ok && last.pid === null) return { kind: "no-process" };
+        if (!last.ok && !freshSeen) return { kind: "not-checked" };
+      }
+      if (asked.length === 0) return { kind: "not-ours" };
+      return other === null ? { kind: "no-answer" } : { kind: "other-version", version: other };
+    }
+    await sleep(500);
+  }
+}
+
+/**
+ * The words after a start that launchd was asked for. No port = nothing was checked (no claim); a print after the
+ * restart that cannot be read, with no new pid seen = no claim either. A relay with THIS version = `okLine`. No
+ * process at the deadline = not ok, whether the address is known or not. No place to ask = not ok, naming the address
+ * (`bind`) this computer does not have. No answer where the bind address is NOT known (`known` false: asked on
+ * 127.0.0.1 only) = no claim. Otherwise not ok, naming where it was asked (`hosts`) and the log the plist names; it
+ * reads no log itself. Pure.
+ */
+export function startLookText(o: { label: string; port: number | null; look: StartLook | null; version: string; stderrPath: string | null; okLine: string; hosts?: string[]; bind?: string | null; known?: boolean; pidBefore?: number | null }): { ok: boolean; text: string } {
+  const notChecked = `launchd was asked to start ${o.label}; its port cannot be read, so nothing was checked: \`relay doctor\` shows whether it answers.`;
+  if (o.port === null || o.look === null) return { ok: true, text: notChecked };
+  if (o.look.kind === "this-version") return { ok: true, text: o.okLine };
+  if (o.look.kind === "not-checked") {
+    return { ok: true, text: `launchd was asked to restart ${o.label}; its process after the restart could not be read, so its answer was not checked: \`relay doctor\` shows whether it answers.` };
+  }
+  const hosts = o.hosts ?? ["127.0.0.1"];
+  const at = hosts.length === 1 && hosts[0] === "127.0.0.1" ? `port ${o.port}` : `${hosts.join(" or ")} port ${o.port}`;
+  const log = `The reason is in its log: ${o.stderrPath ?? "the file the plist names as StandardErrorPath"}`;
+  if (o.look.kind === "still-old") {
+    return { ok: false, text: `${o.label} is still the process from before the restart${o.pidBefore != null ? ` (pid ${o.pidBefore})` : ""} after 30 s. ${log}` };
+  }
+  if (o.look.kind === "no-process") {
+    return { ok: false, text: `${o.label} has no running process after 30 s. ${log}` };
+  }
+  if (o.look.kind === "not-ours") {
+    return { ok: false, text: `${o.label} binds ${o.bind ?? "an address"}, which this computer does not have now.` };
+  }
+  if (o.look.kind === "other-version") {
+    return { ok: false, text: `${o.label} answers on ${at} as bot-relay-mcp ${o.look.version}, not ${o.version}, after 30 s. ${log}` };
+  }
+  if (o.known === false) {
+    return { ok: true, text: `launchd was asked to start ${o.label}; it does not answer on 127.0.0.1 port ${o.port}, and the address it binds is not known here, so nothing was checked: \`relay doctor\` shows whether it answers.` };
+  }
+  return { ok: false, text: `${o.label} does not answer on ${at} after 30 s. ${log}` };
+}
+
+/**
+ * Does the job's argument list carry one of `flags`, as `--x value` or `--x=value` (the relay's own parser takes
+ * both: src/cli.ts parseCliFlags)? Its arguments win over its environment. Pure.
+ */
+function argsCarry(parsed: LaunchctlParse, flags: readonly string[]): boolean {
+  return parsed.ok && parsed.args !== null && parsed.args.some((a) => flags.includes(a.split("=")[0]!));
+}
+
+/**
+ * The job's port (its RELAY_HTTP_PORT, exactly one value) and its StandardErrorPath, from `launchctl print` through
+ * the deploy gate's parser. Either is null when it cannot be read; a --port in the job's arguments = the port is not
+ * read. Pure.
+ */
+export function jobViewFromPrint(parsed: LaunchctlParse): { port: number | null; stderrPath: string | null } {
+  if (!parsed.ok) return { port: null, stderrPath: null };
+  if (argsCarry(parsed, ["--port"])) return { port: null, stderrPath: parsed.stderrPath };
+  const vals = parsed.sections.environment.get("RELAY_HTTP_PORT") ?? [];
+  const n = vals.length === 1 && /^[0-9]{1,5}$/.test(vals[0]!) ? Number(vals[0]) : NaN;
+  return { port: Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null, stderrPath: parsed.stderrPath };
+}
+
+/** The path settings that choose which config file a relay reads. */
+const CONFIG_CHOOSING = ["RELAY_CONFIG_PATH", "RELAY_HOME", "RELAY_INSTANCE_ID", "RELAY_DB_PATH"] as const;
+
+/** A config file's http_host: ok with the value (null = not set), or not ok when the file cannot be read as JSON. */
+export type ConfigHostRead = { ok: true; host: string | null } | { ok: false };
+
+/**
+ * The address the job binds, when it is KNOWN, in exactly three cases, in this order (no config reader under another
+ * program's environment): (1) the job's environment has RELAY_HTTP_HOST once: that value; (2) it has an absolute
+ * RELAY_CONFIG_PATH once: that file's http_host (absent = 127.0.0.1); (3) neither the job's environment nor this
+ * shell's sets any of the path settings and HOME is the same user's: the default config file's http_host (absent =
+ * 127.0.0.1). Anything else, or a file that cannot be read, = null (not known). Every section of the job's print
+ * counts (a value twice = not known); an empty RELAY_HTTP_HOST counts as not set (loadConfig treats it so). The job's
+ * arguments win: --host or --config there = not known. A host NAME other than localhost = not known. Pure, with an
+ * injected reader.
+ */
+export function knownBindHost(o: {
+  job: LaunchctlParse;
+  shellEnv: Readonly<Record<string, string | undefined>>;
+  sameHome: boolean;
+  readConfig: (file: string) => ConfigHostRead;
+  defaultConfigPath: () => string | null;
+}): string | null {
+  if (!o.job.ok) return null;
+  if (argsCarry(o.job, ["--host", "--config"])) return null;
+  const all = new Map<string, string[]>();
+  for (const sec of Object.values(o.job.sections)) for (const [k, v] of sec) all.set(k, [...(all.get(k) ?? []), ...v]);
+  const one = (k: string): string | null | "many" => {
+    const v = all.get(k);
+    if (!v || v.length === 0) return null;
+    return v.length === 1 ? v[0]! : "many";
+  };
+  const addressOnly = (h: string | null): string | null => (h !== null && (h.trim().toLowerCase() === "localhost" || canonicalIp(h) !== null) ? h : null);
+  const host = one("RELAY_HTTP_HOST");
+  if (host === "many") return null;
+  if (host !== null && host !== "") return addressOnly(host);
+  const fromFile = (file: string | null): string | null => {
+    if (file === null) return null;
+    const r = o.readConfig(file);
+    return r.ok ? addressOnly(r.host ?? "127.0.0.1") : null;
+  };
+  const cfg = one("RELAY_CONFIG_PATH");
+  if (cfg === "many") return null;
+  if (cfg !== null) return cfg.startsWith("/") ? fromFile(cfg) : null;
+  if (CONFIG_CHOOSING.some((k) => all.has(k) || (o.shellEnv[k] ?? "") !== "")) return null;
+  if (!o.sameHome) return null;
+  return fromFile(o.defaultConfigPath());
+}
+
+/**
+ * An IP literal (brackets allowed) in one canonical form (IPv6 compressed, as the URL parser writes it); else null.
+ * IPv4: four decimal parts 0-255, no leading zero (as net.isIP); IPv6: what the URL parser takes between brackets.
+ * No "net" import here: a network module in src/cli is a client site for the door scan.
+ */
+function canonicalIp(h: string): string | null {
+  const s = h.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (/^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(s)) return s;
+  if (!s.includes(":")) return null;
+  try {
+    return new URL(`http://[${s}]/`).hostname.replace(/^\[|\]$/g, "");
+  } catch {
+    return null; // e.g. a zone index (fe80::1%en0): not settled here
+  }
+}
+
+/** This computer's own addresses now (os.networkInterfaces), read again at each call. */
+export function thisComputersAddresses(): string[] {
+  const out: string[] = [];
+  for (const list of Object.values(os.networkInterfaces())) for (const a of list ?? []) out.push(a.address);
+  return out;
+}
+
+/**
+ * THE LIST of places to ask /health, for both looks (restart's and init's), from the bind address (null = not known)
+ * and this computer's addresses now. Not known, a wildcard or an IPv4 loopback = 127.0.0.1; localhost = 127.0.0.1,
+ * then ::1 (a server bound to "localhost" may listen on ::1 only); the IPv6 loopback = ::1; any other address is asked
+ * only when this computer has it now: else the list is EMPTY (none to ask). With `firstLook` (init, before it
+ * installs): 127.0.0.1 always comes first, then the rest. Pure.
+ */
+export function placesToAsk(bind: string | null, localAddresses: readonly string[], opts: { firstLook?: boolean } = {}): string[] {
+  const list = ((): string[] => {
+    if (bind === null) return ["127.0.0.1"];
+    const h = bind.trim().toLowerCase().replace(/^\[|\]$/g, "");
+    if (h === "" || h === "localhost") return h === "" ? ["127.0.0.1"] : ["127.0.0.1", "::1"];
+    const ip = canonicalIp(h);
+    if (ip === null) return ["127.0.0.1"]; // a name: not known (knownBindHost gives none)
+    if (ip === "0.0.0.0" || ip === "::" || ip === "127.0.0.1") return ["127.0.0.1"];
+    if (ip === "::1") return ["::1"];
+    const own = new Set(localAddresses.map((a) => canonicalIp(a)).filter((a): a is string => a !== null));
+    return own.has(ip) ? [ip] : [];
+  })();
+  if (!opts.firstLook) return list;
+  return ["127.0.0.1", ...list.filter((h) => h !== "127.0.0.1")];
+}
+
+/** Init's first look: ask the places in order; the first that is reachable is the answer, else the last refusal. */
+export async function askInOrder(places: readonly string[], port: number, probe: (host: string, port: number) => Promise<HealthProbe>): Promise<HealthProbe> {
+  let last: HealthProbe = { reachable: false, ok: false, parseable: false, body: null };
+  for (const h of places) {
+    last = await probe(h, port);
+    if (last.reachable) return last;
+  }
+  return last;
+}
+
+/**
+ * `relay restart`'s look after its kickstart, whole: the job as printed BEFORE the kickstart (its pid, port, log and
+ * bind address), then rounds of print-then-/health on placesToAsk (this computer's addresses read again each round).
+ * The print before cannot be read = no claim, said. Pure, with everything injected (`localAddresses` defaults to the
+ * real ones).
+ */
+export async function checkAfterKickstart(o: {
+  label: string;
+  version: string;
+  okLine: string;
+  before: LaunchctlParse;
+  print: () => LaunchctlParse;
+  probe: (host: string, port: number) => Promise<HealthProbe>;
+  shellEnv: Readonly<Record<string, string | undefined>>;
+  sameHome: boolean;
+  readConfig: (file: string) => ConfigHostRead;
+  defaultConfigPath: () => string | null;
+  localAddresses?: () => string[];
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+}): Promise<{ ok: boolean; text: string }> {
+  if (!o.before.ok) {
+    return { ok: true, text: `launchd was asked to restart ${o.label}; its process before the restart could not be read, so its answer was not checked: \`relay doctor\` shows whether it answers.` };
+  }
+  const view = jobViewFromPrint(o.before);
+  const bind = knownBindHost({ job: o.before, shellEnv: o.shellEnv, sameHome: o.sameHome, readConfig: o.readConfig, defaultConfigPath: o.defaultConfigPath });
+  const addresses = o.localAddresses ?? thisComputersAddresses;
+  let hosts: string[] = [];
+  const places = (): string[] => (hosts = placesToAsk(bind, addresses()));
+  const job = { print: o.print, pidBefore: o.before.pid };
+  const look = view.port === null ? null : await lookAfterStart({ port: view.port, places, version: o.version, probe: o.probe, job, sleep: o.sleep, now: o.now });
+  return startLookText({ label: o.label, port: view.port, look, version: o.version, stderrPath: view.stderrPath, okLine: o.okLine, hosts, bind, known: bind !== null, pidBefore: o.before.pid });
+}
+
+/** relay init's last line and exit: a kept plist or a failed look leaves no relay running = exit 1, never "Done.". */
+export function initEnding(relayNotRunning: boolean): { code: number; last: string } {
+  return relayNotRunning
+    ? { code: 1, last: "The files are written, but the relay is NOT running: see the warning above." }
+    : { code: 0, last: "Done. Re-running `relay init` is always safe." };
+}
+
 export interface InstallDeps {
   /** Probe the health endpoint, discriminating unreachable vs reachable-but-
    *  unreadable (see HealthProbe). Must NOT collapse the two — that is the
@@ -298,6 +634,10 @@ export interface InstallDeps {
   bootstrap: (plistPath: string, label: string) => void;
   /** Write the plist file (atomic). */
   writePlist: (plistPath: string, contents: string) => void;
+  /** What is at the plist path now. Absent from a caller = nothing there. */
+  readPlist?: (plistPath: string) => PlistRead;
+  /** This user's id, for the launchctl line when a plist is kept. */
+  uid?: number;
   /** Diagnostic sink. */
   log: (line: string) => void;
 }
@@ -306,6 +646,8 @@ export interface InstallResult {
   decision: DaemonDecision;
   installed: boolean;
   plistPath: string | null;
+  /** Set when a plist with settings of its own (or one that cannot be read) was kept: the words for the operator. */
+  kept?: string;
 }
 
 /**
@@ -346,9 +688,16 @@ export async function installDaemon(
   }
 
   const target = plistPathFor(label, home);
+  // A plist already there with settings of its own is KEPT: nothing replaced, nothing started (it is said).
+  const existing = existingPlistVerdict(deps.readPlist ? deps.readPlist(target) : { kind: "absent" });
+  if (!existing.replace) {
+    const kept = keptPlistText(target, existing.names, deps.uid ?? process.getuid?.() ?? 0);
+    deps.log(`daemon: ${kept.split("\n")[0]}`);
+    return { decision, installed: false, plistPath: target, kept };
+  }
   const plist = buildLaunchdPlist({ ...opts, label });
   deps.writePlist(target, plist);
   deps.bootstrap(target, label);
-  deps.log(`daemon: installed + bootstrapped ${label} → ${target}`);
+  deps.log(`daemon: installed ${label} → ${target}, and asked launchd to start it`);
   return { decision, installed: true, plistPath: target };
 }

@@ -18,7 +18,11 @@
  */
 import fs from "fs";
 import { execSystem } from "../system-binary.js"; // SEC-22: launchctl by its trusted path, never by name
-import { CANONICAL_LABEL, plistPathFor, parseLoadedRelayLabels, chooseRestartTarget } from "./launchd.js";
+import os from "os";
+import { CANONICAL_LABEL, plistPathFor, parseLoadedRelayLabels, chooseRestartTarget, checkAfterKickstart, type ConfigHostRead } from "./launchd.js";
+import { parseLaunchctlPrint, type LaunchctlParse } from "../deploy-gate.js";
+import { probeHealthAt } from "./init.js";
+import { getConfigPath } from "../config.js";
 import { VERSION } from "../version.js";
 
 export async function run(argv: string[]): Promise<number> {
@@ -91,6 +95,17 @@ export async function run(argv: string[]): Promise<number> {
     }
   }
 
+  // The job as launchd prints it BEFORE the kickstart: its pid (an answer counts only from another one), port, log and
+  // bind address.
+  const printJob = (): LaunchctlParse => {
+    try {
+      return parseLaunchctlPrint(execSystem("launchctl", ["print", `gui/${uid}/${target.label}`]));
+    } catch {
+      return { ok: false, error: "launchctl print failed" };
+    }
+  };
+  const before = printJob();
+
   try {
     // kickstart -k: kill the running instance and restart it under KeepAlive,
     // so it re-execs the (now-updated) dist the plist points at.
@@ -103,6 +118,39 @@ export async function run(argv: string[]): Promise<number> {
     return 1;
   }
 
-  process.stdout.write(`✓ restarted ${target.label} — the daemon now serves bot-relay-mcp ${VERSION}.\n`);
+  // launchd was only ASKED to start it: look at /health before any claim (src/cli/launchd.ts checkAfterKickstart).
+  const readConfig = (file: string): ConfigHostRead => {
+    try {
+      const j = JSON.parse(fs.readFileSync(file, "utf-8")) as { http_host?: unknown };
+      return { ok: true, host: typeof j.http_host === "string" && j.http_host !== "" ? j.http_host : null };
+    } catch (err) {
+      // No file = the default host; any other failure = not known.
+      return (err as NodeJS.ErrnoException).code === "ENOENT" ? { ok: true, host: null } : { ok: false };
+    }
+  };
+  const jobHome = before.ok ? [...Object.values(before.sections)].map((sec) => sec.get("HOME")).find((v) => v !== undefined) : undefined;
+  const said = await checkAfterKickstart({
+    label: target.label,
+    version: VERSION,
+    okLine: `✓ restarted ${target.label} — the daemon now serves bot-relay-mcp ${VERSION}.`,
+    before,
+    print: printJob,
+    probe: probeHealthAt,
+    shellEnv: process.env,
+    sameHome: jobHome === undefined || (jobHome.length === 1 && jobHome[0] === os.homedir()),
+    readConfig,
+    defaultConfigPath: () => {
+      try {
+        return getConfigPath();
+      } catch {
+        return null;
+      }
+    },
+  });
+  if (!said.ok) {
+    process.stderr.write(`relay restart: ${said.text}\n`);
+    return 1;
+  }
+  process.stdout.write(`${said.text}\n`);
   return 0;
 }

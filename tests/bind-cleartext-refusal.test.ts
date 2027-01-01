@@ -94,6 +94,10 @@ describe("a bind outside this computer, with no encryption: refused", () => {
       expect(b, t).toBeGreaterThan(a);
       expect(c, t).toBeGreaterThan(b);
       expect(t).toContain("docs/multi-machine-deployment.md");
+      // its last line: where the setting must be
+      expect(t.split("\n").pop()).toBe(
+        "  The setting must be in the environment of the process that runs the relay. For a background service that is the service's own file (launchd: EnvironmentVariables; systemd: Environment=; Docker: -e); your shell and config.json do not reach it.",
+      );
       // the secret is set, so its rule is not in the text
       expect(t).not.toContain("RELAY_ALLOW_OPEN_PUBLIC=1 to acknowledge");
     });

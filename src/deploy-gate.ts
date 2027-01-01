@@ -245,6 +245,8 @@ export type LaunchctlParse =
       state: string | null;
       /** What the job starts; null when launchctl prints none. */
       program: string | null;
+      /** The job's StandardErrorPath (`stderr path`); null when launchctl prints none. */
+      stderrPath: string | null;
       args: string[] | null;
       /** Line numbers of resolver-key entries found anywhere but an environment section. */
       strayResolverKeyLines: number[];
@@ -267,7 +269,7 @@ export function parseLaunchctlPrint(text: string): LaunchctlParse {
   const lines = (text.endsWith("\n") ? text.slice(0, -1) : text).split("\n");
   const sections = Object.fromEntries(ENV_SECTIONS.map((s) => [s, new Map<string, string[]>()])) as Record<SectionName, Map<string, string[]>>;
   const seen = new Set<SectionName>();
-  const top: Record<string, string[]> = { pid: [], path: [], state: [], program: [] };
+  const top: Record<string, string[]> = { pid: [], path: [], state: [], program: [], "stderr path": [] };
   let args: string[] | null = null;
   const stray: number[] = [];
   if (!/^\S.* = \{$/.test(lines[0] ?? "")) return { ok: false, error: "line 1 is not the `<service> = {` header" };
@@ -325,7 +327,7 @@ export function parseLaunchctlPrint(text: string): LaunchctlParse {
       continue;
     }
     if (tabs === 1) {
-      const field = /^(pid|path|state|program) = (.*)$/.exec(rest);
+      const field = /^(pid|path|state|program|stderr path) = (.*)$/.exec(rest);
       if (field) top[field[1]].push(field[2]);
     }
   }
@@ -337,7 +339,7 @@ export function parseLaunchctlPrint(text: string): LaunchctlParse {
   for (const k of Object.keys(top)) if (top[k].length > 1) return { ok: false, error: `the top-level "${k}" field appears ${top[k].length} times` };
   const pid = top.pid[0] !== undefined && /^\d+$/.test(top.pid[0]) ? Number(top.pid[0]) : null;
   if (top.pid[0] !== undefined && pid === null) return { ok: false, error: "the pid field is not a number" };
-  return { ok: true, sections, pid, plistPath: top.path[0] ?? null, state: top.state[0] ?? null, program: top.program[0] ?? null, args, strayResolverKeyLines: stray };
+  return { ok: true, sections, pid, plistPath: top.path[0] ?? null, state: top.state[0] ?? null, program: top.program[0] ?? null, stderrPath: top["stderr path"][0] ?? null, args, strayResolverKeyLines: stray };
 }
 
 const result = (outcome: GateOutcome, reason: string, details: string[]): GateResult => ({ outcome, reason, details });
