@@ -95,6 +95,13 @@
   `relay recover <name>` removes the registration (audited; its mail and tasks stay), then register again. A revoke
   WITH a recovery token is unchanged.
 
+### `relay remote set-http-secret` says that no hook reads it
+
+- **Changed (words only):** a remote relay's transport secret, stored with `relay remote set-http-secret <host:port>`,
+  is read by `relay whoami` and `relay resolve` only. No hook reads it (the hooks read a remote's registration secret,
+  `relay remote set-mint-secret`). The command now says so when it stores the secret, in its usage text, and in
+  docs/multi-machine-deployment.md.
+
 ### Processes that open one database at the same moment all start
 
 - **Fixed:** a daemon, stdio servers and CLI commands often open one database together, after a reboot or an upgrade,

@@ -21,10 +21,11 @@ import { sameFileIdentity } from "../file-identity.js";
 
 const USAGE =
   "Usage: relay remote set-mint-secret <host:port>        (the remote's registration secret, on STDIN)\n" +
-  "       relay remote set-http-secret <host:port>        (the remote's transport secret, on STDIN)\n" +
+  "       relay remote set-http-secret <host:port>        (the remote's transport secret, on STDIN; read by relay whoami\n" +
+  "                                                        and relay resolve only: NO hook reads it)\n" +
   "       relay remote set-dashboard-secret <host:port>   (the remote's operator secret, on STDIN)\n" +
   "       relay remote read-token <host:port> <agent>     (that remote's own vault token, on stdout: for the hooks)\n" +
-  "       relay remote read-secret <host:port> <mint|http|dashboard>   (that remote's own secret, on stdout: for the hooks)\n";
+  "       relay remote read-secret <host:port> <mint|http|dashboard>   (that remote's own secret, on stdout; the hooks read mint only)\n";
 /** Each subcommand's file in the remote's scope (as ruled: per-remote provisioned secrets). */
 const SECRET_FILES: Readonly<Record<string, string>> = { "set-mint-secret": "mint.secret", "set-http-secret": "http.secret", "set-dashboard-secret": "dashboard.secret" };
 /** The hooks' scope name for a remote (hooks/_vault-helpers.sh relay_scope_vault_to_remote): keep them identical. */
@@ -190,5 +191,8 @@ export async function run(argv: string[]): Promise<number> {
     return fail((err as Error).message);
   }
   process.stdout.write(`relay remote: the ${fileName.replace(".secret", "")} secret for ${host}:${port} is stored (${path.join(dir, fileName)})\n`);
+  if (fileName === "http.secret") {
+    process.stdout.write("relay remote: no hook reads this secret: only `relay whoami` and `relay resolve` present it to that remote.\n");
+  }
   return 0;
 }
