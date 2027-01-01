@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### A relay that listens outside this computer without encryption refuses to start (BREAKING)
+
+- **Changed (BREAKING):** who meets it: anyone who runs the HTTP relay on a host that is not loopback (`0.0.0.0`,
+  `::`, a LAN or public address; inside a Docker container too), with neither `RELAY_TLS_ENABLED=1` nor
+  `RELAY_ALLOW_CLEARTEXT_BIND=1`. Such a relay started until now; the relay serves plain http only, so
+  `RELAY_HTTP_SECRET`, agent tokens, messages, the dashboard secret and its session cookie crossed the network in clear.
+  It now exits 1 at start with "Refusing to bind to non-loopback host ...: this relay serves no TLS", before it opens
+  the database or writes any file, and the text names three ways out, in this order: bind to 127.0.0.1 and put an
+  encrypted path in front (docs/multi-machine-deployment.md 2.2); `RELAY_TLS_ENABLED=1` when a TLS terminator in front
+  speaks https to the browser (the relay itself serves no TLS: this is the operator's word); `RELAY_ALLOW_CLEARTEXT_BIND=1`
+  when the road is encrypted another way (WireGuard, Tailscale), when a container's port is published on 127.0.0.1 only,
+  or when the risk is accepted.
+- **Added:** `RELAY_ALLOW_CLEARTEXT_BIND=1`, the one setting for a road that is encrypted another way, or accepted. It
+  prints a DANGER line at every start (also beside `RELAY_TLS_ENABLED=1`), whatever `RELAY_LOG_LEVEL` says. Only the
+  exact value `1` counts, for it and for
+  `RELAY_TLS_ENABLED`; another value is refused as not "1".
+- `RELAY_ALLOW_OPEN_PUBLIC=1` does not stand for it: no secret and a readable road are two risks. A start that lacks
+  both the secret and one of the two settings gets ONE refusal that names both; the secret's own rule is unchanged.
+- The warning at start for a dashboard secret on such a bind is gone: every such start is now refused or prints the
+  DANGER line.
+- `spawn_agent` no longer hands `RELAY_ALLOW_CLEARTEXT_BIND`, `RELAY_ALLOW_OPEN_PUBLIC` or `RELAY_TLS_ENABLED` to a
+  spawned agent: they are the daemon's own. Every other `RELAY_*` still goes through.
+
 ### The Codex launcher takes the agent's name from its argument, and starts Codex with `--no-daemon`
 
 - **Fixed:** `bin/codex-relay B`, typed in the window of another agent A, gave B's name only to Codex's relay

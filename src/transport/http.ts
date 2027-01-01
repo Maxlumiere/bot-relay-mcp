@@ -69,7 +69,7 @@ import { resolveThresholdsFromEnv } from "../agent-state-machine.js";
 import { checkHostHeader, parseHostAllowlist, DEFAULT_LOOPBACK_HOSTNAMES, mcpOriginAllowed } from "./boundary-checks.js";
 import { dashboardOriginAllowed, relaySelfOrigins } from "./origin-canon.js";
 import { loadConfig, resolveDashboardSecret, getConfigPath } from "../config.js";
-import { log } from "../logger.js";
+import { escapeLogControls, log } from "../logger.js";
 import { errorMessageOf, internalErrorMessage, publicError } from "../public-error.js";
 import { answerGoneSignal, markFixedAnswer, reply, replyRaw, replySealed, requestStore, savedBeforeEffect } from "./reply.js";
 import { ERROR_CODES } from "../error-codes.js";
@@ -442,25 +442,90 @@ export const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
   "[::1]",
 ]);
 
-export function assertBindSafety(host: string, httpSecret: string | null): void {
-  const normalized = host.trim().toLowerCase();
-  if (LOOPBACK_HOSTS.has(normalized)) return;
-  if (httpSecret && httpSecret.length > 0) return;
-  if (process.env.RELAY_ALLOW_OPEN_PUBLIC === "1") {
-    // log.danger: printed whatever RELAY_LOG_LEVEL says.
-    log.danger(
-      `[http] DANGER: binding to "${host}" with NO RELAY_HTTP_SECRET set. Anonymous callers can register agents, create webhooks, and enumerate channels. Continuing only because RELAY_ALLOW_OPEN_PUBLIC=1 is explicitly set. Set RELAY_HTTP_SECRET=<strong-random-string> for production.`
-    );
-    return;
-  }
-  throw new Error(
-    `Refusing to bind to non-loopback host "${host}" without RELAY_HTTP_SECRET set. ` +
+/** What the bind rules say for one start: the refusal (null = it may start) and the DANGER lines it prints then. */
+export interface BindSafety {
+  refusal: string | null;
+  dangers: string[];
+}
+
+/** What travels in clear on a bind outside this computer: this relay serves plain http only. */
+const IN_CLEAR = "RELAY_HTTP_SECRET, agent tokens, messages, the dashboard secret and its session cookie";
+
+/**
+ * The bind rules, PURE: reads only its arguments. Two rules for a host outside LOOPBACK_HOSTS:
+ * 1. the secret (Phase 4n, unchanged): RELAY_HTTP_SECRET set, or RELAY_ALLOW_OPEN_PUBLIC=1 (a DANGER line);
+ * 2. encryption: this relay serves no TLS, so RELAY_TLS_ENABLED=1 (a TLS terminator in front, the operator's word) or
+ *    RELAY_ALLOW_CLEARTEXT_BIND=1 (a DANGER line at every start, also beside RELAY_TLS_ENABLED=1).
+ *    RELAY_ALLOW_OPEN_PUBLIC does not stand for it.
+ * Each setting counts only as the exact value "1"; another value is named as not "1", never printed. A start that
+ * breaks both rules gets ONE text with both.
+ */
+export function bindSafety(rawHost: string, httpSecret: string | null, env: Readonly<Record<string, string | undefined>>): BindSafety {
+  const normalized = rawHost.trim().toLowerCase();
+  if (LOOPBACK_HOSTS.has(normalized)) return { refusal: null, dangers: [] };
+  // The host is printed in the refusal and the DANGER lines, which the entry writes to stderr itself (not through the
+  // logger): its control characters are escaped here, so a line break in it cannot start a line of its own.
+  const host = escapeLogControls(rawHost);
+  const dangers: string[] = [];
+  const hasSecret = !!httpSecret && httpSecret.length > 0;
+  const openPublic = env.RELAY_ALLOW_OPEN_PUBLIC === "1";
+  const tls = env.RELAY_TLS_ENABLED === "1";
+  const cleartext = env.RELAY_ALLOW_CLEARTEXT_BIND === "1";
+  const secretRefused = !hasSecret && !openPublic;
+  const clearRefused = !tls && !cleartext;
+
+  const secretText =
     `Anonymous agent registration + webhook creation on a public port is almost certainly unintentional. ` +
     `Resolve by one of:\n` +
     `  (a) set RELAY_HTTP_SECRET=<strong-random-string> (recommended — full auth/audit pipeline activates), or\n` +
     `  (b) bind to 127.0.0.1 / ::1 (default — local-only), or\n` +
-    `  (c) set RELAY_ALLOW_OPEN_PUBLIC=1 to acknowledge the risk and proceed (dev/test only).`
-  );
+    `  (c) set RELAY_ALLOW_OPEN_PUBLIC=1 to acknowledge the risk and proceed (dev/test only).`;
+  const notOne = (["RELAY_TLS_ENABLED", "RELAY_ALLOW_CLEARTEXT_BIND"] as const)
+    .filter((k) => env[k] !== undefined && env[k] !== "" && env[k] !== "1")
+    .map((k) => `\n  ${k} is set, but not to "1": only the exact value "1" counts.`)
+    .join("");
+  const clearText =
+    `relay serves no TLS, so on this bind ${IN_CLEAR} would cross the network in clear. ` +
+    `Resolve by one of:\n` +
+    `  (1) bind to 127.0.0.1 and put an encrypted path in front (docs/multi-machine-deployment.md, section 2.2), or\n` +
+    `  (2) set RELAY_TLS_ENABLED=1 when a TLS terminator in front of the relay speaks https to the browser (the relay itself serves no TLS: this setting is your word that one is there), or\n` +
+    `  (3) set RELAY_ALLOW_CLEARTEXT_BIND=1 when the road is encrypted another way (WireGuard, Tailscale), when a container's port is published on 127.0.0.1 only, or when you accept that secrets can be read on the way.` +
+    notOne +
+    (openPublic ? `\n  RELAY_ALLOW_OPEN_PUBLIC=1 covers only a missing RELAY_HTTP_SECRET, not this.` : "");
+
+  if (secretRefused && clearRefused) {
+    return {
+      refusal: `Refusing to bind to non-loopback host "${host}", for two reasons.\n1. RELAY_HTTP_SECRET is not set. ${secretText}\n2. This ${clearText}`,
+      dangers,
+    };
+  }
+  if (secretRefused) return { refusal: `Refusing to bind to non-loopback host "${host}" without RELAY_HTTP_SECRET set. ${secretText}`, dangers };
+  if (clearRefused) return { refusal: `Refusing to bind to non-loopback host "${host}": this ${clearText}`, dangers };
+
+  if (!hasSecret) {
+    dangers.push(
+      `[http] DANGER: binding to "${host}" with NO RELAY_HTTP_SECRET set. Anonymous callers can register agents, create webhooks, and enumerate channels. Continuing only because RELAY_ALLOW_OPEN_PUBLIC=1 is explicitly set. Set RELAY_HTTP_SECRET=<strong-random-string> for production.`
+    );
+  }
+  // Whenever the setting is there, also beside RELAY_TLS_ENABLED=1: the operator who set it always sees it.
+  if (cleartext) {
+    dangers.push(
+      `[http] DANGER: listening on "${host}", which is not this computer only, and this relay serves no TLS: ${IN_CLEAR} cross the network IN CLEAR. RELAY_ALLOW_CLEARTEXT_BIND=1 allows this: the road must be encrypted another way (WireGuard, Tailscale), or the port published on 127.0.0.1 only.`
+    );
+  }
+  return { refusal: null, dangers };
+}
+
+/**
+ * The bind rules for this process (bindSafety over process.env): throws the refusal, else prints each DANGER line
+ * with log.danger (whatever RELAY_LOG_LEVEL says). The daemon's entry (src/index.ts) checks the refusal alone BEFORE
+ * anything opens; startHttpServer calls this again, so a direct caller is held to the same rules, and a config that
+ * changed between the entry's check and the listener's start cannot open a bind either.
+ */
+export function assertBindSafety(host: string, httpSecret: string | null): void {
+  const v = bindSafety(host, httpSecret, process.env);
+  if (v.refusal !== null) throw new Error(v.refusal);
+  for (const line of v.dangers) log.danger(line);
 }
 
 /**
@@ -744,14 +809,9 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
   if (!ownerPeek) prepareMintSecret(LOOPBACK_HOSTS.has(host.trim().toLowerCase()), preflightConfig.http_secret ?? null, log);
   // Remote-privilege rule (src/remote-privilege.ts): local-only capabilities (every gating capability except tasks,
   // broadcast, channels) need a PURE-LOOPBACK request. The bind half is fixed for the process; the header half is per request.
+  // A non-loopback bind without encryption is refused above (assertBindSafety), or named by its DANGER line when
+  // RELAY_ALLOW_CLEARTEXT_BIND=1 lets it start; with RELAY_TLS_ENABLED=1 a TLS terminator in front is the operator's word.
   const bindIsLoopback = LOOPBACK_HOSTS.has(host.trim().toLowerCase());
-  if (!ownerPeek && !bindIsLoopback && resolveDashboardSecret(preflightConfig) && process.env.RELAY_TLS_ENABLED !== "1") {
-    // ADR-0052 PR2a-1: until the relay serves TLS itself (PR2c), a sign-in on a non-loopback bind sends the dashboard
-    // secret, and every request its session cookie, across the network in clear.
-    log.warn(
-      `[http] WARNING: "${host}" is not a loopback bind and this relay serves no TLS: a dashboard sign-in sends the dashboard secret, and each request its session cookie, across the network IN CLEAR. Reach it only over an encrypted path (a TLS terminator or an encrypted tunnel).`
-    );
-  }
   if (!ownerPeek && remotePrivilegeOptIn()) {
     // log.danger: printed whatever RELAY_LOG_LEVEL says (an operator who set the opt-in must always see it).
     log.danger(

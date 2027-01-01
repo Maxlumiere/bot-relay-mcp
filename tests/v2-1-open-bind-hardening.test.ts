@@ -40,6 +40,8 @@ let openServers: HttpServer[] = [];
 beforeEach(() => {
   delete process.env.RELAY_HTTP_SECRET;
   delete process.env.RELAY_ALLOW_OPEN_PUBLIC;
+  delete process.env.RELAY_ALLOW_CLEARTEXT_BIND;
+  delete process.env.RELAY_TLS_ENABLED;
   if (fs.existsSync(TEST_DB_DIR)) fs.rmSync(TEST_DB_DIR, { recursive: true, force: true });
   fs.mkdirSync(TEST_DB_DIR, { recursive: true });
 });
@@ -55,6 +57,8 @@ afterEach(() => {
   openServers = [];
   delete process.env.RELAY_HTTP_SECRET;
   delete process.env.RELAY_ALLOW_OPEN_PUBLIC;
+  delete process.env.RELAY_ALLOW_CLEARTEXT_BIND;
+  delete process.env.RELAY_TLS_ENABLED;
   closeDb();
   if (fs.existsSync(TEST_DB_DIR)) fs.rmSync(TEST_DB_DIR, { recursive: true, force: true });
 });
@@ -80,7 +84,10 @@ describe("v2.1 Phase 4n — assertBindSafety", () => {
     expect(() => startHttpServer(0, "0.0.0.0")).toThrow(/non-loopback/i);
   });
 
+  // (3) and (4) hold the secret's rule; the relay serves no TLS, so a bind outside this computer also needs one of
+  // the encryption settings (tests/bind-cleartext-refusal.test.ts): RELAY_ALLOW_CLEARTEXT_BIND=1 here.
   it("(3) 0.0.0.0 + RELAY_HTTP_SECRET set → allowed, no throw", () => {
+    process.env.RELAY_ALLOW_CLEARTEXT_BIND = "1";
     expect(() => assertBindSafety("0.0.0.0", "a-strong-secret")).not.toThrow();
     process.env.RELAY_HTTP_SECRET = "a-strong-secret";
     let server: HttpServer | undefined;
@@ -92,6 +99,7 @@ describe("v2.1 Phase 4n — assertBindSafety", () => {
 
   it("(4) 0.0.0.0 + no secret + RELAY_ALLOW_OPEN_PUBLIC=1 → allowed with log.warn", () => {
     process.env.RELAY_ALLOW_OPEN_PUBLIC = "1";
+    process.env.RELAY_ALLOW_CLEARTEXT_BIND = "1";
     const warnings: string[] = [];
     const origWrite = process.stderr.write.bind(process.stderr);
     (process.stderr.write as any) = (s: string) => {

@@ -255,13 +255,20 @@ describe("the deployment half (bind, trusted_proxies)", () => {
   it("a non-loopback bind (0.0.0.0, with the required secret): refused with NO forwarding header", async () => {
     const secret = "s".repeat(40);
     process.env.RELAY_HTTP_SECRET = secret;
-    const s = await startOn("0.0.0.0");
+    // The relay serves no TLS: a bind outside this computer starts only when the operator allows it by name.
+    process.env.RELAY_ALLOW_CLEARTEXT_BIND = "1";
+    const s = await startOn("0.0.0.0").catch((e) => {
+      delete process.env.RELAY_HTTP_SECRET;
+      delete process.env.RELAY_ALLOW_CLEARTEXT_BIND;
+      throw e;
+    });
     try {
       const auth = { Authorization: `Bearer ${secret}` };
       expect(refusedAsRemote(await call(s.base, "register_agent", { name: "bind-reg", role: "r", capabilities: ["spawn"] }, auth)), "register").toBe(true);
       expect(refusedAsRemote(await call(s.base, "spawn_agent", gatedArgs("spawn_agent", "holder", holderToken), auth)), "call").toBe(true);
     } finally {
       delete process.env.RELAY_HTTP_SECRET;
+      delete process.env.RELAY_ALLOW_CLEARTEXT_BIND;
       await stop(s.server);
     }
   });
@@ -302,6 +309,7 @@ describe("the operator opt-in", () => {
 describe("the open-bind DANGER line (RELAY_ALLOW_OPEN_PUBLIC) is never hidden by the log level", () => {
   it("RELAY_ALLOW_OPEN_PUBLIC=1 + RELAY_LOG_LEVEL=error: the DANGER line still reaches stderr", async () => {
     process.env.RELAY_ALLOW_OPEN_PUBLIC = "1";
+    process.env.RELAY_ALLOW_CLEARTEXT_BIND = "1";
     process.env.RELAY_LOG_LEVEL = "error";
     try {
       const { stderr } = await captureStderr(() => assertBindSafety("0.0.0.0", null));
@@ -310,6 +318,7 @@ describe("the open-bind DANGER line (RELAY_ALLOW_OPEN_PUBLIC) is never hidden by
       expect(probe.stderr).toBe(""); // control: at this level an ordinary warn line really is filtered
     } finally {
       delete process.env.RELAY_ALLOW_OPEN_PUBLIC;
+      delete process.env.RELAY_ALLOW_CLEARTEXT_BIND;
       delete process.env.RELAY_LOG_LEVEL;
     }
   });

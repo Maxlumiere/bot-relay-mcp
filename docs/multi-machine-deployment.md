@@ -278,7 +278,7 @@ Revoke a specific agent cross-hub via the `revoke_token` MCP tool (admin capabil
 
 - **Single-hub only** — no multi-hub bridging. Plan: v2.3 edge/hub split + v3 multi-hub pilot.
 - **Operator sees plaintext in hub RAM** — on-disk encryption via `RELAY_ENCRYPTION_KEY` does not reach the routing layer. End-to-end encryption is a v3+ item.
-- **TLS is your job** — bot-relay-mcp does not bundle certbot or similar. Run Caddy/nginx as the reverse proxy.
+- **TLS is your job** — bot-relay-mcp does not bundle certbot or similar. Run Caddy/nginx as the reverse proxy. A bind outside this computer is refused without `RELAY_TLS_ENABLED=1` or `RELAY_ALLOW_CLEARTEXT_BIND=1`; with Caddy on the same host keep the relay on 127.0.0.1 (2.2) and set neither.
 - **No per-client rate limits distinct from per-agent** — quota is keyed on `agent_name`, so a client with many agents shares the pool.
 - **Hub is SPOF for cross-machine traffic** — local-only operations within each client's stdio MCP config still work if the hub is down, but cross-machine coordination halts.
 

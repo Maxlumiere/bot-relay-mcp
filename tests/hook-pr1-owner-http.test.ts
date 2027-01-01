@@ -816,7 +816,8 @@ describe("hook PR 1 (Q9): a main listener 127.0.0.1 cannot reach → the loopbac
     const c = newCase(`peek-${host.replace(/[^0-9a-z]/gi, "")}`);
     seedWasmDb(c, "pr1 peek-listener mail");
     fs.writeFileSync(c.cfg, JSON.stringify({ sqlite_driver: "wasm", http_secret: PEEK_SECRET }), { mode: 0o600 });
-    const d = await startOwnerDaemon(c, host);
+    // A LAN bind starts only when the operator allows a bind outside this computer without TLS, by name.
+    const d = await startOwnerDaemon(c, host, host === "::1" ? {} : { RELAY_ALLOW_CLEARTEXT_BIND: "1" });
     const rec = readRecord(c);
     expect(rec.host).toBe("127.0.0.1");
     expect(distinctListener({ host: rec.host, port: rec.port }, { host, port: d.port }), "the record names the peek listener, not the main one").toBe(true);

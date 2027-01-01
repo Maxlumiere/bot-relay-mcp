@@ -688,6 +688,14 @@ jobs:
       - name: "The Codex launch record: the Windows rows PASSED (not skipped, not filtered away)"
         if: ${{ !cancelled() }}
         run: node tools/ci/require-rows-passed.mjs launch-record-win.json "no record, no register, and Codex starts anyway" "the line (not on Windows yet), nothing registered"
+      # A bind outside this computer without encryption is refused before anything opens (the built relay, live):
+      # the refusal claims macOS, Linux and Windows, so its live rows must PASS on each.
+      - name: "The bind refusal without encryption (Windows)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/bind-cleartext-refusal.test.ts --reporter=verbose --reporter=json --outputFile.json=bind-refusal-win.json
+      - name: "The bind refusal without encryption: the live rows PASSED (Windows)"
+        if: ${{ !cancelled() }}
+        run: 'node tools/ci/require-rows-passed.mjs bind-refusal-win.json "a bind on 0.0.0.0 with a secret and neither setting" "also leaves no database and no file" "the DANGER line, and the relay answers /health"'
       - name: "PR 4: the CLI's credential clients (Windows)"
         if: ${{ !cancelled() }}
         run: npx vitest run tests/cli-door-clients.test.ts --reporter=verbose --reporter=json --outputFile.json=pr4-cli.json
@@ -883,6 +891,14 @@ jobs:
       - name: "The Codex launch record: the named rows PASSED on macOS"
         if: ${{ !cancelled() }}
         run: node tools/ci/require-rows-passed.mjs launch-record-macos.json "one record per launch" "every launch writes a NEW record" "comes AFTER the record" "an INHERITED launch id is dropped at the launcher" "whose subshell runs the writer" "(a node without process.execve)" "a Codex whose path has a space" "its hook runs again (/new)" "its relay connection restarts" "the relay command exits 1" "the relay command hangs" "a plain codex from its tool shell" "hands RELAY_AGENT_NAME and RELAY_LAUNCH_ID on through env_vars" "exactly one wins" "no token from the vault reaches anything" "no register_agent, for any name" "the vault is unchanged" "no token from the environment" "register_agent is refused for EVERY name" "session was not captured, so the signal ended nothing" "liveness anchor is not this Codex" "the next call tries again and is accepted" "both accepted, one claim" "each is accepted and reads only its own mail" "link() finds a claim made a moment before" "the line when the list cannot be read" "RELAY_HOME only in the shell" "RELAY_DB_PATH only in the shell" "the same folder by two spellings (the shell through a link)" "no folder handed on (the connection's environment lacks it)" "a claim that lands while the pruner looks" "the folders' reason (it holds an apostrophe)"
+      # A bind outside this computer without encryption is refused before anything opens (the built relay, live):
+      # the refusal claims macOS, Linux and Windows, so its live rows must PASS on each.
+      - name: "The bind refusal without encryption (macOS)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/bind-cleartext-refusal.test.ts --reporter=verbose --reporter=json --outputFile.json=bind-refusal-macos.json
+      - name: "The bind refusal without encryption: the live rows PASSED (macOS)"
+        if: ${{ !cancelled() }}
+        run: 'node tools/ci/require-rows-passed.mjs bind-refusal-macos.json "a bind on 0.0.0.0 with a secret and neither setting" "also leaves no database and no file" "the DANGER line, and the relay answers /health"'
       - name: "PR 4: the CLI's credential clients (macOS)"
         if: ${{ !cancelled() }}
         run: npx vitest run tests/cli-door-clients.test.ts --reporter=verbose --reporter=json --outputFile.json=pr4-cli-macos.json

@@ -244,6 +244,12 @@ export function validateBriefPath(raw: string): { path: string } {
   return { path: raw };
 }
 
+/**
+ * The settings that open a bind outside this computer (src/transport/http.ts bindSafety): the daemon's alone. A
+ * spawned agent never gets them, so it cannot carry them into a relay it starts.
+ */
+export const DAEMON_BIND_SETTINGS: readonly string[] = ["RELAY_ALLOW_CLEARTEXT_BIND", "RELAY_ALLOW_OPEN_PUBLIC", "RELAY_TLS_ENABLED"];
+
 export function buildChildEnv(
   name: string,
   role: string,
@@ -272,10 +278,10 @@ export function buildChildEnv(
     if (typeof val === "string") out[key] = val;
   }
 
-  // Relay-prefixed variables: any RELAY_* passes through. Operators who need
-  // to forward custom env can use the prefix.
+  // Relay-prefixed variables: any RELAY_* passes through, except the daemon's own bind settings (by name). Operators
+  // who need to forward custom env can use the prefix.
   for (const [key, val] of Object.entries(parentEnv)) {
-    if (typeof val === "string" && key.startsWith("RELAY_")) {
+    if (typeof val === "string" && key.startsWith("RELAY_") && !DAEMON_BIND_SETTINGS.includes(key)) {
       out[key] = val;
     }
   }

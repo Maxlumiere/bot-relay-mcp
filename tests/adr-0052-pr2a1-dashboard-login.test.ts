@@ -395,7 +395,8 @@ describe("a loopback bind with a dashboard secret", () => {
 describe("a non-loopback bind: ?auth= is refused, with the sign-in text", () => {
   let b: Awaited<ReturnType<typeof boot>>;
   beforeAll(async () => {
-    b = await boot("0.0.0.0", { RELAY_DASHBOARD_SECRET: SECRET, RELAY_HTTP_SECRET: crypto.randomBytes(16).toString("hex") });
+    // The relay serves no TLS: a bind outside this computer starts only when the operator allows it by name.
+    b = await boot("0.0.0.0", { RELAY_DASHBOARD_SECRET: SECRET, RELAY_HTTP_SECRET: crypto.randomBytes(16).toString("hex"), RELAY_ALLOW_CLEARTEXT_BIND: "1" });
   });
   afterAll(async () => b.close());
   it("GET /api/snapshot?auth=<secret> → refused, naming /dashboard sign-in; Bearer still works", async () => {
@@ -404,16 +405,16 @@ describe("a non-loopback bind: ?auth= is refused, with the sign-in text", () => 
     expect(r.body).toMatch(/sign in/i);
     expect((await req(b.port, "GET", "/api/snapshot", { Authorization: `Bearer ${SECRET}` })).status).toBe(200);
   });
-  it("at start, a non-loopback bind with a dashboard secret and no TLS warns that the sign-in secret crosses IN CLEAR", async () => {
+  it("at start, a non-loopback bind with a dashboard secret and no TLS: allowed only by RELAY_ALLOW_CLEARTEXT_BIND=1, whose DANGER line names the dashboard secret and its cookie IN CLEAR", async () => {
     const cap = captureStderr();
     let again: Awaited<ReturnType<typeof boot>> | null = null;
     try {
-      again = await boot("0.0.0.0", { RELAY_DASHBOARD_SECRET: SECRET, RELAY_HTTP_SECRET: crypto.randomBytes(16).toString("hex") });
+      again = await boot("0.0.0.0", { RELAY_DASHBOARD_SECRET: SECRET, RELAY_HTTP_SECRET: crypto.randomBytes(16).toString("hex"), RELAY_ALLOW_CLEARTEXT_BIND: "1" });
     } finally {
       cap.restore();
       await again?.close();
     }
-    expect(cap.lines.join("")).toMatch(/not a loopback bind and this relay serves no TLS[^\n]*IN CLEAR/);
+    expect(cap.lines.join("")).toMatch(/DANGER[^\n]*serves no TLS[^\n]*the dashboard secret and its session cookie cross the network IN CLEAR/);
   });
   it("the WebSocket with ?auth=<secret> → refused", async () => {
     expect(await wsOpen(b.port, { Origin: `http://127.0.0.1:${b.port}` }, { query: `?auth=${SECRET}` })).toMatch(/^REFUSED 401/);
@@ -423,7 +424,7 @@ describe("a non-loopback bind: ?auth= is refused, with the sign-in text", () => 
 describe("sign-in and sign-out with http_secret set (B1: they must not need the transport secret)", () => {
   for (const host of ["127.0.0.1", "0.0.0.0"]) {
     it(`${host} + http_secret: the right secret signs in (303 + session cookie), and sign-out clears it (303)`, async () => {
-      const b = await boot(host, { RELAY_DASHBOARD_SECRET: SECRET, RELAY_HTTP_SECRET: crypto.randomBytes(16).toString("hex") });
+      const b = await boot(host, { RELAY_DASHBOARD_SECRET: SECRET, RELAY_HTTP_SECRET: crypto.randomBytes(16).toString("hex"), ...(host === "0.0.0.0" ? { RELAY_ALLOW_CLEARTEXT_BIND: "1" } : {}) });
       try {
         const self = `http://127.0.0.1:${b.port}`;
         const login = await req(b.port, "POST", "/dashboard/login", { ...FORM, Origin: self }, form({ secret: SECRET }));
