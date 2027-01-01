@@ -190,7 +190,7 @@ describe.skipIf(!OWN)("PR 7: the Stop hook's watch re-arm heal (the real hook)",
     db.sendMessage("h-alice", "h-bob", "x", "normal");
     const b = stop(natural()).block;
     expect(b?.decision).toBe("block");
-    expect(b?.reason).toMatch(/^\[RELAY\] 1 pending message for h-bob, latest from h-alice\. .* this wake did not consume it\. \[RELAY\] Your relay watch is not running: .*--arm-check and, if it says arm, .*\(run_in_background\)\.$/);
+    expect(b?.reason).toMatch(/^\[RELAY\] 1 pending message for h-bob, latest from h-alice\. The mail is still unread in the relay; this wake did not consume it\. .* then continue\. \[RELAY\] Your relay watch is not running: .*--arm-check and, if it says arm, .*\(run_in_background\)\.$/);
   });
 
   it("never inside our own continuation (stop_hook_active), and never without a valid session id (it cannot be bounded to once)", () => {
