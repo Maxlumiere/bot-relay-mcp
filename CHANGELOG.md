@@ -40,6 +40,15 @@
   sentences. `RELAY_SPAWN_KICKSTART` still replaces the first words everywhere. The Stop hook's wake now says that
   the mail is still unread before it gives the call.
 
+### Every line the logger writes is one line: control characters in its values are escaped
+
+- **Fixed:** a value written into a log line (a path, a peer's text, an error message) could hold a line break, a
+  carriage return, a terminal escape or another control character. Written as it was, it started a second line that
+  read like the relay's own entry, or changed what a terminal showed. The logger now escapes them in every line, after
+  it masks secrets: `\n`, `\r` and `\t` as written here; every other control character as `\xHH`; the Unicode line
+  and paragraph separators and the bidirectional controls as `\uHHHH`. A backslash is not escaped (Windows paths
+  stay readable). An error's stack is now one line, with its line breaks shown as `\n`.
+
 ### Processes that open one database at the same moment all start
 
 - **Fixed:** a daemon, stdio servers and CLI commands often open one database together, after a reboot or an upgrade,

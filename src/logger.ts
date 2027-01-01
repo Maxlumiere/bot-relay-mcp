@@ -109,6 +109,26 @@ export function redactSecrets(line: string): string {
   return redactRegisteredValues(anchored);
 }
 
+/**
+ * Every line the logger writes is ONE line, whatever its values hold. A control character from a value (a path, a
+ * peer's text, an error message, a stack) would otherwise start a second line that reads like the relay's own, or
+ * rewrite what a terminal shows. Escaped: \n, \r and \t as `\n`, `\r`, `\t`; every other C0 and C1 control and DEL
+ * as `\xHH`; the Unicode line and paragraph separators and the bidirectional controls (they reorder what a reader
+ * sees) as `\uHHHH`.
+ * A backslash is NOT escaped (Windows paths stay readable), so an escape in a line does not prove the value held a
+ * control character. Applied after the redaction, which therefore sees the raw text as before.
+ */
+const LOG_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+export function escapeLogControls(line: string): string {
+  return line.replace(LOG_CONTROL_RE, (c) => {
+    if (c === "\n") return "\\n";
+    if (c === "\r") return "\\r";
+    if (c === "\t") return "\\t";
+    const n = c.charCodeAt(0);
+    return n <= 0xff ? `\\x${n.toString(16).padStart(2, "0")}` : `\\u${n.toString(16).padStart(4, "0")}`;
+  });
+}
+
 function write(level: LogLevel, args: unknown[], always = false): void {
   if (!always && LEVEL_ORDER[level] < minLevel()) return;
   const parts = args.map((a) => {
@@ -116,8 +136,8 @@ function write(level: LogLevel, args: unknown[], always = false): void {
     if (typeof a === "object") return JSON.stringify(a, bigintSafeReplacer); // a bigint never makes a log line throw
     return String(a);
   });
-  const raw = `${ts()} ${PREFIX} [${level}] ${parts.join(" ")}\n`;
-  process.stderr.write(redactSecrets(raw));
+  const raw = `${ts()} ${PREFIX} [${level}] ${parts.join(" ")}`;
+  process.stderr.write(`${escapeLogControls(redactSecrets(raw))}\n`);
 }
 
 export const log = {
