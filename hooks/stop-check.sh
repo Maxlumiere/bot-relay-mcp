@@ -241,7 +241,11 @@ fi
 GUARD_TRUSTED=0
 if [ -n "$HOOK_INPUT" ]; then
   command -v python3 >/dev/null 2>&1 || exit 0
-  PARSE=$(HI="$HOOK_INPUT" python3 -c '
+  # Under the watchdog on what is left: a python3 that hangs is cut and named (DEGRADED), and the stop is never blocked.
+  PARSE=""
+  _parse_rc=125
+  if relay_budget_for "the hook payload parse" 2 margin; then
+  PARSE=$(export HI="$HOOK_INPUT"; relay_run_streamed "$RELAY_STEP_SECS" python3 -c '
 import json, os
 try:
     d = json.loads(os.environ["HI"])
@@ -255,6 +259,15 @@ elif "stop_hook_active" in d:
 else:
     print("absent")
 ' 2>/dev/null)
+  _parse_rc=$?
+  fi
+  if [ "$_parse_rc" -eq 124 ]; then
+    # The name is not validated yet (as at the payload cut above): it goes on the verdict line only through the allowlist.
+    _cut_agent=""
+    if [[ "${RELAY_AGENT_NAME:-}" =~ ^[A-Za-z0-9_.-]{1,64}$ ]]; then _cut_agent=" agent=\"${RELAY_AGENT_NAME}\""; fi
+    command -v relay_verdict_set >/dev/null 2>&1 && relay_verdict_set "DEGRADED" "the hook payload parse timed out after ${RELAY_STEP_SECS}s: stop check skipped (mail left pending)" "$_cut_agent"
+    exit 0
+  fi
   case "$PARSE" in
     active) exit 0 ;;
     inactive) GUARD_TRUSTED=1 ;;
@@ -420,7 +433,10 @@ print(json.dumps({
     -H "Accept: application/json, text/event-stream" \
     2>/dev/null) || return 1
 
-  RESP="$response" python3 <<'PYEOF' 2>/dev/null
+  # The answer's summary runs under the watchdog on what is left (a python3 that hangs must not hold the stop until
+  # Claude Code ends it): a cut is NAMED here and returns 124; no time left returns 125 (skipped). Never a block.
+  local summary_py rc
+  IFS= read -r -d '' summary_py <<'PYEOF' || true
 import json, os, re, sys
 
 raw = os.environ.get("RESP", "").strip()
@@ -466,7 +482,13 @@ ids = [m.get("id") for m in msgs]
 whole = total == len(msgs) and len(ids) <= 500 and all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", i) for i in ids)
 sys.stdout.write(f"{count}\x1f{latest}\x1f{top}\x1f{','.join(ids) if whole else ''}\x1f{1 if whole else 0}")
 PYEOF
-  return $?
+  relay_budget_for "the remote answer summary" 2 margin || return 125
+  (export RESP="$response"; relay_run_streamed "$RELAY_STEP_SECS" python3 -c "$summary_py" 2>/dev/null)
+  rc=$?
+  if [ "$rc" -eq 124 ]; then
+    relay_say "[RELAY] mail not read: the remote answer summary timed out after ${RELAY_STEP_SECS}s. Mail may be waiting: call get_messages." stderr
+  fi
+  return $rc
 }
 
 # --- Main: read (F1 decides the mode), damper, then block-to-wake ------------
@@ -523,14 +545,29 @@ else
 fi
 
 SUMMARY=""
+SUMMARY_CUT=""
 READ_OK=0
 case "$F1_RC" in
   0)
     MODE=local
-    if ! command -v python3 >/dev/null 2>&1 || ! SUMMARY=$(printf '%s' "$F1_OUT" | python3 -c "$F1_SUMMARY_PY" 2>/dev/null); then
+    # Under the watchdog on what is left, as the owner door's summary below. A cut is named (DEGRADED), never a block.
+    _sum_rc=1
+    if command -v python3 >/dev/null 2>&1; then
+      if relay_budget_for "the local answer summary" 2 margin; then
+        SUMMARY=$(printf '%s' "$F1_OUT" | relay_run_streamed "$RELAY_STEP_SECS" python3 -c "$F1_SUMMARY_PY" 2>/dev/null)
+        _sum_rc=$?
+      else
+        _sum_rc=125
+      fi
+    fi
+    if [ "$_sum_rc" -ne 0 ]; then
       MODE=unreadable
       SUMMARY=""
-      F1_ERR="relay pending returned output this hook could not parse"
+      case "$_sum_rc" in
+        124) F1_ERR="the local answer summary timed out after ${RELAY_STEP_SECS}s" ;;
+        125) F1_ERR="no time budget left for the local answer summary" ;;
+        *) F1_ERR="relay pending returned output this hook could not parse" ;;
+      esac
     elif ! relay_pending_resolution_db "$F1_OUT" >/dev/null; then
       # ADR-0048: the answer must name the DB it came from (its embedded
       # resolution); without a valid one it is not a read this hook can trust.
@@ -558,6 +595,7 @@ case "$F1_RC" in
       SUMMARY=$(http_peek)
       case $? in
         0) READ_OK=1 ;;
+        124) SUMMARY="" SUMMARY_CUT=1 ;;
         125) RELAY_BUDGET_SKIPPED="${RELAY_BUDGET_SKIPPED:-the remote read}" ;;
       esac
     else
@@ -616,6 +654,9 @@ if command -v relay_verdict_set >/dev/null 2>&1; then
     # DEGRADED = a concluded fault (the verdict contract in _verdict.sh): the
     # local read failed, and nothing was asked of any other relay.
     relay_verdict_set "DEGRADED" "relay unreadable: $(relay_verdict_value "${_f1_why:-the local relay mailbox could not be read}")" " agent=\"${AGENT_NAME}\" http_fallback=\"none\""
+  elif [ "$MODE" = remote ] && [ -n "$SUMMARY_CUT" ]; then
+    # The answer came and this hook's own summary step was cut (named on stderr by http_peek): a concluded fault.
+    relay_verdict_set "DEGRADED" "the remote answer summary timed out" " agent=\"${AGENT_NAME}\""
   elif [ "$MODE" = remote ] && [ -n "${RELAY_BUDGET_SKIPPED:-}" ]; then
     # A step of the remote read was SKIPPED for want of time: a concluded fault.
     relay_verdict_set "DEGRADED" "no time budget left for $(relay_verdict_value "${RELAY_BUDGET_SKIPPED}")" " agent=\"${AGENT_NAME}\""

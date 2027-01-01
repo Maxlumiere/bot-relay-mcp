@@ -498,15 +498,23 @@ print(json.dumps({
     -H "Accept: application/json, text/event-stream" \
     2>/dev/null) || return 1
 
+  # The answer's summary runs under the watchdog on what is left (a python3 that hangs must not hold the hook until
+  # Claude Code ends it): a cut is NAMED here and returns 124, with no notice; no time left returns 125 (skipped).
   local out rc
-  out=$(printf '%s' "$response" | SRC=http AN="$AGENT_NAME" LIM="$MAX_MESSAGES" python3 -c "$NOTICE_PY" 2>/dev/null)
+  relay_budget_for "the remote answer summary" 2 margin || return 125
+  out=$(printf '%s' "$response" | relay_run_streamed "$RELAY_STEP_SECS" env SRC=http AN="$AGENT_NAME" LIM="$MAX_MESSAGES" python3 -c "$NOTICE_PY" 2>/dev/null)
   rc=$?
   if [ $rc -eq 3 ]; then
     # A partial page, and no local full-set reader in remote mode: the top priority
     # and newest arrival read as unknown, never as the page's.
-    out=$(printf '%s' "$response" | SRC=http AN="$AGENT_NAME" LIM="$MAX_MESSAGES" AGG_KNOWN=1 \
+    relay_budget_for "the remote answer summary" 2 margin || return 125
+    out=$(printf '%s' "$response" | relay_run_streamed "$RELAY_STEP_SECS" env SRC=http AN="$AGENT_NAME" LIM="$MAX_MESSAGES" AGG_KNOWN=1 \
       python3 -c "$NOTICE_PY" 2>/dev/null)
     rc=$?
+  fi
+  if [ $rc -eq 124 ]; then
+    relay_say "[RELAY] mail not read: the remote answer summary timed out after ${RELAY_STEP_SECS}s. Mail may be waiting: call get_messages." stderr
+    return 124
   fi
   printf '%s' "$out"
   return $rc
@@ -743,8 +751,13 @@ HOOK_MODE="absent"
 HOOK_SESSION=""
 if [ ! -t 0 ]; then
   _parsed=""
-  relay_budget_for "the hook payload read" 2 margin \
-    && _parsed=$(RELAY_STEP_SECS="$RELAY_STEP_SECS" python3 -c "$STDIN_PY" 2>/dev/null)
+  if relay_budget_for "the hook payload read" 2 margin; then
+    # The parser keeps its OWN deadline (RELAY_STEP_SECS: a writer that never closes stdin is "slow"). The watchdog,
+    # one second later, is for a python3 that hangs itself: it is cut and named, never waited for.
+    _parse_secs=$((RELAY_STEP_SECS + 1))
+    _parsed=$(relay_run_streamed "$_parse_secs" env RELAY_STEP_SECS="$RELAY_STEP_SECS" python3 -c "$STDIN_PY" 2>/dev/null)
+    [ $? -eq 124 ] && _parsed="cut"
+  fi
   HOOK_MODE="${_parsed%%$'\x1f'*}"
   HOOK_SESSION="${_parsed#*$'\x1f'}"
 fi
@@ -762,6 +775,12 @@ case "$HOOK_MODE" in
     ;;
   slow)
     command -v relay_verdict_set >/dev/null 2>&1 && relay_verdict_set "CANNOT-JUDGE" "hook stdin not complete within its time budget: mail check skipped (ADR-0037)" " agent=\"${AGENT_NAME}\""
+    exit 0
+    ;;
+  cut)
+    # The parser itself hung and was cut: this hook's own step failed (a concluded fault), so the mail was not read.
+    relay_say "[RELAY] mail not read: the hook payload parse timed out after ${_parse_secs}s. Mail may be waiting: call get_messages." stderr
+    command -v relay_verdict_set >/dev/null 2>&1 && relay_verdict_set "DEGRADED" "the hook payload parse timed out: mail check skipped" " agent=\"${AGENT_NAME}\""
     exit 0
     ;;
   *)
@@ -823,15 +842,30 @@ else
 fi
 
 SUMMARY=""
+SUMMARY_CUT=""
 READ_OK=0
 case "$F1_RC" in
   0)
     MODE=local
-    SUMMARY=$(printf '%s' "$F1_OUT" | SRC=f1 AN="$AGENT_NAME" python3 -c "$NOTICE_PY" 2>/dev/null)
-    if [ $? -ne 0 ]; then
+    # Under the watchdog on what is left, as the owner door's summary below. A cut is named on stderr, with no notice.
+    if relay_budget_for "the local answer summary" 2 margin; then
+      SUMMARY=$(printf '%s' "$F1_OUT" | relay_run_streamed "$RELAY_STEP_SECS" env SRC=f1 AN="$AGENT_NAME" python3 -c "$NOTICE_PY" 2>/dev/null)
+      _sum_rc=$?
+    else
+      _sum_rc=125
+    fi
+    if [ "$_sum_rc" -ne 0 ]; then
       MODE=unreadable
       SUMMARY=""
-      F1_ERR="relay pending returned output this hook could not parse"
+      case "$_sum_rc" in
+        124)
+          F1_ERR="the local answer summary timed out after ${RELAY_STEP_SECS}s"
+          SUMMARY_CUT=1
+          relay_say "[RELAY] mail not read: ${F1_ERR}. Mail may be waiting: call get_messages." stderr
+          ;;
+        125) F1_ERR="no time budget left for the local answer summary" ;;
+        *) F1_ERR="relay pending returned output this hook could not parse" ;;
+      esac
     elif ! F1_DB=$(relay_pending_resolution_db "$F1_OUT"); then
       # ADR-0048: the answer must name the DB it came from (its embedded
       # resolution); without a valid one it is not a read this hook can trust.
@@ -865,6 +899,7 @@ case "$F1_RC" in
       SUMMARY=$(http_peek)
       case $? in
         0) READ_OK=1 ;;
+        124) SUMMARY="" SUMMARY_CUT=1 ;;
         125) RELAY_BUDGET_SKIPPED="${RELAY_BUDGET_SKIPPED:-the remote read}" ;;
       esac
     else
@@ -943,6 +978,9 @@ if command -v relay_verdict_set >/dev/null 2>&1; then
     # DEGRADED = a concluded fault (the verdict contract in _verdict.sh): the
     # local read failed, and nothing was asked of any other relay.
     relay_verdict_set "DEGRADED" "relay unreadable: $(relay_verdict_value "${_f1_why:-the local relay mailbox could not be read}")" " agent=\"${AGENT_NAME}\" http_fallback=\"none\""
+  elif [ "$MODE" = remote ] && [ -n "$SUMMARY_CUT" ]; then
+    # The answer came and this hook's own summary step was cut (named on stderr by http_peek): a concluded fault.
+    relay_verdict_set "DEGRADED" "the remote answer summary timed out" " agent=\"${AGENT_NAME}\""
   elif [ "$MODE" = remote ] && [ -n "${RELAY_BUDGET_SKIPPED:-}" ]; then
     # A step of the remote read was SKIPPED for want of time: a concluded fault.
     relay_verdict_set "DEGRADED" "no time budget left for $(relay_verdict_value "${RELAY_BUDGET_SKIPPED}")" " agent=\"${AGENT_NAME}\""
@@ -958,7 +996,8 @@ fi
 # LOUD, not silent: an unreadable local relay is told to the agent too, because
 # its mail may be waiting. A fixed text (no reason: that is on the verdict line),
 # damped like any notice under a fixed fingerprint with the high-priority remind.
-if [ "$MODE" = unreadable ]; then
+# A summary CUT gives no notice: its one stderr line has named it, and the notice would need python3 again.
+if [ "$MODE" = unreadable ] && [ -z "$SUMMARY_CUT" ]; then
   SUMMARY="00000000000000000000000000000000"$'\x1f'"high"$'\x1f'"relay unreadable: this hook could not read the local relay mailbox for ${AGENT_NAME}, so mail may be waiting. Call get_messages to check; the relay CLI (relay pending ${AGENT_NAME}) shows the reason."
 fi
 
