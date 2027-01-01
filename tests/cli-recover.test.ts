@@ -253,6 +253,68 @@ describe("v2.1 Phase 4o — relay recover CLI", () => {
     expect(tables.map((t) => t.name).sort()).toEqual(["agents"]);
   });
 
+  it("(10) a cold wasm instance named by RELAY_DB_PATH: the schema probe reads it with the wasm driver, and recover removes the agent (with and without RELAY_SQLITE_DRIVER: the file's header decides)", () => {
+    const relay = (args: string[], extraEnv: Record<string, string | undefined>) => {
+      const r = spawnSync("node", [RELAY_BIN, ...args], {
+        env: { ...process.env, RELAY_DB_PATH: TEST_DB_PATH, RELAY_CONFIG_PATH: TEST_CONFIG_PATH, ...extraEnv },
+        encoding: "utf-8",
+        timeout: 30_000,
+      });
+      return { status: r.status ?? -1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+    };
+    for (const [name, driverEnv] of [["victim-a", "wasm"], ["victim-b", undefined]] as const) {
+      const mint = relay(["mint-token", name, "--role", "builder"], { RELAY_SQLITE_DRIVER: "wasm" });
+      expect(mint.status, mint.stderr).toBe(0);
+      const r = runRecover([name, "--yes"], { RELAY_SQLITE_DRIVER: driverEnv }, undefined, 30_000);
+      expect(r.stderr, `${name}: the probe no longer refuses the wasm-owned file`).not.toContain("could not probe DB schema");
+      expect(r.status, `${name}: ${r.stderr}`).toBe(0);
+      const again = runRecover([name, "--dry-run"], { RELAY_SQLITE_DRIVER: "wasm" }, undefined, 30_000);
+      expect(again.status, again.stderr).toBe(0);
+      expect(again.stdout + again.stderr, `${name} is gone`).toMatch(/not registered|no agent|not found/i);
+    }
+  });
+
+  it("(11) a wasm instance its owner holds: recover refuses by name, removes nothing, and the owner's agent is still there after the owner exits", async () => {
+    const { spawn } = await import("child_process");
+    const owner = path.join(TEST_ROOT, "owner.mjs");
+    fs.writeFileSync(
+      owner,
+      `const db = await import(${JSON.stringify(path.join(REPO_ROOT, "dist", "db.js"))});\n` +
+        `await db.initializeDb(); db.registerAgent("held-victim", "builder", []); process.stdout.write("READY\\n");\n` +
+        `process.stdin.on("data", (d) => { if (String(d).includes("exit")) { db.closeDb(); process.exit(0); } });\n` +
+        `setInterval(() => {}, 1000);\n`,
+    );
+    const child = spawn("node", [owner], {
+      env: { ...process.env, RELAY_DB_PATH: TEST_DB_PATH, RELAY_CONFIG_PATH: TEST_CONFIG_PATH, RELAY_SQLITE_DRIVER: "wasm" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    try {
+      const ready = await new Promise<string>((res) => {
+        let out = "";
+        const t = setTimeout(() => res(`TIMEOUT ${out}`), 30_000);
+        child.stdout!.on("data", (d: Buffer) => {
+          out += d;
+          if (out.includes("\n")) {
+            clearTimeout(t);
+            res(out.split("\n")[0]!);
+          }
+        });
+      });
+      expect(ready).toBe("READY");
+      const r = runRecover(["held-victim", "--yes"], { RELAY_SQLITE_DRIVER: "wasm" }, undefined, 30_000);
+      expect(r.stderr, "past the probe, refused at the open by the owner").toContain("is owned by another relay process (its wasm single owner), so this process does not open it");
+      expect(r.stderr).not.toContain("could not probe DB schema");
+      expect(r.status, r.stdout + r.stderr).toBe(2);
+      expect(r.stdout, "nothing was removed").not.toMatch(/deleted|removed/i);
+    } finally {
+      child.stdin!.write("exit\n");
+      await new Promise((res) => child.on("close", res));
+    }
+    const after = runRecover(["held-victim", "--dry-run"], { RELAY_SQLITE_DRIVER: "wasm" }, undefined, 30_000);
+    expect(after.status, after.stderr).toBe(0);
+    expect(after.stdout, "the owner's agent is still registered").toContain('would DELETE agents row "held-victim"');
+  });
+
   it("(8) audit_log entry carries operator username in params_summary", async () => {
     await seedDb();
     const { closeDb } = await import("../src/db.js");
