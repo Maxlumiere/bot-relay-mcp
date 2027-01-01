@@ -109,6 +109,13 @@
   the watch never woke its agent, the doorbell stopped ringing. Each now listens on its own stderr, as the server does:
   such a line is lost and the process goes on. A watch's wake (stdout) is unchanged.
 
+### `RELAY_ROTATION_GRACE_SECONDS` that is no whole number gets the default, never a hard cut
+
+- **Fixed:** the setting was read with `parseInt`, so `RELAY_ROTATION_GRACE_SECONDS=0.5` was read as 0: a hard cut, the
+  old token dead at the moment of a managed rotation. `1e3` was read as 1 (then raised to 60). A value that is not a
+  whole number of seconds (after trimming spaces) now gets the default of 900 s, with one warning line naming the
+  variable. An unset or empty value is 900 with no line, as before; a whole number is read as before.
+
 ### Processes that open one database at the same moment all start
 
 - **Fixed:** a daemon, stdio servers and CLI commands often open one database together, after a reboot or an upgrade,

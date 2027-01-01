@@ -5895,8 +5895,15 @@ export interface RotationOutcome {
  * Overridable per-call via the `graceSeconds` option.
  */
 function getDefaultGraceSeconds(): number {
-  const raw = parseInt(process.env.RELAY_ROTATION_GRACE_SECONDS || "900", 10);
-  if (!Number.isFinite(raw) || raw < 0) return 900;
+  const text = (process.env.RELAY_ROTATION_GRACE_SECONDS ?? "").trim();
+  if (text === "") return 900;
+  // A whole number of seconds only. parseInt read "0.5" as 0 (a hard cut: the old token dead at once) and "1e3" as 1;
+  // any value that is not a whole number gets the default, said in one line.
+  if (!/^[0-9]+$/.test(text)) {
+    log.warn(`[auth] RELAY_ROTATION_GRACE_SECONDS=${JSON.stringify(text.slice(0, 40))} is not a whole number of seconds: the default 900 is used`);
+    return 900;
+  }
+  const raw = Number(text);
   if (raw > 0 && raw < ROTATION_GRACE_MIN_SECONDS) {
     // A short value shows the operator wants the old token short-lived; the nearest grace that still leaves time to
     // retry and drain the new token is the minimum (ADR-0056 §2.8), never the 900 s default.

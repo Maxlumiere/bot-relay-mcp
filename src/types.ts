@@ -807,7 +807,7 @@ const graceSecondsField = (whose: string) =>
     .refine((v) => rotationGraceRefusal(v) === null, (v) => ({ message: rotationGraceRefusal(v) ?? "" }))
     .optional()
     .describe(
-      `The grace window for ${whose}: 0 (a hard cut: the old token is invalid at once, even for a managed agent) or ${ROTATION_GRACE_MIN_SECONDS} to ${ROTATION_GRACE_MAX_SECONDS} seconds; 1 to ${ROTATION_GRACE_MIN_SECONDS - 1} is refused. Unmanaged agents ignore it (no grace). Default: RELAY_ROTATION_GRACE_SECONDS (900 when unset or not a number; a value from 1 to ${ROTATION_GRACE_MIN_SECONDS - 1} is raised to ${ROTATION_GRACE_MIN_SECONDS}).`,
+      `The grace window for ${whose}: 0 (a hard cut: the old token is invalid at once, even for a managed agent) or ${ROTATION_GRACE_MIN_SECONDS} to ${ROTATION_GRACE_MAX_SECONDS} seconds; 1 to ${ROTATION_GRACE_MIN_SECONDS - 1} is refused. Unmanaged agents ignore it (no grace). Default: RELAY_ROTATION_GRACE_SECONDS (900 when unset or not a whole number of seconds; a value from 1 to ${ROTATION_GRACE_MIN_SECONDS - 1} is raised to ${ROTATION_GRACE_MIN_SECONDS}).`,
     );
 
 export const RotateTokenSchema = z.object({
