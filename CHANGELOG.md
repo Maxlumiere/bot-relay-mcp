@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### The session cap holds under a burst, and a quiet session's place is given when it is needed
+
+- **Fixed:** the cap on stateful MCP sessions (`RELAY_HTTP_MAX_SESSIONS`, 64) was checked two awaits before the new
+  session was counted, so initializes arriving together all passed it: with one place left, every one of them got a
+  session. An initialize past the check is now counted in the same step, so exactly one takes the last place and the
+  others get the 503 as before.
+- **Changed:** a client gone without closing its session kept its place until the reaper (no request for 300 s,
+  checked every 60 s). Now, only when the cap is reached and a newcomer the MCP library will accept would be refused,
+  the eligible quiet session quiet longest gives its place to the newcomer. Eligible: no open event stream, no
+  response still open, and nothing for at least 30 s (a request's start, its response's end, or its event stream
+  closing). Its client may be alive and only thinking: it gets the same 404 as after the reaper. An initialize the
+  library will refuse (a wrong Accept, an invalid initialize) takes nobody's place: at the cap it gets the 503 as
+  before. Below the cap nothing changes, and the reaper is unchanged. The relay logs one info line per place given.
+  A full relay can thus give a gone client's place to a newcomer after 30 s instead of up to 6 minutes.
+
 ### A SessionStart hook ends within its time when one of its own steps hangs
 
 - **Fixed:** the Codex SessionStart hook drained its stdin with a plain `cat`, which waits for the writer to close the
