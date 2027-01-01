@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+### `relay init` keeps a service file with settings of its own; `relay restart` and `relay init` look before they say "started"
+
+- **Fixed:** `relay init` REPLACED the launchd service file when it installed the daemon, so every setting put in its
+  `EnvironmentVariables` by hand was lost, with its value. Now a file that sets anything beyond `RELAY_TRANSPORT` and
+  `RELAY_HTTP_PORT`, or that cannot be read as such, is kept: nothing is replaced or started, and init names the file,
+  the settings by name (never a value), and the two ways: load it as it is (`launchctl bootstrap gui/<uid> <file>`),
+  or move it away and run `relay init` again.
+- **Fixed:** `relay restart` printed "the daemon now serves <version>" and `relay init` "installed + started" without
+  looking. Both now ask `/health` for up to 30 s after the start: on 127.0.0.1, or where the daemon binds when that
+  is known (its own `RELAY_HTTP_HOST`, or the `http_host` of a config file its own environment settles; never with
+  `--host` or `--config` in its arguments). `localhost` is asked on 127.0.0.1 and ::1; any other address only while
+  this computer has it. `relay init`'s look before it installs asks 127.0.0.1 first, then that address. A relay with
+  this version: the success line. `relay restart` counts an answer only from a process started after its kickstart
+  (the job's pid in `launchctl print`), and at 30 s its last print decides: the pid from before = "still the process
+  from before the restart", no pid = "has no running process". Exit 1 for those, for an address this computer does
+  not have, and for no answer or another version where the address is known, naming the log the plist names
+  (StandardErrorPath). Nothing is claimed (exit 0; `relay doctor` shows whether it answers) when the port cannot be
+  read (also with `--port` in the job's arguments), when the job cannot be printed and no new process was seen, or
+  when the address is not known and nothing answers on 127.0.0.1.
+- **Changed:** `relay init` exits 1 in two cases, both with no relay running: it kept an existing service file, or the
+  daemon it installed does not answer. Its warning goes to stderr, the rest of its work is done and "Next" printed,
+  and its last line is then "The files are written, but the relay is NOT running: see the warning above." instead
+  of "Done.". Every other case keeps exit 0. A service file whose EnvironmentVariables holds a key that is not a plain
+  name (CDATA) cannot be read as such, and is kept.
+- A setting that opens a bind (`RELAY_ALLOW_CLEARTEXT_BIND`, `RELAY_TLS_ENABLED`) must be in the environment of the
+  process that runs the relay. For a background service that is the service's own file (launchd:
+  `EnvironmentVariables`; systemd: `Environment=`; Docker: `-e`); your shell and `config.json` do not reach it. The
+  refusal says so on its last line. An edited launchd service file is loaded by `launchctl bootout` and then
+  `launchctl bootstrap`, not by `relay restart`.
+
 ### A relay that listens outside this computer without encryption refuses to start (BREAKING)
 
 - **Changed (BREAKING):** who meets it: anyone who runs the HTTP relay on a host that is not loopback (`0.0.0.0`,

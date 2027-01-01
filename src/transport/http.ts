@@ -491,7 +491,8 @@ export function bindSafety(rawHost: string, httpSecret: string | null, env: Read
     `  (2) set RELAY_TLS_ENABLED=1 when a TLS terminator in front of the relay speaks https to the browser (the relay itself serves no TLS: this setting is your word that one is there), or\n` +
     `  (3) set RELAY_ALLOW_CLEARTEXT_BIND=1 when the road is encrypted another way (WireGuard, Tailscale), when a container's port is published on 127.0.0.1 only, or when you accept that secrets can be read on the way.` +
     notOne +
-    (openPublic ? `\n  RELAY_ALLOW_OPEN_PUBLIC=1 covers only a missing RELAY_HTTP_SECRET, not this.` : "");
+    (openPublic ? `\n  RELAY_ALLOW_OPEN_PUBLIC=1 covers only a missing RELAY_HTTP_SECRET, not this.` : "") +
+    `\n  The setting must be in the environment of the process that runs the relay. For a background service that is the service's own file (launchd: EnvironmentVariables; systemd: Environment=; Docker: -e); your shell and config.json do not reach it.`;
 
   if (secretRefused && clearRefused) {
     return {
