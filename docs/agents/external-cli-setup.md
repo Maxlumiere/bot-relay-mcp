@@ -12,7 +12,7 @@ If your CLI client supports the standard `SessionStart` hook (`hooks/check-relay
 
 1. Operator runs `relay mint-token <name>` outside the agent's process.
 2. The CLI generates a random 32-byte token, bcrypt-hashes it (matching `src/auth.ts`'s `BCRYPT_ROUNDS`), and writes the hash directly to the agent row in the active per-instance DB. The plaintext token is printed ONCE to stdout.
-3. Operator captures the plaintext token, exports it as `RELAY_AGENT_TOKEN`, exports the agent name as `RELAY_AGENT_NAME`, and launches the CLI client.
+3. Operator captures the plaintext token, exports it as `RELAY_AGENT_TOKEN`, exports the agent name as `RELAY_AGENT_NAME`, and launches the CLI client (a Codex through `bin/codex-relay <name>`, whose relay connection reads the token `mint-token` saved; a plain `codex` with the two variables gets no relay identity).
 4. The agent's first MCP tool call (e.g. `get_messages`) carries the token via the `agent_token` field or `X-Agent-Token` HTTP header. The relay's standard auth path bcrypt-verifies it. The agent never sees `register_agent` in its own trace.
 
 The `agents` row that mint-token creates is byte-identical to the row that `register_agent` would create on first registration. The auth layer cannot tell the two paths apart — both produce an `auth_state='active'`, `agent_status='idle'` row with the same column shape.
@@ -39,6 +39,10 @@ Set in your CLI's environment before launching:
 
   export RELAY_AGENT_NAME=codex
   export RELAY_AGENT_TOKEN=Xy9...token...
+
+A Codex (macOS, Linux): start it with codex-relay codex; its relay
+connection reads the token saved here for "codex". A plain codex with
+these variables gets no relay identity.
 ```
 
 Then:
@@ -117,7 +121,7 @@ relay mint-token codex --force
 - Caps and role are PRESERVED per the `caps-immutable-after-first-mint` discipline. `--capabilities` and `--role` flags are silently ignored on the rotate path.
 - Auth-side fields (`previous_token_hash`, `rotation_grace_expires_at`, `recovery_token_hash`, `revoked_at`) are zeroed. mint-token is a clean reset, not a graceful rotation; for graceful rotation with a grace window, use the `rotate_token` MCP tool instead.
 
-If the agent is currently online (active session reachable on `:3777`), the daemon-running advisory printed to stderr will tell you the prior session will start failing on next call. Restart the agent process with the new `RELAY_AGENT_TOKEN` before its next MCP call.
+If the agent is currently online (active session reachable on `:3777`), the daemon-running advisory printed to stderr will tell you the prior session will start failing on next call. Restart the agent process with the new `RELAY_AGENT_TOKEN` before its next MCP call (a Codex again through `codex-relay <name>`).
 
 ## When to use this vs. `register_agent`
 
@@ -125,7 +129,7 @@ If the agent is currently online (active session reachable on `:3777`), the daem
 |---|---|
 | Claude Code SessionStart hook works | Standard hook (no mint-token needed) |
 | Standard MCP client without safety monitor | `register_agent` directly from the agent |
-| Codex / future hardened LLM clients | `relay mint-token` + env-token export |
+| Codex / future hardened LLM clients | `relay mint-token` + env-token export; a Codex then starts with `codex-relay <name>` |
 | CI script provisioning N agents in parallel | `relay mint-token --json` + env injection per worker |
 | Recovering from a lost `RELAY_AGENT_TOKEN` | `relay recover` (preserves messages) + standard register |
 | Onboarding a fresh agent with caps reset needed | `relay recover` then `relay mint-token` |

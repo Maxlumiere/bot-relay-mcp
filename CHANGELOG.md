@@ -48,6 +48,9 @@
   starts without a relay identity." and starts Codex without registering.
 - **Added:** `relay launch-record write <name> <launcher pid>` (the launcher's step) and `relay launch-record check`
   (the hook's step).
+- **Changed:** `relay mint-token` (its usage and what it prints) and `relay generate-hooks --codex` say that a Codex
+  starts with `codex-relay <name>`, whose relay connection reads the token `mint-token` saved, and that a plain `codex`
+  with the name and token in its environment gets no relay identity; the README and the external-CLI guide say the same.
 
 ### The session cap holds under a burst, and a quiet session's place is given when it is needed
 
