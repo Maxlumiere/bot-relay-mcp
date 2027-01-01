@@ -612,6 +612,9 @@ describe("SessionStart: an answer's text never starts a line of its own on stdou
         "post-tool-use-check.sh": [`printf '%s' "$F1_ERR"`, `printf '%s' "$F1_OUT"`, `printf '%s' "$FPR" > "$tmp" 2>/dev/null`, `printf '%s' "$RELAY_OWNER_OUT"`, `printf '%s' "$response"`, `printf '%s' "$response"`, "printf '%s' \"${RELAY_OWNER_OUT:-}\""],
         "stop-check.sh": [`printf '%s' "$F1_ERR"`, `printf '%s' "$F1_OUT"`, `printf '%s' "$RELAY_OWNER_OUT"`],
       }],
+      ["the Codex hook's stdout, which Codex parses: the context object bash writes itself, its value escaped (backslash, double quote; every control character a space)", {
+        "codex/codex-session-start.sh": [`printf '{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "%s"}}' "$ctx"`],
+      }],
       ["DATA a function returns to its caller: byte for byte, never sanitised", {
         "_vault-helpers.sh": [`printf '%s' "$k"`, `printf '%s = "%s"\\n' "$1" "$v"`, `printf '%s%s' "$t" "$RELAY_START_TOKEN_UTC_SUFFIX"`, `printf '%s' "$left"`, `printf '%s' "$left"`, `printf '%s' "$left"`, `printf '%s' "$p"`, `printf '%s' "$pid"`, "printf '%s/bin/relay' \"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")/..\" 2>/dev/null && pwd)\"", "printf '%s\\n' \"$(dirname \"$db_path\")/agents/${RELAY_VAULT_SCOPE}/${name}.token\"", "printf '%s\\n' \"$(dirname \"$db_path\")/agents/${RELAY_VAULT_SCOPE}/mint.secret\"", "printf '%s\\n' \"$(dirname \"$db_path\")/agents/${name}.spawn-manifest\"", "printf '%s\\n' \"$(dirname \"$db_path\")/agents/${name}.token\"", `printf '%s\\n' "$(dirname "$db_path")/secrets/mint.secret"`, `printf '%s\\n' "$RELAY_RES_DB_PATH"`, `printf '%s\\n' "$count"`, `printf '%s\\n' "$cur"`, `printf '%s\\n' "$token"`, `printf '[%s]' "$chain"`, `printf 'header = "X-Relay-Secret: %s"\\n' "$secret"`, `printf 'name=%s;role=%s\\n' "$mname" "$mrole"`, `printf 'name=%s\\nrole=%s\\nspawn_pid=%s\\nspawned_at=%s\\n_' "$name" "$role" "$$" "$now"`],
         "check-relay.sh": [`printf '%s\\n' "/tmp/relay-diag.$$"`, `printf '%s\\n' "hook-$$-$(date +%s)"`],
@@ -664,6 +667,13 @@ describe("KNOWN-GOOD: the relay's own answers still print", () => {
     const context = codexRefused(helpers);
     expect(context, "precondition: the path reached it").toContain(MARK);
     expect(context.split(/[\r\n\v\f\u0085\u2028\u2029]/)).toHaveLength(1);
+  });
+
+  it("33. the same context, when the secret file's path holds quotes, a backslash, control characters and an accent: parsed back equal, each control character a space", () => {
+    const odd = '/x/Zo\u00e9 "q" back\\slash \u0001ctl\tend/mint.secret';
+    const helpers = { "_vault-helpers.sh": `relay_mint_secret_file() { printf '%s' '${odd}'; }\n` };
+    const context = codexRefused(helpers);
+    expect(context).toContain(`read from ${odd.replace(/[\u0000-\u001f]/g, " ")}:`);
   });
 
   it("the real CLI's AMBIGUOUS fault → the reason and its fix on stdout", () => {
