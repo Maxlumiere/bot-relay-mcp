@@ -62,6 +62,15 @@
   relay daemon and its port is listening, and it says only that (a stopped daemon's record outlives it); otherwise no
   port is probed and nothing is said.
 
+### An agent whose own command line names the relay's entry is still found
+
+- **Fixed:** the hooks and the stdio connection find the agent process by walking up from themselves, and pass over
+  any process whose command line names the relay's entry (`dist/index.js`), so that the relay's own server is never
+  taken for the agent. A Claude given the relay by `--mcp-config`, or a Codex given it by `-c`, names that entry on
+  its own command line, so it was passed over too: the walk went on upward and took the next agent above (a Claude
+  whose shell started it), or none, and its liveness hung on the wrong process. The pass-over no longer applies to a
+  process whose own executable is named `claude` or `codex`; the relay's server always runs in node, bun or deno.
+
 ### Processes that open one database at the same moment all start
 
 - **Fixed:** a daemon, stdio servers and CLI commands often open one database together, after a reboot or an upgrade,

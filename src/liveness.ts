@@ -439,6 +439,15 @@ export function buildProcessTable(run: CommandRunner = defaultRunner, exeOpts: E
 }
 
 /**
+ * An agent's OWN executable: a profile's process name (claude or codex today, from the registry; its basename, whole
+ * word, any case, .exe allowed; the exe, else comm). The relay's own server always runs in node, bun or deno, so the
+ * dist/index.js pass-over below never applies to such a process: an agent's command line can name the entry itself (a
+ * Codex given it by -c, a Claude by --mcp-config). The hooks' relay_agent_pid (hooks/_vault-helpers.sh) keeps the
+ * SAME rule.
+ */
+const AGENT_OWN_EXECUTABLE = new RegExp(`^(${profileProcessPatternSource()})(\\.exe)?$`, "i");
+
+/**
  * Walk the ancestry of `selfPid` (the relay stdio server) toward init and
  * return the first ancestor whose argv matches the agent binary — i.e. the
  * agent's own CLI process. Excludes any process whose argv matches
@@ -452,6 +461,7 @@ export function findAgentProcess(
   // The relay's own stdio server is excluded by its ENTRYPOINT (dist/index.js),
   // NOT the repo path — agents legitimately launch from a checkout whose path
   // contains "bot-relay" (the old `|bot-relay` alternative over-excluded them).
+  // Never applied to an agent's OWN executable (AGENT_OWN_EXECUTABLE above).
   selfExcludePattern = /dist[/\\]index\.js/i,
 ): AgentProcess | null {
   let cur = table.get(selfPid);
@@ -459,8 +469,9 @@ export function findAgentProcess(
   while (cur && cur.ppid > 1 && depth < 64) {
     const parent = table.get(cur.ppid);
     if (!parent) break;
+    const ownExecutable = pathBasename(parent.exe ?? parent.comm ?? "");
     if (
-      !selfExcludePattern.test(parent.command) &&
+      (AGENT_OWN_EXECUTABLE.test(ownExecutable) || !selfExcludePattern.test(parent.command)) &&
       processIdentityIsAgent(parent.command, parent.exe ?? parent.comm, agentPattern)
     ) {
       // The NEAREST agent decides (ruling 9d0bb9e6): a Codex session run inside a Claude one is codex.
