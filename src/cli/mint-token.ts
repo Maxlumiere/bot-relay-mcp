@@ -24,6 +24,7 @@ import net from "net";
 import path from "path";
 import fs from "fs";
 import { useTypedDbPath } from "./_instance-db.js";
+import { AGENT_NAME_RULE, isAgentName } from "../types.js";
 
 interface Args {
   name: string | null;
@@ -184,6 +185,12 @@ export async function run(argv: string[]): Promise<number> {
     printUsage();
     return 1;
   }
+  // The register tool's name rule, before --db-path, the instance, the daemon probe or the DB: nothing is created for a
+  // name that could never have a token file.
+  if (!isAgentName(args.name)) {
+    process.stderr.write(`relay mint-token: ${JSON.stringify(args.name)} is not a valid agent name (${AGENT_NAME_RULE})\n`);
+    return 2;
+  }
   // Apply --db-path BEFORE initializeDb reads RELAY_DB_PATH. When omitted,
   // the daemon's own resolver (ADR-0048 resolveInstance) picks the DB, exactly
   // as the live daemon does; a resolver fault ends the verb (no fallback).
@@ -214,16 +221,22 @@ export async function run(argv: string[]): Promise<number> {
   // (not refuse) per the v2.6 brief Item 3.7 lock — refusing would break the
   // common case (operator onboards a new external CLI agent while the
   // daemon serves existing agents normally).
-  const host = process.env.RELAY_HTTP_HOST || "127.0.0.1";
-  const port = parseInt(process.env.RELAY_HTTP_PORT || "3777", 10);
-  const daemonUp = await daemonListening(host, port);
+  // It speaks only of a daemon THIS DB names: the owner record beside the DB (src/owner-endpoint.ts), bound to its
+  // real path, whose port is listening. A daemon on some port is not evidence that it holds this DB, so without such a
+  // record nothing is probed and nothing is said. (A native daemon's record outlives it: a listener on a stopped
+  // daemon's port would still be named, as "the record names it".)
+  const { ownerEndpointVerdict } = await import("../owner-endpoint.js");
+  const record = resolvedDbPath ? ownerEndpointVerdict(resolvedDbPath) : null;
+  const host = "127.0.0.1";
+  const port = record?.ok ? record.port : 0;
+  const daemonUp = port > 0 && (await daemonListening(host, port));
   // v2.6 R1 (codex audit P2 #2): always emit the advisory to stderr when the
   // daemon is up, including under --json. Stderr is structurally separate from
   // stdout JSON, so they don't conflict; the advisory is brief Item 3.7's
   // load-bearing safety signal and must surface for scripted callers too.
   if (daemonUp) {
     process.stderr.write(
-      `\n⚠ Daemon currently running on ${host}:${port}. Token mint applied to live DB.\n` +
+      `\n⚠ This DB's owner record names a relay daemon on ${host}:${port}, and something is listening on that port. If it is that daemon:\n` +
         "  The new token is effective immediately for new MCP calls.\n" +
         "  Existing sessions using the old token will start failing on next call.\n" +
         "  If this rotation was intended for an active session, the agent process\n" +
