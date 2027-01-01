@@ -207,7 +207,7 @@ Every agent row carries an explicit `auth_state`:
 
 - `active` — normal. Token hash verifies on every tool call.
 - `legacy_bootstrap` — pre-v1.7 row awaiting one-shot migration via `register_agent`.
-- `revoked` — terminal. `token_hash` preserved for forensics but no longer authenticates. Admin must `unregister_agent` + fresh register to reuse the name.
+- `revoked` — terminal. `token_hash` preserved for forensics but no longer authenticates. To reuse the name, on the relay's machine `relay recover <name>` removes the registration (audited; its mail and tasks stay), then register again.
 - `recovery_pending` — admin issued a one-time `recovery_token`; target re-registers with it to return to `active`.
 - `rotation_grace` — managed agent in a rotation window; both old and new tokens validate until expiry.
 

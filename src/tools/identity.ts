@@ -814,7 +814,7 @@ export function handleRotateToken(input: RotateTokenInput) {
       rotateState === "legacy_bootstrap"
         ? "Call register_agent to bootstrap a fresh token first (Phase 2b migration path)."
         : rotateState === "revoked"
-        ? "Target is revoked; contact an administrator for a recovery token or use unregister_agent + register_agent to recreate."
+        ? "Target is revoked, and a revocation is final. On the relay's machine, `relay recover <name>` removes the registration (audited), then register again."
         : rotateState === "recovery_pending"
         ? "Target is in recovery; use register_agent with the admin-issued recovery_token instead of rotating."
         : rotateState === "rotation_grace"
@@ -1285,7 +1285,7 @@ export function handleRevokeToken(input: RevokeTokenInput) {
             note: revoked
               ? input.issue_recovery
                 ? `Target agent "${input.target_agent_name}" is now in recovery_pending. A one-time recovery_token has been issued (see recovery_token field).`
-                : `Target agent "${input.target_agent_name}" is now revoked (terminal). To reuse the name, call unregister_agent first.`
+                : `Target agent "${input.target_agent_name}" is now revoked, and a revocation is final. To reuse the name: on the relay's machine, \`relay recover ${input.target_agent_name}\` removes the registration (audited; its mail and tasks stay), then register again.`
               : `Target agent "${input.target_agent_name}" was already revoked — this call was an idempotent no-op.`,
           },
           null,

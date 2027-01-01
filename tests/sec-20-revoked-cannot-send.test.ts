@@ -127,6 +127,33 @@ describe("SEC-20 through the REAL daemon and the REAL `relay send`", () => {
     expect(rowsFrom("revoked-terminal")).toBe(0);
   });
 
+  it("a terminal revoke names the one way back that exists (relay recover), never a recovery token or unregister_agent", async () => {
+    // register_agent (src/server.ts) and any other tool call (src/auth.ts) with the revoked agent's own token.
+    const reg = await rpc(port, "register_agent", { name: "revoked-terminal", role: "worker", capabilities: [], agent_token: tokens["revoked-terminal"] });
+    const send = await rpc(port, "send_message", { from: "revoked-terminal", to: "receiver", content: "refused", agent_token: tokens["revoked-terminal"] });
+    // unregister_agent needs the agent's own token, and that token is refused: it is no way back either.
+    const unreg = await rpc(port, "unregister_agent", { name: "revoked-terminal", agent_token: tokens["revoked-terminal"] });
+    for (const [what, r] of [["register_agent", reg], ["send_message", send], ["unregister_agent", unreg]] as const) {
+      const text = JSON.stringify(r);
+      expect(r.success, `${what}: ${text}`).not.toBe(true);
+      expect(text, what).toMatch(/revocation is final/);
+      expect(text, what).toContain("relay recover revoked-terminal");
+      expect(text, what).not.toMatch(/administrator for a recovery token|unregister_agent/i);
+    }
+    expect(rowsFrom("revoked-terminal")).toBe(0);
+  });
+
+  it("revoke_token's own answer for a terminal revoke names the way back that exists (relay recover), not unregister_agent", async () => {
+    const reg = await rpc(port, "register_agent", { name: "revoked-note", role: "worker", capabilities: [] }, mintHeaders(dbPath));
+    expect(typeof reg.agent_token, JSON.stringify(reg)).toBe("string");
+    const r = await rpc(port, "revoke_token", { target_agent_name: "revoked-note", revoker_name: "admin", agent_token: tokens.admin, issue_recovery: false });
+    expect(r.success, JSON.stringify(r)).toBe(true);
+    const note = String(r.note);
+    expect(note).toMatch(/revocation is final/);
+    expect(note).toContain("relay recover revoked-note");
+    expect(note).not.toMatch(/unregister_agent|recovery token/i);
+  });
+
   it("HARM: the operator endpoint itself (Bearer) refuses a revoked from-token with 403 AUTH_FAILED", async () => {
     const res = await fetch(`http://127.0.0.1:${port}/api/send-message`, {
       method: "POST",
