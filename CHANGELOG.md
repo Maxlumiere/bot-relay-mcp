@@ -65,6 +65,13 @@
   have been refused). Not detected: opening by the real path while another program uses a link. Give every program
   the same database path. Do not mix a link, or a second hard link, with the real path.
 
+### `relay recover` works on a wasm instance
+
+- **Fixed:** `relay recover <name>` on a wasm instance with no relay running refused every time ("could not probe DB
+  schema: REFUSING the native driver"): its schema check before the open read the database only with the native
+  driver, which a wasm-owned database never allows. The check now reads with the driver the database's header
+  names, and writes nothing. An instance whose relay is running is still refused, by name, and nothing is removed.
+
 ### A spawned agent starts with its permission prompts on (BREAKING)
 
 - **Changed (BREAKING):** `spawn_agent` on macOS started the new `claude` with `--permission-mode bypassPermissions`,

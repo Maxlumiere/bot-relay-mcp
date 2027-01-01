@@ -149,9 +149,30 @@ export async function run(argv: string[]): Promise<number> {
   // fresh schema and the normal "not registered" path handles the lookup.
   if (resolvedDbPath && fs.existsSync(resolvedDbPath)) {
     try {
-      // ADR-0048: every raw handle gets db.ts's post-open re-check (one function).
-      const { openRawRelayDb } = await import("./_instance-db.js");
-      const probe = await openRawRelayDb(resolvedDbPath, { readonly: true });
+      // The probe reads with the driver the file's header decides (sqlite-compat configuredDriver): a wasm-owned DB
+      // refuses every native open, so a native-only probe refused the very DB `relay doctor` sends here. Native:
+      // ADR-0048's raw handle with db.ts's post-open re-check (one function). Wasm: the read-only image of the main
+      // file, released without a write (openExportSource), and the same re-check.
+      const { configuredDriver, openExportSource } = await import("../sqlite-compat.js");
+      let probe: import("../sqlite-compat.js").CompatDatabase;
+      let release: () => void;
+      if (configuredDriver(resolvedDbPath) === "wasm") {
+        const opened = await openExportSource(resolvedDbPath, "wasm");
+        probe = opened.db;
+        release = opened.release;
+        try {
+          const { assertStillContained } = await import("../db.js");
+          assertStillContained(resolvedDbPath);
+        } catch (err) {
+          release();
+          throw err;
+        }
+      } else {
+        const { openRawRelayDb } = await import("./_instance-db.js");
+        const raw = await openRawRelayDb(resolvedDbPath, { readonly: true });
+        probe = raw;
+        release = () => raw.close();
+      }
       try {
         const tables = probe
           .prepare(
@@ -168,7 +189,7 @@ export async function run(argv: string[]): Promise<number> {
           return 2;
         }
       } finally {
-        probe.close();
+        release();
       }
     } catch (err) {
       process.stderr.write(
