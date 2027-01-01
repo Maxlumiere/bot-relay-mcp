@@ -253,7 +253,10 @@ Then on the affected client, re-run `relay pair` to issue a fresh token.
 
 ### 6.3 Agent revocation across clients
 
-Revoke a specific agent cross-hub via the `revoke_token` MCP tool (admin capability required) — v2.1 Phase 4b.1 v2's `auth_state='revoked'` gate ensures the revoked agent cannot re-register without a recovery token.
+Revoke a specific agent cross-hub via the `revoke_token` MCP tool (admin capability required). Its token stops working at once, in either state:
+
+- with `issue_recovery: true` (the default) the agent is in `recovery_pending`: it re-registers with the one-time recovery token the revoker was given;
+- with `issue_recovery: false` the agent is `revoked`, and that is final: no token or recovery token brings it back. To reuse the name, on the hub's machine `relay recover <name>` removes the registration (audited; its mail and tasks stay), then register again.
 
 ---
 

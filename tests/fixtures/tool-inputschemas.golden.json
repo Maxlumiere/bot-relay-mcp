@@ -1035,7 +1035,7 @@
       "issue_recovery": {
         "type": "boolean",
         "default": true,
-        "description": "v2.1 Phase 4b.1 v2: if true (default), issue a one-time recovery_token returned on this response (shown ONCE). Target can re-register with that token to resume as 'active'. If false, revocation is terminal — operator must unregister_agent + register_agent to recreate the row."
+        "description": "v2.1 Phase 4b.1 v2: if true (default), issue a one-time recovery_token returned on this response (shown ONCE). Target can re-register with that token to resume as 'active'. If false, revocation is terminal — only `relay recover <name>`, run on the relay's machine (audited), frees the name for a new register_agent."
       },
       "agent_token": {
         "type": "string",

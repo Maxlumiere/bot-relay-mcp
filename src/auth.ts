@@ -204,7 +204,7 @@ export async function authenticateAgent(
     return {
       ok: false,
       revoked: true,
-      reason: `Agent "${claimedName}" has been revoked. Contact an administrator for a recovery token or use unregister_agent + register_agent to re-create the row.`,
+      reason: `Agent "${claimedName}" has been revoked, and a revocation is final: no token or recovery token brings it back. On the relay's machine, \`relay recover ${claimedName}\` removes the registration (audited; its mail and tasks stay), then register again.`,
     };
   }
   // Recovery pending: caller must re-register via register_agent with a valid

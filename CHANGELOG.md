@@ -86,6 +86,15 @@
   path is now in single quotes inside the TOML string, as the Claude hooks' command already is. A fragment pasted
   before still breaks in such a folder: generate it again.
 
+### A revoked agent is told the way back that exists
+
+- **Fixed:** a call with a revoked agent's token said to "contact an administrator for a recovery token", or to use
+  `unregister_agent`. Neither works: a revocation without a recovery token is final, and `unregister_agent` needs the
+  agent's own token, which is refused. The refusal, `revoke_token`'s own answer for such a revoke, its descriptions,
+  SECURITY.md and the multi-machine guide now say so, and name the way that works: on the relay's machine,
+  `relay recover <name>` removes the registration (audited; its mail and tasks stay), then register again. A revoke
+  WITH a recovery token is unchanged.
+
 ### Processes that open one database at the same moment all start
 
 - **Fixed:** a daemon, stdio servers and CLI commands often open one database together, after a reboot or an upgrade,

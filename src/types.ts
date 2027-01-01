@@ -826,7 +826,7 @@ export const RotateTokenAdminSchema = z.object({
 export const RevokeTokenSchema = z.object({
   target_agent_name: z.string().min(1).describe("Name of the agent whose token to revoke."),
   revoker_name: z.string().min(1).describe("Name of the agent performing the revoke — must hold the 'admin' capability."),
-  issue_recovery: z.boolean().default(true).describe("v2.1 Phase 4b.1 v2: if true (default), issue a one-time recovery_token returned on this response (shown ONCE). Target can re-register with that token to resume as 'active'. If false, revocation is terminal — operator must unregister_agent + register_agent to recreate the row."),
+  issue_recovery: z.boolean().default(true).describe("v2.1 Phase 4b.1 v2: if true (default), issue a one-time recovery_token returned on this response (shown ONCE). Target can re-register with that token to resume as 'active'. If false, revocation is terminal — only `relay recover <name>`, run on the relay's machine (audited), frees the name for a new register_agent."),
   agent_token: AgentTokenField,
 });
 
@@ -1112,8 +1112,9 @@ export type RevokeTokenInput = z.infer<typeof RevokeTokenSchema>;
  *  - active            normal agent, token_hash set, auth via token verify
  *  - legacy_bootstrap  pre-v1.7 row (token_hash IS NULL), one-shot migration
  *                      via plain register_agent mint
- *  - revoked           terminal; admin must unregister_agent + fresh register
- *                      to re-use the name. token_hash preserved for forensics.
+ *  - revoked           terminal; only `relay recover <name>` on the relay's
+ *                      machine (audited) frees the name for a fresh register.
+ *                      token_hash preserved for forensics.
  *  - recovery_pending  admin issued a one-time recovery_token; target
  *                      re-registers with it to transition back to active
  */

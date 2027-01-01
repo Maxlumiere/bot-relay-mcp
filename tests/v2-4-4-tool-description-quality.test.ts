@@ -227,7 +227,7 @@ describe("v2.4.4 — tool description quality", () => {
       register_webhook: "sha256:6b0658cc0171525b8db84104342590aa65620df4f2a7bc5d03471bdd0aace0a5",
       report_liveness: "sha256:c61b8f3e87295bd0b76070a180b3b7fbdb5f4a19fdc7efbf07d52c67b70421ba",
       resolve_messages: "sha256:dd236cef693dbbd6beedda2c9c19ec9dff8a5c25641c879155c88a928efb0e4b",
-      revoke_token: "sha256:18664cd6e01e0f0bdd7cdaeffd5259e560a31006e4454afa894146b40289f5e2",
+      revoke_token: "sha256:95531c445626358714eb8eec1f64f0856a1ec3c80d455f43caa90ce9565601e4",
       rotate_token: "sha256:d3a9ed36a83157f59c01335df8b25978b5af23666c1b61d8ed5ad897680bfc25",
       rotate_token_admin: "sha256:c49dd62b8cab404d4df138ade5916a08a1527796b6126fd52dec7555499aa171",
       send_message: "sha256:b29d2537a0e3226b08965410b461e1fe7011f0eaecd7762f71cc6fb1beaa3849",

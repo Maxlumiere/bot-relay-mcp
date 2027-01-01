@@ -796,7 +796,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
         description:
           "Invalidate another agent's token (v2.1 Phase 4b.1 v2).\n\n" +
           "When to use: confirmed compromise, lost device, or graceful retirement of an agent name. For routine key-hygiene rotation prefer `rotate_token` / `rotate_token_admin` (those keep identity). For removing the agent entirely use `unregister_agent`.\n\n" +
-          "Behavior: transitions the target row to `auth_state='recovery_pending'` (when `issue_recovery=true`, also returns a one-time `recovery_token` the operator hands off out-of-band; the agent re-registers via `register_agent` with that token to mint a fresh agent_token) or `auth_state='revoked'` (terminal, only `unregister_agent` + `register_agent` can reuse the name). Original `token_hash` is preserved for forensic correlation; the state column, not the hash, enforces rejection. v2.6.2 R1: the per-instance vault file at `<instanceDir>/agents/<name>.token` is also scrubbed on every successful revoke (best-effort, ENOENT-safe) — the security boundary already held via the state check, but the scrub aligns the mental model so revoke_token leaves no credential on disk. Requires the `admin` capability.\n\n" +
+          "Behavior: transitions the target row to `auth_state='recovery_pending'` (when `issue_recovery=true`, also returns a one-time `recovery_token` the operator hands off out-of-band; the agent re-registers via `register_agent` with that token to mint a fresh agent_token) or `auth_state='revoked'` (terminal: only `relay recover <name>`, run on the relay's machine, frees the name, audited; then `register_agent`). Original `token_hash` is preserved for forensic correlation; the state column, not the hash, enforces rejection. v2.6.2 R1: the per-instance vault file at `<instanceDir>/agents/<name>.token` is also scrubbed on every successful revoke (best-effort, ENOENT-safe) — the security boundary already held via the state check, but the scrub aligns the mental model so revoke_token leaves no credential on disk. Requires the `admin` capability.\n\n" +
           "Returns: `{ success: true, revoked: target_agent_name, revoked_by, revoked_at: ISO, changed: boolean, auth_state_before, auth_state_after, note }`. When `issue_recovery=true` and the call actually changed state, also includes `recovery_token` (shown ONCE), `recovery_note`, and `recovery_reissued: boolean`. `changed=false` is an idempotent no-op (target was already revoked).\n\n" +
           "Errors: `CAP_DENIED` (caller missing the `admin` capability), `AUTH_FAILED` (caller not authenticated), `NOT_FOUND`, `RATE_LIMITED`.",
         inputSchema: zodToJsonSchema(RevokeTokenSchema),
@@ -1233,7 +1233,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
     // v2.1 Phase 4b.1 v2: register_agent is now quadrifurcated by auth_state.
     //   bootstrap          → no existing row, no auth required
     //   legacy_bootstrap   → Phase 2b migration path, no token required
-    //   revoked            → hard-reject; operator must unregister_agent first
+    //   revoked            → hard-reject; final: only `relay recover <name>` (on the relay's machine) frees the name
     //   recovery_pending   → require a valid recovery_token in args
     //   active             → standard re-register, valid token required
     if (toolName === "register_agent") {
@@ -1282,7 +1282,7 @@ export function createRelayServer(opts: RelayServerOptions = {}): { server: Serv
       }
       if (state === "revoked") {
         return authError(
-          `Agent "${claimedName}" is revoked. Use unregister_agent to free the name, or contact an administrator for a recovery token.`,
+          `Agent "${claimedName}" is revoked, and a revocation is final: no token or recovery token brings it back. On the relay's machine, \`relay recover ${claimedName}\` removes the registration (audited; its mail and tasks stay), then register again.`,
           ERROR_CODES.AUTH_FAILED
         );
       }
