@@ -20,9 +20,9 @@
  *   open), isInHeldNativeFamily (backup's archive check), readDriverHeader (its held-handle source).
  * - HEALTHY = the worker reported its connection open AND beats: the daemon connection's wal_autocheckpoint is 0. The
  *   worker beats every tick; no beat for `hangMs` is a HANG (review R1 A2): it is terminated, which is a death.
- * - journal_size_limit = 0 on the daemon connection (ruling 764022c2), set with wal_autocheckpoint = 0 and read back:
- *   after each WAL restart the first commit truncates the -wal to its content (an ftruncate, no sync), so the worker's
- *   SIZE trigger sees the WAL's real content. It stays 0 after a death (harmless with SQLite's own autocheckpoint).
+ * - The daemon connection sets NO journal_size_limit: the worker reads the WAL's content with wal_checkpoint(NOOP), so
+ *   nothing cuts the -wal on the daemon's main thread after a restart. The file keeps its high-water size while the
+ *   daemon runs; a clean last close still removes it.
  * - DEATH, a failed start, a hang, or a stop: wal_autocheckpoint 1000 again on the daemon connection (today's behaviour,
  *   on the loop). If that restore FAILS, the state is "unprotected" (no checkpointing anywhere), logged loudly, retried on
  *   every restart, and the health field says "none". After a death, a restart with backoff (doubling, capped), never once
@@ -39,7 +39,7 @@ import { ownerLockHeldElsewhere } from "./db-owner-lock.js";
 import { sqliteMainFileOf } from "./db-real-path.js";
 import { isOpenNative, type CompatDatabase } from "./sqlite-compat.js";
 import { shuttingDown } from "./shutdown.js";
-import type { WorkerConfig, WorkerMessage, WorkerStats } from "./checkpoint-worker-thread.js";
+import type { IdleReference, WorkerConfig, WorkerMessage, WorkerStats } from "./checkpoint-worker-thread.js";
 import { log } from "./logger.js";
 
 export type WorkerState = "off" | "refused" | "starting" | "running" | "restarting" | "unprotected" | "stopped";
@@ -70,8 +70,14 @@ export interface CheckpointWorkerOptions {
   _skipReadAtOpenForTests?: boolean;
   /** TESTS ONLY: a period trigger restored (the SPARSE row's KNOWN-BAD). */
   _periodMsForTests?: number;
-  /** TESTS ONLY: null leaves the daemon connection's journal_size_limit unset (the RATCHET row's KNOWN-BAD). */
-  _journalSizeLimitForTests?: null;
+  /** TESTS ONLY, a KNOWN-BAD: the thread reads T from the -wal FILE's size (the RATCHET row's). */
+  _sizeFromFileForTests?: boolean;
+  /** TESTS ONLY, a KNOWN-BAD: the thread's idle uses NOOP's pair read before the last checkpoint (the IDLE row's). */
+  _idleByPairForTests?: boolean;
+  /** TESTS ONLY: every NOOP read in the thread throws this code ("no-row": no row; "busy-row": SQLite's busy row) (the NOOP rows). */
+  _noopFaultForTests?: string;
+  /** TESTS ONLY: every NOOP read in the thread fails while this file exists (the DEBT rows). */
+  _noopFaultFileForTests?: string;
   /** TESTS ONLY: every stat of the -wal in the thread fails with this code (ruling 11e9fcb4 (4) rows). */
   _walStatFaultForTests?: string;
   /** TESTS ONLY: the thread's slow-PASSIVE limit in ms (ruling aa9325a7 (d); -1: every PASSIVE defers its RESTART). */
@@ -127,6 +133,11 @@ export interface CheckpointWorker {
   stopSync(): boolean;
   /** TESTS ONLY: end the worker thread abruptly (a death). */
   _killForTests(): Promise<void>;
+  /**
+   * TESTS ONLY: hold the worker's ticks (true) or let them run again (false). Resolves once the thread has taken it,
+   * between two ticks, with IDLE's saved reference (null when no worker runs or it has not opened).
+   */
+  _holdForTests(on: boolean): Promise<IdleReference | null>;
 }
 
 /** The defaults (rulings afb2520b, 764022c2): pinned by a row. */
@@ -212,13 +223,11 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
   let mainCheckpoints = true;
   /** False once a call that set it to a non-zero value FAILED: nothing then confirms that anything checkpoints. */
   let confirmed = true;
-  /** Ruling 11e9fcb4 (7): journal_size_limit = 0 is set ONCE per daemon connection; its failure is kept for why(). */
-  let limitSet = false;
-  let limitWhy: string | null = null;
   const reports: StarvationReport[] = [];
   const launched: number[] = [];
   const scheduled: number[] = [];
   const statsWaiters: Array<(s: WorkerStats | null) => void> = [];
+  const heldWaiters: Array<(r: IdleReference | null) => void> = [];
   let endWaiters: Array<() => void> = [];
   let closedFlag: Int32Array | null = null;
   /** The current worker's end (its "closed", or its exit): the ONLY place its reservation is released (ruling 11e9fcb4 (1a)). */
@@ -243,18 +252,6 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
         mainCheckpoints = false;
       }
       return false;
-    }
-  };
-  /** journal_size_limit = 0 on the daemon connection (ruling 764022c2), read back by the assignment's own answer. */
-  const sizeLimit = (): string | null => {
-    try {
-      const now = Number(daemonDb.pragma("journal_size_limit = 0", { simple: true }));
-      if (now !== 0) throw new Error(`it reads ${now}`);
-      return null;
-    } catch (err) {
-      const reason = `the daemon connection's WAL size limit could not be set to 0 (${(err as Error).message}): the -wal keeps its high-water size, so the size trigger may fire on every changed tick (more fsyncs, not less safety); the worker keeps running`;
-      log.warn(`[checkpoint-worker] ${reason}`);
-      return reason;
     }
   };
   const release = () => {
@@ -332,7 +329,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
     token = noteNativeHandleOpened(dbPath, standIn); // RESERVE before the worker can open (ruling (2))
     const sab = new SharedArrayBuffer(4);
     closedFlag = new Int32Array(sab);
-    const data: WorkerConfig = { dbPath, walPath, header, nativeBinding: binary, tickMs: cfg.tickMs, thresholdPages: cfg.thresholdPages, starveBytes: cfg.starveBytes, starveAttempts: cfg.starveAttempts, closedFlag: sab, skipReadAtOpen: opts._skipReadAtOpenForTests === true, ...(opts._periodMsForTests !== undefined ? { periodMsForTests: opts._periodMsForTests } : {}), ...(opts._walStatFaultForTests !== undefined ? { walStatFaultForTests: opts._walStatFaultForTests } : {}), ...(opts._slowPassiveMsForTests !== undefined ? { slowPassiveMsForTests: opts._slowPassiveMsForTests } : {}) };
+    const data: WorkerConfig = { dbPath, walPath, header, nativeBinding: binary, tickMs: cfg.tickMs, thresholdPages: cfg.thresholdPages, starveBytes: cfg.starveBytes, starveAttempts: cfg.starveAttempts, closedFlag: sab, skipReadAtOpen: opts._skipReadAtOpenForTests === true, ...(opts._periodMsForTests !== undefined ? { periodMsForTests: opts._periodMsForTests } : {}), ...(opts._walStatFaultForTests !== undefined ? { walStatFaultForTests: opts._walStatFaultForTests } : {}), ...(opts._slowPassiveMsForTests !== undefined ? { slowPassiveMsForTests: opts._slowPassiveMsForTests } : {}), ...(opts._noopFaultForTests !== undefined ? { noopFaultForTests: opts._noopFaultForTests } : {}), ...(opts._noopFaultFileForTests !== undefined ? { noopFaultFileForTests: opts._noopFaultFileForTests } : {}), ...(opts._sizeFromFileForTests ? { sizeFromFileForTests: true } : {}), ...(opts._idleByPairForTests ? { idleByPairForTests: true } : {}) };
     let w: Worker;
     try {
       w = new Worker(typeof url === "string" ? path.resolve(url) : fileURLToPath(url), { workerData: data });
@@ -357,6 +354,7 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
       watchdog = null;
       release(); // exactly once: "closed" or the exit, whichever comes first
       for (const s of statsWaiters.splice(0)) s(null);
+      for (const h of heldWaiters.splice(0)) h(null);
       if (stopping) return;
       died(reason);
     };
@@ -398,25 +396,23 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
       } else if (m.type === "open") {
         pragmas = m.pragmas;
         if (!autocheckpoint(0)) log.warn("[checkpoint-worker] the daemon connection keeps checkpointing on the main thread (its wal_autocheckpoint could not be set to 0)");
-        if (!limitSet && opts._journalSizeLimitForTests !== null) {
-          limitSet = true; // once per daemon connection (ruling 11e9fcb4 (7)), never again on a restart
-          limitWhy = sizeLimit();
-        }
         state = "running";
-        why = limitWhy;
+        why = null;
         backoff = cfg.backoffMs;
         log.info(`[checkpoint-worker] running: checkpoints are off the main thread (wal_autocheckpoint ${mainCheckpoints ? "unchanged" : "0"} on the daemon connection)`);
       } else if (m.type === "failed") {
         log.warn(`[checkpoint-worker] its connection could not open: ${m.why}`);
       } else if (m.type === "stats") {
         for (const s of statsWaiters.splice(0)) s(m.stats);
+      } else if (m.type === "held") {
+        for (const h of heldWaiters.splice(0)) h(m.reference);
       } else if (m.type === "starved") {
         reports.push({ at: Date.now(), unbackfilledBytes: m.unbackfilledBytes, attempts: m.attempts, restart: m.restart });
         log.warn(`[checkpoint-worker] STARVED: ${m.unbackfilledBytes} bytes of WAL stayed unbackfilled across ${m.attempts} checkpoints (a reader pins them); RESTART checkpoint: ${m.restart}. It does not wait for a lock, but a daemon write waits while it syncs.`);
       } else if (m.type === "error") {
         log.warn(`[checkpoint-worker] ${m.why}`);
       } else if (m.type === "lock-held") {
-        log.warn(`[checkpoint-worker] the checkpoint lock is held elsewhere: ${m.skips} checkpoints in a row skipped busy past the size threshold (another process checkpoints or restarts this WAL). Not starvation; retried every tick.`);
+        log.warn(`[checkpoint-worker] the checkpoint lock is held elsewhere: ${m.skips} checkpoints in a row skipped busy, each attempted past the size threshold or with the WAL's content unknown (another process checkpoints or restarts this WAL). Not starvation; retried every tick.`);
       } else if (m.type === "closed") {
         const s = m.stats;
         // Ruling df893e97: the count bar reads this line (the worker's own count of checkpoints that emptied the WAL).
@@ -568,6 +564,12 @@ export function startCheckpointWorker(daemonDb: CompatDatabase, opts: Checkpoint
       _killForTests: async () => {
         if (worker !== null) await worker.terminate();
       },
+      _holdForTests: (on: boolean) =>
+        new Promise((resolve) => {
+          if (worker === null) return resolve(null);
+          heldWaiters.push(resolve);
+          worker.postMessage({ type: "hold", on });
+        }),
     };
   }
 }

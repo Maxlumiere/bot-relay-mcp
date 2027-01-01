@@ -34,6 +34,9 @@ import {
   frameBand,
   labelEvents,
   mainThreadVerdict,
+  walCutVerdict,
+  startCutLine,
+  twoStarts,
   workerEmptiedFromLog,
   cadenceReasons,
   checkpointOwed,
@@ -389,11 +392,11 @@ describe("a checkpoint still OWED at a window's end (ruling 60f7cb65; pure; alwa
   it("past the threshold and all written back: not owed", () => {
     expect(checkpointOwed(at(1052, 1052), 1000)).toBe(false);
   });
-  it("the threshold is the worker's own: the FILE's size (a restarted WAL keeps it), in the database's pages", () => {
-    expect(checkpointOwed(at(7, 0, 1052), 1000), "a restarted WAL, its file still long").toBe(true);
-    expect(checkpointOwed({ walBytes: 1000 * PAGE - 1, shm: shm(999, 0) }, 1000), "one byte short").toBe(false);
-    expect(checkpointOwed({ walBytes: 1000 * PAGE, shm: shm(999, 0) }, 1000), "exactly there").toBe(true);
-    expect(checkpointOwed({ walBytes: 1000 * PAGE, shm: shm(60, 0, 65_536) }, 1000), "64 KiB pages: not there yet").toBe(false);
+  it("the threshold is the worker's own: the WAL's CONTENT in frames (mxFrame), not the -wal file, which keeps its high water (the log's cut)", () => {
+    expect(checkpointOwed(at(7, 0, 1052), 1000), "a restarted WAL, its file still long: 7 frames, not owed").toBe(false);
+    expect(checkpointOwed({ walBytes: wal(1052), shm: shm(999, 0) }, 1000), "one frame short").toBe(false);
+    expect(checkpointOwed({ walBytes: wal(1052), shm: shm(1000, 0) }, 1000), "exactly there").toBe(true);
+    expect(checkpointOwed({ walBytes: wal(1052, 65_536), shm: shm(60, 0, 65_536) }, 1000), "64 KiB pages, 60 frames: not there yet").toBe(false);
   });
   it("a -shm too short to read while the WAL is there is an INSTRUMENT FAULT, never \"nothing owed\"; no WAL owes nothing", () => {
     expect(() => checkpointOwed({ walBytes: wal(1052), shm: Buffer.alloc(0) }, 1000)).toThrow(/INSTRUMENT FAULT/);
@@ -500,6 +503,29 @@ describe("review R1 (#546) A1/A2: the trace analysis fails CLOSED (pure; always 
   const good = () => [frame("10.000000"), page("10.000100"), EXIT];
   const WIN = [{ name: "w", from: 9, to: 11 }];
   const run = (lines: string[], stop = "exit 0") => analyzeTrace(lines, R, WIN, stop, DBF);
+  it("THE LOG'S CUT: an ftruncate of the -wal is collected with its thread; one of the database file is not a -wal cut", () => {
+    const cut = (tid: number, t: string, file: string, len: number, fd = 5) => `${tid}  ${t} ftruncate(${fd}<${file}>, ${len}) = 0`;
+    const r = run([frame("10.000000"), page("10.000100"), cut(100, "10.200000", `${DBF}-wal`, 12392), cut(200, "10.300000", `${DBF}-wal`, 0), cut(100, "10.400000", DBF, 8192, 6), EXIT]);
+    expect(r.walCuts).toEqual([{ tid: 100, t: 10.2, len: 12392 }, { tid: 200, t: 10.3, len: 0 }]);
+    expect(walCutVerdict(r.walCuts, 100, 10.0), "ready at 10.0: the main thread's cut at 10.2 comes after it").toHaveLength(1);
+  });
+  it("THE LOG'S CUT: only an ftruncate that SUCCEEDED is a cut: a failed one is not; an unfinished one counts by its resumption's result", () => {
+    const W_ = `${DBF}-wal`;
+    const r = run([
+      frame("10.000000"), page("10.000100"),
+      `100  10.200000 ftruncate(5<${W_}>, 0) = -1 EINVAL (Invalid argument)`,
+      `100  10.300000 ftruncate(5<${W_}>, 0 <unfinished ...>`,
+      `100  10.310000 <... ftruncate resumed>) = 0`,
+      `100  10.400000 ftruncate(5<${W_}>, 8192 <unfinished ...>`,
+      `100  10.410000 <... ftruncate resumed>) = -1 EIO (Input/output error)`,
+      EXIT,
+    ]);
+    expect(r.walCuts).toEqual([{ tid: 100, t: 10.3, len: 0 }]);
+  });
+  it("THE LOG'S CUT: an ftruncate goes through the descriptor bookkeeping: a descriptor that named the -wal and now names another file is an instrument fault", () => {
+    const lines = [frame("10.000000"), page("10.000100"), `100  10.200000 ftruncate(5<${DBF}-wal.old>, 0) = 0`, EXIT];
+    expect(() => run(lines)).toThrow(/INSTRUMENT FAULT.*fd 5 named .*relay\.db-wal, then .*relay\.db-wal\.old/);
+  });
 
   it("CONTROL: a complete trace of one commit counts it", () => {
     expect(run(good()).counts.w.commits).toBe(1);
@@ -607,10 +633,11 @@ const needInstrument = () => {
   const why = straceUnavailable();
   if (why !== null) throw new Error(`COUNT BAR NOT RUN: ${why}. RELAY_FSYNC_COUNT=1 requires the instrument; the bar never passes unmeasured.`);
 };
-/** Each window's counts, then each window's answers (ruling b5f4bad1 (a) 0: a red bar names the statuses). */
-const report = (r: Pick<LiveRun, "counts" | "answers">) => {
+/** Each window's counts, each window's answers (ruling b5f4bad1 (a) 0: a red bar names the statuses), the start's cuts. */
+const report = (r: Pick<LiveRun, "counts" | "answers" | "walCuts" | "mainTid" | "readyAt">) => {
   for (const [name, c] of Object.entries(r.counts)) console.log(countLine(name, c));
   for (const [name, a] of Object.entries(r.answers)) console.log(answerLine(name, a));
+  console.log(`FSYNC-COUNT ${startCutLine(r.walCuts, r.mainTid, r.readyAt)}`);
 };
 /**
  * A judged run's five rules: every answer HTTP 200 with its save confirmed (first, so a refused call is named before
@@ -622,6 +649,7 @@ const judged = (r: LiveRun, workloads: readonly Workload[] = WORKLOADS): string[
   ...countVerdict(r.counts, baseline()),
   ...cadenceVerdict(r.counts, r.windowSecs),
   ...mainThreadVerdict(r.counts, r.workerEmptied, r.mainTid),
+  ...walCutVerdict(r.walCuts, r.mainTid, r.readyAt),
   ...barrierVerdict(r.counts, r.windowSecs, workloads),
 ];
 /** A known-bad row's precondition: its workloads ran in full (a refused call would change the counts it is judged by). */
@@ -629,6 +657,35 @@ const allAnswered = (r: LiveRun) => expect(answerVerdict(r.answers), "every answ
 const LIVE_TIMEOUT = 180_000;
 /** The hold on each fsync: a checkpoint does two, and must end well inside the worker's 10 s hang limit. */
 const FSYNC_DELAY_MS = 1_500;
+
+describe("THE LOG'S CUT: the -wal's ftruncate, by thread (walCutVerdict)", () => {
+  // The daemon reported ready at 10.0 (the trace's clock).
+  const READY = 10.0;
+  it("no cut, or cuts only on other threads: nothing; a cut on the main thread after ready is named", () => {
+    expect(walCutVerdict([], 4321, READY)).toEqual([]);
+    expect(walCutVerdict([{ tid: 4400, t: 10.5, len: 0 }], 4321, READY), "a worker thread's cut").toEqual([]);
+    expect(walCutVerdict([{ tid: 4321, t: 10.5, len: 12392 }], 4321, READY).join()).toMatch(/1 ftruncate\(s\) of the -wal on the MAIN thread \(thread 4321\) after the daemon was ready, must be 0/);
+    expect(() => walCutVerdict([], null, READY)).toThrow(/INSTRUMENT FAULT.*main thread/);
+  });
+  it("the start's own cut (ruling 5ca9ef12): one to 0 bytes before ready is nothing, and its line says so", () => {
+    const one = [{ tid: 4321, t: 9.5, len: 0 }];
+    expect(walCutVerdict(one, 4321, READY)).toEqual([]);
+    expect(startCutLine(one, 4321, READY)).toBe("start: 1 cut to 0 bytes");
+    expect(startCutLine([], 4321, READY)).toBe("start: 0 cuts");
+  });
+  it("KNOWN-BAD: the same cut to 0 bytes AFTER ready is red", () => {
+    expect(walCutVerdict([{ tid: 4321, t: 10.0, len: 0 }], 4321, READY).join()).toMatch(/1 ftruncate\(s\) of the -wal on the MAIN thread \(thread 4321\) after the daemon was ready, must be 0: the first at 10\.000000 to 0 bytes/);
+  });
+  it("KNOWN-BAD: two cuts before ready are red", () => {
+    expect(walCutVerdict([{ tid: 4321, t: 9.2, len: 0 }, { tid: 4321, t: 9.6, len: 0 }], 4321, READY).join()).toMatch(/2 ftruncate\(s\) of the -wal on the MAIN thread \(thread 4321\) before the daemon was ready, at most 1/);
+  });
+  it("KNOWN-BAD: one cut before ready to 12392 bytes is red", () => {
+    expect(walCutVerdict([{ tid: 4321, t: 9.5, len: 12392 }], 4321, READY).join()).toMatch(/before the daemon was ready, at 9\.500000 to 12392 bytes: the header stamp's cuts to 0 bytes/);
+  });
+  it("a worker thread's cut, before or after ready, is nothing", () => {
+    expect(walCutVerdict([{ tid: 4400, t: 9.5, len: 12392 }, { tid: 4400, t: 10.5, len: 0 }], 4321, READY)).toEqual([]);
+  });
+});
 
 describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)", () => {
   it.runIf(MEASURE)("COUNT BAR MEASURE: one FSYNC-COUNT line per workload (baseline runs; judges nothing)", async () => {
@@ -715,6 +772,17 @@ describe.runIf(LIVE || MEASURE)("COUNT BAR (Linux, strace; RELAY_FSYNC_COUNT=1)"
     expect(r.idleCounts, "the start-up's own writes are over before the first window").toEqual(emptyCounts());
     const reasons = judged(r, HELD_WORKLOADS);
     expect(reasons, reasons.join("\n")).toEqual([]);
+  }, LIVE_TIMEOUT);
+
+  it.runIf(LIVE)("COUNT BAR START CUT: one folder, two starts: the first cuts the -wal once, to 0 bytes, before it is ready; the second not at all (ruling 5ca9ef12)", async () => {
+    needInstrument();
+    const [first, second] = await twoStarts();
+    const line = (r: LiveRun) => `${startCutLine(r.walCuts, r.mainTid, r.readyAt)}; every cut: ${JSON.stringify(r.walCuts)}; main thread ${r.mainTid}; ready at ${r.readyAt.toFixed(6)}`;
+    console.log(`FSYNC-COUNT start cut: first ${line(first)}\nFSYNC-COUNT start cut: second ${line(second)}`);
+    expect(startCutLine(first.walCuts, first.mainTid, first.readyAt), `the FIRST start (a new database): ${line(first)}`).toBe("start: 1 cut to 0 bytes");
+    expect(walCutVerdict(first.walCuts, first.mainTid, first.readyAt), line(first)).toEqual([]);
+    expect(startCutLine(second.walCuts, second.mainTid, second.readyAt), `the SECOND start (the same database, stamped): ${line(second)}`).toBe("start: 0 cuts");
+    expect(walCutVerdict(second.walCuts, second.mainTid, second.readyAt), line(second)).toEqual([]);
   }, LIVE_TIMEOUT);
 
   it.runIf(LIVE)("COUNT BAR ANTI-SPIN KNOWN-GOOD: over 5 s idle right after boot, at most ONE barrier sync, in the first 3 s, none on main (ruling 1a9ce28a)", async () => {

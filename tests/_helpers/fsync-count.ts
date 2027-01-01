@@ -64,7 +64,7 @@ const CALLS = new Set(["fsync", "fdatasync", "write", "pwrite64", "pwritev", "pw
 /** Calls that change which file a path names: one on a database file during a run is an INSTRUMENT FAULT. */
 const IDENTITY_CALLS = new Set(["rename", "renameat", "renameat2", "unlink", "unlinkat"]);
 /** What strace traces: the counted calls, the identity calls, and close (a descriptor's lifetime). */
-export const TRACED_CALLS: readonly string[] = [...CALLS, ...IDENTITY_CALLS, "close", "openat"];
+export const TRACED_CALLS: readonly string[] = [...CALLS, ...IDENTITY_CALLS, "close", "openat", "ftruncate"];
 const SYNCS = new Set(["fsync", "fdatasync", "sync_file_range"]);
 export const WAL_FRAME_HEADER = 24;
 export const WAL_HEADER = 32;
@@ -171,10 +171,9 @@ export function walHeaderPageSize(head: Buffer | undefined): number | null {
 }
 
 /**
- * Ruling a0db6719 rule 1: the -wal's size before each event, read from the trace as the worker measures it. The worker
- * stats the FILE; with journal_size_limit = 0 the first commit after a WAL header write cuts the file to the frames
- * written since (READ, wal.c sqlite3WalFrames), so the size is the furthest end of a WAL write since the last header
- * write. Null before any header write, and after a WAL write whose offset the trace does not give (until the next
+ * Ruling a0db6719 rule 1: the WAL's size before each event, read from the trace as the worker measures it: its CONTENT
+ * (the worker reads it with wal_checkpoint(NOOP), the log's cut), the furthest end of a WAL write since the last header
+ * write. Not the file: with no journal_size_limit the -wal keeps its high-water size. Null before any header write, and after a WAL write whose offset the trace does not give (until the next
  * header): the size is then unknown, never guessed.
  */
 export function walSizes(events: readonly FsEvent[], labels: readonly Label[]): Array<WalSize | null> {
@@ -588,7 +587,7 @@ export interface WalReading {
 }
 /**
  * Is a checkpoint still OWED (ruling 60f7cb65)? The WAL holds at least the worker's threshold, by the worker's own
- * measure (the FILE's size, in pages), and not every frame is written back. SQLite moves nBackfill only AFTER the
+ * measure (the WAL's CONTENT, the wal-index's mxFrame, in frames: the log's cut), and not every frame is written back. SQLite moves nBackfill only AFTER the
  * database's fsync returned (walCheckpoint), so "not owed" means that fsync, the event a window counts, has happened.
  * READ in the bundled SQLite's wal.c: the wal-index opens with two 48-byte headers (the page size, u16, at 14, where 1
  * means 65536; mxFrame, u32, at 16), then nBackfill (u32, at 96), all in the machine's own byte order.
@@ -598,9 +597,8 @@ export function checkpointOwed(r: WalReading, thresholdPages: number = CHECKPOIN
   if (r.shm.length < 100) throw new Error(`INSTRUMENT FAULT (fsync-count): the -wal holds ${r.walBytes} bytes but the -shm only ${r.shm.length}: whether a checkpoint is owed cannot be read`);
   const le = os.endianness() === "LE";
   const u32 = (at: number) => (le ? r.shm.readUInt32LE(at) : r.shm.readUInt32BE(at));
-  const sz = le ? r.shm.readUInt16LE(14) : r.shm.readUInt16BE(14);
-  const pageSize = sz === 1 ? 65_536 : sz;
-  return r.walBytes >= thresholdPages * pageSize && u32(96) < u32(16);
+  // The log's cut: the CONTENT (the wal-index's mxFrame, offset 16), not the -wal file's size, which keeps its high water.
+  return u32(16) >= thresholdPages && u32(96) < u32(16);
 }
 /** Plain reads of the two files; an absent one reads as empty. */
 export function readWal(dbPath: string): WalReading {
@@ -669,6 +667,50 @@ export interface LiveRun {
   daemonStderr: string;
   /** Each workload window's answers (ruling b5f4bad1 (a) 0): judged by answerVerdict. */
   answers: Record<string, AnswerTally>;
+  /** The log's cut: every ftruncate of the database's -wal, with its thread and time (judged by walCutVerdict). */
+  walCuts: WalCut[];
+  /**
+   * The moment right after the daemon reported ready, in seconds since the epoch: Date.now() / 1000, the wall clock,
+   * which is the clock strace's -ttt stamps its lines with.
+   */
+  readyAt: number;
+}
+/** One ftruncate of the database's -wal in the trace. */
+export interface WalCut {
+  tid: number;
+  t: number;
+  /** The length it cut the file to. */
+  len: number;
+}
+/**
+ * THE LOG'S CUT (ruling c2cbd37e): no ftruncate of the -wal on the daemon's MAIN thread. With journal_size_limit = 0
+ * the first commit after each WAL restart cut the -wal there (REPORTED: 384 ms on a CI runner, job 162839609511).
+ * From `readyAt` (right after the daemon reported ready) to the end of the trace, the stop included: none, whatever its
+ * length. Before it, at most ONE, to 0 bytes (ruling 5ca9ef12): a new or unstamped database's header stamp checkpoints
+ * with TRUNCATE once, in the init, before the relay listens (src/db-header.ts stampNativeHeader).
+ */
+export function walCutVerdict(cuts: readonly WalCut[], mainTid: number | null, readyAt: number): string[] {
+  if (mainTid === null) throw new Error("INSTRUMENT FAULT (fsync-count): the daemon's main thread id could not be read, so no -wal cut can be named as the main thread's");
+  const main = cuts.filter((c) => c.tid === mainTid);
+  const start = main.filter((c) => c.t < readyAt);
+  const after = main.filter((c) => c.t >= readyAt);
+  const out: string[] = [];
+  if (after.length > 0) {
+    out.push(`${after.length} ftruncate(s) of the -wal on the MAIN thread (thread ${mainTid}) after the daemon was ready, must be 0: the first at ${after[0]!.t.toFixed(6)} to ${after[0]!.len} bytes`);
+  }
+  if (start.length > 1) {
+    out.push(`${start.length} ftruncate(s) of the -wal on the MAIN thread (thread ${mainTid}) before the daemon was ready, at most 1 (the header stamp's): ${start.map((c) => `at ${c.t.toFixed(6)} to ${c.len} bytes`).join("; ")}`);
+  }
+  for (const c of start.filter((x) => x.len !== 0)) {
+    out.push(`an ftruncate of the -wal on the MAIN thread (thread ${mainTid}) before the daemon was ready, at ${c.t.toFixed(6)} to ${c.len} bytes: the header stamp's cuts to 0 bytes`);
+  }
+  return out;
+}
+
+/** The start's own cuts of a run, for its line: "start: 1 cut to 0 bytes", "start: 0 cuts". */
+export function startCutLine(cuts: readonly WalCut[], mainTid: number | null, readyAt: number): string {
+  const start = cuts.filter((c) => c.tid === mainTid && c.t < readyAt);
+  return start.length === 0 ? "start: 0 cuts" : `start: ${start.length} cut${start.length > 1 ? "s" : ""} to ${start.map((c) => c.len).join(", ")} bytes`;
 }
 
 /** The distinct `-wal` paths written under `root` in a strace stream (writes only: any write call names it). */
@@ -742,6 +784,8 @@ async function liveRunIn(root: string, opts: LiveRunOptions): Promise<LiveRun> {
     env,
     wrapper: { program: "strace", args: ["-f", "-q", "-ttt", "-y", "-xx", "-s", "32", "--kill-on-exit", "-e", `trace=${TRACED_CALLS.join(",")}`, ...inject, "-o", trace] },
   });
+  // The wall clock, as strace -ttt stamps its lines: everything before this moment belongs to the daemon's start.
+  const readyAt = Date.now() / 1000;
   // Ruling b5f4bad1 (a) 0: every answer is looked at, its status and whether it says SAVE_NOT_CONFIRMED, counted in the
   // window it belongs to. A call with no answer at all (a timeout, a reset) is counted by its error's name.
   const answers: Record<string, AnswerTally> = {};
@@ -819,7 +863,23 @@ async function liveRunIn(root: string, opts: LiveRunOptions): Promise<LiveRun> {
   const lines = fs.readFileSync(trace, "utf8").split("\n");
   const analysed = analyzeTrace(lines, fs.realpathSync(root), windows, stop, dbPath, mainTid ?? undefined);
   const windowSecs = Object.fromEntries(windows.filter((w) => w.name !== "(idle)").map((w) => [w.name, w.to - w.from]));
-  return { ...analysed, stop, mainTid, workerEmptied: workerEmptiedFromLog(d.stderr()), windowSecs, windowsAt: windows, daemonStderr: d.stderr(), answers };
+  return { ...analysed, stop, mainTid, workerEmptied: workerEmptiedFromLog(d.stderr()), windowSecs, windowsAt: windows, daemonStderr: d.stderr(), answers, readyAt };
+}
+
+/**
+ * THE START'S OWN CUT, live (ruling 5ca9ef12 c): one folder, the daemon started twice under strace, each idle for a
+ * moment after it is ready and then stopped as every run is. The first start meets a new database (stamped, so cut
+ * once); the second meets it stamped.
+ */
+export async function twoStarts(idleMs = 1_000): Promise<[LiveRun, LiveRun]> {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "fsync-count-"));
+  try {
+    const first = await liveRunIn(root, { bootIdleMs: idleMs });
+    const second = await liveRunIn(root, { bootIdleMs: idleMs });
+    return [first, second];
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 }
 
 /** A workload's window on the trace's clock (seconds since the epoch). */
@@ -833,7 +893,7 @@ export interface TraceWindow {
  * The trace → each window's counts. Pure (a row feeds it lines). `stop` is how the traced daemon ended (liveRun's
  * reading); `configured` is RELAY_DB_PATH, named in a fault only.
  */
-export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid" | "workerEmptied" | "windowSecs" | "windowsAt" | "daemonStderr" | "answers"> {
+export function analyzeTrace(lines: readonly string[], root: string, windows: readonly TraceWindow[], stop: string, configured = "", mainTid?: number): Omit<LiveRun, "stop" | "mainTid" | "workerEmptied" | "windowSecs" | "windowsAt" | "daemonStderr" | "answers" | "readyAt"> {
   const fault = (why: string): never => {
     throw new Error(`INSTRUMENT FAULT (fsync-count): ${why}`);
   };
@@ -876,7 +936,7 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
   const notTheBarrier = (why: string): never => {
     throw new Error(`BARRIER IDENTITY (fsync-count): ${why}`);
   };
-  const pending = new Map<string, { call: string; path: string; ev?: FsEvent; readOnly?: boolean }>();
+  const pending = new Map<string, { call: string; path: string; ev?: FsEvent; readOnly?: boolean; cut?: WalCut }>();
   const opened = (fd: string, p: string, readOnly: boolean) => {
     fds.set(fd, p);
     barrierFds.delete(fd);
@@ -891,6 +951,7 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
   const spanTo = Math.max(...windows.map((w) => w.to));
   const inSpan = (t: number) => t >= spanFrom && t <= spanTo;
   const events: FsEvent[] = [];
+  const walCuts: WalCut[] = [];
   for (const raw of lines) {
     const line = raw.trimEnd();
     if (!line) continue;
@@ -909,6 +970,11 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
       if (!r || r[1] !== p.call) ambiguous(line);
       if (p.call === "openat" && Number(r![2]) < 0) {
         pending.delete(tid); // a failed open (e.g. the barrier finding no -wal) names no descriptor
+        continue;
+      }
+      if (p.call === "ftruncate") {
+        if (Number(r![2]) === 0) walCuts.push(p.cut!); // only a cut that succeeded counts
+        pending.delete(tid);
         continue;
       }
       if (Number(r![2]) < 0) fault(`a failed ${p.call} on ${p.path}: ${line.slice(0, 200)}`);
@@ -943,6 +1009,30 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
       continue;
     }
     const fdm = /^(\d+)<(.*?)>/.exec(args);
+    if (name === "ftruncate") {
+      // The log's cut: an ftruncate of the -wal, with its thread; its length is the second argument. It goes through the
+      // same descriptor bookkeeping as the counted calls. Only one that SUCCEEDED is a cut: a failed one cut nothing, and
+      // an unfinished one is judged by its resumption's result.
+      const ft = /^(\d+)<(.*?)>, (\d+)/.exec(args);
+      if (!ft) {
+        if (mentions(line)) ambiguous(line);
+        continue;
+      }
+      const p = decodeStracePath(ft[2]);
+      const known = fds.get(ft[1]);
+      if (known !== undefined && known !== p && inSpan(Number(head[2]))) fault(`fd ${ft[1]} named ${known}, then ${p}, with no close between (a rename or an fd transition; review R1 A1)`);
+      if (family.has(p)) fds.set(ft[1], p);
+      if (relayFile(p, dbFile) !== "wal") continue;
+      const cut: WalCut = { tid: Number(tid), t: Number(head[2]), len: Number(ft[3]) };
+      if (/ <unfinished \.\.\.>$/.test(args)) {
+        pending.set(tid, { call: "ftruncate", path: p, cut });
+        continue;
+      }
+      const ret = /\) = (-?\d+)(?: .*)?$/.exec(args);
+      if (!ret) ambiguous(line);
+      if (Number(ret![1]) === 0) walCuts.push(cut);
+      continue;
+    }
     if (name === "close") {
       if (fdm) {
         fds.delete(fdm[1]);
@@ -985,6 +1075,6 @@ export function analyzeTrace(lines: readonly string[], root: string, windows: re
     if (w.name === "(idle)") idleCounts = c;
     else counts[w.name] = c;
   }
-  return { counts, straceLines: lines.length, idleCounts, dbFile, labelled: events.map((e, i) => ({ e, label: labels[i] })) };
+  return { counts, straceLines: lines.length, idleCounts, dbFile, labelled: events.map((e, i) => ({ e, label: labels[i] })), walCuts };
 }
 

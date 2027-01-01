@@ -16,19 +16,27 @@
  *   SQLite ("identity") and WAITS for "go", sent only once the controller has proved this process maps exactly one
  *   better-sqlite3 and that it is the daemon's. Only then is the database opened.
  * - THE TICK (review R1 A1; ruling 11e9fcb4 (4), (5)):
- *   - IDLE: when the -wal file's size and mtime are unchanged since the last checkpoint THAT RAN, nothing is run at all
- *     (no PASSIVE, so no sync). After a busy skip or an error the next tick retries. At start the last checkpoint is
- *     "never", so a WAL already past T is checkpointed on the first tick. A stat opens no descriptor, so INV-DB-01's
- *     fs-open rule holds. A stat that fails with anything but ENOENT is reported (once per code per 10 min) and read
- *     as changed and past T.
- *   - Otherwise a PASSIVE checkpoint when the -wal file holds at least `thresholdPages` (T, default 1000: SQLite's own
- *     autocheckpoint cadence) pages: SIZE ONLY, never a period (ruling 764022c2). Each checkpoint that empties the WAL
+ *   - EACH TICK reads the -wal's stat FIRST (its mtime: a stat opens no descriptor, so INV-DB-01's fs-open rule holds),
+ *     THEN the WAL's content with NOOP_CHECKPOINT (`log`: the frames since the WAL last started again), so a write
+ *     between the two shows on the next tick. The FILE's size is not the content: with no journal_size_limit the -wal
+ *     keeps its high-water size, and nothing on the daemon's main thread cuts it.
+ *   - IDLE (ruling 2cb41620): when the mtime of the stat taken BEFORE the last checkpoint THAT RAN is unchanged, AND
+ *     NOOP's log equals the log in that checkpoint's OWN row, AND NOOP's `checkpointed` is no smaller than that row's,
+ *     no PASSIVE runs (so no sync from one); a RESTART that is owed may still run. The floor, never an equal pair: the
+ *     worker's own PASSIVE may raise `checkpointed`, and a new generation of the WAL starts it at 0 (a restart that
+ *     refilled the log to the same count within the same mtime). After a busy skip or an error the next tick retries.
+ *     At start the last checkpoint is "never", so a WAL already past T is checkpointed on the first tick.
+ *   - UNKNOWN: a stat that fails with anything but ENOENT, a NOOP that throws, or a NOOP with no row: reported (once
+ *     per code per 10 min) and read as changed and past T. BUSY, thrown or answered as a row (a wal-index recovery
+ *     elsewhere), is unknown and not reported. An unknown tick creates no RESTART debt, but keeps one already owed when
+ *     its PASSIVE's own row still says all is written back and the size is over the limit (ruling 2cb41620). A log of -1
+ *     in a row that is not busy (not in WAL mode) is an empty WAL.
+ *   - Otherwise a PASSIVE checkpoint when the WAL holds at least `thresholdPages` (T, default 1000: SQLite's own
+ *     autocheckpoint cadence) frames: SIZE ONLY, never a period (ruling 764022c2). Each checkpoint that empties the WAL
  *     lets the next writer RESTART it, and that restart's header sync runs on the writer's thread, the daemon's MAIN
  *     thread; a size trigger keeps those at most 1 per T frames, on dense and sparse loads alike, and a quiet relay's
  *     small WAL just stays put (durability never depends on a checkpoint: the barrier syncs the -wal, and the close
- *     still truncates it). The size is TRUE because the daemon connection runs journal_size_limit = 0 (the controller
- *     sets it): the first commit after a restart truncates the -wal to its content, so the file never keeps an old
- *     high-water size.
+ *     still truncates it).
  *   - BUSY is a SKIP, whether SQLite raises it or the PRAGMA reports it (its `busy` column): never an error and never
  *     starvation (ruling afb2520b (1)).
  * - THE RESTART (ruling a0db6719): a WRITER starts the WAL again from its beginning only when it finds every frame
@@ -40,8 +48,8 @@
  *   wal_checkpoint(RESTART) at once, with busy_timeout 0. The RESTART does not start the WAL again itself: it lets the
  *   NEXT writer do that.
  *   - BUSY (a reader still on the WAL, or a held write lock) is a skip, counted on its own and never starvation. The debt
- *     stays, and is tried again on the next tick whose -wal is unchanged (an unchanged file needs no other size check).
- *   - A tick that sees the -wal changed and below T clears the debt (ruling aa9325a7 (b)): the WAL it was owed for has
+ *     stays, and is tried again on the next idle tick.
+ *   - A tick that sees the WAL changed and below T clears the debt (ruling aa9325a7 (b)): the WAL it was owed for has
  *     gone. A later PASSIVE decides it again.
  *   - A SLOW DISK (ruling aa9325a7 (c), (d)): when the PASSIVE itself took over `SLOW_PASSIVE_MS` (1000 ms), no RESTART
  *     on that tick; the debt stays and is counted (restartsDeferred), and the next unchanged tick runs it with nothing
@@ -93,6 +101,14 @@ export interface WorkerConfig {
   walStatFaultForTests?: string;
   /** TESTS ONLY: a PASSIVE that took longer than this many ms defers its RESTART (default SLOW_PASSIVE_MS; -1: every one). */
   slowPassiveMsForTests?: number;
+  /** TESTS ONLY: every NOOP read throws this code ("no-row": it returns no row; "busy-row": it answers the row SQLite gives when busy) (the NOOP rows). */
+  noopFaultForTests?: string;
+  /** TESTS ONLY: every NOOP read throws SQLITE_IOERR while this file exists (the DEBT rows toggle it mid-run). */
+  noopFaultFileForTests?: string;
+  /** TESTS ONLY, a KNOWN-BAD: T read from the -wal FILE's size, the trigger before NOOP (the RATCHET row's KNOWN-BAD). */
+  sizeFromFileForTests?: boolean;
+  /** TESTS ONLY, a KNOWN-BAD: idle by NOOP's (log, checkpointed) pair read BEFORE the last checkpoint (the IDLE row's). */
+  idleByPairForTests?: boolean;
 }
 /** The -wal's state as a tick reads it: `unknown` when its stat failed with anything but ENOENT. */
 interface WalState {
@@ -109,10 +125,18 @@ export type WorkerMessage =
   | { type: "stats"; stats: WorkerStats }
   | { type: "starved"; unbackfilledBytes: number; attempts: number; restart: "done" | "busy" | string }
   | { type: "error"; why: string }
-  /** `skips` busy skips in a row past T: the checkpoint lock is held elsewhere (rate-limited; not starvation). */
+  /** `skips` busy skips in a row, each past T or on an unknown tick: the checkpoint lock is held elsewhere (rate-limited; not starvation). */
   | { type: "lock-held"; skips: number }
   | { type: "closed"; stats: WorkerStats }
+  /** TESTS ONLY: the answer to a hold: ticks are held (or run again), and IDLE's saved reference (null before the open). */
+  | { type: "held"; on: boolean; reference: IdleReference | null }
   | { type: "close-failed"; why: string };
+/** IDLE's reference: the mtime of the stat taken BEFORE the last checkpoint that ran, and that checkpoint's own row. */
+export interface IdleReference {
+  mtime: bigint;
+  log: number;
+  checkpointed: number;
+}
 export interface WorkerStats {
   ticks: number;
   /** Ticks that ran nothing because the WAL had not changed since the last checkpoint. */
@@ -160,6 +184,12 @@ type Row = { busy: number; log: number; checkpointed: number };
 export const REPORT_WINDOW_MS = 10 * 60_000;
 /** Ruling aa9325a7 (c): a PASSIVE that took longer than this defers the RESTART it owes to the next unchanged tick. */
 export const SLOW_PASSIVE_MS = 1_000;
+/**
+ * The checkpoint mode that only READS the WAL's counts (SQLite 3.51 and later) and checkpoints nothing. ONE constant: an
+ * unknown word in wal_checkpoint(...) is silently a PASSIVE, so a misspelling, or an SQLite without NOOP, would checkpoint
+ * on every tick (a premise row pins it on the binary the worker loads).
+ */
+export const NOOP_CHECKPOINT = "wal_checkpoint(NOOP)";
 
 function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
   const post = (m: WorkerMessage) => port.postMessage(m);
@@ -185,10 +215,17 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
     port.close();
     return;
   }
-  let running: { stop: () => void } | null = null;
+  let running: { stop: () => void; reference: () => IdleReference } | null = null;
   let stopped = false;
+  /** TESTS ONLY: while set, a tick sends its heartbeat and runs nothing else (not counted as a tick). */
+  let held = false;
   port.on("message", (m: unknown) => {
     if (m === "stats") post({ type: "stats", stats: { ...stats } });
+    else if (typeof m === "object" && m !== null && (m as { type?: unknown }).type === "hold") {
+      // Handled between two ticks (this thread runs one at a time): once the answer is out, no tick is in flight.
+      held = (m as { on?: unknown }).on === true;
+      post({ type: "held", on: held, reference: running === null ? null : running.reference() });
+    }
     else if (m === "go" && running === null && !stopped) running = open();
     else if (m === "stop" && !stopped) {
       stopped = true;
@@ -201,7 +238,7 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
   post({ type: "identity", sourceId });
 
   /** The database connection, its pragmas, the read at open, and the tick. Null when the open failed (reported). */
-  function open(): { stop: () => void } | null {
+  function open(): { stop: () => void; reference: () => IdleReference } | null {
     let db: ReturnType<typeof openNativeDb>;
     try {
       db = openNativeDb(cfg.dbPath, { fileMustExist: true, timeout: 0, ...(cfg.nativeBinding ? { nativeBinding: cfg.nativeBinding } : {}) }, cfg.header);
@@ -248,10 +285,37 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
         return { size: Number.POSITIVE_INFINITY, mtime: -2n, unknown: true };
       }
     };
-    const threshold = cfg.thresholdPages * pageSize;
-    // At START the last checkpoint is "never" (mtime -1n, ruling 11e9fcb4 (5)): a WAL already past T is checkpointed on
-    // the first tick. An absent -wal reads the same (size 0, mtime -1n): nothing to do.
-    let last: { at: number } & WalState = { at: Date.now(), size: 0, mtime: -1n, unknown: false };
+    /**
+     * The WAL's content by NOOP_CHECKPOINT: `log`, the frames since the WAL last started again, and `checkpointed`.
+     * Null = unknown. BUSY (a wal-index recovery elsewhere), whether SQLite throws it or answers it as a ROW ({busy: 1,
+     * log: -1, checkpointed: -1}), is not an error: unknown, not reported; the PASSIVE that follows counts its own busy.
+     * Any other throw, or no row, is reported. A log of -1 in a row that is not busy (not in WAL mode) is empty.
+     */
+    const walCounts = (): { log: number; checkpointed: number } | null => {
+      let rows: Row[];
+      try {
+        if (cfg.noopFaultFileForTests !== undefined && fs.existsSync(cfg.noopFaultFileForTests)) throw Object.assign(new Error("SQLITE_IOERR: injected while the fault file exists (a test seam)"), { code: "SQLITE_IOERR" });
+        if (cfg.noopFaultForTests !== undefined && cfg.noopFaultForTests !== "no-row" && cfg.noopFaultForTests !== "busy-row") throw Object.assign(new Error(`${cfg.noopFaultForTests}: injected (a test seam)`), { code: cfg.noopFaultForTests });
+        rows = cfg.noopFaultForTests === "no-row" ? [] : cfg.noopFaultForTests === "busy-row" ? [{ busy: 1, log: -1, checkpointed: -1 }] : (db.pragma(NOOP_CHECKPOINT) as Row[]);
+      } catch (err) {
+        if (isBusy(err)) return null;
+        const code = (err as { code?: string }).code ?? (err instanceof Error ? err.message : String(err));
+        report(`noop:${code}`, `the WAL's content could not be read (${err instanceof Error ? err.message : String(err)}): it is unknown, so this tick attempts a checkpoint`);
+        return null;
+      }
+      const row = rows[0];
+      if (!row) {
+        report("noop:no-row", "reading the WAL's content returned no row: it is unknown, so this tick attempts a checkpoint");
+        return null;
+      }
+      if (row.busy !== 0) return null; // BUSY as a row: unknown, before `log` is looked at
+      return row.log < 0 ? { log: 0, checkpointed: 0 } : { log: row.log, checkpointed: row.checkpointed };
+    };
+    /** What a tick read: the stat (mtime, and the file's size, read only by the KNOWN-BAD seam) and NOOP's counts. */
+    type Tick = { wal: WalState; counts: { log: number; checkpointed: number } | null; unknown: boolean };
+    // At START the last checkpoint is "never" (mtime -1n, log 0, ruling 11e9fcb4 (5)): a WAL already past T is
+    // checkpointed on the first tick. An absent -wal reads the same (mtime -1n, log 0): nothing to do.
+    let last: { at: number; mtime: bigint; log: number; checkpointed: number; pair: { log: number; checkpointed: number } | null } = { at: Date.now(), mtime: -1n, log: 0, checkpointed: 0, pair: { log: 0, checkpointed: 0 } };
     let lastCheckpointed = 0;
     let lastLog = 0;
     let starveRun = 0;
@@ -260,7 +324,7 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
     const busy = () => {
       stats.skippedBusy++;
       busyRun++;
-      // Ruling 11e9fcb4 (5): starveAttempts busy skips in a row past T → ONE warning per REPORT_WINDOW_MS. Not
+      // Ruling 11e9fcb4 (5): starveAttempts busy skips in a row (each past T, or on an unknown tick) → ONE warning per REPORT_WINDOW_MS. Not
       // starvation (no reader pins it: another checkpointer holds the lock), and the health field does not change.
       if (busyRun >= cfg.starveAttempts && (lockWarnedAt === null || Date.now() - lockWarnedAt >= REPORT_WINDOW_MS)) {
         lockWarnedAt = Date.now();
@@ -268,7 +332,7 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
       }
     };
     /** A checkpoint. `last` moves ONLY when one RAN (not busy, not thrown): after a skip or an error, the next tick retries. */
-    const checkpoint = (now: WalState): void => {
+    const checkpoint = (now: Tick): void => {
       let row: Row | undefined;
       const t0 = performance.now();
       try {
@@ -288,7 +352,8 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
       }
       const passiveMs = performance.now() - t0;
       busyRun = 0;
-      last = { at: Date.now(), ...now };
+      // IDLE's reference: the mtime of the stat taken BEFORE this checkpoint, and the log in this checkpoint's OWN row.
+      last = { at: Date.now(), mtime: now.wal.mtime, log: row.log, checkpointed: row.checkpointed, pair: now.counts };
       stats.checkpoints++;
       // A WAL RESTARTED since the last checkpoint starts its count again. It shows as a log that shrank, or (MEASURED: a
       // size trigger refills the WAL to the same frame count each cycle) as the same log after a checkpoint that had
@@ -320,7 +385,11 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
       // PASSIVE's own row (ruling aa9325a7 (a)): log frames of pageSize + 24 bytes, from the same moment as "all written
       // back", and only on a tick whose stat was known. Owed until one runs; the last PASSIVE that ran decides it, so a
       // later one that left frames behind takes it back.
-      stats.restartOwed = row.log > 0 && row.checkpointed === row.log && !now.unknown && row.log * (pageSize + 24) >= cfg.starveBytes;
+      // An unknown tick creates no debt but keeps one already owed (ruling 2cb41620): reads that fail on every tick then
+      // cost at most one RESTART that SUCCEEDS for this debt, never one per tick (a busy or failed one is tried again;
+      // starvation's RESTART, above, is a path of its own).
+      const allBackAndLarge = row.log > 0 && row.checkpointed === row.log && row.log * (pageSize + 24) >= cfg.starveBytes;
+      stats.restartOwed = allBackAndLarge && (!now.unknown || stats.restartOwed);
       if (!stats.restartOwed) return;
       // A SLOW DISK (ruling aa9325a7 (c)): a PASSIVE that took over the limit runs no RESTART on this tick; the debt stays
       // for the next unchanged tick, which has nothing left to sync. Not covered: a disk that turns slow between the two.
@@ -354,10 +423,19 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
       stats.restartOwed = false;
     };
     const timer = setInterval(() => {
+      if (held) {
+        post({ type: "beat" });
+        return;
+      }
       stats.ticks++;
       post({ type: "beat" });
-      const now = walState();
-      if (!now.unknown && now.size === last.size && now.mtime === last.mtime) {
+      const wal = walState(); // the stat FIRST,
+      const counts = walCounts(); // then NOOP: a write between the two shows on the next tick
+      const now: Tick = { wal, counts, unknown: wal.unknown || counts === null };
+      const unchanged = cfg.idleByPairForTests
+        ? !now.unknown && wal.mtime === last.mtime && last.pair !== null && counts!.log === last.pair.log && counts!.checkpointed === last.pair.checkpointed
+        : !now.unknown && wal.mtime === last.mtime && counts!.log === last.log && counts!.checkpointed >= last.checkpointed;
+      if (unchanged) {
         if (stats.restartOwed) {
           stats.retried++; // nothing written since: only the owed RESTART is tried again
           restart();
@@ -367,13 +445,15 @@ function main(cfg: WorkerConfig, port: NonNullable<typeof parentPort>): void {
         return;
       }
       const period = cfg.periodMsForTests !== undefined && Date.now() - last.at >= cfg.periodMsForTests;
-      if (now.size >= threshold || period) checkpoint(now);
+      const pastT = cfg.sizeFromFileForTests ? wal.size >= cfg.thresholdPages * pageSize : (counts?.log ?? 0) >= cfg.thresholdPages;
+      if (now.unknown || pastT || period) checkpoint(now);
       else {
         stats.belowT++; // changed, but under T: nothing run (no PASSIVE, no sync)
         stats.restartOwed = false; // ruling aa9325a7 (b): the WAL the debt was for has gone
       }
     }, cfg.tickMs);
     return {
+      reference: () => ({ mtime: last.mtime, log: last.log, checkpointed: last.checkpointed }),
       stop: () => {
         clearInterval(timer);
         try {

@@ -36,6 +36,19 @@
   for those minutes. They now use the main thread's monotonic clock, read when a heartbeat arrives. The last heartbeat
   shown by the health field keeps the wall clock.
 
+### No ordinary daemon commit cuts the -wal after a WAL restart any more
+
+- **Fixed:** the daemon connection ran `journal_size_limit = 0`, so the first commit after each WAL restart truncated
+  the `-wal` file inside that commit, on the daemon's main thread, and a write waited for the disk (384 ms on a CI
+  runner). The limit is gone. The checkpoint worker now reads the WAL's content with `wal_checkpoint(NOOP)`, which
+  checkpoints nothing, instead of the file's size. Its trigger (T frames), its RESTART and its idle rule read that
+  content: a tick is idle when the `-wal`'s mtime is unchanged since the stat taken before the last checkpoint that ran,
+  the WAL's log equals that checkpoint's own, and the frames written back are no fewer than in it. A NOOP that fails,
+  or answers BUSY (thrown or as a row), reads as unknown: a checkpoint is attempted; that tick creates no RESTART debt
+  but keeps one already owed while its PASSIVE still reports a large log, all written back.
+- The `-wal` file now keeps its high-water size while the relay runs (see docs/deployment.md); a clean last close still
+  removes it. A restore and a conversion still replace or cut it, as before. `/health`'s `checkpoints` keeps its values.
+
 ### A spawned agent starts with its permission prompts on (BREAKING)
 
 - **Changed (BREAKING):** `spawn_agent` on macOS started the new `claude` with `--permission-mode bypassPermissions`,
