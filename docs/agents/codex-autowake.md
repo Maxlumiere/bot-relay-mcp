@@ -131,8 +131,19 @@ alias codex5.5='cd "/path/to/workspace" && \
   /path/to/bot-relay-mcp/bin/codex-relay codex-agent'
 ```
 
-`RELAY_AGENT_NAME` (also the launcher's first argument) is required; `RELAY_AGENT_ROLE`
-defaults to `user`. `RELAY_AGENT_TOKEN` is used to re-register an existing agent
+The launcher's first argument is the agent's name (without one, `RELAY_AGENT_NAME` is the
+name). The launcher sets `RELAY_AGENT_NAME` to it for Codex and everything Codex starts,
+including the hook. If the shell already carried ANOTHER agent's name (you typed
+`codex-relay agent-b` in agent-a's window), the launcher drops that agent's
+`RELAY_AGENT_TOKEN`, `RELAY_AGENT_ROLE`, `RELAY_AGENT_CAPABILITIES` and
+`RELAY_TERMINAL_TITLE`, says so in one line, and agent-b's token comes from its own
+vault entry. Variables set for the same name, as in the alias above, are kept. Codex
+starts with `--no-daemon`: the terminal gets its own Codex process with this environment
+(on Codex's shared service, the hook and the relay connection run with the environment
+of whoever started that service, so they carry that window's name). A program set in
+`RELAY_CODEX_LAUNCHER` gets the flag too. **The launcher needs a Codex that knows
+`--no-daemon`** (checked with Codex 0.180.0): an older Codex stops at once with
+"unexpected argument", so update Codex. `RELAY_AGENT_ROLE` defaults to `user`. `RELAY_AGENT_TOKEN` is used to re-register an existing agent
 (a brand-new agent's first launch registers auth-free and the launcher vaults the
 minted token). Optionally export `RELAY_TERMINAL_TITLE=<name>` for the name-match
 fallback. `RELAY_CODEX_LAUNCHER` overrides the launched binary (default

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### The Codex launcher takes the agent's name from its argument, and starts Codex with `--no-daemon`
+
+- **Fixed:** `bin/codex-relay B`, typed in the window of another agent A, gave B's name only to Codex's relay
+  connection. The start hook still read A's name from the environment, and A's token, role and capabilities went
+  along. The launcher now sets `RELAY_AGENT_NAME` to its argument for everything it starts. When the shell carried
+  another name, it drops that agent's `RELAY_AGENT_TOKEN`, `RELAY_AGENT_ROLE`, `RELAY_AGENT_CAPABILITIES` and
+  `RELAY_TERMINAL_TITLE`, says so in one line, and B's token comes from B's own vault entry. Variables set for the
+  same name (a launch alias that sets the name itself) are kept.
+- **Changed:** the launcher starts Codex with `--no-daemon`, so each terminal has its own Codex process with its own
+  environment. On Codex's shared service, the hook and the relay connection run with the environment of whoever
+  started that service, and so carry that window's name. The flag is given once, also when you pass it yourself,
+  and also to a program set in `RELAY_CODEX_LAUNCHER`. **The launcher now needs a Codex that knows `--no-daemon`**
+  (checked with Codex 0.180.0). An older Codex stops at once with "unexpected argument": update Codex.
+
 ### The session cap holds under a burst, and a quiet session's place is given when it is needed
 
 - **Fixed:** the cap on stateful MCP sessions (`RELAY_HTTP_MAX_SESSIONS`, 64) was checked two awaits before the new

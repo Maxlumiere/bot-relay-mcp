@@ -47,8 +47,25 @@ case "${BASH_XTRACEFD:-}" in '' | *[!0-9]*) ;; *) [ "$((10#$BASH_XTRACEFD))" -le
 set -u
 
 # --- args + env (mirrors the hooks) -----------------------------------------
-AGENT_NAME="${1:-${RELAY_AGENT_NAME:-}}"
+INHERITED_NAME="${RELAY_AGENT_NAME:-}"
+AGENT_NAME="${1:-$INHERITED_NAME}"
 [ "$#" -gt 0 ] && shift   # remaining args forward to codex
+
+# The name comes from the argument, for everything this starts: the Codex start hook reads RELAY_AGENT_NAME from its
+# environment, and Codex hands that environment on. Typed in ANOTHER agent's window, this shell carries that agent's
+# name, token, role, capabilities, terminal title and launch marks: none of them is this agent's. They are dropped
+# (the token then comes from this name's own vault entry), and that is said in one line, without any value but the two
+# names. A token given for the SAME name (an alias that sets the name itself) stays.
+if [ -n "$INHERITED_NAME" ] && [ -n "$AGENT_NAME" ] && [ "$INHERITED_NAME" != "$AGENT_NAME" ]; then
+  unset RELAY_AGENT_TOKEN RELAY_AGENT_ROLE RELAY_AGENT_CAPABILITIES RELAY_TERMINAL_TITLE
+  _shown_old="$INHERITED_NAME"
+  _shown_new="$AGENT_NAME"
+  [[ "$_shown_old" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || _shown_old="(another name)"
+  [[ "$_shown_new" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || _shown_new="(the name given)"
+  echo "[relay] codex-relay: this shell belongs to agent \"$_shown_old\"; starting \"$_shown_new\" without its token, role, capabilities and terminal title." >&2
+  unset _shown_old _shown_new
+fi
+[ -n "$AGENT_NAME" ] && export RELAY_AGENT_NAME="$AGENT_NAME"
 
 AGENT_ROLE="${RELAY_AGENT_ROLE:-user}"
 AGENT_CAPS="${RELAY_AGENT_CAPABILITIES:-}"
@@ -260,5 +277,10 @@ register_at_launch || true
 [ -n "$RELAY_LAUNCH_SESSION_MARKER" ] && export RELAY_LAUNCH_SESSION="$RELAY_LAUNCH_SESSION_MARKER"
 [ -n "$RELAY_LAUNCH_REGISTRATION_KEY" ] && export RELAY_LAUNCH_REGISTRATION="$RELAY_LAUNCH_REGISTRATION_KEY"
 CODEX_LAUNCHER="${RELAY_CODEX_LAUNCHER:-npx @openai/codex}"
+# --no-daemon: this terminal gets its own Codex process, with this environment and its own relay connection. On
+# Codex's shared service, hooks and the relay connection run with the environment of whoever started that service,
+# so they would carry that window's name. Given once, also when the caller already passed it.
+NO_DAEMON=(--no-daemon)
+for _arg in "$@"; do [ "$_arg" = "--no-daemon" ] && NO_DAEMON=(); done
 # shellcheck disable=SC2086  # intentional word-split of the launcher command
-exec $CODEX_LAUNCHER -c "mcp_servers.bot-relay.env.RELAY_AGENT_NAME=\"${AGENT_NAME}\"" "$@"
+exec $CODEX_LAUNCHER ${NO_DAEMON[@]+"${NO_DAEMON[@]}"} -c "mcp_servers.bot-relay.env.RELAY_AGENT_NAME=\"${AGENT_NAME}\"" "$@"
