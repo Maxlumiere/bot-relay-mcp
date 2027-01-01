@@ -654,9 +654,14 @@ export function _setForeignKeyAuditObserverForTests(fn: ((phase: "start" | "end"
  * listening (it never delays readiness). Skipped when schema_info.fk_audit_completed_at is set, unless `force`
  * (`relay doctor` re-runs it on demand). The marker is written ONLY after a complete run; a run that fails writes none,
  * so the next start tries again. MEASURED: 238 ms native / 332 ms wasm with 1,000,000 rows in each child table, so no
- * size guard is applied.
+ * size guard is applied. `markerWaitMs` (the start-up run: FK_AUDIT_MARKER_WAIT_MS) is the busy timeout the marker's
+ * UPDATE runs with; past it the marker is not written (the check's report stands) and it is tried again at the next
+ * start.
  */
-export function runForeignKeyAuditOnce(db: CompatDatabase, opts: { force?: boolean } = {}): { ran: boolean; complete: boolean; counts: Record<string, number> } {
+export function runForeignKeyAuditOnce(
+  db: CompatDatabase,
+  opts: { force?: boolean; markerWaitMs?: number } = {},
+): { ran: boolean; complete: boolean; counts: Record<string, number> } {
   if (!opts.force) {
     const row = db.prepare("SELECT fk_audit_completed_at AS at FROM schema_info WHERE id = 1").get() as { at: string | null } | undefined;
     if (row?.at) return { ran: false, complete: true, counts: {} };
@@ -664,10 +669,58 @@ export function runForeignKeyAuditOnce(db: CompatDatabase, opts: { force?: boole
   fkAuditObserver?.("start");
   const r = auditForeignKeys(db, FK_ORPHAN_COUNT_CAP);
   if (r.complete) {
-    db.prepare("UPDATE schema_info SET fk_audit_completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = 1").run();
+    const mark = () =>
+      db.prepare("UPDATE schema_info SET fk_audit_completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = 1").run();
+    // The short timeout is set HERE, just before the marker's UPDATE, never before the check: the check runs with the
+    // connection's own timeout, and a check slower than 100 ms does not leave the write with no time.
+    if (opts.markerWaitMs === undefined) mark();
+    else withConnectionBusyTimeout(db, opts.markerWaitMs, mark);
   }
   fkAuditObserver?.("end");
   return { ran: true, complete: r.complete, counts: r.counts };
+}
+
+/**
+ * The start-up audit's marker UPDATE runs with this busy timeout (ms). Another process holding the write lock made the
+ * audit hold the main thread for the connection's whole busy_timeout (5000 ms asked; MEASURED 5.3 s on a Mac, 9.7 and
+ * 10.3 s on a CI runner), and the daemon answered nobody in that time. It is a busy timeout, not a bound on the UPDATE's
+ * time: SQLite counts the sleeps it asks for, not the clock, and a checkpoint or a slow disk inside the commit is not
+ * covered. A marker not written now is tried again at the next start, or by `relay doctor`, whose forced run keeps the
+ * connection's own timeout.
+ */
+export const FK_AUDIT_MARKER_WAIT_MS = 100;
+
+/**
+ * Run `fn` with `db`'s busy_timeout set to `ms`, then put back what it was. Nothing is set and nothing runs (an error)
+ * when the value it had cannot be known: a read that throws, or on the native driver anything but a number. The set is
+ * inside the scope that puts the old value back, so a set that took effect and then threw is undone too. A set that
+ * throws runs nothing; a failed put-back is warned. The wasm driver ignores busy_timeout (one owner, no other writer):
+ * there `fn` runs as it is, with nothing to set or put back.
+ */
+function withConnectionBusyTimeout<T>(db: CompatDatabase, ms: number, fn: () => T): T {
+  const why = (err: unknown) => (err instanceof Error ? err.message : String(err));
+  if (!isOpenNative(db)) return fn();
+  let prev: unknown;
+  try {
+    prev = db.pragma("busy_timeout", { simple: true });
+  } catch (err) {
+    throw new Error(`busy_timeout could not be read (${why(err)}): nothing was set, the statement was not run`);
+  }
+  if (typeof prev !== "number") throw new Error(`busy_timeout read ${JSON.stringify(prev)}, not a number: nothing was set, the statement was not run`);
+  try {
+    try {
+      db.pragma(`busy_timeout = ${ms}`);
+    } catch (err) {
+      throw new Error(`busy_timeout could not be set to ${ms} ms (${why(err)}): the statement was not run`);
+    }
+    return fn();
+  } finally {
+    try {
+      db.pragma(`busy_timeout = ${prev}`);
+    } catch (err) {
+      log.warn(`[db] busy_timeout could not be put back to ${prev} ms (${why(err)})`);
+    }
+  }
 }
 
 let fkAuditScheduled = false;
@@ -676,9 +729,9 @@ export function scheduleForeignKeyAudit(): void {
   if (fkAuditScheduled) return;
   fkAuditScheduled = true;
   try {
-    runForeignKeyAuditOnce(getDb());
+    runForeignKeyAuditOnce(getDb(), { markerWaitMs: FK_AUDIT_MARKER_WAIT_MS });
   } catch (err) {
-    log.warn(`[db] foreign key audit could not run (${(err as Error).message}); it runs again at the next start.`);
+    log.warn(`[db] foreign key audit could not complete (${(err as Error).message}); it is tried again at the next start.`);
   }
 }
 /** Test-only: allow scheduleForeignKeyAudit to run again in this process. */
