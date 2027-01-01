@@ -107,9 +107,52 @@ if [ -f "$RELAY_VERDICT_DIR/_verdict.sh" ]; then
   . "$RELAY_VERDICT_DIR/_verdict.sh"
 fi
 
-# Drain stdin (the SessionStart payload) so the writer never blocks on a full
-# pipe. We don't need any field from it — identity is env-derived.
-cat >/dev/null 2>&1 || true
+# Drain stdin (the SessionStart payload) FIRST, before any guard, also in a session that is no relay agent (no
+# RELAY_AGENT_NAME): a hook that ends before Codex has written its payload can be reported as failed. A writer that
+# writes its payload within 2 s and 1 MiB and then closes the pipe meets no broken pipe; one that writes for longer, or
+# more, can meet one when the hook ends (no finite read can promise more). No field of the payload is needed (the
+# identity comes from the environment). The drain is BOUNDED, by time and by size: a bare `cat` waited for the writer
+# to close the pipe, and a writer that kept it open held the hook, and so the session start, for ever. It stops at end
+# of input, at 1 MiB, or after 2 s, whichever comes first (up to 3 s where `timeout` must KILL a reader that ignores
+# its TERM, one second later). A fixed 2 s, before any budget call: it is the hook's first step, and SECONDS counts
+# it, so every later share of the budget starts from what it took. A cut FOR TIME is named (exit 124, or 137 after
+# that kill); a stop at 1 MiB is not, and with no way to bound the read (no perl, timeout or gtimeout) stdin is not
+# read. A cut leaves the verdict as it is: the payload holds nothing the hook needs, so an agent that then registers
+# is HEALTHY.
+if [ ! -t 0 ]; then
+  RELAY_DRAIN_SECS=2
+  RELAY_DRAIN_RC=126
+  if command -v perl >/dev/null 2>&1; then
+    RELAY_DRAIN_SECS="$RELAY_DRAIN_SECS" perl -e '
+      my ($n, $done) = (0, 0);
+      eval {
+        local $SIG{ALRM} = sub { die "relay-stdin-timeout\n" };
+        alarm $ENV{RELAY_DRAIN_SECS};
+        while ($n < 1048576) {
+          my $want = 1048576 - $n; $want = 65536 if $want > 65536;
+          my $r = sysread(STDIN, my $buf, $want); last unless $r; $n += $r;
+        }
+        alarm 0;
+        $done = 1;
+      };
+      exit($done ? 0 : 124);
+    ' 2>/dev/null
+    RELAY_DRAIN_RC=$?
+  elif command -v timeout >/dev/null 2>&1; then
+    timeout -k 1 "$RELAY_DRAIN_SECS" head -c 1048576 >/dev/null 2>&1
+    RELAY_DRAIN_RC=$?
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout -k 1 "$RELAY_DRAIN_SECS" head -c 1048576 >/dev/null 2>&1
+    RELAY_DRAIN_RC=$?
+  fi
+  if [ "$RELAY_DRAIN_RC" -eq 124 ] || [ "$RELAY_DRAIN_RC" -eq 137 ]; then
+    if command -v relay_say >/dev/null 2>&1; then
+      relay_say "[bot-relay] the hook payload drain did not finish in time (exit $RELAY_DRAIN_RC; its writer kept stdin open): nothing from it is needed, the hook goes on." stderr
+    else
+      echo "[bot-relay] the hook payload drain did not finish (its writer kept stdin open): nothing from it is needed, the hook goes on." >&2
+    fi
+  fi
+fi
 
 AGENT_NAME="${RELAY_AGENT_NAME:-}"
 AGENT_ROLE="${RELAY_AGENT_ROLE:-user}"
@@ -182,20 +225,17 @@ build_caps_json() {
 
 # Emit the SessionStart additionalContext JSON, then exit 0. Defined as a
 # function so every code path (incl. "curl missing") funnels through it.
+# BASH writes the object itself, with no child process: nothing here can hang, so it needs no share of the budget,
+# and it also works where there is no python3. This text is the hook's report (for example REGISTRATION FAILED), and
+# it must arrive even when the registration has used the budget up to the margin. The value is escaped as the
+# register body's is: a backslash and a double quote escaped, and every control character a space. One printf.
 emit_context_and_exit() {
   local ctx
   ctx="${RELAY_CTX_WARNING:-}You are bot-relay agent \"${AGENT_NAME}\" (role: ${AGENT_ROLE}) on a local relay at ${HTTP_HOST}:${HTTP_PORT}. Check your inbox now: call get_messages(agent_name=\"${AGENT_NAME}\", status=\"pending\") and act on anything you find. Tether wakes this terminal when new relay mail arrives — no polling, no idle turns."
-  if command -v python3 >/dev/null 2>&1; then
-    CTX="$ctx" AN="$AGENT_NAME" python3 -c '
-import json, os, sys
-sys.stdout.write(json.dumps({
-  "hookSpecificOutput": {
-    "hookEventName": "SessionStart",
-    "additionalContext": os.environ.get("CTX", ""),
-  }
-}))
-' 2>/dev/null
-  fi
+  ctx="${ctx//\\/\\\\}"
+  ctx="${ctx//\"/\\\"}"
+  ctx="${ctx//[[:cntrl:]]/ }"
+  printf '{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "%s"}}' "$ctx"
   exit 0
 }
 
@@ -296,8 +336,11 @@ if [ "$CODEX_ROUTE" = curl ] && relay_whole_match "${RELAY_LAUNCH_SESSION:-}" '^
   DISCOVER_BODY=$(relay_token_config | curl ${RELAY_CURL_REMOTE[@]+"${RELAY_CURL_REMOTE[@]}"} -fsS --connect-timeout 1 --max-time 2 -K - -X POST "http://${HTTP_HOST}:${HTTP_PORT}/mcp" \
     "${REG_HEADERS[@]}" \
     --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"discover_agents","arguments":{}}}' 2>/dev/null) || DISCOVER_BODY=""
-  if [ -n "$DISCOVER_BODY" ] && command -v python3 >/dev/null 2>&1; then
-    CUR_SID=$(RESP="$DISCOVER_BODY" AN="$AGENT_NAME" python3 -c '
+  # BOUNDED like the encoder (its stdout in a file, used only on exit 0). A cut, or no time for it, is named on stderr
+  # and is the no-marker case: the register goes on normally, so it does not change the verdict.
+  if [ -n "$DISCOVER_BODY" ] && command -v python3 >/dev/null 2>&1 && command -v relay_budget_for >/dev/null 2>&1 \
+    && relay_budget_for "the launch-session reply parse" 2 margin; then
+    CUR_SID=$(RESP="$DISCOVER_BODY" AN="$AGENT_NAME" relay_run_capture "$RELAY_STEP_SECS" /dev/null python3 -c '
 import json, os
 raw = (os.environ.get("RESP", "") or "").strip()
 payload = None
@@ -316,7 +359,12 @@ try:
             break
 except Exception:
     pass
-' 2>/dev/null)
+')
+    CUR_SID_RC=$?
+    if [ "$CUR_SID_RC" -ne 0 ]; then
+      relay_say "[bot-relay] the launch-session reply parse did not finish (exit $CUR_SID_RC): this hook registers." stderr
+      CUR_SID=""
+    fi
     if [ -n "$CUR_SID" ] && [ "$CUR_SID" = "$RELAY_LAUNCH_SESSION" ]; then
       SKIP_REGISTER_HANDOFF=1
     fi

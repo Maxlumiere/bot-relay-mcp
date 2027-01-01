@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### A SessionStart hook ends within its time when one of its own steps hangs
+
+- **Fixed:** the Codex SessionStart hook drained its stdin with a plain `cat`, which waits for the writer to close the
+  pipe: a writer that kept it open held the hook, and so the session start, until it was killed. It now drains at
+  most 1 MiB for 2 s (up to 3 s where `timeout` must kill the reader), still as its first step, before any check, so
+  a session that is no relay agent also reads its payload: a payload written within those 2 s and 1 MiB meets no
+  broken pipe. A cut for time is named on stderr. No field of the payload is needed, so a cut costs nothing: the
+  registration goes on.
+- **Fixed:** the Codex SessionStart hook ran two `python3` steps with no time limit: the parser of the launch session
+  check's reply and the encoder of the context it gives Codex. The parser now runs under the watchdog at its share of
+  the time budget; a cut is named on stderr and is the case with no launch marker: the hook registers. The encoder is
+  gone: the hook writes the context object itself, with no child process, so the context arrives also when the
+  registration has used the time up (it is then the report that the registration failed), and where there is no
+  `python3`.
+- **Fixed:** the Claude Code SessionStart hook ran five `node` steps with no time limit: the relay-config check
+  (before the registration and the mail read), the task list's renderer and the wake-coverage line (after the mail),
+  and, with a remote relay, the mail request's builder and the answer's renderer. A `node` that hung in any of them
+  held the hook until Claude Code ended it, with no word on why. Each now runs under the hook's watchdog, at its share
+  of the time budget (the relay-config check keeps the mail read's reserve). A cut is named on stderr and makes the
+  verdict DEGRADED; the relay-config check then reads as unverified, never healthy, and shows nothing the cut step
+  wrote; the task list says it was not shown (call `get_tasks`); and a remote mail read says the mail may be waiting.
+  The registration and a local mail read are kept as far as the hook's time allows; a step skipped for time says so.
+
 ### Processes that open one database at the same moment all start
 
 - **Fixed:** a daemon, stdio servers and CLI commands often open one database together, after a reboot or an upgrade,

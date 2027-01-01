@@ -427,7 +427,13 @@ if command -v node >/dev/null 2>&1 && [ -r "${HOME}/.claude.json" ]; then
   # as a failure OF THE DIAGNOSTIC. A silence-detector that can die silently is
   # worse than none, because its quiet reads as "all clear".
   RELAY_DIAG_ERR=$(mktemp -t relay-diag 2>/dev/null || printf '%s\n' "/tmp/relay-diag.$$")
-  RELAY_MUTE_PATH=$(node -e '
+  # BOUNDED (a node that hangs here held the whole hook, and it runs BEFORE the registration and the mail read): its
+  # share of the pre-mail budget, so the mail read keeps its reserve. A cut (124) is named and DEGRADED, and like any
+  # failure of the diagnostic it reads UNVERIFIED below, never healthy; a skip for time (125) is named by the budget.
+  RELAY_MUTE_PATH=""
+  RELAY_DIAG_RC=125
+  if relay_budget_for "the relay-config diagnostic" 2; then
+    RELAY_MUTE_PATH=$(relay_run_streamed "$RELAY_STEP_SECS" node -e '
     const fs = require("fs");
 
     // PARSE is allowed to fail quietly: a malformed or unreadable config is a
@@ -509,10 +515,13 @@ if command -v node >/dev/null 2>&1 && [ -r "${HOME}/.claude.json" ]; then
       // is (no control or format character, no line or paragraph separator). Anything else is named, never shown.
       process.stdout.write(/[\p{C}\p{Zl}\p{Zp}]/u.test(broken) ? "PATH-WITHHELD" : broken);
     }
-  ' 2>"$RELAY_DIAG_ERR")
-  RELAY_DIAG_RC=$?
+  ' 2>"$RELAY_DIAG_ERR" </dev/null)
+    RELAY_DIAG_RC=$?
+  fi
   if [ "$RELAY_DIAG_RC" -ne 0 ]; then
-    RELAY_VERDICT_REASON="mute self-check failed to run (exit $RELAY_DIAG_RC)"
+    # A skip for time (125) keeps the reason the budget has just stored (relay_budget_skipped).
+    [ "$RELAY_DIAG_RC" -ne 125 ] && RELAY_VERDICT_REASON="mute self-check failed to run (exit $RELAY_DIAG_RC)"
+    [ "$RELAY_DIAG_RC" -eq 124 ] && relay_read_cut "the relay-config diagnostic" 124 "cut after ${RELAY_STEP_SECS}s"
     # The detector itself failed to run. Say so — do NOT let this read as "no
     # problems found". This is the exact failure that shipped once.
     {
@@ -520,8 +529,14 @@ if command -v node >/dev/null 2>&1 && [ -r "${HOME}/.claude.json" ]; then
       echo "[RELAY] The relay-config diagnostic could not execute, so this session's"
       echo "[RELAY] connectivity is UNVERIFIED — treat its silence as unknown, not as healthy."
       # Every byte that is not printable ASCII becomes a space: no control character, and no line break of any kind.
-      RELAY_DIAG_MSG=$(head -c 400 "$RELAY_DIAG_ERR" 2>/dev/null | LC_ALL=C tr -c '\040-\176' ' ')
-      [ -n "${RELAY_DIAG_MSG:-}" ] && relay_say "[RELAY]   $RELAY_DIAG_MSG"
+      # A CUT step's stderr is not shown at all: it is whatever the step wrote before it hung, and nothing is concluded
+      # from a step that did not finish. A fixed line says so instead.
+      if [ "$RELAY_DIAG_RC" -eq 124 ]; then
+        echo "[RELAY]   (the diagnostic was cut for time: what it wrote before the cut is not shown)"
+      else
+        RELAY_DIAG_MSG=$(head -c 400 "$RELAY_DIAG_ERR" 2>/dev/null | LC_ALL=C tr -c '\040-\176' ' ')
+        [ -n "${RELAY_DIAG_MSG:-}" ] && relay_say "[RELAY]   $RELAY_DIAG_MSG"
+      fi
     } | tee /dev/stderr
     # DISCARD the partial stdout of a detector that failed. A process can write
     # a plausible-looking path AND THEN die; trusting that byte stream produced
@@ -717,11 +732,26 @@ relay_deliver_remote_mail() {
     relay_remote_failed "no usable remote relay settings, token or curl"
     return 0
   fi
-  payload=$(AN="$AGENT_NAME" AT="$tok" LIM="$RELAY_PENDING_SHOW" node -e '
+  # The request and the answer's renderer are node steps, each run under the watchdog on its own share of what is left
+  # (a node that hangs held the whole hook). A cut is named and DEGRADED, and the mail is said to be unread.
+  if ! relay_budget_for "the remote mail request" 1 margin; then
+    relay_remote_failed "no time budget left to build the request"
+    return 0
+  fi
+  payload=$(AN="$AGENT_NAME" AT="$tok" LIM="$RELAY_PENDING_SHOW" relay_run_streamed "$RELAY_STEP_SECS" node -e '
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
       name: "get_messages",
       arguments: { agent_name: process.env.AN, status: "pending", limit: Number(process.env.LIM), peek: true, since: "all", agent_token: process.env.AT },
-    } }));' 2>/dev/null) || { relay_remote_failed "could not build the request"; return 0; }
+    } }));' 2>/dev/null </dev/null)
+  case $? in
+    0) ;;
+    124)
+      relay_read_cut "the remote mail request" 124 "cut after ${RELAY_STEP_SECS}s"
+      relay_remote_failed "the request was not built: its builder was cut after ${RELAY_STEP_SECS}s"
+      return 0
+      ;;
+    *) relay_remote_failed "could not build the request"; return 0 ;;
+  esac
   # The remote read IS the mail read: it draws on what is left (margin, no reserve).
   if ! relay_budget_for "the remote mail read" 4 margin; then
     relay_remote_failed "no time budget left for the remote mail read"
@@ -732,8 +762,20 @@ relay_deliver_remote_mail() {
     -X POST "http://${host}:${port}/mcp" \
     -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
     2>/dev/null) || { relay_remote_failed "the remote relay did not answer"; return 0; }
-  block=$(printf '%s' "$resp" | SRC=http AN="$AGENT_NAME" node -e "$RELAY_FRAME_JS$RELAY_MAIL_RENDER_JS" 2>/dev/null) \
-    || { relay_remote_failed "the remote relay answered with an error or an untrusted page"; return 0; }
+  if ! relay_budget_for "the remote mail render" 2 margin; then
+    relay_remote_failed "no time budget left to show the answer"
+    return 0
+  fi
+  block=$(printf '%s' "$resp" | SRC=http AN="$AGENT_NAME" relay_run_streamed "$RELAY_STEP_SECS" node -e "$RELAY_FRAME_JS$RELAY_MAIL_RENDER_JS" 2>/dev/null)
+  case $? in
+    0) ;;
+    124)
+      relay_read_cut "the remote mail render" 124 "cut after ${RELAY_STEP_SECS}s"
+      relay_remote_failed "the answer was not shown: its renderer was cut after ${RELAY_STEP_SECS}s"
+      return 0
+      ;;
+    *) relay_remote_failed "the remote relay answered with an error or an untrusted page"; return 0 ;;
+  esac
   RELAY_MAIL_READ_DONE=1
   RELAY_MAIL_MODE="remote"
   if [ -n "$block" ]; then
@@ -2004,8 +2046,15 @@ if [ "$RELAY_TASKS_RC" -eq 124 ] || [ "$RELAY_TASKS_RC" -eq 125 ]; then
   [ "$RELAY_TASKS_RC" -eq 124 ] && relay_mail_verdict "DEGRADED" "the task read timed out after ${RELAY_STEP_SECS}s" other
   TASKS_HEX=""
 fi
-if [ -n "$TASKS_HEX" ] && command -v node >/dev/null 2>&1; then
-  TASKS=$(printf '%s' "$TASKS_HEX" | node -e "$RELAY_FRAME_JS"'
+# The renderer is bounded like the mail's (a node that hangs here held the whole hook): what is left after the mail,
+# minus the margin. Cut (124) or skipped for time, the task list is TOLD as not shown, never silently empty; the mail
+# and the registration came before it and are unchanged.
+RELAY_TASKS_RENDER_RC=0
+if [ -n "$TASKS_HEX" ] && command -v node >/dev/null 2>&1 && ! relay_budget_for "the task render" 2 margin; then
+  RELAY_TASKS_RENDER_RC=125
+  relay_say "[RELAY] active tasks for $AGENT_NAME were not shown in this hook's time budget. Call get_tasks to see them."
+elif [ -n "$TASKS_HEX" ] && command -v node >/dev/null 2>&1; then
+  TASKS=$(printf '%s' "$TASKS_HEX" | relay_run_streamed "$RELAY_STEP_SECS" node -e "$RELAY_FRAME_JS"'
     let raw = "";
     process.stdin.on("data", (c) => (raw += c));
     process.stdin.on("end", () => {
@@ -2017,7 +2066,16 @@ if [ -n "$TASKS_HEX" ] && command -v node >/dev/null 2>&1; then
         out.push("  [" + relayOneLine(p) + "] " + relayFramed(t) + " (from: " + relayOneLine(f) + ", id: " + relayOneLine(i) + ")");
       }
       process.stdout.write(out.join("\n"));
-    });' 2>/dev/null) || RELAY_TASKS_FAILED=1
+    });' 2>/dev/null)
+  RELAY_TASKS_RENDER_RC=$?
+  if [ "$RELAY_TASKS_RENDER_RC" -eq 124 ]; then
+    relay_say "[RELAY] active tasks for $AGENT_NAME were not shown: their renderer timed out after ${RELAY_STEP_SECS}s. Call get_tasks to see them."
+    relay_say "[bot-relay] the task list could not be shown: its renderer timed out after ${RELAY_STEP_SECS}s ($AGENT_NAME)." stderr
+    relay_mail_verdict "DEGRADED" "the task list could not be shown: its renderer timed out after ${RELAY_STEP_SECS}s" other
+    TASKS=""
+  elif [ "$RELAY_TASKS_RENDER_RC" -ne 0 ]; then
+    RELAY_TASKS_FAILED=1
+  fi
 elif [ -n "$TASKS_HEX" ]; then
   RELAY_TASKS_FAILED=1
 fi
@@ -2050,11 +2108,16 @@ if command -v node >/dev/null 2>&1; then
   RELAY_REPO_ROOT="$(cd "$HOOKS_DIR/.." 2>/dev/null && pwd)"
   RELAY_WC_MODULE="$RELAY_REPO_ROOT/dist/wake-coverage-status.js"
   if [ -n "$RELAY_REPO_ROOT" ] && [ -r "$RELAY_WC_MODULE" ]; then
-    # Gate on node's EXIT (via `if`) AND validate the [RELAY] shape before echoing: a node that
+    # Gate on node's EXIT AND validate the [RELAY] shape before echoing: a node that
     # fails or is hijacked (wrong binary on PATH) must never have its partial stdout leaked into
-    # session context — the same untrusted-partial-output class the mute self-check guards. The
-    # `if` also keeps a non-zero node exit from tripping any errexit.
-    if RELAY_WC_LINE=$(RELAY_WC_MODULE="$RELAY_WC_MODULE" node -e '
+    # session context — the same untrusted-partial-output class the mute self-check guards. Its
+    # exit is read into RELAY_WC_RC right after the step, and the line is shown only on 0.
+    # BOUNDED like every node step (a node that hangs held the whole hook): its share of what is left, minus the
+    # margin. A cut is named and DEGRADED; the line is then not shown.
+    RELAY_WC_RC=125
+    RELAY_WC_LINE=""
+    if relay_budget_for "the wake-coverage line" 2 margin; then
+      RELAY_WC_LINE=$(RELAY_WC_MODULE="$RELAY_WC_MODULE" relay_run_streamed "$RELAY_STEP_SECS" node -e '
       const { pathToFileURL } = require("node:url");
       import(pathToFileURL(process.env.RELAY_WC_MODULE).href).then((mod) => {
         const status = mod.readWakeCoverageStatus();     // honors RELAY_WAKE_COVERAGE_STATUS_PATH, else the default sink
@@ -2066,7 +2129,11 @@ if command -v node >/dev/null 2>&1; then
         const oneLine = String(line == null ? "" : line).replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, " ").trim();
         if (oneLine) process.stdout.write(oneLine + "\n");
       }).catch(() => {});
-    ' 2>/dev/null); then
+    ' 2>/dev/null </dev/null)
+      RELAY_WC_RC=$?
+    fi
+    [ "$RELAY_WC_RC" -eq 124 ] && relay_read_cut "the wake-coverage line" 124 "cut after ${RELAY_STEP_SECS}s"
+    if [ "$RELAY_WC_RC" -eq 0 ]; then
       # Emit ONLY the first [RELAY] line (codex P2) — node already collapsed CR/LF; taking the
       # first line here enforces the one-line/verdict contract at the hook boundary itself.
       case "$RELAY_WC_LINE" in

@@ -848,6 +848,16 @@ jobs:
       - name: "The log's cut: the cut row PASSED on macOS (not skipped, not filtered away)"
         if: ${{ !cancelled() }}
         run: node tools/ci/require-rows-passed.mjs noop-cut-macos.json "a steady writer through several WAL restarts"
+      # Hook time bounds: a SessionStart hook ends within its installed time when one of its steps hangs, and the Codex
+      # hook writes its context object itself. The hooks run under macOS's bash 3.2 and BSD tools (a stock Mac has no
+      # `timeout`), so the bounds must hold there too: the two files run on their own on every PR and on main, and
+      # every named row must PASS on macOS.
+      - name: "Hook time bounds: a hanging step is cut and named (macOS)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/hook-time-bounds.test.ts tests/hook-answer-strings.test.ts --reporter=verbose --reporter=json --outputFile.json=hook-bounds-macos.json
+      - name: "Hook time bounds: the named rows PASSED on macOS"
+        if: ${{ !cancelled() }}
+        run: node tools/ci/require-rows-passed.mjs hook-bounds-macos.json "no step hangs" "names the cut diagnostic, and still registers and shows the mail" "writes to stderr and then HANGS" "names the cut task list, and the registration and the mail stay" "stdin held OPEN after the payload" "stdin closed after the payload" "names the cut, and the registration and the mail stay" "through a trusted tunnel, nothing hangs" "the remote mail REQUEST" "the remote mail RENDERER" "the REGISTRATION FAILED text arrives as one whole object" "no python3 on PATH" "registers as with no marker, and emits one whole object" "a 256 KB payload written slowly" "31. the Codex start hook without its helper files" "33. the same context, when the secret"
       - name: "PR 4: the CLI's credential clients (macOS)"
         if: ${{ !cancelled() }}
         run: npx vitest run tests/cli-door-clients.test.ts --reporter=verbose --reporter=json --outputFile.json=pr4-cli-macos.json
