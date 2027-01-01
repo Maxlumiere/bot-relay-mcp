@@ -79,7 +79,7 @@ async function lanOwner(tag: string): Promise<{ mainPort: number; peekPort: numb
   const conv = spawnSync(process.execPath, [path.join(REPO, "bin", "relay"), "convert-journal", "--to", "wasm", "--config", cfg], { encoding: "utf-8", env });
   expect(conv.status, `${conv.stdout}\n${conv.stderr}`).toBe(0);
   fs.writeFileSync(cfg, JSON.stringify({ sqlite_driver: "wasm", http_secret: "lan-port-check-secret-0123456789abcdef" }), { mode: 0o600 });
-  const d = await spawnDaemonReady({ args: [path.join(REPO, "dist", "index.js")], env: { ...env, RELAY_TRANSPORT: "http" }, host: LAN_V4!, timeoutMs: 30_000 });
+  const d = await spawnDaemonReady({ args: [path.join(REPO, "dist", "index.js")], env: { ...env, RELAY_TRANSPORT: "http", RELAY_ALLOW_CLEARTEXT_BIND: "1" }, host: LAN_V4!, timeoutMs: 30_000 });
   children.push(d.child);
   const record = path.join(dir, ".relay.db.relay-owner.json");
   const end = Date.now() + 30_000;

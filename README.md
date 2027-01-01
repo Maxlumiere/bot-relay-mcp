@@ -79,9 +79,9 @@ After building, run the installer:
 
 It reconciles your `~/.claude.json` (mcpServers entry), `~/.claude/settings.json` (SessionStart hook), and — on macOS — installs a keep-alive launchd daemon. It never touches your agent tokens, and re-running is always safe (idempotent). Use `--config-only` / `--skip-hooks` / `--skip-daemon` to opt out of any step.
 
-> **⚠️ Security — the default is local-trust.** A default `relay init` install has **no HTTP secret**: the relay binds to `127.0.0.1` and trusts every process on the same machine. Any local process can then reach the loopback HTTP surface — including the dashboard operator endpoints (`/api/snapshot`, `set-status`, `wake-agent`, `kill-agent`, `operator-identity`). Per-agent tokens protect *who you can act as* (you can't impersonate another agent), but they do **not** gate the whole surface. This is a reasonable boundary on a personal, single-user machine (a local process already has OS-level access to the same data), and non-loopback binds are still refused without a secret.
+> **⚠️ Security — the default is local-trust.** A default `relay init` install has **no HTTP secret**: the relay binds to `127.0.0.1` and trusts every process on the same machine. Any local process can then reach the loopback HTTP surface — including the dashboard operator endpoints (`/api/snapshot`, `set-status`, `wake-agent`, `kill-agent`, `operator-identity`). Per-agent tokens protect *who you can act as* (you can't impersonate another agent), but they do **not** gate the whole surface. This is a reasonable boundary on a personal, single-user machine (a local process already has OS-level access to the same data), and a bind outside this computer is still refused without a secret, and without `RELAY_TLS_ENABLED=1` or `RELAY_ALLOW_CLEARTEXT_BIND=1`.
 >
-> **On a shared machine, or any non-loopback / team / remote setup, gate it:** run `relay init --secret <strong-random>` (or export `RELAY_DASHBOARD_SECRET`). The daemon *requires* a secret to bind to any non-loopback host.
+> **On a shared machine, or any non-loopback / team / remote setup, gate it:** run `relay init --secret <strong-random>` (or export `RELAY_DASHBOARD_SECRET`). The daemon *requires* a secret to bind to any non-loopback host, and one of `RELAY_TLS_ENABLED=1` or `RELAY_ALLOW_CLEARTEXT_BIND=1` (see Production deployment below).
 
 Alternatively, wire it up by hand — add to `~/.claude.json`:
 
@@ -273,7 +273,9 @@ RELAY_TRANSPORT=http RELAY_HTTP_SECRET=your-shared-secret node dist/index.js
 
 > **Production deployment — set `RELAY_HTTP_SECRET`.** v2.1 refuses to start on a non-loopback host (`0.0.0.0`, a public IP, Docker `-p 3777:3777` without loopback pinning) unless `RELAY_HTTP_SECRET` is set. Loopback binds (`127.0.0.1`, `::1`, `localhost`) stay zero-config for local development.
 >
-> Dev-only escape hatch: `RELAY_ALLOW_OPEN_PUBLIC=1` lets the relay start anyway on a public host without a secret — useful for throwaway local Docker nets, but logs a loud warning every startup. Never use in production.
+> **And an encrypted road (since 5.0.0).** The relay serves plain http only, so on a bind outside this computer `RELAY_HTTP_SECRET`, agent tokens, messages, the dashboard secret and its cookie would cross the network in clear. It refuses such a bind unless one of these holds: bind to `127.0.0.1` and put an encrypted path in front ([docs/multi-machine-deployment.md](docs/multi-machine-deployment.md) 2.2); or set `RELAY_TLS_ENABLED=1` when a TLS terminator in front speaks https to the browser (the relay itself serves no TLS: this is your word that one is there); or set `RELAY_ALLOW_CLEARTEXT_BIND=1` when the road is encrypted another way (WireGuard, Tailscale), when Docker publishes the port on 127.0.0.1 only (`-p 127.0.0.1:3777:3777`; inside the container the relay binds `0.0.0.0`), or when you accept that secrets can be read on the way. `RELAY_ALLOW_CLEARTEXT_BIND=1` prints a DANGER line at every start. A start that lacks both the secret and one of these gets one refusal naming both.
+>
+> Dev-only escape hatch: `RELAY_ALLOW_OPEN_PUBLIC=1` lets the relay start anyway on a public host without a secret — useful for throwaway local Docker nets, but logs a loud warning every startup. It does not stand for `RELAY_ALLOW_CLEARTEXT_BIND`: a relay on a non-loopback host needs `RELAY_TLS_ENABLED=1` or `RELAY_ALLOW_CLEARTEXT_BIND=1` too. Never use in production.
 
 Endpoints:
 - `POST /mcp` — JSON-RPC (the MCP protocol over HTTP+SSE). Requires `Authorization: Bearer <secret>` if `http_secret` is configured.
@@ -350,6 +352,7 @@ Optional `~/.bot-relay/config.json`:
 ```
 
 Env vars override file config: `RELAY_TRANSPORT`, `RELAY_HTTP_PORT`, `RELAY_HTTP_HOST`, `RELAY_HTTP_SECRET`, `RELAY_TRUSTED_PROXIES` (comma-separated CIDRs).
+Two more settings are read from the environment only: `RELAY_TLS_ENABLED=1` (a TLS terminator in front speaks https: the dashboard cookies get `Secure`, the https origins are accepted, and a bind outside this computer may start; the relay itself serves no TLS) and `RELAY_ALLOW_CLEARTEXT_BIND=1` (a bind outside this computer may start without TLS in front; a DANGER line at every start). Each counts only as the exact value `1`.
 
 ### Trusted Proxies and X-Forwarded-For (v1.6.2)
 

@@ -78,7 +78,9 @@ A browser signs in at `/dashboard` with the dashboard secret. The relay then set
 - **`?auth=<secret>`** (the secret in a URL, so in history and proxy logs) is refused on a non-loopback bind. On loopback
   it is still served, with one deprecation line per process, until the next minor version.
 - **Plain HTTP:** until the relay serves TLS itself, a sign-in on a non-loopback bind sends the secret across the network
-  in clear. The relay warns at start.
+  in clear. So the relay refuses such a bind unless `RELAY_TLS_ENABLED=1` (a TLS terminator in front) or
+  `RELAY_ALLOW_CLEARTEXT_BIND=1` (the road is encrypted another way, or the risk is accepted; a DANGER line at every
+  start). See "Open-bind defense" below.
 
 ### Encryption keyring cache reload
 
@@ -146,7 +148,7 @@ It is NOT designed to be safe against:
 
 - Host-level compromise (any actor with root on the machine can read the keyring, the DB, and the process memory).
 - Multi-tenant relays — a single daemon serves one operator's agents. Federation (v2.5) will introduce a different trust model.
-- Cross-machine agent relays — the current HTTP mode is loopback-first. Exposing the relay on the public internet is possible but requires the operator to set `RELAY_HTTP_SECRET` + `RELAY_DASHBOARD_SECRET` + `RELAY_TRUSTED_PROXIES` correctly. Behind a reverse proxy that forwards over loopback, the dashboard secret is not optional: see the named limit in "CSRF is skipped on loopback-dev permissive mode" above. A proxy that adds no forwarding header also lets its clients use the local-only capabilities: see "Local-only capabilities over HTTP" below. If you put any proxy or tunnel in front of the relay, configure `trusted_proxies`: for the local-only capabilities, a non-empty list turns the loopback exemption off, which also refuses them to local HTTP clients (see that section).
+- Cross-machine agent relays — the current HTTP mode is loopback-first. Exposing the relay on the public internet is possible but requires the operator to set `RELAY_HTTP_SECRET` + `RELAY_DASHBOARD_SECRET` + `RELAY_TRUSTED_PROXIES` correctly, and an encrypted road: a non-loopback bind is refused without `RELAY_TLS_ENABLED=1` or `RELAY_ALLOW_CLEARTEXT_BIND=1`. Behind a reverse proxy that forwards over loopback, the dashboard secret is not optional: see the named limit in "CSRF is skipped on loopback-dev permissive mode" above. A proxy that adds no forwarding header also lets its clients use the local-only capabilities: see "Local-only capabilities over HTTP" below. If you put any proxy or tunnel in front of the relay, configure `trusted_proxies`: for the local-only capabilities, a non-empty list turns the loopback exemption off, which also refuses them to local HTTP clients (see that section).
 
 ---
 
@@ -308,6 +310,14 @@ See `src/structural-bound.ts`, `src/transport/http.ts`, `tests/sec-24-structural
 ## Open-bind defense (Phase 4n)
 
 Binding to a non-loopback interface (`0.0.0.0`, `::`) without `RELAY_HTTP_SECRET` is refused at startup. Operators who genuinely want a public-facing relay (e.g. in a private VPC) can set `RELAY_ALLOW_OPEN_PUBLIC=1`; the relay logs a DANGER line every startup as a reminder.
+
+**Encryption (since 5.0.0).** The relay serves plain http only. On a non-loopback bind, `RELAY_HTTP_SECRET`, agent tokens, messages, the dashboard secret and its session cookie would cross the network in clear, so such a bind is refused at startup too, unless one of these holds, in this order:
+
+1. bind to `127.0.0.1` and put an encrypted path in front (the documented way: `docs/multi-machine-deployment.md` 2.2);
+2. `RELAY_TLS_ENABLED=1`, when a TLS terminator in front speaks https to the browser. The relay itself serves no TLS: this setting is the operator's word that one is there;
+3. `RELAY_ALLOW_CLEARTEXT_BIND=1`, when the road is encrypted another way (WireGuard, Tailscale), when a container's port is published on 127.0.0.1 only, or when the operator accepts that secrets can be read on the way. The relay logs a DANGER line at every startup, whatever `RELAY_LOG_LEVEL` says.
+
+Each counts only as the exact value `1`. `RELAY_ALLOW_OPEN_PUBLIC=1` does not stand for either: a missing secret and a readable road are two risks. A start that lacks both the secret and one of these gets one refusal that names both. The refusal comes before the database or any file is opened. The three settings are the daemon's own: `spawn_agent` does not hand them to a spawned agent.
 
 ---
 

@@ -11,7 +11,7 @@ import "./deps-snapshot.js";
 import { loadConfig, validateConfigAndEnv, InvalidConfigError, readConfigFileKeys, getConfigPath } from "./config.js";
 import { pathSettingFaults } from "./path-settings.js";
 import { startStdioServer } from "./transport/stdio.js";
-import { drainHttpServer, startHttpServer } from "./transport/http.js";
+import { bindSafety, drainHttpServer, startHttpServer } from "./transport/http.js";
 import { installDeadHandleExit } from "./dead-handle.js";
 import { registerConfigSecret } from "./secret-registry.js";
 import { closeDb, getDb, initializeDb, registerBeforeCloseDb } from "./db.js";
@@ -155,6 +155,19 @@ async function main(): Promise<void> {
       process.exit(2);
     }
     throw err;
+  }
+
+  // The bind rules (src/transport/http.ts bindSafety: the secret, and no TLS outside this computer), BEFORE anything
+  // opens: a refused start touches no database and writes no file. Printed as the entry check above prints its
+  // refusal: plain lines with real line breaks (the logger would make them one line), no stack, exit 1. Its DANGER
+  // lines are printed once, by startHttpServer.
+  if (config.transport === "http" || config.transport === "both") {
+    const bind = bindSafety(config.http_host, config.http_secret ?? null, process.env);
+    if (bind.refusal !== null) {
+      for (const line of bind.refusal.split("\n")) process.stderr.write(`[bot-relay] ${line}\n`);
+      process.stderr.write("[bot-relay] not started; nothing was read or changed.\n");
+      process.exit(1);
+    }
   }
 
   // STDIO DAEMON-LAUNCH GUARD — third discriminator, and the history matters

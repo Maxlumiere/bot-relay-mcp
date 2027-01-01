@@ -283,7 +283,7 @@ Reference implementations in two languages are in [`examples/managed-agent-refer
 ## Security notes
 
 - **Never commit tokens.** Use env vars or a secret manager.
-- **Prefer HTTPS in production.** The built-in relay listens plain HTTP; put it behind nginx / Caddy / Cloudflare with TLS termination. Configure `RELAY_TRUSTED_PROXIES` (see README) so rate-limit source IPs are correct.
+- **Use HTTPS beyond this computer.** The built-in relay listens plain HTTP and refuses a non-loopback bind without `RELAY_TLS_ENABLED=1` or `RELAY_ALLOW_CLEARTEXT_BIND=1`; keep it on 127.0.0.1 behind nginx / Caddy / Cloudflare with TLS termination. Configure `RELAY_TRUSTED_PROXIES` (see README) so rate-limit source IPs are correct.
 - **Use the shared secret** (`RELAY_HTTP_SECRET`) if your relay is reachable from an untrusted network — per-agent tokens are your identity layer; shared secret is your perimeter layer.
 - **Rotate shared secret periodically.** v1.7 supports rotation via `RELAY_HTTP_SECRET_PREVIOUS`; docs in README.
 - **Enable encryption at rest** if your DB holds sensitive content: set `RELAY_ENCRYPTION_KEY` on the relay. See README.
