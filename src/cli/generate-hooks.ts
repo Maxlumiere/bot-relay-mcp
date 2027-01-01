@@ -87,7 +87,16 @@ function claudeHooksConfig(): { hooks: Record<string, unknown> } {
  * launch so a freshly-summoned Codex wakes with zero manual turns.
  */
 function codexConfigToml(): string {
-  const root = resolveInstallDir();
+  return codexConfigTomlFor(resolveInstallDir());
+}
+
+/**
+ * The Codex fragment for an install at `root`. Codex runs a hook's `command` through a shell (`$SHELL -lc`, MEASURED
+ * with Codex 0.180.0), so the path is shell-quoted first (quoteForHookCommand, as the Claude hooks are) and only then
+ * written as a TOML string: an install folder with a space, or any other character a shell splits or reads, stays
+ * one word. Exported for the row that runs the command from such a folder.
+ */
+export function codexConfigTomlFor(root: string): string {
   const profile = getAgentCliProfile("codex");
   if (!profile) throw new Error("agent-cli-profiles: 'codex' profile missing");
   const ss = profile.hookInstall.events.find((e) => e.event === "SessionStart");
@@ -114,7 +123,7 @@ function codexConfigToml(): string {
     "",
     "[[hooks.SessionStart.hooks]]",
     'type = "command"',
-    `command = ${tomlBasicString(path.join(root, ss.script))}`,
+    `command = ${tomlBasicString(quoteForHookCommand(path.join(root, ss.script)))}`,
   ];
   if (ss.statusMessage) lines.push(`statusMessage = ${tomlBasicString(ss.statusMessage)}`);
   lines.push("");

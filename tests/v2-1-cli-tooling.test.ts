@@ -15,7 +15,7 @@ import path from "path";
 import os from "os";
 import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
-import { tomlBasicString } from "../src/cli/generate-hooks.js";
+import { tomlBasicString, codexConfigTomlFor } from "../src/cli/generate-hooks.js";
 
 /** Parse TOML via python3's stdlib tomllib (CI runner = ubuntu-latest → py3.12).
  *  Throws on invalid TOML, so the emitted config is proven parseable, not grepped. */
@@ -232,10 +232,29 @@ describe("v2.1 Phase 4h — unified relay CLI", () => {
     // Register-only: the ONLY hook table is SessionStart — no Stop, no PostToolUse.
     expect(Object.keys(hooks).sort()).toEqual(["SessionStart"]);
     const cmd = hooks.SessionStart[0].hooks[0].command as string;
-    expect(cmd).toMatch(/^\//); // absolute
-    expect(cmd.endsWith("hooks/codex/codex-session-start.sh")).toBe(true);
+    // Shell-quoted (Codex runs it through a shell), absolute inside the quotes.
+    expect(cmd).toMatch(/^'\//);
+    expect(cmd.endsWith("hooks/codex/codex-session-start.sh'")).toBe(true);
     expect(cmd).not.toContain("codex-stop");
     expect(hooks.SessionStart[0].matcher).toBe("startup|resume");
+  });
+
+  it("(8f) `generate-hooks --codex` from an install folder with a space (and a quote): the command runs through a shell as ONE path", () => {
+    // Codex runs a hook's command through a shell ($SHELL -lc, MEASURED). A login shell would read this machine's
+    // profile, so the row uses sh -c: it splits and reads the words the same way.
+    const root = path.join(TEST_HOME, "install with space's", "bot-relay-mcp");
+    const script = path.join(root, "hooks", "codex", "codex-session-start.sh");
+    fs.mkdirSync(path.dirname(script), { recursive: true });
+    fs.writeFileSync(script, "#!/bin/sh\nprintf 'codex-hook-ran'\n", { mode: 0o755 });
+    const toml = parseTomlViaPython(codexConfigTomlFor(root));
+    const cmd = ((toml.hooks ?? {}) as Record<string, any>).SessionStart[0].hooks[0].command as string;
+    const ran = spawnSync("/bin/sh", ["-c", cmd], { encoding: "utf-8", timeout: 10_000 });
+    expect(ran.status, `${cmd}\n${ran.stderr}`).toBe(0);
+    expect(ran.stdout).toBe("codex-hook-ran");
+    // The row is not vacuous: the same path written bare (the old form) is split by the shell and never runs.
+    const bare = spawnSync("/bin/sh", ["-c", script], { encoding: "utf-8", timeout: 10_000 });
+    expect(bare.status).not.toBe(0);
+    expect(bare.stdout).toBe("");
   });
 
   it("(8c) v2.17.0 P1 — `generate-hooks --all` — split both labeled payloads; Claude JSON + Codex TOML each parse; Codex register-only", () => {
