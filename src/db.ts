@@ -523,10 +523,78 @@ export function getDb(): CompatDatabase {
  * tests/migration-chain-equivalence.test.ts (codex #171 acceptance).
  */
 function applySchemaSetup(db: CompatDatabase): void {
-  db.pragma("journal_mode = WAL");
-  // INVARIANT_PRAGMAS (already applied by the open) + SESSION_PRAGMAS, kept across every wasm reopen (sqlite-compat.ts).
+  // Several processes may open one database at the same moment (a daemon, stdio servers and CLI commands that start
+  // together). On the native driver the setup is serialized through SQLite's own locks, so a second opener waits for
+  // the first one's setup and then finds it done:
+  //   - the switch to WAL takes the exclusive lock, and two openers that each hold a shared lock get SQLITE_BUSY at
+  //     once (SQLite does not wait in that case): it is retried until the deadline (SCHEMA_SETUP_WAIT_MS);
+  //   - the migration chain, the seed and the version run in ONE transaction taken with BEGIN IMMEDIATE (the write
+  //     lock first, waiting up to the same deadline), so no two openers ever check-then-add the same column. Each
+  //     migration's own transaction nests inside it as a savepoint.
+  //   - foreign_keys goes OFF before that transaction, because the pragma is a no-op inside one and a rebuild needs it
+  //     OFF (rebuildWithForeignKeysOff reads it inside and refuses when it is ON); it goes back ON after the commit,
+  //     whatever happened. No migration relies on a cascade: none deletes a parent row, and every DROP TABLE of a
+  //     parent goes through rebuildWithForeignKeysOff, which wants them off.
+  // The purge runs after the commit, with foreign keys ON, as before. The wasm driver has one owner (no second opener
+  // on the same file), so its setup is unchanged.
+  if (driverOf(db) !== "native") {
+    db.pragma("journal_mode = WAL");
+    // INVARIANT_PRAGMAS (already applied by the open) + SESSION_PRAGMAS, kept across every wasm reopen (sqlite-compat.ts).
+    applyConnectionPragmas(db);
+    runSchemaChain(db);
+    purgeOldRecords(db);
+    return;
+  }
+  const deadlineAt = Date.now() + SCHEMA_SETUP_WAIT_MS;
+  retryWhileBusy(db, deadlineAt, () => db.pragma("journal_mode = WAL"));
   applyConnectionPragmas(db);
+  db.pragma("foreign_keys = OFF");
+  try {
+    retryWhileBusy(db, deadlineAt, () => db.exec("BEGIN IMMEDIATE"));
+    try {
+      runSchemaChain(db);
+      db.exec("COMMIT");
+    } catch (err) {
+      if (db.inTransaction) db.exec("ROLLBACK");
+      throw err;
+    }
+  } finally {
+    db.pragma("foreign_keys = ON");
+    applyConnectionPragmas(db); // busy_timeout back to the session's value
+  }
+  purgeOldRecords(db);
+}
 
+/**
+ * How long one opener waits, in all, for another process's schema setup (or any other writer) before its own setup
+ * fails: ONE deadline for the WAL switch's retries and the write lock together. The session's busy_timeout (5 s), the
+ * wait a setup statement had before. Measured on one macOS machine, one opener's whole setup of a 4.0.0 database with
+ * 100 000 messages took about 20 ms, and the slowest of five together under 100 ms.
+ */
+const SCHEMA_SETUP_WAIT_MS = 5_000;
+
+/**
+ * Run `step` under ONE deadline: before EVERY attempt busy_timeout is set to what is left of it (at least 1 ms), so
+ * no attempt can wait past it; on SQLITE_BUSY (any of its extended codes) a short random pause, then the deadline is
+ * checked BEFORE trying again. When the deadline has passed, or on any other error, the error is thrown as it came.
+ */
+function retryWhileBusy<T>(db: CompatDatabase, deadlineAt: number, step: () => T): T {
+  for (;;) {
+    db.pragma(`busy_timeout = ${Math.max(1, Math.floor(deadlineAt - Date.now()))}`);
+    try {
+      return step();
+    } catch (err) {
+      const code = (err as { code?: unknown }).code;
+      if (typeof code !== "string" || !code.startsWith("SQLITE_BUSY")) throw err;
+      const left = deadlineAt - Date.now();
+      if (left > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(left, 5 + Math.floor(Math.random() * 20)));
+      if (Date.now() >= deadlineAt) throw err;
+    }
+  }
+}
+
+/** The base schema, the FULL ordered migration chain, the built-in task schemas and the version: one opener's work. */
+function runSchemaChain(db: CompatDatabase): void {
   initSchema(db);
   migrateSchemaToV1_7(db);
   migrateSchemaToV2_0(db);
@@ -561,7 +629,6 @@ function applySchemaSetup(db: CompatDatabase): void {
   migrateSchemaToV2_31(db);
   seedBuiltinTaskSchemas(db);
   finalizeSchemaVersion(db);
-  purgeOldRecords(db);
 }
 
 /**

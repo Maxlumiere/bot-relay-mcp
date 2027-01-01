@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Processes that open one database at the same moment all start
+
+- **Fixed:** a daemon, stdio servers and CLI commands often open one database together, after a reboot or an upgrade,
+  and a second opener could fail: "database is locked" at the switch to WAL, "duplicate column name" when two openers
+  added the same column, or SQLITE_BUSY in a migration. On the native driver the schema setup is now serialized
+  through SQLite's own locks under one 5 s deadline: the switch to WAL is tried again while it is busy, and the
+  migrations, the seed and the version run in one `BEGIN IMMEDIATE` transaction, so a second opener waits for the
+  first one's setup and then finds it done. The wasm driver has one owner; its setup is unchanged.
+
 ### A spawned agent starts with its permission prompts on (BREAKING)
 
 - **Changed (BREAKING):** `spawn_agent` on macOS started the new `claude` with `--permission-mode bypassPermissions`,
