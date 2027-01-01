@@ -82,6 +82,7 @@ const SUBCOMMANDS = {
   pending: "../dist/cli/pending.js",
   doorbell: "../dist/cli/doorbell.js",
   where: "../dist/cli/where.js",
+  "launch-record": "../dist/cli/launch-record.js",
   "deploy-gate": "../dist/cli/deploy-gate.js",
   "release-binding": "../dist/cli/release-binding.js",
   "mint-token": "../dist/cli/mint-token.js",
@@ -137,6 +138,7 @@ function printHelp(requested) {
       "  pending AGENT    What is pending for AGENT (metadata only, read-only, no window: the canonical pending set).\n" +
       "  doorbell status  Is the doorbell job alive, on which build, in what condition, with which open escalations (read-only).\n" +
       "  where            Which relay DB this environment resolves to (read-only; --env-keys lists what it reads).\n" +
+      "  launch-record write NAME PID | check  The Codex launch record (bin/codex-relay and the Codex start hook).\n" +
       "  deploy-gate      Before restarting the daemon onto a new build: prove the new resolver names the DB it holds open.\n" +
       "  release-binding NAME  Clear a STALE binding (refuses on a live anchor) so the next launch re-binds; preserves identity.\n" +
       "  mint-token NAME  Mint an agent token via filesystem (external-CLI setup).\n" +

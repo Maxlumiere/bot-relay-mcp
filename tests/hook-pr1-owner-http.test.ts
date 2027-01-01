@@ -30,6 +30,7 @@ import { fileURLToPath, pathToFileURL } from "url";
 import { sandboxEnv } from "./_helpers/sandbox-env.js";
 import { runHookRealBudgetAsync, REAL_BUDGET_OPTIN } from "./_helpers/hook-real-budget.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
+import { asLaunchedCodex, msSinceHookSpawn, withLaunch } from "./helpers/launched-codex.js";
 import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
 import { lanPortAnswer } from "./_helpers/lan-port-check.js";
 import * as guard from "./_setup/live-relay-guard.mjs";
@@ -1033,7 +1034,12 @@ async function runHook(c: Case, hook: string, extra: Record<string, string>, inp
   const env = baseEnv(c, { PATH: `${STUBS}:${process.env.PATH ?? ""}`, RELAY_AGENT_NAME: AGENT, ...(extra[REAL_BUDGET_OPTIN] === "1" ? {} : { RELAY_TEST_CLOCK: "0" }), ...extra });
   // flat: NO DB or config override at all: the instance is AUTO-DISCOVERED (HOME/.bot-relay/relay.db), as on a user's machine.
   if (flat) for (const k of ["RELAY_DB_PATH", "RELAY_CONFIG_PATH", "RELAY_INSTANCE_ID", "RELAY_HOME"]) delete env[k];
-  const child = spawn("bash", [path.join(hooksDir, hook)], { env, stdio: ["pipe", "pipe", "pipe"] });
+  // The Codex start hook runs as a launched Codex runs it (tests/helpers/launched-codex.ts: RELAY_LAUNCH_ID added only);
+  // its time is counted from the HOOK's own spawn.
+  const codexHook = hook.endsWith("codex-session-start.sh");
+  const infoFile = path.join(ROOT, `hook-spawn-${crypto.randomBytes(6).toString("hex")}.txt`);
+  const [prog, argv] = codexHook ? asLaunchedCodex("bash", [path.join(hooksDir, hook)]) : ["bash", [path.join(hooksDir, hook)]];
+  const child = spawn(prog, argv, { env: codexHook ? withLaunch(env, { infoFile }) : env, stdio: ["pipe", "pipe", "pipe"] });
   procs.push(child);
   let stdout = "";
   let stderr = "";
@@ -1052,7 +1058,7 @@ async function runHook(c: Case, hook: string, extra: Record<string, string>, inp
     });
   });
   const read = (f: string) => (fs.existsSync(f) ? fs.readFileSync(f, "utf-8") : "");
-  return { status, out: `${stdout}\n${stderr}`, sqliteCalls: read(SQLITE_LOG).split("\n").filter(Boolean), argv: read(ARGV_LOG), env: read(ENV_LOG), removed: read(RM_CAPTURE), ms: Date.now() - t0 };
+  return { status, out: `${stdout}\n${stderr}`, sqliteCalls: read(SQLITE_LOG).split("\n").filter(Boolean), argv: read(ARGV_LOG), env: read(ENV_LOG), removed: read(RM_CAPTURE), ms: (codexHook ? msSinceHookSpawn(infoFile) : null) ?? Date.now() - t0 };
 }
 /**
  * Is listener `a` a DIFFERENT listener from `b`? A listener is its (host, port) PAIR: the kernel may hand the same port

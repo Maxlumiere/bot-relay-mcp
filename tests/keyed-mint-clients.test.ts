@@ -38,6 +38,7 @@ import cp from "child_process";
 import { fileURLToPath } from "url";
 import type { Server as HttpServer } from "http";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
+import { asLaunchedCodex, withLaunch } from "./helpers/launched-codex.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(__filename), "..");
@@ -412,10 +413,16 @@ function run(args: string[], env: Record<string, string>, stdin = ""): Promise<R
   resetRun();
   return spawnRun(args, env, stdin);
 }
-/** Start one process WITHOUT resetting the run record (two windows in one run). */
+/**
+ * Start one process WITHOUT resetting the run record (two windows in one run). The Codex start hook runs as a launched
+ * Codex runs it (tests/helpers/launched-codex.ts: its launch record written, RELAY_LAUNCH_ID added, nothing else).
+ */
 function spawnRun(args: string[], env: Record<string, string>, stdin = ""): Promise<RunResult> {
   return new Promise<RunResult>((resolve, reject) => {
-    const child = cp.spawn(BASH, args.map(seamed), { env: { PATH: SHIM_DIR, TMPDIR: TEST_TMP, RELAY_TEST_CLOCK: "0", ...env }, stdio: "pipe" });
+    const fullEnv = { PATH: SHIM_DIR, TMPDIR: TEST_TMP, RELAY_TEST_CLOCK: "0", ...env };
+    const codexHook = /codex-session-start\.sh$/.test(args[0] ?? "");
+    const [prog, argv] = codexHook ? asLaunchedCodex(BASH, args.map(seamed)) : [BASH, args.map(seamed)];
+    const child = cp.spawn(prog, argv, { env: codexHook ? withLaunch(fullEnv) : fullEnv, stdio: "pipe" });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d.toString()));

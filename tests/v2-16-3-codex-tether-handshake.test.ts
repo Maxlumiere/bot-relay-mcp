@@ -36,6 +36,7 @@ import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-
 import { machineGuid as tsMachineGuid, type HostPlatform } from "../extensions/vscode/src/host-identity.js";
 import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
+import { asLaunchedCodex, withLaunch } from "./helpers/launched-codex.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -142,6 +143,8 @@ function runHook(hook: string, h: Harness, name: string, terminalTitle?: string)
     RELAY_TEST_CLOCK: "0",
   };
   if (terminalTitle !== undefined) env.RELAY_TERMINAL_TITLE = terminalTitle;
+  // The Codex start hook runs as a launched Codex runs it (tests/helpers/launched-codex.ts: RELAY_LAUNCH_ID added only).
+  if (hook === CODEX_HOOK) return spawnSync(...asLaunchedCodex("bash", [hook]), { encoding: "utf-8", timeout: 12_000, env: withLaunch(env), input: "" });
   return spawnSync("bash", [hook], { encoding: "utf-8", timeout: 12_000, env, input: "" });
 }
 
@@ -246,17 +249,20 @@ describe("v2.16.3 P0 — Codex SessionStart hook sends the Tether PID-handshake"
 
     // Run with NO reachable daemon (bogus port) — the hook still emits its
     // SessionStart additionalContext. It must describe the Tether wake, NOT a Stop hook.
-    const r = spawnSync("bash", [CODEX_HOOK], {
+    // Run as a launched Codex runs it (tests/helpers/launched-codex.ts). HOME is a private folder of this row: the
+    // stand-in's launch record is written under it (the machine's temp folder itself is never written).
+    const home = fs.mkdtempSync(path.join(SEAMED_ROOT, "c4-home-"));
+    const r = spawnSync(...asLaunchedCodex("bash", [CODEX_HOOK]), {
       encoding: "utf-8",
       timeout: 8000,
       input: "",
-      env: {
-        HOME: os.tmpdir(),
+      env: withLaunch({
+        HOME: home,
         PATH: process.env.PATH || "/usr/bin:/bin",
         RELAY_AGENT_NAME: "codex-ctx-check",
         RELAY_HTTP_HOST: "127.0.0.1",
         RELAY_HTTP_PORT: "1", // nothing listening → register no-ops, context still emits
-      },
+      }),
     });
     expect(r.status, `hook stderr: ${r.stderr}`).toBe(0);
     expect(r.stdout, "injected context must not promise a Stop-hook waker").not.toMatch(/Stop hook/i);

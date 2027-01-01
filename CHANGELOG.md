@@ -16,6 +16,39 @@
   and also to a program set in `RELAY_CODEX_LAUNCHER`. **The launcher now needs a Codex that knows `--no-daemon`**
   (checked with Codex 0.180.0). An older Codex stops at once with "unexpected argument": update Codex.
 
+### A Codex uses a relay name only when `codex-relay` launched it (BREAKING)
+
+- **Changed (BREAKING):** a Codex started as a plain `codex` with a relay name in its environment or its config
+  (`RELAY_AGENT_NAME`, with or without `RELAY_AGENT_TOKEN`) no longer registers or uses that name. A name in the
+  environment is inherited: a second Codex started from a first one's tool shell, or a `codex` typed in a shell where
+  the name is set, used a name that was not its own. Now `bin/codex-relay <name>` writes a private launch record for
+  each launch, before it registers anything (a random 128-bit launch id, the name, the launcher's own process number
+  and start time, the host; `0600` in a `0700` folder `launches/` beside the relay database), and hands on to Codex
+  only the launch id and that folder (`RELAY_LAUNCH_ID` and `RELAY_LAUNCH_DIR`, also given to its relay connection). The Codex start hook, before it reads a token
+  or sends anything, and the relay's stdio connection use the name only when their own process chain matches the
+  record: the nearest Codex above them, walking up to the recorded process, meets no other agent process (another
+  Codex, or a Claude) on the way. The first such Codex claims the record; its later hook runs find the claim again, and
+  the claim outlives npm's wrapper. Anything else gets ONE line and registers nothing:
+  `Not registered with the relay (<reason>). Tell your user to start this agent with codex-relay <name>.` The hook
+  gives it as its whole context (verdict `DEGRADED` "not registered with the relay: <reason>"). The stdio connection
+  refuses `register_agent` for every name, does not use the name's token from the environment or the vault, and puts
+  the line on every failed tool answer (`not_registered` in a JSON answer). Who is touched: anyone who starts Codex
+  with a relay name without `codex-relay`, including the per-launch `-c mcp_servers.bot-relay.env.RELAY_AGENT_NAME=...`
+  form typed by hand. To keep the name: start Codex with `codex-relay <name>` (macOS, Linux).
+- **Changed (BREAKING):** when your shell and Codex's relay entry name different relay instances (`RELAY_HOME` or
+  `RELAY_DB_PATH` set in one but not the other), the relay connection refuses: "Not registered with the relay (this
+  window and Codex's relay entry use different relay folders). Tell your user to set RELAY_HOME or RELAY_DB_PATH the
+  same in both."
+- **Changed (BREAKING), Windows:** no process start time can be read there yet, so `codex-relay` and the Codex hook
+  register nothing on Windows: "Not registered with the relay (not on Windows yet)." Start Codex there without a relay
+  name, and register from the conversation.
+- This guards against accidents, not against a program of the same user that wants to lie: such a program can read the
+  vault directly.
+- If the launcher cannot write its record, it says "Not registered with the relay (launch record not written). Codex
+  starts without a relay identity." and starts Codex without registering.
+- **Added:** `relay launch-record write <name> <launcher pid>` (the launcher's step) and `relay launch-record check`
+  (the hook's step).
+
 ### The session cap holds under a burst, and a quiet session's place is given when it is needed
 
 - **Fixed:** the cap on stateful MCP sessions (`RELAY_HTTP_MAX_SESSIONS`, 64) was checked two awaits before the new

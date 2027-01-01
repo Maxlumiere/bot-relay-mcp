@@ -39,6 +39,7 @@ import { getFreePort } from "./_helpers/port.js";
 import { spawnDaemonReady, SPAWN_READY_WORST_MS } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
+import { asLaunchedCodex, withLaunch } from "./helpers/launched-codex.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -184,7 +185,7 @@ function runLauncher(
 function runHook(
   h: Harness,
   name: string,
-  opts: { marker?: string; token?: string; title?: string } = {},
+  opts: { marker?: string; token?: string; title?: string; noRecord?: boolean } = {},
 ): ReturnType<typeof spawnSync> {
   const env: Record<string, string> = {
     HOME: h.root,
@@ -199,7 +200,8 @@ function runHook(
   if (opts.token) env.RELAY_AGENT_TOKEN = opts.token;
   if (opts.marker !== undefined) env.RELAY_LAUNCH_SESSION = opts.marker;
   if (opts.title !== undefined) env.RELAY_TERMINAL_TITLE = opts.title;
-  return spawnSync("bash", [HOOK], { encoding: "utf-8", timeout: 12_000, env, input: "" });
+  // Run as a launched Codex runs it (tests/helpers/launched-codex.ts: RELAY_LAUNCH_ID added only).
+  return spawnSync(...asLaunchedCodex("bash", [HOOK]), { encoding: "utf-8", timeout: 12_000, env: withLaunch(env, { noRecord: opts.noRecord }), input: "" });
 }
 
 const sid = (h: Harness, name: string) =>
@@ -263,7 +265,21 @@ describe("v2.16.4 — cold-start launcher + wrapper→hook handoff", () => {
     }
   }, 25_000 + SPAWN_READY_WORST_MS);
 
-  it("(H3) NO marker (plain codex / failed wrapper) → hook registers WITH host_shell_pids (fallback ordering)", async () => {
+  it("(H0) CONTROL for the launched stand-in: the same stand-in Codex told to write NO launch record → \"no launch record\", nothing registered", async () => {
+    const h = await startHarness("h0");
+    try {
+      const name = "codex-h0";
+      const r = runHook(h, name, { noRecord: true });
+      expect(r.status, `hook stderr: ${r.stderr}`).toBe(0);
+      const line = `Not registered with the relay (no launch record). Tell your user to start this agent with codex-relay ${name}.`;
+      expect(JSON.parse(String(r.stdout)).hookSpecificOutput.additionalContext, String(r.stderr)).toBe(line);
+      expect(sql(h.dbPath, `SELECT count(*) FROM agents WHERE name='${name}';`), "nothing registered").toBe("0");
+    } finally {
+      await stopHarness(h);
+    }
+  }, 25_000 + SPAWN_READY_WORST_MS);
+
+  it("(H3) NO marker (the launcher's own register failed) → hook registers WITH host_shell_pids (fallback ordering)", async () => {
     const h = await startHarness("h3");
     try {
       const name = "codex-h3";

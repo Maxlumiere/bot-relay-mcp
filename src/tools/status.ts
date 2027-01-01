@@ -20,6 +20,7 @@ import { authorizeAgentToken } from "../authorize-token.js";
 import { revalidate } from "../auth-verdict.js";
 import { broadcastDashboardEdge } from "../transport/websocket.js";
 import { getWebhookPrelogFailures } from "../webhooks.js";
+import { launchGateLine } from "../stdio-launch-gate.js";
 
 /** Process-start wall clock — captured at module load so health_check can report uptime. */
 const PROCESS_STARTED_AT = Date.now();
@@ -178,6 +179,8 @@ function resolveTokenForHealthCheck(input: HealthCheckInput): string | null {
   }
   // Item 3 — RELAY_AGENT_TOKEN env (daemon-side, STDIO-ONLY per R3).
   if (ctxTransport !== "stdio") return null;
+  // ADR-0060 C0b: the environment's token is this connection's identity, used only once its launch gate is open.
+  if (launchGateLine() !== null) return null;
   const envTok = process.env.RELAY_AGENT_TOKEN;
   if (envTok && envTok.length > 0) return envTok;
   return null;

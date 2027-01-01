@@ -38,6 +38,7 @@ import { fileURLToPath } from "url";
 import type { Server as HttpServer } from "http";
 import { mintHeaders } from "./_helpers/mint.js";
 import { budgetTree, BUDGET_CLOCK_SEAMED } from "./_helpers/hook-budget-tree.js";
+import { asLaunchedCodex, withLaunch } from "./helpers/launched-codex.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(__filename), "..");
@@ -341,7 +342,11 @@ function run(args: string[], env: Record<string, string>, stdin = "", fd5?: stri
     const stdio: cp.StdioOptions = f5 === undefined ? "pipe" : ["pipe", "pipe", "pipe", "ignore", "ignore", f5];
     // TMPDIR: a hook's mktemp files land in this test's sandbox, never the machine's temp directory.
     const routed = routeArgs(args);
-    const child = cp.spawn(BASH, routed, { env: { PATH: SHIM_DIR, TMPDIR: TEST_TMP, RELAY_TEST_CLOCK: "0", ...env }, stdio }) as cp.ChildProcessWithoutNullStreams;
+    // The Codex start hook runs as a launched Codex runs it (tests/helpers/launched-codex.ts: RELAY_LAUNCH_ID added only).
+    const fullEnv = { PATH: SHIM_DIR, TMPDIR: TEST_TMP, RELAY_TEST_CLOCK: "0", ...env };
+    const codexHook = routed.some((a) => a.endsWith("codex-session-start.sh"));
+    const [prog, argv] = codexHook ? asLaunchedCodex(BASH, routed) : [BASH, routed];
+    const child = cp.spawn(prog, argv, { env: codexHook ? withLaunch(fullEnv, { fds: f5 === undefined ? [] : [5] }) : fullEnv, stdio }) as cp.ChildProcessWithoutNullStreams;
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d.toString()));

@@ -35,6 +35,7 @@ import { budgetTree } from "./_helpers/hook-budget-tree.js";
 import { spawnDaemonReady } from "./_helpers/spawn-daemon-ready.js";
 import { mintHeaders } from "./_helpers/mint.js";
 import { stopAndRemove } from "./_helpers/stop-and-remove.js";
+import { asLaunchedCodex, msSinceHookSpawn, withLaunch } from "./helpers/launched-codex.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -172,10 +173,17 @@ interface Run { status: number | null; ms: number; ended: boolean; stdout: strin
  * OPEN (`holdStdin`: the writer never closes it). Its own process group, killed (by its recorded id) if it has not
  * ended after KILL_AFTER_MS.
  */
+let hookRuns = 0;
 function runHook(script: string, env: Record<string, string>, opts: { payload?: string; holdStdin?: boolean } = {}): Promise<Run> {
   return new Promise((resolve) => {
     const t0 = performance.now();
-    const child = spawn("bash", [script], { env: { PATH: `${STUB_DIR}:${process.env.PATH || "/usr/bin:/bin"}`, ...env }, stdio: ["pipe", "pipe", "pipe"], detached: true });
+    // The Codex start hook runs as a launched Codex runs it (tests/helpers/launched-codex.ts: RELAY_LAUNCH_ID added only),
+    // in the same process group; its time is counted from the HOOK's own spawn.
+    const fullEnv = { PATH: `${STUB_DIR}:${process.env.PATH || "/usr/bin:/bin"}`, ...env };
+    const codexHook = script.endsWith("codex-session-start.sh");
+    const infoFile = path.join(os.tmpdir(), `hook-spawn-${process.pid}-${++hookRuns}.txt`);
+    const [prog, argv] = codexHook ? asLaunchedCodex("bash", [script]) : ["bash", [script]];
+    const child = spawn(prog, argv, { env: codexHook ? withLaunch(fullEnv, { infoFile }) : fullEnv, stdio: ["pipe", "pipe", "pipe"], detached: true });
     const pgid = child.pid!;
     let stdout = "";
     let stderr = "";
@@ -195,7 +203,8 @@ function runHook(script: string, env: Record<string, string>, opts: { payload?: 
     }, KILL_AFTER_MS);
     child.once("close", (status) => {
       clearTimeout(killer);
-      const ms = Math.round(performance.now() - t0);
+      const ms = (codexHook ? msSinceHookSpawn(infoFile) : null) ?? Math.round(performance.now() - t0);
+      fs.rmSync(infoFile, { force: true });
       child.stdin!.destroy();
       try {
         process.kill(-pgid, "SIGKILL"); // whatever the hook left behind in its group (a cut step's sleep)

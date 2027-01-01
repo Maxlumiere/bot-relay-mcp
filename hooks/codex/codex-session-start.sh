@@ -190,6 +190,77 @@ if [ -f "$HOOKS_DIR/_vault-helpers.sh" ]; then
   . "$HOOKS_DIR/_vault-helpers.sh"
 fi
 
+# --- The launch record (ADR-0060 C0b), BEFORE any token is read or anything is sent ---------------------------------
+# A Codex may use this name only when bin/codex-relay launched it: the relay CLI judges this hook's process chain
+# against the private record named by RELAY_LAUNCH_ID (src/codex-launch-record.ts, one implementation) and claims it for
+# the nearest Codex. ONLY its exit 0 opens. Exit 3 brings the one line, of which this hook takes ONLY the reason, and
+# only one of the fixed list below; it builds the line itself. Anything else (no node, no CLI, no budget left, killed at
+# its bound, an unknown exit, a reason not in the list, an answer not of the line's form) means the check did not run,
+# and nothing is registered either. The line is this hook's whole context: it speaks to the model, so it says what to
+# tell the user, never what to start.
+# The reasons: the SAME fixed list as LAUNCH_REFUSAL_REASONS (src/codex-launch-record.ts), held equal by a row
+# (tests/codex-launch-hook-reasons.test.ts).
+CODEX_LAUNCH_REASONS=(
+  "no launch record"
+  "launch record of another agent"
+  "launch record not private"
+  "launch record not written"
+  "launcher gone"
+  "not started by its launcher"
+  "another agent in between"
+  "claimed by another Codex"
+  "no Codex above"
+  "process list not readable"
+  "file system cannot claim"
+  "not on Windows yet"
+  "check did not run"
+  "this window and Codex's relay entry use different relay folders"
+)
+codex_launch_line() { # REASON: CODEX_LINE = the one line for this reason, as notRegisteredLine builds it
+  case "$1" in
+    "process list not readable") CODEX_LINE="Not registered with the relay ($1). Call a relay tool again in a moment." ;;
+    "not on Windows yet") CODEX_LINE="Not registered with the relay ($1). Tell your user to start Codex without a relay name and to register from the conversation." ;;
+    "this window and Codex's relay entry use different relay folders") CODEX_LINE="Not registered with the relay ($1). Tell your user to set RELAY_HOME or RELAY_DB_PATH the same in both." ;;
+    *) CODEX_LINE="Not registered with the relay ($1). Tell your user to start this agent with codex-relay ${AGENT_NAME}." ;;
+  esac
+}
+codex_not_registered() { # LINE REASON: the one line as the whole context (and on stderr), nothing read, nothing sent
+  local line="$1"
+  printf '%s\n' "$line" >&2
+  if command -v relay_verdict_raise >/dev/null 2>&1; then
+    relay_verdict_raise DEGRADED "not registered with the relay: $(relay_verdict_value "$2")"
+  fi
+  line="${line//\\/\\\\}"
+  line="${line//\"/\\\"}"
+  line="${line//[[:cntrl:]]/ }"
+  printf '{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "%s"}}' "$line"
+  exit 0
+}
+case "$(uname -s 2>/dev/null)" in
+  MINGW* | MSYS* | CYGWIN*)
+    codex_not_registered "Not registered with the relay (not on Windows yet). Tell your user to start Codex without a relay name and to register from the conversation." "not on Windows yet"
+    ;;
+esac
+CODEX_CHECK_NOT_RUN="Not registered with the relay (check did not run). Tell your user to start this agent with codex-relay ${AGENT_NAME}."
+# relay_run_capture comes from the same helper file as relay_budget_for.
+if ! command -v relay_budget_for >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1 || ! relay_budget_for "the launch record check" 2 margin; then
+  codex_not_registered "$CODEX_CHECK_NOT_RUN" "check did not run"
+fi
+CODEX_CHECK_OUT=$(relay_run_capture "$RELAY_STEP_SECS" /dev/null node "$HOOKS_DIR/../bin/relay" launch-record check)
+CODEX_CHECK_RC=$?
+if [ "$CODEX_CHECK_RC" -ne 0 ]; then
+  if [ "$CODEX_CHECK_RC" -eq 3 ] && relay_whole_match "$CODEX_CHECK_OUT" '^Not registered with the relay \(([^()]+)\)\. [^[:cntrl:]]*$'; then
+    for CODEX_REASON in "${CODEX_LAUNCH_REASONS[@]}"; do
+      if [ "$CODEX_REASON" = "${BASH_REMATCH[1]}" ]; then
+        codex_launch_line "$CODEX_REASON"
+        codex_not_registered "$CODEX_LINE" "$CODEX_REASON"
+      fi
+    done
+  fi
+  codex_not_registered "$CODEX_CHECK_NOT_RUN" "check did not run"
+fi
+unset CODEX_CHECK_OUT CODEX_CHECK_RC CODEX_CHECK_NOT_RUN CODEX_LAUNCH_REASONS
+
 # Vault-first: if no token in env but one is on disk for this agent, reuse it
 # (lossless restart — same as check-relay.sh). Hook PR 3 (as ruled): on a declared remote with a local DB, only that
 # remote's own vault entries.

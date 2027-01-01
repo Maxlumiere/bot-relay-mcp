@@ -680,6 +680,14 @@ jobs:
       - name: "Shipped shell scripts parse: the Windows rows PASSED (not skipped, not filtered away)"
         if: ${{ !cancelled() }}
         run: 'node tools/ci/require-rows-passed.mjs bash-n-win.json "every hook script and every bash script in bin/ parses" "KNOWN-BAD: an apostrophe in a comment inside post-tool-use-check.sh"'
+      # The Codex launch record on Windows: no start time can be read there, so the launcher and the start hook refuse
+      # and say so. Both rows must PASS here (they are skipped everywhere else).
+      - name: "The Codex launch record (Windows: refused and said)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/codex-launch-record-chain.test.ts --reporter=verbose --reporter=json --outputFile.json=launch-record-win.json
+      - name: "The Codex launch record: the Windows rows PASSED (not skipped, not filtered away)"
+        if: ${{ !cancelled() }}
+        run: node tools/ci/require-rows-passed.mjs launch-record-win.json "no record, no register, and Codex starts anyway" "the line (not on Windows yet), nothing registered"
       - name: "PR 4: the CLI's credential clients (Windows)"
         if: ${{ !cancelled() }}
         run: npx vitest run tests/cli-door-clients.test.ts --reporter=verbose --reporter=json --outputFile.json=pr4-cli.json
@@ -865,6 +873,16 @@ jobs:
       - name: "Hook time bounds: the named rows PASSED on macOS"
         if: ${{ !cancelled() }}
         run: node tools/ci/require-rows-passed.mjs hook-bounds-macos.json "no step hangs" "names the cut diagnostic, and still registers and shows the mail" "writes to stderr and then HANGS" "names the cut task list, and the registration and the mail stay" "stdin held OPEN after the payload" "stdin closed after the payload" "names the cut, and the registration and the mail stay" "through a trusted tunnel, nothing hangs" "the remote mail REQUEST" "the remote mail RENDERER" "the REGISTRATION FAILED text arrives as one whole object" "no python3 on PATH" "registers as with no marker, and emits one whole object" "a 256 KB payload written slowly" "31. the Codex start hook without its helper files" "33. the same context, when the secret"
+      # The Codex launch record: the launcher, the start hook and the stdio connection judge REAL process chains (the
+      # stand-in Codex is a copy of node named codex, through npm's wrapper in both forms and npx). macOS's ps, bash 3.2
+      # and BSD tools differ from Linux: the four files (with the start hook's reason list, read by bash 3.2) run on their own
+      # on every PR and on main, and every named row must PASS on macOS.
+      - name: "The Codex launch record: real process chains (macOS)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/codex-launch-record-rules.test.ts tests/codex-launch-record-chain.test.ts tests/codex-launch-record-stdio.test.ts tests/codex-launch-hook-reasons.test.ts --maxWorkers=1 --reporter=verbose --reporter=json --outputFile.json=launch-record-macos.json
+      - name: "The Codex launch record: the named rows PASSED on macOS"
+        if: ${{ !cancelled() }}
+        run: node tools/ci/require-rows-passed.mjs launch-record-macos.json "one record per launch" "every launch writes a NEW record" "comes AFTER the record" "an INHERITED launch id is dropped at the launcher" "whose subshell runs the writer" "(a node without process.execve)" "a Codex whose path has a space" "its hook runs again (/new)" "its relay connection restarts" "the relay command exits 1" "the relay command hangs" "a plain codex from its tool shell" "hands RELAY_AGENT_NAME and RELAY_LAUNCH_ID on through env_vars" "exactly one wins" "no token from the vault reaches anything" "no register_agent, for any name" "the vault is unchanged" "no token from the environment" "register_agent is refused for EVERY name" "session was not captured, so the signal ended nothing" "liveness anchor is not this Codex" "the next call tries again and is accepted" "both accepted, one claim" "each is accepted and reads only its own mail" "link() finds a claim made a moment before" "the line when the list cannot be read" "RELAY_HOME only in the shell" "RELAY_DB_PATH only in the shell" "the same folder by two spellings (the shell through a link)" "no folder handed on (the connection's environment lacks it)" "a claim that lands while the pruner looks" "the folders' reason (it holds an apostrophe)"
       - name: "PR 4: the CLI's credential clients (macOS)"
         if: ${{ !cancelled() }}
         run: npx vitest run tests/cli-door-clients.test.ts --reporter=verbose --reporter=json --outputFile.json=pr4-cli-macos.json
