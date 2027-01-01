@@ -420,6 +420,10 @@ export async function probeMarkerWriter(): Promise<MarkerWriterProbe> {
 }
 
 export async function run(argv: string[]): Promise<number> {
+  // A reader of the watch's stderr may go away while it runs (a closed terminal, a caller that reads stdout only).
+  // Without a listener the stream's error ends the watch, and its wake with it. Any error means the line is lost:
+  // nothing is written in its place, retried or ended. stdout (the wake) is left as it is.
+  process.stderr.on("error", () => {});
   let args: Args;
   try {
     args = parseArgs(argv);
