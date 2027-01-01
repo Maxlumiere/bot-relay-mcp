@@ -123,6 +123,10 @@
   say the hooks were missing when they were there, or present when the ones in use were not. It now reads the same
   file as init, and a "not found" names that file.
 
+### Dependency advisories: hono
+
+- **Security:** the `hono` override floor rises to `^4.13.26` in both manifests (4.13.27 resolved), for GHSA-fchq-xxfc-3c5m (LOW, hono's AWS Lambda adapters, which nothing here loads; fixed in 4.13.26). Its acceptance in SECURITY.md is retired.
+
 ### Processes that open one database at the same moment all start
 
 - **Fixed:** a daemon, stdio servers and CLI commands often open one database together, after a reboot or an upgrade,
