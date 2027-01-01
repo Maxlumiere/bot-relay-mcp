@@ -102,6 +102,13 @@
   `relay remote set-mint-secret`). The command now says so when it stores the secret, in its usage text, and in
   docs/multi-machine-deployment.md.
 
+### `relay watch` and the doorbell job keep running when their stderr reader goes away
+
+- **Fixed:** when the reader of their stderr went away (a closed terminal, a caller that reads stdout only), the next
+  diagnostic line of `relay watch` or of the doorbell job raised an error nothing listened for, and the process ended:
+  the watch never woke its agent, the doorbell stopped ringing. Each now listens on its own stderr, as the server does:
+  such a line is lost and the process goes on. A watch's wake (stdout) is unchanged.
+
 ### Processes that open one database at the same moment all start
 
 - **Fixed:** a daemon, stdio servers and CLI commands often open one database together, after a reboot or an upgrade,
