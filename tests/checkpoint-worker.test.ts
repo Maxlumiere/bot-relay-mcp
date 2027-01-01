@@ -19,6 +19,7 @@ import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openNativeDb, openReadOnly, type CompatDatabase } from "../src/sqlite-compat.js";
 import { nativeHandleCount, readDriverHeader } from "../src/db-header.js";
+import { NOOP_CHECKPOINT } from "../src/checkpoint-worker-thread.js";
 import { CHECKPOINT_WORKER_DEFAULTS, checkpointHealth, loadedSqliteBinary, setProcessCheckpointWorker, startCheckpointWorker, STARVED_WINDOW_MS, type CheckpointWorker } from "../src/checkpoint-worker.js";
 import { checkpointsVerdict } from "../src/cli/doctor.js";
 import { publicHealthFields } from "../src/public-health.js";
@@ -74,6 +75,8 @@ function daemonDb(): { db: CompatDatabase; file: string } {
 }
 const autockpt = (db: CompatDatabase) => Number(db.pragma("wal_autocheckpoint", { simple: true }));
 const jsl = (db: CompatDatabase) => Number(db.pragma("journal_size_limit", { simple: true }));
+/** The WAL's content in frames, as the worker reads it (NOOP_CHECKPOINT checkpoints nothing). */
+const noopLog = (db: CompatDatabase) => (db.pragma(NOOP_CHECKPOINT) as Array<{ log: number }>)[0]!.log;
 const write = (db: CompatDatabase, n: number) => {
   const ins = db.prepare("INSERT INTO t VALUES (?)");
   for (let i = 0; i < n; i++) ins.run(i);
@@ -226,7 +229,7 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
     await until(() => w.state() === "running", 10_000, "the worker running");
     expect(w.workerPragmas()).toMatchObject({ checkpoint_fullfsync: 1, fullfsync: 1, busy_timeout: 0, wal_autocheckpoint: 0 });
     expect(autockpt(db), "the daemon connection checkpoints nothing itself while the worker is healthy").toBe(0);
-    expect(jsl(db), "ruling 764022c2: the daemon connection's -wal is truncated to its content after each restart").toBe(0);
+    expect(jsl(db), "the log's cut: the daemon connection sets no journal_size_limit (nothing cuts the -wal on its thread)").toBe(-1);
     await w.stop();
     expect([w.state(), autockpt(db)]).toEqual(["stopped", 1000]);
   });
@@ -754,13 +757,13 @@ describe("the checkpoint worker: its connection, the daemon connection, and the 
 /**
  * RULING 764022c2: THE TRIGGER IS SIZE ONLY. A checkpoint runs when the WAL holds at least `thresholdPages` (T) pages, never
  * on a period, so a sparse load pays no WAL restart (each restart is a header F_FULLFSYNC on the daemon's MAIN thread) and a
- * dense one pays at most 1 per T frames. `journal_size_limit = 0` on the daemon connection makes the -wal file's size track
- * its content after each restart, so the size signal stays true cycle after cycle.
+ * dense one pays at most 1 per T frames. The worker reads the WAL's CONTENT with NOOP_CHECKPOINT (the log's cut): the
+ * -wal FILE keeps its high-water size, and the signal stays true cycle after cycle.
  *
  * The workload is DETERMINISTIC: each commit rewrites one row of a one-row table, ONE frame (calibrated in the row: the
  * WAL of 10 such commits, from empty, is exactly 10 frames). RESTARTS are counted by the test itself, independently of
- * the worker: with the limit at 0 each restart truncates the -wal at its first commit, so it shows as the file SHRINKING
- * at that commit (the driver stats the -wal after EVERY commit: ruling f87fab6c). The worker's own
+ * the worker: a restart starts the log again, so it shows as NOOP's log DROPPING at that commit (the driver reads it
+ * after EVERY commit: ruling f87fab6c). The worker's own
  * counts are not the measure: MEASURED, a checkpoint that runs while the writer appends reports the WAL emptied when it
  * is not, and the next checkpoint backfills the rest, so `backfills` and `emptied` can exceed the restarts (they bound
  * them from above, which is what the count bar's main-thread row needs).
@@ -782,26 +785,28 @@ describe("SIZE-ONLY TRIGGER (ruling 764022c2): sparse loads checkpoint nothing, 
     expect(fs.statSync(`${file}-wal`).size, "CALIBRATION: 10 commits wrote exactly 10 frames").toBe(32 + 10 * PAGE_FRAME);
     return { db, file, commit };
   }
-  /** `frames` one-frame commits in chunks of `chunk`, a pause after each: the largest -wal size seen, and the restarts (the file shrank). */
   /**
-   * The -wal is stat'ed after EVERY commit (ruling f87fab6c: a timer poll could miss a shrink that regrew past the old
-   * size, an under-count that would fail OPEN). With the limit at 0 the first commit after a restart truncates the file,
-   * so each restart is seen at its own commit. And no commit can hide one: each grows the file by at most ONE frame
-   * (asserted on every commit that did not shrink it), far below T pages.
+   * `frames` one-frame commits in chunks of `chunk`, a pause after each: the largest WAL CONTENT (NOOP's log, as bytes),
+   * the largest -wal FILE, and the restarts. NOOP's log is read after EVERY commit (ruling f87fab6c: a timer poll could
+   * miss a restart that regrew past the old count, an under-count that would fail OPEN). A restart starts the log again,
+   * so each is seen at its own commit as the log DROPPING. And no commit can hide one: each grows the log by at most ONE
+   * frame (asserted on every commit that did not drop it), far below T.
    */
-  async function dense(file: string, commit: () => void, frames: number, T: number, w: CheckpointWorker, chunk = 8): Promise<{ maxWal: number; restarts: number }> {
+  async function dense(file: string, db: CompatDatabase, commit: () => void, frames: number, T: number, w: CheckpointWorker, chunk = 8): Promise<{ maxContent: number; maxWal: number; restarts: number }> {
     expect(1, "a commit (one frame) is smaller than T pages").toBeLessThan(T);
+    let maxContent = 0;
     let maxWal = 0;
     let restarts = 0;
-    let prev = fs.statSync(`${file}-wal`).size;
+    let prev = noopLog(db);
     for (let done = 0; done < frames; ) {
       for (let i = 0; i < chunk && done < frames; i++, done++) {
         commit();
-        const size = fs.statSync(`${file}-wal`).size;
-        if (size < prev) restarts++;
-        else expect(size - prev, `commit ${done + 1} grew the -wal by more than one frame`).toBeLessThanOrEqual(PAGE_FRAME);
-        prev = size;
-        maxWal = Math.max(maxWal, size);
+        const log = noopLog(db);
+        if (log < prev) restarts++;
+        else expect(log - prev, `commit ${done + 1} grew the WAL by more than one frame`).toBeLessThanOrEqual(1);
+        prev = log;
+        maxContent = Math.max(maxContent, 32 + log * PAGE_FRAME);
+        maxWal = Math.max(maxWal, fs.statSync(`${file}-wal`).size);
       }
       // Review R2 (a flake): after each chunk the driver WAITS for two of the worker's ticks (observable: its own tick
       // count, read from the worker), so a whole tick ran after the chunk and its checkpoint, if due, completed. The
@@ -809,10 +814,16 @@ describe("SIZE-ONLY TRIGGER (ruling 764022c2): sparse loads checkpoint nothing, 
       const t0 = (await w.stats())!.ticks;
       await until(async () => ((await w.stats())?.ticks ?? 0) >= t0 + 2, 10_000, "two worker ticks after the chunk");
     }
-    return { maxWal, restarts };
+    return { maxContent, maxWal, restarts };
   }
-  /** The RATCHET rows' ONE predicate (review R2: the row and its known-bad judge the same thing). */
-  const RATCHET_BOUND = (T: number) => 32 + (T + 32) * PAGE_FRAME; // T pages, one chunk (8) between evaluations, a margin
+  /**
+   * The RATCHET rows' ONE predicate (review R2: the row and its known-bad judge the same thing). THE BOUND, written before
+   * the run (ruling c2cbd37e (6)): the content reaches at most T frames, plus what is written between two of the
+   * worker's evaluations (the driver waits two ticks after each chunk, so one chunk: 8 frames), plus a margin (24): T + 32
+   * frames. The FILE: a restart reuses the -wal from its start, so its high-water size is the largest content it ever held
+   * (no RESTART is owed here: T frames are far below starveBytes, 16 MB), the same bound.
+   */
+  const RATCHET_BOUND = (T: number) => 32 + (T + 32) * PAGE_FRAME;
   const RATCHET_MAX_BACKFILLS = (cycles: number) => cycles + 2; // one per T frames, the calibration's, and one more
   const ratchet = (maxWal: number, backfills: number, T: number, cycles: number) => ({ grew: maxWal > RATCHET_BOUND(T), tooMany: backfills > RATCHET_MAX_BACKFILLS(cycles) });
 
@@ -844,37 +855,123 @@ describe("SIZE-ONLY TRIGGER (ruling 764022c2): sparse loads checkpoint nothing, 
     const { db, file, commit } = oneFrameDb();
     const w = started(db, { thresholdPages: T });
     await until(() => w.state() === "running");
-    const { restarts } = await dense(file, commit, 10 * T, T, w);
+    const { restarts } = await dense(file, db, commit, 10 * T, T, w);
     const s = (await w.stats())!;
     expect(restarts, `${restarts} restarts for 10 T frames (+ the 10 calibration frames); ${JSON.stringify(s)}`).toBeLessThanOrEqual(10 + 1);
     expect(restarts, "the trigger fires on a dense load").toBeGreaterThanOrEqual(5);
     expect(s.emptied, "the worker's emptied count is an upper bound on the restarts").toBeGreaterThanOrEqual(restarts);
   });
 
-  it("RATCHET: across 8 dense cycles the -wal file stays within T pages plus one tick's growth and a margin", async () => {
+  it("RATCHET: across 8 dense cycles the WAL's content AND the -wal file stay within T pages plus one tick's growth and a margin", async () => {
     const T = 64;
     const { db, file, commit } = oneFrameDb();
     const w = started(db, { thresholdPages: T });
     await until(() => w.state() === "running");
-    const { maxWal, restarts } = await dense(file, commit, 8 * T, T, w);
+    expect(jsl(db), "precondition: no journal_size_limit on the daemon connection").toBe(-1);
+    const { maxContent, maxWal, restarts } = await dense(file, db, commit, 8 * T, T, w);
     const s = (await w.stats())!;
-    expect(ratchet(maxWal, s.backfills, T, 8), `largest -wal ${maxWal} bytes (bound ${RATCHET_BOUND(T)}), backfills ${s.backfills}; ${JSON.stringify(s)}`).toEqual({ grew: false, tooMany: false });
+    expect(ratchet(maxContent, s.backfills, T, 8), `largest content ${maxContent} bytes (bound ${RATCHET_BOUND(T)}), backfills ${s.backfills}; ${JSON.stringify(s)}`).toEqual({ grew: false, tooMany: false });
+    expect(maxWal, `the -wal FILE's high water ${maxWal} bytes (bound ${RATCHET_BOUND(T)})`).toBeLessThanOrEqual(RATCHET_BOUND(T));
     expect(restarts, "8 cycles ran").toBeGreaterThanOrEqual(6);
   });
 
-  it("RATCHET KNOWN-BAD: journal_size_limit left unset → the file keeps its high-water size, so the size signal fails (the file grows past the bound, or the trigger fires far more than once per T frames)", async () => {
+  it("RATCHET KNOWN-BAD: T read from the -wal FILE's size (no limit, so it keeps its high-water size) → the trigger fires far more than once per T frames", async () => {
     const T = 64;
     const { db, file, commit } = oneFrameDb();
-    const w = started(db, { thresholdPages: T, _journalSizeLimitForTests: null });
+    const w = started(db, { thresholdPages: T, _sizeFromFileForTests: true });
     await until(() => w.state() === "running");
-    expect(jsl(db), "the known-bad leaves the daemon connection's limit unset").toBe(-1);
-    const { maxWal } = await dense(file, commit, 8 * T, T, w);
+    const { maxContent } = await dense(file, db, commit, 8 * T, T, w);
     const s = (await w.stats())!;
-    const { grew, tooMany } = ratchet(maxWal, s.backfills, T, 8);
-    process.stderr.write(`RATCHET KNOWN-BAD: largest -wal ${maxWal} bytes (bound ${RATCHET_BOUND(T)}), backfills ${s.backfills} for 8 T frames\n`);
-    // MEASURED (macOS, 20 Dec): the form that fires is the second. The file keeps its high-water size (72 frames for
-    // T = 64), so the absolute trigger sees T pages on every changed tick: 58 emptying checkpoints for 8 T frames.
-    expect(grew || tooMany, `largest -wal ${maxWal}, backfills ${s.backfills}`).toBe(true);
+    const { grew, tooMany } = ratchet(maxContent, s.backfills, T, 8);
+    process.stderr.write(`RATCHET KNOWN-BAD: largest content ${maxContent} bytes (bound ${RATCHET_BOUND(T)}), backfills ${s.backfills} for 8 T frames\n`);
+    // MEASURED before the log's cut (macOS, 20 Dec, the limit unset): the file keeps its high-water size (72 frames for
+    // T = 64), so a FILE-size trigger sees T pages on every changed tick: 58 emptying checkpoints for 8 T frames.
+    expect(grew || tooMany, `largest content ${maxContent}, backfills ${s.backfills}`).toBe(true);
+  });
+
+  it("IDLE: after the worker's own PASSIVE, a quiet relay runs nothing more (the stat's mtime and the checkpoint row's log)", async () => {
+    const T = 8;
+    const { db, commit } = oneFrameDb();
+    const w = started(db, { thresholdPages: T });
+    await until(() => w.state() === "running");
+    for (let i = 0; i < T + 2; i++) commit();
+    await until(async () => ((await w.stats())?.checkpoints ?? 0) >= 1, 10_000, "the PASSIVE for the T frames");
+    const t0 = (await w.stats())!.ticks;
+    await until(async () => ((await w.stats())?.ticks ?? 0) >= t0 + 10, 10_000, "ten quiet ticks");
+    const s = (await w.stats())!;
+    expect(s.checkpoints, `no PASSIVE on a quiet relay after the first; ${JSON.stringify(s)}`).toBe(1);
+    expect(s.idle, "the quiet ticks are idle").toBeGreaterThanOrEqual(9);
+  });
+
+  it("IDLE's FLOOR: the WAL started again and refilled to the SAME log, its mtime set back to the SAME value → not idle: a PASSIVE runs", async () => {
+    const T = 8;
+    const { db, file, commit } = oneFrameDb();
+    const w = started(db, { thresholdPages: T });
+    await until(() => w.state() === "running");
+    const ticks = async () => (await w.stats())?.ticks ?? 0;
+    const checkpoints = async () => (await w.stats())?.checkpoints ?? 0;
+    const walMtime = () => fs.statSync(`${file}-wal`, { bigint: true }).mtimeNs;
+    const X = new Date(Date.UTC(2026, 0, 1)); // a whole second: utimes sets it exactly
+    await until(async () => (await checkpoints()) >= 1, 10_000, "the PASSIVE for the calibration's 10 frames");
+    // A new generation of the WAL, 10 frames, the mtime set to X, all while the worker's ticks are HELD (no tick can
+    // checkpoint a part of it, or come between the commits and utimes): then one PASSIVE, then idle.
+    await w._holdForTests(true);
+    for (let i = 0; i < 10; i++) commit();
+    expect(noopLog(db), "precondition: the WAL started again and holds 10 frames").toBe(10);
+    fs.utimesSync(`${file}-wal`, X, X);
+    const c1 = await checkpoints();
+    await w._holdForTests(false);
+    await until(async () => (await checkpoints()) > c1, 10_000, "the PASSIVE for that generation");
+    const c = await checkpoints();
+    const t1 = await ticks();
+    await until(async () => (await ticks()) >= t1 + 3, 10_000, "three quiet ticks");
+    expect(await checkpoints(), "precondition: idle after it").toBe(c);
+    // The SAME again, ticks held: the WAL starts again, 10 frames, mtime X. The mtime and the log are as before; only
+    // `checkpointed` (0 now, 10 in the last checkpoint's row) shows the new generation.
+    const saved = await w._holdForTests(true);
+    expect(saved, "precondition: the saved reference is that generation's PASSIVE, at mtime X").toEqual({ mtime: walMtime(), log: 10, checkpointed: 10 });
+    for (let i = 0; i < 10; i++) commit();
+    expect(noopLog(db), "precondition: a new generation of exactly 10 frames").toBe(10);
+    fs.utimesSync(`${file}-wal`, X, X);
+    expect(walMtime(), "precondition: the mtime is X again").toBe(saved!.mtime);
+    expect(await w._holdForTests(true), "precondition: no tick ran while held (the reference is unchanged)").toEqual(saved);
+    expect(await checkpoints(), "precondition: no PASSIVE while held").toBe(c);
+    await w._holdForTests(false);
+    await until(async () => (await checkpoints()) > c, 5_000, "a PASSIVE for the new generation (not read as idle)");
+  });
+
+  it("IDLE with a pinned reader: the PASSIVE leaves frames behind, then nothing is written → idle, no PASSIVE on every tick", async () => {
+    const T = 64;
+    const { db, file, commit } = oneFrameDb();
+    const reader = openNativeDb(file, {}, readDriverHeader(file)) as unknown as CompatDatabase;
+    cleanups.push(() => reader.close());
+    reader.exec("BEGIN");
+    reader.prepare("SELECT count(*) FROM u").get(); // a snapshot on the calibration's 10 frames, not written back
+    cleanups.push(() => {
+      if (reader.inTransaction) reader.exec("COMMIT");
+    });
+    for (let i = 0; i < T + 6; i++) commit();
+    const w = started(db, { thresholdPages: T, starveAttempts: 1000 });
+    await until(() => w.state() === "running");
+    await until(async () => ((await w.stats())?.checkpoints ?? 0) >= 1, 10_000, "the PASSIVE");
+    const c = (await w.stats())!.checkpoints;
+    const left = (db.pragma(NOOP_CHECKPOINT) as Array<{ log: number; checkpointed: number }>)[0]!;
+    expect(left.checkpointed, `precondition: the reader keeps frames from being written back (${JSON.stringify(left)})`).toBeLessThan(left.log);
+    const t0 = (await w.stats())!.ticks;
+    await until(async () => ((await w.stats())?.ticks ?? 0) >= t0 + 10, 10_000, "ten quiet ticks");
+    expect((await w.stats())!.checkpoints, "no PASSIVE on the quiet ticks").toBe(c);
+  });
+
+  it("IDLE KNOWN-BAD: idle by NOOP's (log, checkpointed) pair read before the PASSIVE → one extra PASSIVE on a quiet relay", async () => {
+    const T = 8;
+    const { db, commit } = oneFrameDb();
+    const w = started(db, { thresholdPages: T, _idleByPairForTests: true });
+    await until(() => w.state() === "running");
+    for (let i = 0; i < T + 2; i++) commit();
+    await until(async () => ((await w.stats())?.checkpoints ?? 0) >= 1, 10_000, "the PASSIVE for the T frames");
+    const t0 = (await w.stats())!.ticks;
+    await until(async () => ((await w.stats())?.ticks ?? 0) >= t0 + 10, 10_000, "ten quiet ticks");
+    expect((await w.stats())!.checkpoints, "the worker's own PASSIVE changed the pair, so one more ran").toBe(2);
   });
 });
 
@@ -1310,6 +1407,57 @@ describe("REVIEW R2 (ruling 11e9fcb4): the -wal's stat and the trigger (4, 5)", 
     expect([(await w.stats())!.checkpoints, warns.lines().filter((l) => /ENOENT|-wal/.test(l))]).toEqual([0, []]);
   });
 
+  it("the log's cut: a NOOP read that throws (not busy) → ONE report, the tick reads as unknown: a checkpoint is attempted, and no RESTART is owed", async () => {
+    const { db } = daemonDb();
+    write(db, 300);
+    const warns = spyLog("warn");
+    const w = started(db, { _noopFaultForTests: "SQLITE_IOERR" });
+    await until(() => w.state() === "running");
+    await until(async () => ((await w.stats())?.ticks ?? 0) >= 10, 10_000, "ten ticks");
+    const s = (await w.stats())!;
+    expect(warns.lines().filter((l) => /SQLITE_IOERR/.test(l)).length, warns.lines().join("\n")).toBe(1);
+    expect(s.checkpoints, JSON.stringify(s)).toBeGreaterThanOrEqual(1);
+    expect([s.restartOwed, s.restarts], "an unknown tick owes no RESTART").toEqual([false, 0]);
+  });
+
+  it("the log's cut: a NOOP read that throws BUSY → NO report, the tick reads as unknown and tries its PASSIVE", async () => {
+    const { db } = daemonDb();
+    write(db, 300);
+    const warns = spyLog("warn");
+    const w = started(db, { _noopFaultForTests: "SQLITE_BUSY" });
+    await until(() => w.state() === "running");
+    await until(async () => ((await w.stats())?.ticks ?? 0) >= 10, 10_000, "ten ticks");
+    const s = (await w.stats())!;
+    expect(warns.lines().filter((l) => /content could not be read|SQLITE_BUSY/.test(l)), warns.lines().join("\n")).toEqual([]);
+    expect(s.errors, JSON.stringify(s)).toBe(0);
+    expect(s.checkpoints, JSON.stringify(s)).toBeGreaterThanOrEqual(1);
+  });
+
+  it("the log's cut: a NOOP that answers BUSY as a ROW ({busy: 1, log: -1, checkpointed: -1}) → NO report, read as unknown: a checkpoint is attempted (never an empty WAL)", async () => {
+    const { db } = daemonDb();
+    write(db, 300);
+    const warns = spyLog("warn");
+    const w = started(db, { _noopFaultForTests: "busy-row" });
+    await until(() => w.state() === "running");
+    await until(async () => ((await w.stats())?.ticks ?? 0) >= 10, 10_000, "ten ticks");
+    const s = (await w.stats())!;
+    expect(warns.lines().filter((l) => /content could not be read|no row/.test(l)), warns.lines().join("\n")).toEqual([]);
+    expect(s.errors, JSON.stringify(s)).toBe(0);
+    expect(s.checkpoints, `a WAL past T with a BUSY read is unknown, not empty: ${JSON.stringify(s)}`).toBeGreaterThanOrEqual(1);
+    expect(s.belowT, "never read as an empty WAL").toBe(0);
+  });
+
+  it("the log's cut: a NOOP read with NO row → ONE report, read as unknown", async () => {
+    const { db } = daemonDb();
+    write(db, 300);
+    const warns = spyLog("warn");
+    const w = started(db, { _noopFaultForTests: "no-row" });
+    await until(() => w.state() === "running");
+    await until(async () => ((await w.stats())?.ticks ?? 0) >= 10, 10_000, "ten ticks");
+    expect(warns.lines().filter((l) => /returned no row/.test(l)).length, warns.lines().join("\n")).toBe(1);
+    expect((await w.stats())!.checkpoints).toBeGreaterThanOrEqual(1);
+  });
+
   it("a WAL ALREADY past T when the worker starts is checkpointed on its first ticks, with no further write", async () => {
     const { db } = daemonDb();
     db.pragma("wal_autocheckpoint = 0"); // the frames stay in the WAL
@@ -1358,18 +1506,16 @@ describe("REVIEW R2 (ruling 11e9fcb4): a failed restore on stop stays visible (6
     });
   }
 
-  it("journal_size_limit = 0 FAILING: the worker still runs, ONE warning, why() names it; and it is set ONCE per daemon connection, never again on a restart", async () => {
+  it("the controller sets no journal_size_limit on the daemon connection, at the start or on a restart", async () => {
     const { db: raw } = daemonDb();
-    const p = plantPragma(raw, /journal_size_limit = 0/);
-    p.on();
-    const warns = spyLog("warn");
+    const p = plantPragma(raw, /journal_size_limit/);
     const w = started(p.db, { backoffMs: 50 });
     await until(() => w.state() === "running");
-    expect(w.why() ?? "", "why() names the failure while it runs").toMatch(/journal_size_limit|size limit/i);
+    expect(w.why()).toBeNull();
     await w._killForTests();
     await until(() => w.launches().length === 2 && w.state() === "running", 10_000, "restarted");
-    expect(p.calls.filter((c) => /journal_size_limit/.test(c)).length, p.calls.join(" | ")).toBe(1);
-    expect(warns.lines().filter((l) => /size limit|journal_size_limit/i.test(l)).length).toBe(1);
+    expect(p.calls.filter((c) => /journal_size_limit/.test(c)), p.calls.join(" | ")).toEqual([]);
+    expect(jsl(raw)).toBe(-1);
   });
 });
 

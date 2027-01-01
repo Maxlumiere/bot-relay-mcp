@@ -40,6 +40,9 @@ process.env.RELAY_OUTBOX_POLL_MS = "10";
 const dbm = await import("../src/db.js");
 const compat = await import("../src/sqlite-compat.js");
 const tail = await import("../src/outbox-tail.js");
+// The checkpoint worker's module, for the value of its NOOP_CHECKPOINT (the scan below). Loading it starts nothing here:
+// its main() runs only inside a worker thread that was handed its workerData.
+const ckptThread = await import("../src/checkpoint-worker-thread.js");
 
 function cleanup() {
   tail._resetOutboxTailForTests();
@@ -263,39 +266,76 @@ describe("every pragma() call site in src/: each read is in the closed read set"
   }
   // The names a call site may pass: the connection lists (assignments, checked below).
   const NAMED_ARGS = new Set(["p"]);
+  // The constants a call site may pass, each with its value IMPORTED from its module (never typed again here): judged
+  // like a literal with that text.
+  const NAMED_VALUES: Record<string, string> = { NOOP_CHECKPOINT: ckptThread.NOOP_CHECKPOINT };
 
-  it("the scan is not vacuous: it finds the outbox tail's data_version read and at least 15 call sites", () => {
-    expect(sites.length).toBeGreaterThanOrEqual(15);
-    expect(sites.some((s) => s.where.startsWith("outbox-tail.ts") && s.arg === '"data_version"')).toBe(true);
-  });
+  /** The text an argument passes: a literal's own, or a mapped constant's value; null for any other name. */
+  function valueOf(arg: string, named: Record<string, string>): string | null {
+    if (/^["'`]/.test(arg)) return arg.slice(1, -1);
+    return Object.hasOwn(named, arg) ? named[arg]! : null;
+  }
+  const noValue = (where: string, arg: string) =>
+    `${where}: the name ${arg} is unexplained: not a connection list, and not a constant with a known value`;
 
-  it("each call site is a literal read in the set, a literal write, a template assignment, or a connection-list name", () => {
-    const db = dbm.getDb();
+  /** Every call site that is not explained (the judging loop). */
+  function judge(list: Array<{ where: string; arg: string }>, named: Record<string, string>): string[] {
     const unexplained: string[] = [];
-    for (const { where, arg } of sites) {
+    for (const { where, arg } of list) {
       if (NAMED_ARGS.has(arg)) continue;
       if (arg.startsWith("`") && arg.includes("${")) {
         // A template: an assignment whose value is interpolated (`name = ${...}`): a write.
         if (!/^`[^`$]*=/.test(arg)) unexplained.push(`${where}: template that is not an assignment: ${arg}`);
         continue;
       }
-      const value = arg.slice(1, -1);
+      const value = valueOf(arg, named);
+      if (value === null) {
+        unexplained.push(noValue(where, arg));
+        continue;
+      }
       const isRead = !/[=(]/.test(value);
       // journal_mode and busy_timeout never reach SQLite on wasm (intercepted); every other read must be in the set.
       if (isRead && !/journal_mode|busy_timeout/i.test(value) && compat.pragmaWrites(value)) {
-        unexplained.push(`${where}: the read ${arg} is not in the closed read set (it would export on every call)`);
+        unexplained.push(`${where}: the read ${arg} (${value}) is not in the closed read set (it would export on every call)`);
       }
-      if (!isRead && !compat.pragmaWrites(value)) unexplained.push(`${where}: the write ${arg} is classified as a read`);
+      if (!isRead && !compat.pragmaWrites(value)) unexplained.push(`${where}: the write ${arg} (${value}) is classified as a read`);
     }
-    expect(unexplained).toEqual([]);
-    // Each read literal, issued on wasm, causes zero exports.
+    return unexplained;
+  }
+
+  it("the scan is not vacuous: it finds the outbox tail's data_version read and at least 15 call sites", () => {
+    expect(sites.length).toBeGreaterThanOrEqual(15);
+    expect(sites.some((s) => s.where.startsWith("outbox-tail.ts") && s.arg === '"data_version"')).toBe(true);
+  });
+
+  it("each call site is a literal read in the set, a literal write, a template assignment, a connection-list name, or a constant whose value is one of these", () => {
+    const db = dbm.getDb();
+    const unexplained = judge(sites, NAMED_VALUES);
+    expect(unexplained, unexplained.join("\n")).toEqual([]);
+    // Each read, issued on wasm, causes zero exports (a constant by its value).
     const calls = countExports();
-    for (const { arg } of sites) {
+    const notIssued: string[] = [];
+    for (const { where, arg } of sites) {
       if (arg.startsWith("`") || NAMED_ARGS.has(arg)) continue;
-      const value = arg.slice(1, -1);
+      const value = valueOf(arg, NAMED_VALUES);
+      if (value === null) {
+        notIssued.push(noValue(where, arg));
+        continue;
+      }
       if (!/[=(]/.test(value)) db.pragma(value, { simple: true });
     }
-    expect(calls.n, "exports from the codebase's read literals").toBe(0);
+    expect(notIssued, notIssued.join("\n")).toEqual([]);
+    expect(calls.n, "exports from the codebase's reads").toBe(0);
+  });
+
+  it("KNOWN-BAD: a constant with no known value is reported as unexplained, by name", () => {
+    const out = judge([{ where: "x.ts:1", arg: "SOME_CONSTANT" }], NAMED_VALUES);
+    expect(out).toEqual([noValue("x.ts:1", "SOME_CONSTANT")]);
+  });
+
+  it('KNOWN-BAD: a mapped constant whose value is a bare "wal_checkpoint" is reported as a read outside the set', () => {
+    const out = judge([{ where: "x.ts:1", arg: "BARE_CKPT" }], { BARE_CKPT: "wal_checkpoint" });
+    expect(out).toEqual(["x.ts:1: the read BARE_CKPT (wal_checkpoint) is not in the closed read set (it would export on every call)"]);
   });
 
   it("the connection lists a named call site passes are all assignments (writes, never a read that would export)", () => {

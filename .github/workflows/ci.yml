@@ -734,6 +734,22 @@ jobs:
         if: ${{ !cancelled() }}
         run: 'node tools/ci/require-rows-passed.mjs spawn-cwd-win.json "WINDOWS: a cwd with two forward slashes" "WINDOWS: a cwd with two backslashes" "WINDOWS KNOWN-GOOD: a drive-letter cwd" "no cwd at all still registers and launches"'
 
+      # The log's cut (ruling c2cbd37e): the worker reads the WAL's content with NOOP_CHECKPOINT. SQLite reads an unknown
+      # word in wal_checkpoint(...) as PASSIVE, so the premise row runs on every CI system; and no daemon commit may cut the
+      # -wal. Neither file is otherwise run in this job, so each runs HERE; the step after the premise fails unless its
+      # row PASSED.
+      - name: "The log's cut: NOOP checkpoints nothing (Windows)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/checkpoint-worker-noop-premise.test.ts --reporter=verbose --reporter=json --outputFile.json=noop-premise-win.json
+      - name: "The log's cut: the premise row PASSED on Windows (not skipped, not filtered away)"
+        if: ${{ !cancelled() }}
+        run: 'node tools/ci/require-rows-passed.mjs noop-premise-win.json "after NOOP_CHECKPOINT: the counts are read"'
+      # The cut row needs the checkpoint worker, which is not started on Windows in this version: it runs here and is
+      # skipped by name (a coverage gap line). On Windows the premise row above and the no-unlink scan count.
+      - name: "The log's cut: no daemon commit cuts the -wal (Windows: skipped by name, the worker is not started here)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/checkpoint-worker-main-thread-cut.test.ts --reporter=verbose
+
   # REQUIRED CHECK. macOS launchd side-effect guard. The Ubuntu jobs structurally CANNOT catch a test that shells
   # to real `launchctl` — init.ts's daemon bootstrap is darwin-gated, so a `runInit` test that forgets
   # RELAY_SKIP_DAEMON silently installs a real launchd KeepAlive service + a :3777 daemon on a contributor's Mac
@@ -808,6 +824,21 @@ jobs:
       - name: "Hook PR 2: the named rows PASSED on macOS"
         if: ${{ !cancelled() }}
         run: node tools/ci/require-rows-passed.mjs pr2-macos.json "lock → DB → listen → record" "the stdio listener serves ONLY the door" "a SECOND stdio process on the same wasm DB is refused by name" "check-relay.sh" "stop-check.sh" "post-tool-use-check.sh" "the owner EXITED (its record left behind)" "the owner holds the lock but has NO hook endpoint" "a CHANGED pid → PostToolUse restamps the anchor" "a STALE stored start" "NO agent token → no liveness call" "a FORGED liveness reply" "stdin EOF alone (no signal)" "an HTTP-only daemon whose port is already taken" "with its HTTP port taken DEGRADES to stdio" "EOF DRAINS before the process ends" "the REQUESTING agent's stored anchor" "a TRANSIENT start-time lookup failure" "ANOTHER writer moves the stored anchor" "a WRONG agent token at the hook" "a VAULT-only agent token reaches the wasm self-heal" "SIGINT → the shutdown" "SIGTERM → the shutdown" "SIGHUP → the shutdown"
+      # The log's cut (ruling c2cbd37e): the worker reads the WAL's content with NOOP_CHECKPOINT. SQLite reads an unknown
+      # word in wal_checkpoint(...) as PASSIVE, so the premise row runs on every CI system; and no daemon commit may cut the
+      # -wal. Neither file is otherwise run in this job, so each runs HERE and the next step fails unless its row PASSED.
+      - name: "The log's cut: NOOP checkpoints nothing (macOS)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/checkpoint-worker-noop-premise.test.ts --reporter=verbose --reporter=json --outputFile.json=noop-premise-macos.json
+      - name: "The log's cut: the premise row PASSED on macOS (not skipped, not filtered away)"
+        if: ${{ !cancelled() }}
+        run: 'node tools/ci/require-rows-passed.mjs noop-premise-macos.json "after NOOP_CHECKPOINT: the counts are read"'
+      - name: "The log's cut: no daemon commit cuts the -wal (macOS)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/checkpoint-worker-main-thread-cut.test.ts --reporter=verbose --reporter=json --outputFile.json=noop-cut-macos.json
+      - name: "The log's cut: the cut row PASSED on macOS (not skipped, not filtered away)"
+        if: ${{ !cancelled() }}
+        run: node tools/ci/require-rows-passed.mjs noop-cut-macos.json "a steady writer through several WAL restarts"
       - name: "PR 4: the CLI's credential clients (macOS)"
         if: ${{ !cancelled() }}
         run: npx vitest run tests/cli-door-clients.test.ts --reporter=verbose --reporter=json --outputFile.json=pr4-cli-macos.json

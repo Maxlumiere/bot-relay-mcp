@@ -54,6 +54,7 @@ const COUNT_EXPECTED = [
   "COUNT BAR ANTI-SPIN KNOWN-GOOD: over 5 s idle right after boot",
   "COUNT BAR ANTI-SPIN KNOWN-BAD: a barrier made to sync on every tick",
   "COUNT BAR KNOWN-GOOD: the same workloads under injected io pressure",
+  "COUNT BAR START CUT: one folder, two starts",
 ];
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "timing-bars-"));

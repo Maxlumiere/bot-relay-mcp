@@ -26,6 +26,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openNativeDb, type CompatDatabase } from "../src/sqlite-compat.js";
 import { readDriverHeader } from "../src/db-header.js";
 import { startCheckpointWorker, type CheckpointWorker, type WorkerStats } from "../src/checkpoint-worker.js";
+import { NOOP_CHECKPOINT } from "../src/checkpoint-worker-thread.js";
 import { log } from "../src/logger.js";
 import { reportCoverageGap } from "./_helpers/coverage-gap.js";
 
@@ -66,6 +67,7 @@ function daemonDb(): { db: CompatDatabase; file: string } {
   cleanups.push(() => {
     if ((db as unknown as { open: boolean }).open) db.close();
   });
+  dbOf.set(file, db);
   return { db, file };
 }
 function started(db: CompatDatabase, opts = {}): CheckpointWorker {
@@ -73,12 +75,16 @@ function started(db: CompatDatabase, opts = {}): CheckpointWorker {
   cleanups.push(() => w.stop());
   return w;
 }
+/** Each row's daemon connection, by its file: walSize reads the WAL through it. */
+const dbOf = new Map<string, CompatDatabase>();
+/**
+ * The WAL's CONTENT in bytes (the log's cut): NOOP's log frames of pageSize + 24, plus the header, as the worker reads
+ * it. Not the -wal FILE's size: with no journal_size_limit the file keeps its high-water size after a restart.
+ */
 const walSize = (file: string): number => {
-  try {
-    return fs.statSync(`${file}-wal`).size;
-  } catch {
-    return 0;
-  }
+  const db = dbOf.get(file)!;
+  const log = (db.pragma(NOOP_CHECKPOINT) as Array<{ log: number }>)[0]!.log;
+  return log > 0 ? 32 + log * (Number(db.pragma("page_size", { simple: true })) + 24) : 0;
 };
 const stats = async (w: CheckpointWorker): Promise<WorkerStats> => {
   const s = await w.stats();
@@ -98,7 +104,7 @@ async function ticksPast(w: CheckpointWorker, from: number, n: number): Promise<
 const BLOB = Buffer.alloc(3000, 7);
 /**
  * A STEADY writer on the daemon connection: one ~3 KB row per commit, then a 1 ms timer (a steady stream of requests:
- * the worker thread's checkpoints overlap commits), until `commits`. The -wal file's size is read after every commit;
+ * the worker thread's checkpoints overlap commits), until `commits`. The WAL's content (walSize) is read after every commit;
  * the largest is returned, with the bytes the run WROTE to the -wal (each growth, and after a restart the new size) and
  * the run's length.
  */
@@ -245,6 +251,98 @@ describe("THE RESTART (ruling a0db6719): busy is a skip, tried again; no error",
     expect(s.emptied, "precondition: no checkpoint wrote everything back").toBe(0);
   });
 
+  it("THE DEBT through an UNKNOWN tick (ruling 2cb41620): a RESTART owed (busy), then the WAL's content cannot be read, then quiet → the owed RESTART still comes", async () => {
+    const { db, file } = daemonDb();
+    await pastStarve(db, file);
+    const writer = openNativeDb(file, {}, readDriverHeader(file)) as unknown as CompatDatabase;
+    cleanups.push(() => writer.close());
+    writer.pragma("busy_timeout = 0");
+    writer.exec("BEGIN IMMEDIATE"); // the write lock: the owed RESTART is busy
+    cleanups.push(() => {
+      if (writer.inTransaction) writer.exec("ROLLBACK");
+    });
+    const fault = path.join(path.dirname(file), "noop-fault");
+    cleanups.push(() => fs.rmSync(fault, { force: true }));
+    const w = started(db, { _noopFaultFileForTests: fault });
+    await until(async () => (restartCounts(await stats(w)).restartsBusy ?? 0) >= 1, 10_000, "a busy RESTART try (the write lock is held)");
+    expect((await stats(w)).restartOwed, "precondition: a RESTART is owed").toBe(true);
+    fs.writeFileSync(fault, "");
+    const e0 = (await stats(w)).errors;
+    await until(async () => (await stats(w)).errors > e0, 10_000, "a tick whose read failed");
+    writer.exec("ROLLBACK"); // the lock is free; nothing is written
+    await until(async () => (restartCounts(await stats(w)).restarts ?? 0) >= 1, 10_000, "the owed RESTART, while every read still fails");
+  });
+
+  it("THE DEBT: the WAL's content cannot be read on ANY tick from the start (no debt owed), the WAL past the RESTART size and quiet → no RESTART at all: an unknown tick creates no debt", async () => {
+    const { db, file } = daemonDb();
+    await pastStarve(db, file);
+    const fault = path.join(path.dirname(file), "noop-fault");
+    fs.writeFileSync(fault, "");
+    cleanups.push(() => fs.rmSync(fault, { force: true }));
+    const w = started(db, { _noopFaultFileForTests: fault });
+    await until(() => w.state() === "running");
+    const s = await ticksPast(w, 0, 30);
+    expect(s.checkpoints, `every unknown tick tries its PASSIVE: ${JSON.stringify(s)}`).toBeGreaterThanOrEqual(10);
+    expect(restartCounts(s), `no RESTART, not even one: ${JSON.stringify(s)}`).toEqual({ restarts: 0, restartsBusy: 0 });
+    expect(s.restartOwed, "no debt").toBe(false);
+  });
+
+  /**
+   * THE DEBT through unknown ticks GOES with its WAL: a RESTART owed (busy), the WAL's content cannot be read, and the
+   * worker's ticks HELD while the old log goes and a new one takes its place; then, while every read still fails, the
+   * PASSIVE's own row decides: a new log that is small, or not all written back, owes nothing.
+   */
+  const debtThenNewLog = async (newLog: (db: CompatDatabase, file: string) => Promise<void>) => {
+    const { db, file } = daemonDb();
+    await pastStarve(db, file);
+    const writer = openNativeDb(file, {}, readDriverHeader(file)) as unknown as CompatDatabase;
+    cleanups.push(() => writer.close());
+    writer.pragma("busy_timeout = 0");
+    writer.exec("BEGIN IMMEDIATE"); // the write lock: the owed RESTART is busy
+    cleanups.push(() => {
+      if (writer.inTransaction) writer.exec("ROLLBACK");
+    });
+    const fault = path.join(path.dirname(file), "noop-fault");
+    cleanups.push(() => fs.rmSync(fault, { force: true }));
+    const w = started(db, { _noopFaultFileForTests: fault, starveAttempts: 1000 });
+    await until(async () => (restartCounts(await stats(w)).restartsBusy ?? 0) >= 1, 10_000, "a busy RESTART try (the write lock is held)");
+    fs.writeFileSync(fault, "");
+    const e0 = (await stats(w)).errors;
+    await until(async () => (await stats(w)).errors > e0, 10_000, "a tick whose read failed");
+    await w._holdForTests(true);
+    const held = await stats(w);
+    expect(held.restartOwed, `precondition: a RESTART is still owed through the unknown tick (${JSON.stringify(held)})`).toBe(true);
+    writer.exec("ROLLBACK");
+    await newLog(writer, file);
+    await w._holdForTests(false);
+    const s = await ticksPast(w, held.ticks, 10);
+    const line = `held ${JSON.stringify(held)}; after ${JSON.stringify(s)}`;
+    expect(s.checkpoints, `precondition: the unknown ticks ran their PASSIVE (${line})`).toBeGreaterThan(held.checkpoints);
+    expect(fs.existsSync(fault), "precondition: every read still fails").toBe(true);
+    expect(s.restartOwed, `the debt is gone (${line})`).toBe(false);
+    expect(restartCounts(s), `no RESTART tried for a WAL that has gone (${line})`).toEqual(restartCounts(held));
+  };
+  it("THE DEBT through UNKNOWN ticks, the old log gone and the new one SMALL (ruling 2cb41620): the debt goes, no RESTART", async () => {
+    await debtThenNewLog(async (writer, file) => {
+      writer.prepare("INSERT INTO t VALUES (?)").run(BLOB); // a new transaction: every frame written back, the WAL starts again
+      expect(walSize(file), "precondition: the new log is under the RESTART size").toBeLessThan(STARVE);
+    });
+  });
+  it("THE DEBT through UNKNOWN ticks, the old log gone and the new one past the RESTART size but NOT all written back (a reader pins it): the debt goes, no RESTART", async () => {
+    await debtThenNewLog(async (writer, file) => {
+      writer.prepare("INSERT INTO t VALUES (?)").run(BLOB); // the WAL starts again
+      expect(walSize(file), "precondition: the old log is gone").toBeLessThan(64 * 1024);
+      const reader = openNativeDb(file, {}, readDriverHeader(file)) as unknown as CompatDatabase;
+      cleanups.push(() => reader.close());
+      reader.exec("BEGIN");
+      reader.prepare("SELECT count(*) FROM t").get(); // a snapshot BEFORE the frames below: they cannot be written back
+      cleanups.push(() => {
+        if (reader.inTransaction) reader.exec("COMMIT");
+      });
+      await pastStarve(writer, file);
+    });
+  });
+
   it("a held WRITE lock: the RESTART is BUSY (skipped, no error, no starvation); once it is released a later try RESTARTs", async () => {
     const { db, file } = daemonDb();
     await pastStarve(db, file);
@@ -272,7 +370,6 @@ describe("THE RESTART (ruling a0db6719): busy is a skip, tried again; no error",
     const writer = openNativeDb(file, {}, readDriverHeader(file)) as unknown as CompatDatabase;
     cleanups.push(() => writer.close());
     writer.pragma("busy_timeout = 0");
-    writer.pragma("journal_size_limit = 0"); // its own restart truncates the -wal to its content
     writer.exec("BEGIN IMMEDIATE"); // the write lock: the owed RESTART is busy
     cleanups.push(() => {
       if (writer.inTransaction) writer.exec("ROLLBACK");

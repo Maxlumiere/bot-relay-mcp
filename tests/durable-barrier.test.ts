@@ -908,13 +908,14 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
    * daemon's database (`openNativeDb(cfg.dbPath, ...)`). Anything else (another file, another pragma, another value,
    * another connection, another call shape) is a violation.
    *
-   * AND `journal_size_limit` (rulings 764022c2, 33b8bd77): set ONLY by the checkpoint worker's controller, exactly
-   * `journal_size_limit = 0`, exactly once, on the daemon connection (`daemonDb`, the parameter of startCheckpointWorker,
-   * never reassigned). Not by src/daemon-durability.ts, nor anywhere else.
+   * AND `journal_size_limit`: set NOWHERE (the log's cut ended rulings 764022c2 / 33b8bd77's allowance in the checkpoint
+   * worker's controller: the worker reads the WAL's content with wal_checkpoint(NOOP)). Not by src/daemon-durability.ts,
+   * not by the controller, nor anywhere else.
    */
   const WORKER_FILE = "src/checkpoint-worker-thread.ts";
   const WORKER_SETS = ['db.pragma("checkpoint_fullfsync = 1");', 'db.pragma("fullfsync = 1");'];
   const LIMIT_FILE = "src/checkpoint-worker.ts";
+  /** The statement the log's cut removed from the controller: now a violation wherever it stands. */
   const LIMIT_STATEMENT = 'const now = Number(daemonDb.pragma("journal_size_limit = 0", { simple: true }));';
   /**
    * THE CLI COMMIT HELPER (ADR-0056 G-c2a, rulings ff85f056 points 3 and 5, be9880d2): the CLI has no barrier, so the
@@ -971,20 +972,7 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
       if (!SETS.test(c)) continue;
       hits.push(rel);
       if (rel === "src/daemon-durability.ts") {
-        if (/journal_size_limit/i.test(c)) violations.push(`${rel}: sets journal_size_limit (only the checkpoint worker's controller may)`);
-        continue;
-      }
-      if (rel === LIMIT_FILE) {
-        const lim = c.split("\n").map((l) => l.trim()).filter((l) => SETS.test(l));
-        for (const l of lim) if (l !== LIMIT_STATEMENT) violations.push(`${rel}: "${l.slice(0, 100)}" is not the one allowed statement`);
-        if (lim.filter((l) => l === LIMIT_STATEMENT).length !== 1) violations.push(`${rel}: the allowed journal_size_limit statement must appear exactly once`);
-        if (!/export function startCheckpointWorker\(daemonDb: CompatDatabase\b/.test(c)) violations.push(`${rel}: daemonDb is not startCheckpointWorker's daemon connection`);
-        if (/\bdaemonDb\s*=(?!=)/.test(c)) violations.push(`${rel}: daemonDb is reassigned`);
-        // Review R2 of #553 (the slice-3 scan's same rule): daemonDb BOUND exactly once, as startCheckpointWorker's
-        // parameter; a shadowing binding (a nested typed or arrow parameter, a declaration, a catch, a destructured name)
-        // could carry the exact statement on another connection. A call argument is a use, never a binding.
-        const bindings = bindingsOf(c, "daemonDb");
-        if (bindings !== 1) violations.push(`${rel}: daemonDb is bound ${bindings} times (exactly once, as startCheckpointWorker's parameter)`);
+        if (/journal_size_limit/i.test(c)) violations.push(`${rel}: sets journal_size_limit (nothing in src may)`);
         continue;
       }
       if (rel === CLI_FILE) {
@@ -1006,7 +994,7 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
         continue;
       }
       if (rel !== WORKER_FILE) {
-        violations.push(`${rel}: sets a durability pragma (only src/daemon-durability.ts, the checkpoint worker's own connection and its controller, and the CLI commit helper src/durable-cli-commit.ts may)`);
+        violations.push(`${rel}: sets a durability pragma (only src/daemon-durability.ts, the checkpoint worker's own connection, and the CLI commit helper src/durable-cli-commit.ts may)`);
         continue;
       }
       const lines = c.split("\n").map((l) => l.trim()).filter((l) => SETS.test(l));
@@ -1026,7 +1014,7 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     return { hits, violations };
   };
 
-  it("only src/daemon-durability.ts sets these pragmas, plus the checkpoint worker's own connection (exactly checkpoint_fullfsync and fullfsync) and its controller (exactly journal_size_limit = 0 on the daemon connection), in any call shape", () => {
+  it("only src/daemon-durability.ts sets these pragmas, plus the checkpoint worker's own connection (exactly checkpoint_fullfsync and fullfsync); journal_size_limit nowhere; in any call shape", () => {
     const files: Array<{ rel: string; text: string }> = [];
     const walk = (d: string) => {
       for (const e of fs.readdirSync(d, { withFileTypes: true })) {
@@ -1038,7 +1026,7 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     walk(path.join(REPO, "src"));
     const real = pragmaScope(files);
     expect(real.violations).toEqual([]);
-    expect(real.hits.sort(), "every allowance is used (none is stale)").toEqual(["src/checkpoint-worker-thread.ts", "src/checkpoint-worker.ts", "src/daemon-durability.ts", "src/durable-cli-commit.ts"]);
+    expect(real.hits.sort(), "every allowance is used (none is stale)").toEqual(["src/checkpoint-worker-thread.ts", "src/daemon-durability.ts", "src/durable-cli-commit.ts"]);
     // The CLI commit helper (rulings ff85f056, be9880d2): KNOWN-BADS, each from the real file with ONE change.
     const cli = files.find((f) => f.rel === CLI_FILE)!.text;
     const badCli = (text: string) => pragmaScope([{ rel: CLI_FILE, text }]).violations;
@@ -1076,19 +1064,13 @@ describe("scope of the pragmas (row 5, as amended by rev 4 points 3 and 7)", () 
     const shadowed = worker.replace(both, '    const configure = (db: CompatDatabase) => {\n      db.pragma("checkpoint_fullfsync = 1");\n      db.pragma("fullfsync = 1");\n    };\n    configure(idDb);');
     expect(bad(WORKER_FILE, shadowed), "KNOWN-BAD: a shadowing parameter named db").not.toEqual([]);
     expect(bad(WORKER_FILE, worker), "CONTROL: the real worker file").toEqual([]);
-    // journal_size_limit KNOWN-BADS, each from the real controller file (or the daemon-durability file) with ONE change.
+    // journal_size_limit KNOWN-BADS (the log's cut: set nowhere), each from a real file with ONE change.
     const ctl = files.find((f) => f.rel === LIMIT_FILE)!.text;
     const dur = files.find((f) => f.rel === "src/daemon-durability.ts")!.text;
     expect(bad("src/db.ts", LIMIT_STATEMENT), "KNOWN-BAD: journal_size_limit in another module").not.toEqual([]);
     expect(bad("src/daemon-durability.ts", `${dur}\nconst x = Number(db.pragma("journal_size_limit = 0", { simple: true }));`), "KNOWN-BAD: journal_size_limit by daemon-durability").not.toEqual([]);
-    expect(bad(LIMIT_FILE, ctl.replace('pragma("journal_size_limit = 0"', 'pragma("journal_size_limit = 1048576"')), "KNOWN-BAD: journal_size_limit with another value").not.toEqual([]);
-    expect(bad(LIMIT_FILE, `${ctl}\nconst y = Number(other.pragma("journal_size_limit = 0", { simple: true }));`), "KNOWN-BAD: journal_size_limit on another connection").not.toEqual([]);
-    expect(bad(LIMIT_FILE, ctl.replace("const now = Number(daemonDb.pragma(\"journal_size_limit", "daemonDb = other;\n      const now = Number(daemonDb.pragma(\"journal_size_limit")), "KNOWN-BAD: daemonDb reassigned").not.toEqual([]);
+    expect(bad(LIMIT_FILE, ctl.replace("  const release = () => {", `  ${LIMIT_STATEMENT}\n  const release = () => {`)), "KNOWN-BAD: the statement the log's cut removed, back in the controller").not.toEqual([]);
     expect(bad(LIMIT_FILE, `${ctl}\nconst z = Number(daemonDb.pragma("fullfsync = 1", { simple: true }));`), "KNOWN-BAD: the controller setting another pragma of the set").not.toEqual([]);
-    // A SHADOWED connection: the exact statement inside a nested scope that rebinds daemonDb.
-    expect(bad(LIMIT_FILE, ctl.replace(LIMIT_STATEMENT, `const set = (daemonDb: CompatDatabase) => {\n${LIMIT_STATEMENT}\n};`)), "KNOWN-BAD: a shadowing parameter").not.toEqual([]);
-    expect(bad(LIMIT_FILE, ctl.replace(LIMIT_STATEMENT, `const f = ({ daemonDb }: { daemonDb: CompatDatabase }) => {\n${LIMIT_STATEMENT}\n};`)), "KNOWN-BAD: a shadowing destructured name").not.toEqual([]);
-    expect(bad(LIMIT_FILE, ctl.replace(LIMIT_STATEMENT, `try { x(); } catch (daemonDb) {\n${LIMIT_STATEMENT}\n}`)), "KNOWN-BAD: a shadowing catch binding").not.toEqual([]);
     expect(bad(LIMIT_FILE, ctl), "CONTROL: the real controller file").toEqual([]);
   });
 

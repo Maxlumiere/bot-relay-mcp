@@ -105,6 +105,15 @@ To recover, confirm that the process whose pid is in its name is not running (fo
 - a relay whose stderr is unavailable at exit (its file descriptor closed, or the pipe refusing writes) loses that exit line; the relay does not crash. Recovery: restore a working stderr destination and keep the supervisor's logs before re-running; a directory that is still not writable keeps the guard NOT_EVALUATED.
 - the startup probe can create its temp file and then fail to close or remove it: an empty file named like a marker's temp stays beside the database, and the probe's warning reads as if the directory were not writable. The guard does not read such files, and the reconcile removes a temp left by a process that is no longer running. Recovery: restore access to the filesystem; the reconcile removes the dead process's temp.
 
+## The `-wal` file's size while the relay runs
+
+The relay's checkpoints keep the WAL's content bounded while readers let go of the log (a reader that holds an old
+snapshot keeps the frames after it from being written back). The `-wal` file keeps the largest size it reached while the
+relay runs: no ordinary commit cuts it after a WAL restart, and a clean last close removes it (a restore and a
+conversion still replace or cut it). After an unclean stop it keeps the size it had then until the next clean last
+close. Frames already written back stay in the file until they are overwritten, under the file's access, normally 0600 on Linux
+and macOS and owner-only access on Windows.
+
 ## Files beside the database: the durability marker
 
 A server process (an HTTP daemon or a stdio server, native driver) syncs its WAL off the event loop. When that sync fails in a way no retry can repair (the fsync itself failed, the `-wal` was replaced under the running relay, or the sync thread died inside a sync), the process reports no later commit as durable until it restarts, logs one error line, and writes `<database file name>.durability-failed.json` beside the database (for the default database, `relay.db.durability-failed.json`). It holds the time, the code and a fixed message for that code; a later write replaces an earlier marker.
