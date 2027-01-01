@@ -646,6 +646,14 @@ jobs:
       - name: "The budgeted step's process group: the Windows rows PASSED (not skipped, not filtered away)"
         if: ${{ !cancelled() }}
         run: node tools/ci/require-rows-passed.mjs step-group-win.json "grouped on macOS and Linux; on Windows the direct-child bound" "the loud line is printed ONCE per cache" "a FORKING wrapper (its child holds the pipe)" "a wrapper that BACKGROUNDS a sleeper and EXITS" "MEASURED, report only (e6458926 3)" "MEASURED, report only (ruling 7671d762)" "MEASURED, report only (ruling 40431fc6)"
+      # Every shipped shell script parses with the runner's bash (Git Bash here), and an apostrophe in the quoted python of
+      # post-tool-use-check.sh is refused.
+      - name: "Shipped shell scripts parse (bash -n, Windows)"
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/hooks-bash-n.test.ts --reporter=verbose --reporter=json --outputFile.json=bash-n-win.json
+      - name: "Shipped shell scripts parse: the Windows rows PASSED (not skipped, not filtered away)"
+        if: ${{ !cancelled() }}
+        run: 'node tools/ci/require-rows-passed.mjs bash-n-win.json "every hook script and every bash script in bin/ parses" "KNOWN-BAD: an apostrophe in a comment inside post-tool-use-check.sh"'
       - name: "PR 4: the CLI's credential clients (Windows)"
         if: ${{ !cancelled() }}
         run: npx vitest run tests/cli-door-clients.test.ts --reporter=verbose --reporter=json --outputFile.json=pr4-cli.json

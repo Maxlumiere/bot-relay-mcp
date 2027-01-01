@@ -136,6 +136,24 @@ function loggedProcs(): string[][] {
   return out;
 }
 
+/**
+ * The start of the register process (the owner tool's own clock, which its budget counts from): the mtime of the
+ * earliest logged process whose arguments hold "owner tool register_agent". The shim writes that file before the
+ * process starts, so node's own start-up is inside the span. The request's arrival at the proxy is not: it comes
+ * after that start-up, so a span counted from it shrinks under load while the budget does not.
+ */
+function registerProcStart(): number {
+  const starts: number[] = [];
+  for (const f of fs.readdirSync(ARGV_DIR)) {
+    const p = path.join(ARGV_DIR, f);
+    if (p === SEQ_FILE || p === ENV_SEEN) continue;
+    const text = fs.readFileSync(p, "utf-8");
+    if (text.split("\x1f\x1e").some((r) => r.split("\x1f").join(" ").includes("owner tool register_agent"))) starts.push(fs.statSync(p).mtimeMs);
+  }
+  expect(starts.length, "precondition: the register process was logged").toBeGreaterThan(0);
+  return Math.min(...starts);
+}
+
 let doorRec: { key: string; instance_id: string; db_path: string } | null = null;
 function retargetRecordToProxy(port: number): void {
   const p = OE.ownerEndpointPath(TEST_DB_PATH);
@@ -161,6 +179,8 @@ interface Reg {
   route: "door" | "mcp";
   /** ms from the request's arrival to the client closing its connection, when it closed before any reply byte. */
   gaveUpAfter?: number;
+  /** The absolute time (Date.now()) the client closed its connection, when it closed before any reply byte. */
+  closedAt?: number;
   /** For a body cut in the middle ("cutBody"): the part of the relay's reply the client got before the cut. */
   part?: string;
 }
@@ -213,7 +233,10 @@ function watchClient(res: http.ServerResponse, reg: Reg | null, since: number): 
   res.on("close", () => {
     if (!res.writableEnded) {
       gone = true;
-      if (reg && reg.gaveUpAfter === undefined) reg.gaveUpAfter = Date.now() - since;
+      if (reg && reg.gaveUpAfter === undefined) {
+        reg.closedAt = Date.now();
+        reg.gaveUpAfter = reg.closedAt - since;
+      }
     }
   });
   return () => gone || res.destroyed;
@@ -882,7 +905,8 @@ describe("check-relay.sh: the retry's budget, a slow daemon, a second window, an
     // The real arithmetic after a 4 s register: ~5 s spent, so the pre-mail budget (10 - 5 - 3 - 2) is 0 and the
     // margin (10 - 5 - 3) is 2. Only the retry steps read that clock; every other step keeps the fixed one.
     const r = await run([CHECK_RELAY], localEnv(name, home("cr-slow"), { RELAY_TEST_ELAPSED_AT: RETRY_STEPS, RELAY_TEST_ELAPSED: "5" }));
-    expect(regs[0]?.gaveUpAfter, `precondition: the first attempt gave up at its 4 s. stderr: ${r.stderr}`).toBeGreaterThanOrEqual(3500);
+    expect(regs[0]?.closedAt, `precondition: the first attempt gave up before any reply. stderr: ${r.stderr}`).toBeDefined();
+    expect(regs[0].closedAt! - registerProcStart(), `precondition: the first attempt gave up at its 4 s, counted from its own start. stderr: ${r.stderr}`).toBeGreaterThanOrEqual(3600);
     expect(regs[0].gaveUpAfter).toBeLessThan(5000);
     expect(mintedIn(regs[0].real), "precondition: the slow register DID mint").not.toBeNull();
     expect(regs.length, `the hook retried. stderr: ${r.stderr}`).toBe(2);
@@ -1414,7 +1438,8 @@ describe("a cut reply, then a refused connection (the daemon restarting): the fi
     }
     const out = r.stdout + r.stderr;
     expect(regs.length, `precondition: only the first register reached the relay. ${out.slice(-1500)}`).toBe(1);
-    expect(regs[0].gaveUpAfter, "precondition: the first gave up at its 4 s").toBeGreaterThanOrEqual(3500);
+    expect(regs[0].closedAt, "precondition: the first gave up before any reply").toBeDefined();
+    expect(regs[0].closedAt! - registerProcStart(), "precondition: the first gave up at its 4 s, counted from its own start").toBeGreaterThanOrEqual(3600);
     expect(doorRegisters(), "precondition: the late retry was tried").toBe(2);
     expect(out).toContain(`relay recover ${name}`);
     expect(lastVerdict(out)).toMatch(/VERDICT=REGISTER_FAILED reason="the registration got no answer; it may have been made/);
