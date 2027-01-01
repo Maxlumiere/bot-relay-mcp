@@ -62,6 +62,8 @@ export interface ConvertOptions {
   configPath?: string;
   /** Test-only: throw right after this step (the crash-consistency rows). */
   _failAfterForTests?: Step;
+  /** Test-only (native target): run right before the last writable open, after the conversion is done. */
+  _beforeLastOpenForTests?: () => void;
   /** Test-only (sql.js converter): run after the image is read, before the final pre-patch check. */
   _beforeReplaceForTests?: () => void;
   /** Test-only (sql.js converter): after the final pre-patch check, immediately before the first header write. */
@@ -432,11 +434,38 @@ export async function convertJournal(opts: ConvertOptions): Promise<ConvertRepor
     } finally {
       v.close();
     }
+    // A WAL target: the read-only verify open cannot remove the -wal and -shm it leaves beside the target (the REAL
+    // name). Left there, they make the next start through a configured file link look like another program using the
+    // real name (src/db-two-names.ts refuses it on Windows). So, still under the lock, ONE writable open and close of
+    // the same target: as the last connection it checkpoints and removes them. It READS once first: SQLite opens the
+    // WAL only at a connection's first read, and a connection that never opened it removes nothing at its close
+    // (MEASURED: an open and close with no statement left the -wal and -shm). If any side file is still there, the
+    // conversion says so below instead of reporting success.
+    if (to === "native") {
+      opts._beforeLastOpenForTests?.();
+      try {
+        const w = openForConversion(target, false);
+        try {
+          w.prepare("SELECT count(*) FROM sqlite_master").get();
+        } finally {
+          w.close();
+        }
+      } catch (err) {
+        // NOT busyRefusal: its "Nothing was changed" is false here, where the file and the config are converted.
+        const code = (err as { code?: string }).code ?? "";
+        if (/^SQLITE_BUSY|^SQLITE_LOCKED/.test(code) || /database is locked/i.test((err as Error).message)) {
+          throw new Error(
+            `the conversion is done, but another process has the database open: ${(err as Error).message}. Close every program that uses it, then run this again.`
+          );
+        }
+        throw err;
+      }
+    }
     const config = String(readSqliteDriverAt(fs.realpathSync.native(configPath)).value);
     const want = { header: to, journal: to === "wasm" ? JOURNAL_BYTES_DELETE : JOURNAL_BYTES_WAL, integrity: "ok", config: to };
-    // A DELETE-mode (wasm) file has no side file after its last close; a WAL one legitimately has -wal/-shm after the
-    // read-only verify open (it cannot remove them), so only the wasm target is checked for them.
-    const leftover = to === "wasm" ? sideFilesOf(p) : [];
+    // Neither target keeps a side file after its last close: a DELETE-mode (wasm) file never has one, and a WAL
+    // (native) one has had the writable close above. Beside both names (the configured one and the target).
+    const leftover = sideFilesOf(p);
     if (after.kind !== want.header || journal !== want.journal || integrity !== "ok" || config !== to || leftover.length > 0) {
       throw new ConvertRefusal(
         `the conversion did not verify: header ${after.kind} (want ${want.header}), journal ${journal} (want ${want.journal}), ` +
