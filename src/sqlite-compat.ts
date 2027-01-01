@@ -22,6 +22,7 @@ import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { realDbPath } from "./db-real-path.js";
+import { checkTwoNamesAtOpen } from "./db-two-names.js";
 import { log } from "./logger.js";
 import { checkPrivatePath } from "./approved-roots.js";
 import { InvalidConfigError, instanceSqliteDriverProblem, readInstanceSqliteDriver, readSqliteDriverAt, getConfigPath } from "./config.js";
@@ -497,11 +498,21 @@ export const SESSION_PRAGMAS: readonly string[] = ["busy_timeout = 5000"];
  * native-handle COUNT (db-header.ts): +1 on a successful open, -1 when a close actually closed the handle
  * (better-sqlite3 refuses to close a busy connection, and that handle stays open and counted). The count keeps a
  * strong reference, so a counted handle is never garbage-collected. `_verdict` is the header read before the open.
+ * Two names for one file (src/db-two-names.ts): on Windows, an open by a file link while side files are present beside
+ * the real name is refused here, before the native open and before SQLite makes a side file, for every native open
+ * that comes here (the CLI's raw opens included; the converter opens the real name itself); `twoNames.warn` (the server's own opens:
+ * createNativeDb and db.ts getDb()'s fallback) also logs the warning for a link or a hard link, once per process.
  */
-export function openNativeDb(dbPath: string, options: BetterSqlite3.Options, _verdict: DriverHeader): BetterSqlite3.Database {
+export function openNativeDb(
+  dbPath: string,
+  options: BetterSqlite3.Options,
+  _verdict: DriverHeader,
+  twoNames: { warn: boolean } = { warn: false },
+): BetterSqlite3.Database {
   // The one construction enforces the in-process mix itself (Codex #383 R1): a wasm use of this file, open or still
   // between its awaits, refuses it by name.
   if (wasmUseRecorded(dbPath)) throw new DbHeaderRefusedError(WASM_USE_REFUSAL(dbPath));
+  checkTwoNamesAtOpen(dbPath, { warn: twoNames.warn, say: (line) => log.warn(`[db] ${line}`) });
   const db = new (loadNative())(dbPath, options);
   try {
     for (const p of INVARIANT_PRAGMAS) db.pragma(p); // a connection setting: reads and writes nothing in the file
@@ -583,7 +594,7 @@ function nativeLoadsHere(): { ok: true } | { ok: false; reason: string } {
 _installNativeProbe(nativeLoadsHere);
 
 async function createNativeDb(dbPath: string, verdict: DriverHeader): Promise<CompatDatabase> {
-  return openNativeDb(dbPath, {}, verdict) as unknown as CompatDatabase; // held from construction
+  return openNativeDb(dbPath, {}, verdict, { warn: true }) as unknown as CompatDatabase; // held from construction
 }
 
 // --- Wasm driver (sql.js adapter) ---

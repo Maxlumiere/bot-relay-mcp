@@ -18,6 +18,7 @@ import { resolveInstance, configPathFor } from "../instance.js";
 import { withDeadline } from "../http-deadline.js";
 import { durabilityAdvice, durabilityMarkerPath, readDurabilityMarker } from "../durability-marker.js";
 import { realDbPath } from "../db-real-path.js";
+import { twoNamesVerdict, TWO_NAMES_TEXT_A, TWO_NAMES_TEXT_B, TWO_NAMES_CHANGE_STEPS } from "../db-two-names.js";
 import { isLoopbackIp } from "../host-class.js";
 import { RelayClientError as RelayClientErrorClass } from "./relay-client.js";
 
@@ -437,6 +438,24 @@ export function checkDurabilityMarker(dbPath: string): CheckResult {
   return { name, status: "WARN", detail: `${what}. ${durabilityAdvice(m.record?.code ?? null, file)}` };
 }
 
+/**
+ * Two names for the database file (src/db-two-names.ts): on Windows a FILE link with side files beside the real name
+ * (a) or beside both names (b) is a FAIL with the open's own text (the relay refuses to open it by that link); a
+ * Windows file link alone, or a file with more than one hard link on any system, is a WARN with the safe way to change
+ * the path. Doctor only reports: it never refuses. `platform` is a seam for the rows. Not visible from the file: another
+ * program that opens it by a link while this path is the real one.
+ */
+export function checkDbNames(dbPath: string, opts: { platform?: NodeJS.Platform } = {}): CheckResult {
+  const name = "database names";
+  const v = twoNamesVerdict(dbPath, { platform: opts.platform ?? process.platform });
+  if (v.refuse !== null) {
+    const text = v.refuse === "a" ? TWO_NAMES_TEXT_A : TWO_NAMES_TEXT_B;
+    return { name, status: "FAIL", detail: `the database path ${dbPath} is a link to ${v.real}: ${text} Until then the relay refuses to open it by this link.` };
+  }
+  if (v.warn !== null) return { name, status: "WARN", detail: `${v.warn} ${TWO_NAMES_CHANGE_STEPS}` };
+  return { name, status: "PASS", detail: "no second name seen for the database file (a link another program opens it by is not visible from the file)" };
+}
+
 async function checkDaemon(): Promise<{ result: CheckResult; durability?: CheckResult }> {
   const port = parseInt(process.env.RELAY_HTTP_PORT || "3777", 10);
   const host = process.env.RELAY_HTTP_HOST || "127.0.0.1";
@@ -852,6 +871,7 @@ export async function run(argv: string[]): Promise<number> {
       results.push(await checkBlindWatches(resolution.dbPath));
       results.push(await checkDiskSpace(resolution.dbPath));
       results.push(checkDurabilityMarker(resolution.dbPath));
+      results.push(checkDbNames(resolution.dbPath));
     } finally {
       if (pinned.db === undefined) delete process.env.RELAY_DB_PATH;
       else process.env.RELAY_DB_PATH = pinned.db;

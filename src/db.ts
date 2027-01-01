@@ -485,7 +485,7 @@ export function getDb(): CompatDatabase {
   // A bare `require(...)` is undefined in this "type":"module" build (the "require is not defined" bug, which only
   // fired in a real ESM runtime, on this pre-init path): openNativeDb loads better-sqlite3 through createRequire.
   // INV-DB-01 slice 2a: the one native construction (sqlite-compat.ts openNativeDb), held until a real close.
-  _db = openNativeDb(dbPath, {}, before) as unknown as CompatDatabase;
+  _db = openNativeDb(dbPath, {}, before, { warn: true }) as unknown as CompatDatabase;
   try {
     assertStillContained(dbPath);
   } catch (err) {

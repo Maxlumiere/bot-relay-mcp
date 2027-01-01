@@ -573,6 +573,15 @@ jobs:
       - name: The checkpoint worker is refused on Windows - the Windows rows PASSED
         if: ${{ !cancelled() }}
         run: node tools/ci/require-rows-passed.mjs ckpt-worker-win.json "on Windows the worker is refused with ONE info line" "on a real Windows runner, with no seam" "Windows, a drive name in the long form" "Windows, the list names the binary in the long form" "a daemon on THIS machine saying main-thread" "saying main-thread stays a WARN on every system"
+      # Two names for one database file: SQLite on Windows resolves no link, so a link and the real path each get their
+      # own -wal and -shm. The refusals (a: side files beside the real name only; b: beside both) and the two silent or
+      # warned opens run HERE with no seam, and the next step fails unless those rows PASSED.
+      - name: Two names for one database file (Windows)
+        if: ${{ !cancelled() }}
+        run: npx vitest run tests/db-two-names.test.ts --reporter=verbose --reporter=json --outputFile.json=two-names-win.json
+      - name: Two names for one database file - the Windows rows PASSED
+        if: ${{ !cancelled() }}
+        run: node tools/ci/require-rows-passed.mjs two-names-win.json "a. Windows, through a FILE link, side files beside the REAL name only" "b. Windows, through a FILE link, side files beside BOTH names" "a link alone (Windows, side files beside the link only)" "a linked FOLDER (one set of side files)" "a HARD link, on every system" "the CLI's raw open" "the converter through a file link"
 
       # The start-up audit's marker and the checkpoint watchdog, their files WHOLE. The audit's rows run on Windows; the
       # watchdog's rows need the checkpoint worker, which is not started on Windows in this version, so each is skipped

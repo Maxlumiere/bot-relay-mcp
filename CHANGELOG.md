@@ -49,6 +49,22 @@
 - The `-wal` file now keeps its high-water size while the relay runs (see docs/deployment.md); a clean last close still
   removes it. A restore and a conversion still replace or cut it, as before. `/health`'s `checkpoints` keeps its values.
 
+### Two names for one database file: on Windows, an open by a link is refused while side files lie beside the real name; a link or a hard link is named
+
+- **Added:** SQLite names a database's `-wal` and `-shm` after the name the file was opened by. On Windows it resolves
+  no link, so a program that opens the database through a file link and another that opens it by its real path each
+  keep their own `-wal` and `-shm` over the one main file, and saves can be lost with nothing said. A hard link does
+  the same on every system. On Windows, when the configured path is itself a file link, the relay (the server and the
+  CLI verbs that open the database) now refuses to open it by the link when side files lie beside the real name:
+  another program has it open by its real path, or stopped without closing it. When side files lie beside both
+  names, it refuses and says to stop every program and copy the database with all its `-wal` and `-shm` files,
+  deleting none of them. A link used by every program still opens. The server warns once when the path is a file
+  link on Windows, or when the file has more than one hard link on any system, and `relay doctor` reports all of
+  these with the safe way to change the path. `relay convert-journal --to native` now leaves no `-wal` or `-shm`
+  beside the database when it ends (its read-only check used to leave them, and a start through a link would then
+  have been refused). Not detected: opening by the real path while another program uses a link. Give every program
+  the same database path. Do not mix a link, or a second hard link, with the real path.
+
 ### A spawned agent starts with its permission prompts on (BREAKING)
 
 - **Changed (BREAKING):** `spawn_agent` on macOS started the new `claude` with `--permission-mode bypassPermissions`,
