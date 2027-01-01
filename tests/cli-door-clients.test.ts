@@ -651,6 +651,18 @@ process.stdout.write(JSON.stringify({ selected: await m.remoteToken("203.0.113.1
     const dashSecret = `pr4-remote-dash-secret-${crypto.randomBytes(12).toString("hex")}`;
     const setD = spawnSync(process.execPath, [RELAY, "remote", "set-dashboard-secret", "203.0.113.10:3777"], { env: baseEnv(c), input: `${dashSecret}\n`, encoding: "utf-8" });
     expect(setD.status, setD.stderr).toBe(0);
+    // The command says plainly that no hook reads the transport secret (only for that one), and that stays TRUE: no
+    // hook script asks for it (the hooks read a remote's registration secret only: `read-secret mint`).
+    expect(set.stdout).toContain("no hook reads this secret: only `relay whoami` and `relay resolve` present it to that remote.");
+    expect(setD.stdout).not.toContain("no hook reads");
+    const hookDir = path.join(REPO, "hooks");
+    const hookFiles = [...fs.readdirSync(hookDir).map((f) => path.join(hookDir, f)), ...fs.readdirSync(path.join(hookDir, "codex")).map((f) => path.join(hookDir, "codex", f))].filter((f) => f.endsWith(".sh"));
+    expect(hookFiles.length).toBeGreaterThan(3);
+    for (const f of hookFiles) {
+      const text = fs.readFileSync(f, "utf-8");
+      expect(text, f).not.toMatch(/read-secret\s+(?:"?http"?|\$)/);
+      expect(text, f).not.toContain("http.secret");
+    }
     const probe = path.join(c.home, "probe-secret.mjs");
     fs.writeFileSync(probe, `const m = await import(${JSON.stringify(pathToFileURL(path.join(REPO, "dist", "cli", "relay-client.js")).href)});
 process.stdout.write(JSON.stringify({ file: await m.remoteSecret("203.0.113.10", 3777, "http"), dash: await m.remoteSecret("203.0.113.10", 3777, "dashboard"), none: await m.remoteSecret("203.0.113.11", 3777, "http") }));`);

@@ -123,6 +123,11 @@ relay pair https://relay.example.com \
   --output ./bot-relay-client.json
 ```
 
+Each agent machine can also keep a hub's secrets in its own relay instance, one folder per hub, each read from STDIN:
+`relay remote set-mint-secret <host:port>` (the registration secret, which the hooks present when they register with
+that hub), `relay remote set-http-secret <host:port>` (the transport secret) and `relay remote set-dashboard-secret
+<host:port>`. **No hook reads the transport secret:** only `relay whoami` and `relay resolve` present it to that hub.
+
 `hub.secret` holds the hub's registration secret (on the hub: `<relay instance dir>/secrets/mint.secret`), handed over as a file: `relay pair` never takes a secret on the command line. The command writes the MCP client config to `--output` (created 0600; an existing file is never overwritten) and prints it with the credentials redacted. The file looks like:
 
 ```json
