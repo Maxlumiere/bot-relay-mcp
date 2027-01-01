@@ -6,6 +6,8 @@
 import express, { type Request, type Response, type NextFunction } from "express";
 import { randomUUID, timingSafeEqual, createHmac, randomBytes } from "crypto";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { isInitializeRequest, JSONRPCMessageSchema } from "@modelcontextprotocol/sdk/types.js";
+import { isJsonContentType } from "@modelcontextprotocol/sdk/shared/mediaType.js";
 import { createServer } from "../server.js";
 import { renderDashboard, snapshotApi, keyringApi } from "../dashboard.js";
 import { focusTerminal } from "../focus/dispatcher.js";
@@ -609,6 +611,31 @@ function signInBodyGate(req: Request, res: Response, next: NextFunction): void {
 function setFramingHeaders(res: Response): void {
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+}
+
+/** Test-only seams for the session places (tests/http-session-places.test.ts). Both are off unless set. */
+let sessionClockForTests: (() => number) | null = null;
+/** Test-only: the clock a session's "quiet since" is read from. Null = performance.now. */
+export function _setSessionClockForTests(now: (() => number) | null): void {
+  sessionClockForTests = now;
+}
+/**
+ * The clock of the session places: performance.now (it does not jump when the wall clock is set), or the test clock.
+ * On macOS it counts the time the computer slept (on Linux a suspend is not counted): after a wake, a session whose
+ * client last spoke before the sleep counts as quiet for the whole sleep, so a newcomer at the cap may take its place.
+ */
+function sessionNow(): number {
+  return sessionClockForTests ? sessionClockForTests() : performance.now();
+}
+type SessionHoldForTests = { init?: () => Promise<void>; request?: () => Promise<void> };
+let sessionHoldForTests: SessionHoldForTests | null = null;
+/**
+ * Test-only: `init` holds a new session's initialize just after its cap check (so several can be past the check at
+ * once); `request` holds a request for a known session just before the library handles it (a request in flight).
+ * Null = off.
+ */
+export function _setSessionHoldForTests(hold: SessionHoldForTests | null): void {
+  sessionHoldForTests = hold;
 }
 
 let doorSealThrowForTests: (() => unknown) | null = null;
@@ -2179,12 +2206,58 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     openGetStreams: number;
     /** The GET /mcp responses still open for this session (see transport.onclose). */
     openGetResponses: Set<Response>;
+    /**
+     * Since when the session has been quiet (sessionNow): set when it enters the map, when one of its requests starts,
+     * and when one ENDS (an event stream's end included). Not lastSeen: that is set only at a request's start, so a
+     * long call would look quiet while it runs, and a stream open for an hour would look an hour old when it drops.
+     */
+    quietSince: number;
+    /**
+     * Its responses still open (an event stream's included): up at a request's start, down once at its response's
+     * close. A response, not the handler: the library does not stop a handler whose response closed (a client gone in
+     * the middle of a call), and gives no end of a handler to count. So such a session counts as quiet once its
+     * response closed; if its place is taken, closing its transport aborts the handler still running. The reaper does
+     * the same to it after 300 s.
+     */
+    inFlight: number;
   }
   const sessions = new Map<string, HttpSession>();
   const HTTP_MAX_SESSIONS = Math.max(
     1,
     parseInt(process.env.RELAY_HTTP_MAX_SESSIONS ?? "64", 10) || 64,
   );
+  /**
+   * Initializes past the cap check and not yet in `sessions`: counted in the same synchronous step as the check, so
+   * two at once cannot both take the last place (the check and `sessions.set` are two awaits apart).
+   */
+  let pendingInits = 0;
+  /**
+   * How long a session must have been quiet before a newcomer at the cap may take its place. A constant, no setting:
+   * longer than each pause the MCP library waits before a stream reconnect (1 s, then 1.5 s; Tether's third, 2.25 s),
+   * so a client between two reconnect attempts keeps its session. The pauses only: the time an attempt itself takes is
+   * not in those numbers.
+   */
+  const QUIET_FOR_A_PLACE_MS = 30_000;
+  /**
+   * At the cap, ONLY when a newcomer would be refused: the eligible quiet session quiet longest leaves the map.
+   * Eligible: no open event stream, no response still open, and quiet for at least QUIET_FOR_A_PLACE_MS. Its client
+   * may be alive and only thinking: it gets a 404 on its next request, as after the reaper. The reaper is different:
+   * it looks at the start of the last request (lastSeen), not at open responses, and takes a session after 300 s
+   * whether the relay is full or not. Returns the session (its transport still to be closed) and how long it was quiet,
+   * or null: then the newcomer is refused as before. Synchronous, so the caller counts the newcomer in the same step.
+   */
+  function takeQuietestPlace(): { session: HttpSession; quietMs: number } | null {
+    const now = sessionNow();
+    let pick: [string, HttpSession] | null = null;
+    for (const entry of sessions) {
+      const s = entry[1];
+      if (s.openGetStreams > 0 || s.inFlight > 0 || now - s.quietSince < QUIET_FOR_A_PLACE_MS) continue;
+      if (!pick || s.quietSince < pick[1].quietSince) pick = entry;
+    }
+    if (!pick) return null;
+    sessions.delete(pick[0]);
+    return { session: pick[1], quietMs: now - pick[1].quietSince };
+  }
   // v2.7 Tether Phase 4 — test seams. Production keeps the existing
   // 30s floor + 300s default; the floor only relaxes when an explicit
   // test override flag is set so production can't accidentally configure
@@ -2267,6 +2340,20 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
     return accept.includes("text/event-stream");
   }
 
+  /**
+   * Whether the MCP library will open a session for this initialize: what it checks before it makes one (SDK 1.32,
+   * the streamable HTTP transport's POST handler): an Accept with both application/json and text/event-stream, a JSON
+   * Content-Type, and one valid JSON-RPC initialize request. Its other checks cannot refuse here: the transport is new
+   * and its DNS-rebinding check is off. Read before a place is taken, so an initialize it will refuse takes nobody's.
+   */
+  function libraryWillOpenSession(req: Request): boolean {
+    const accept = req.headers.accept ?? "";
+    if (!accept.includes("application/json") || !accept.includes("text/event-stream")) return false;
+    if (!isJsonContentType(req.headers["content-type"])) return false;
+    const parsed = JSONRPCMessageSchema.safeParse(sdkParsedBody(req));
+    return parsed.success && isInitializeRequest(parsed.data);
+  }
+
   /** Stateless one-shot path — pre-v2.5 behaviour, preserved verbatim. */
   async function handleStatelessOneShot(req: Request, res: Response): Promise<void> {
     const server = createServer({ transport: "http" });
@@ -2295,7 +2382,11 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
    * sessionId conflicts are impossible because the generator is uuidv4.
    */
   async function handleStatefulInit(req: Request, res: Response, sourceIp: string | null): Promise<void> {
-    if (sessions.size >= HTTP_MAX_SESSIONS) {
+    // The check, a place taken from a quiet session when there is none, and the newcomer counted: one synchronous step.
+    // A place is taken only for an initialize the library will accept; any other is refused at the cap, as before.
+    const full = sessions.size + pendingInits >= HTTP_MAX_SESSIONS;
+    const taken = full && libraryWillOpenSession(req) ? takeQuietestPlace() : null;
+    if (full && !taken) {
       log.warn(`[http] refusing new MCP session — cap (${HTTP_MAX_SESSIONS}) reached`);
       res.status(503).json({
         jsonrpc: "2.0",
@@ -2307,64 +2398,79 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       });
       return;
     }
-    const server = createServer({ transport: "http" });
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: () => randomUUID(),
-    });
-    transport.onclose = () => {
-      const id = transport.sessionId;
-      const closing = id ? sessions.get(id) : undefined;
-      if (id) sessions.delete(id);
-      // The library has ended this session's event streams. A client that reads gets that end at once; one that stopped
-      // reading never does (the end waits behind its unread bytes), and its response would stay open with no session left
-      // to bound it. So whatever is still open 2 s later is destroyed.
-      if (closing && closing.openGetResponses.size > 0) {
-        const open = closing.openGetResponses;
-        setTimeout(() => {
-          for (const r of open) r.destroy();
-        }, 2000).unref();
+    pendingInits++;
+    try {
+      if (taken) {
+        log.info(
+          `[http] MCP session cap (${HTTP_MAX_SESSIONS}) reached: a new client takes the place of a session quiet for ` +
+            `${Math.floor(taken.quietMs / 1000)} s with no event stream and no open response ` +
+            `(sessions ${sessions.size + pendingInits}/${HTTP_MAX_SESSIONS})`,
+        );
+        taken.session.transport.close().catch(() => {});
       }
-      // v2.9.1 — do NOT call server.close() here. server.close() inherits
-      // from Protocol.close (node_modules/@modelcontextprotocol/sdk/dist/
-      // esm/shared/protocol.js:500-502) which does
-      // `await this._transport?.close()` — that re-enters THIS onclose
-      // handler, creating infinite recursion that surfaces as
-      // `RangeError: Maximum call stack size exceeded` originating in
-      // webStandardStreamableHttp.js close() (line ~639 in @1.29.0).
-      //
-      // The recursion was latent throughout v2.5+: the InMemory-style
-      // test rigs + the client.close() teardown path never enter this
-      // chain. Tether 0.2.0 + the SDK SSE GET subscription path DO enter
-      // it (caught 2026-06-10 via a live VS Code repro; root-cause
-      // confirmed against protocol.js:500-502 + the daemon's own
-      // onclose body).
-      //
-      // Subscription cleanup is still covered: the v2.5.0 Tether Phase 1
-      // Part S hook at src/server.ts:262-272 patches `server.onclose` to
-      // run `unsubscribeAllForServer(server)`, and the SDK fires
-      // server.onclose from the transport-close path WITHOUT going through
-      // Protocol.close(). So unsubscribe happens regardless; we only need
-      // to drop the session from the daemon's sessions Map here.
-    };
-    await server.connect(transport);
-    await transport.handleRequest(req, res, sdkParsedBody(req));
-    const newId = transport.sessionId;
-    if (newId) {
-      sessions.set(newId, {
-        server,
-        transport,
-        createdAt: Date.now(),
-        lastSeen: Date.now(),
-        sourceIp,
-        openGetStreams: 0,
-        openGetResponses: new Set(),
+      if (sessionHoldForTests?.init) await sessionHoldForTests.init(); // test-only, off unless set
+      const server = createServer({ transport: "http" });
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => randomUUID(),
       });
-      log.debug(`[http] new MCP session ${newId} (active=${sessions.size})`);
-    } else {
-      // The SDK didn't assign a session — close + drop. Shouldn't happen
-      // when sessionIdGenerator is set, but defensive cleanup keeps us
-      // from leaking the server/transport pair.
-      transport.close().catch(() => {});
+      transport.onclose = () => {
+        const id = transport.sessionId;
+        const closing = id ? sessions.get(id) : undefined;
+        if (id) sessions.delete(id);
+        // The library has ended this session's event streams. A client that reads gets that end at once; one that stopped
+        // reading never does (the end waits behind its unread bytes), and its response would stay open with no session left
+        // to bound it. So whatever is still open 2 s later is destroyed.
+        if (closing && closing.openGetResponses.size > 0) {
+          const open = closing.openGetResponses;
+          setTimeout(() => {
+            for (const r of open) r.destroy();
+          }, 2000).unref();
+        }
+        // v2.9.1 — do NOT call server.close() here. server.close() inherits
+        // from Protocol.close (node_modules/@modelcontextprotocol/sdk/dist/
+        // esm/shared/protocol.js:500-502) which does
+        // `await this._transport?.close()` — that re-enters THIS onclose
+        // handler, creating infinite recursion that surfaces as
+        // `RangeError: Maximum call stack size exceeded` originating in
+        // webStandardStreamableHttp.js close() (line ~639 in @1.29.0).
+        //
+        // The recursion was latent throughout v2.5+: the InMemory-style
+        // test rigs + the client.close() teardown path never enter this
+        // chain. Tether 0.2.0 + the SDK SSE GET subscription path DO enter
+        // it (caught 2026-06-10 via a live VS Code repro; root-cause
+        // confirmed against protocol.js:500-502 + the daemon's own
+        // onclose body).
+        //
+        // Subscription cleanup is still covered: the v2.5.0 Tether Phase 1
+        // Part S hook at src/server.ts:262-272 patches `server.onclose` to
+        // run `unsubscribeAllForServer(server)`, and the SDK fires
+        // server.onclose from the transport-close path WITHOUT going through
+        // Protocol.close(). So unsubscribe happens regardless; we only need
+        // to drop the session from the daemon's sessions Map here.
+      };
+      await server.connect(transport);
+      await transport.handleRequest(req, res, sdkParsedBody(req));
+      const newId = transport.sessionId;
+      if (newId) {
+        sessions.set(newId, {
+          server,
+          transport,
+          createdAt: Date.now(),
+          lastSeen: Date.now(),
+          sourceIp,
+          openGetStreams: 0,
+          openGetResponses: new Set(),
+          quietSince: sessionNow(),
+          inFlight: 0,
+        });
+        log.debug(`[http] new MCP session ${newId} (active=${sessions.size})`);
+      } else {
+        // No session id: the library refused this initialize (its error answer is sent), e.g. an Accept without
+        // application/json or an invalid initialize below the cap. Close the pair so it does not leak.
+        transport.close().catch(() => {});
+      }
+    } finally {
+      pendingInits--;
     }
   }
 
@@ -2385,6 +2491,20 @@ export function startHttpServer(port: number, host: string, opts: StartHttpOptio
       return;
     }
     session.lastSeen = Date.now();
+    // Quiet since its start and since its end; counted until its response closes (an event stream's too). A response
+    // already closed here would never send its "close" again, so it is not counted (no such window is known today).
+    session.quietSince = sessionNow();
+    if (!res.closed && !res.destroyed) {
+      session.inFlight += 1;
+      let ended = false;
+      res.once("close", () => {
+        if (ended) return;
+        ended = true;
+        session.inFlight = Math.max(0, session.inFlight - 1);
+        session.quietSince = sessionNow();
+      });
+    }
+    if (sessionHoldForTests?.request) await sessionHoldForTests.request(); // test-only, off unless set
     await session.transport.handleRequest(req, res, expectsBody ? sdkParsedBody(req) : undefined);
   }
 
