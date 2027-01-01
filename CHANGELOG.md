@@ -71,6 +71,14 @@
   whose shell started it), or none, and its liveness hung on the wrong process. The pass-over no longer applies to a
   process whose own executable is named `claude` or `codex`; the relay's server always runs in node, bun or deno.
 
+### PostToolUse and Stop end within their time when a python3 step hangs, and say so
+
+- **Fixed:** seven python3 steps of the PostToolUse and Stop hooks (the summaries of a local or remote answer, and the
+  parse of the hook's stdin) had no time limit. A python3 that hung held the hook until Claude Code ended it, with no
+  word that the mail was not shown. Each now runs on what is left of the hook's budget. A cut is named: PostToolUse
+  prints one line ("mail not read: ... Mail may be waiting: call get_messages.") and no notice; Stop says DEGRADED and
+  never blocks. A normal run prints the same as before, about 15 to 20 ms later.
+
 ### Processes that open one database at the same moment all start
 
 - **Fixed:** a daemon, stdio servers and CLI commands often open one database together, after a reboot or an upgrade,
