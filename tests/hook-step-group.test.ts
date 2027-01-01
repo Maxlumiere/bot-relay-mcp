@@ -59,6 +59,81 @@ const alive = (pid: number) => spawnSync(BASH, ["-c", 'kill -0 "$1" 2>/dev/null'
 const diag = (r: { ms: number; signal: NodeJS.Signals | null; out: string; err: string }) => JSON.stringify({ ms: r.ms, signal: r.signal, out: r.out, err: r.err.slice(0, 800) });
 const fwd = (p: string) => p.replace(/\\/g, "/");
 
+/**
+ * The table of processes, with each one's group: `ps -o pid,ppid,pgid,time,comm`. A ps that does not know -o (msys ps,
+ * on Windows) prints the plain table and says so.
+ */
+const PS_TABLE = 'ps -o pid,ppid,pgid,time,comm 2>/dev/null || { echo "(this ps does not know -o: plain ps)"; ps; }';
+
+/** Row (2)'s scenario, observed from outside: the step, its supervisor's account, the sleeper, and two process tables. */
+function diagScript(): string {
+  return [
+    "#!/bin/bash",
+    'H="$1"; D="$2"',
+    '. "$H" 2>/dev/null',
+    // A Windows path (C:/...) in PATH splits at its drive colon: the shell's own form (cygpath -u) is prepended.
+    'PATH="$(cygpath -u "$D" 2>/dev/null || printf "%s" "$D"):$PATH"',
+    '( out=$(relay_run_streamed 1 fakecmd 2>"$D/sup.err"); echo "rc=$? out=$out" > "$D/res" ) &',
+    "w=$!",
+    "i=0",
+    'while [ $i -lt 60 ] && [ ! -s "$D/res" ]; do sleep 0.1; i=$((i+1)); done',
+    'if [ -s "$D/res" ]; then echo "FINISHED within ~$((i * 100)) ms: $(cat "$D/res")"; else echo "HUNG at 6 s"; fi',
+    'echo "supervisor: $(cat "$D/sup.err" 2>/dev/null)"',
+    's=$(cat "$D/pid" 2>/dev/null)',
+    'echo "the wrapper\'s sleeper $s alive: $(kill -0 "$s" 2>/dev/null && echo yes || echo no)"',
+    'echo "the table at the wrapper\'s start:"; cat "$D/ps-start" 2>/dev/null',
+    `echo "the table now:"; { ${PS_TABLE}; } 2>/dev/null | head -40`,
+    '[ -n "$s" ] && kill -KILL "$s" 2>/dev/null',
+    'wait "$w" 2>/dev/null',
+  ].join("\n");
+}
+
+/** Row (2)'s wrapper: it backgrounds a sleeper, records its pid and the table, and exits. */
+const ROW2_WRAPPER = (D: string) => `sleep 30 & echo $! > "${D}/pid"\n{ ${PS_TABLE}; } > "${D}/ps-start" 2>&1\necho done\nexit 0\n`;
+
+/**
+ * Row (2)'s scenario until `n` runs were MEASURED. A run whose wrapper did not start (no sleeper's pid, and no hang) is
+ * "not measured" and tried again: at most `maxExtra` extra runs for the whole row, not per run. A HUNG run counts as
+ * measured and is never tried again. With `groups`, each run starts in a process group of its own, and its pid (the
+ * group's id) is pushed there for the row to end.
+ */
+function measureRow2(opts: { n: number; maxExtra: number; helper: string; wrapper?: (D: string) => string; groups?: number[] }) {
+  const outcomes: string[] = [];
+  let measured = 0;
+  let notMeasured = 0;
+  let hung = 0;
+  let attempts = 0;
+  while (measured < opts.n && attempts < opts.n + opts.maxExtra) {
+    attempts++;
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "step-group-diag-"));
+    try {
+      const D = fwd(d);
+      fs.writeFileSync(path.join(d, "diag.sh"), diagScript() + "\n", { mode: 0o755 });
+      fs.writeFileSync(path.join(d, "fakecmd"), `#!/bin/sh\n${(opts.wrapper ?? ROW2_WRAPPER)(D)}`, { mode: 0o755 });
+      fs.writeFileSync(path.join(d, "attempt"), String(attempts)); // which run of the row this is (a row's wrapper may read it)
+      const r = spawnSync(BASH, [`${D}/diag.sh`, fwd(opts.helper), D], { encoding: "utf8", env: { ...process.env, HOME: freshHome() }, timeout: 15_000, detached: opts.groups !== undefined });
+      if (opts.groups && r.pid) opts.groups.push(r.pid);
+      const o = `#${attempts} signal=${r.signal} ${(r.stdout ?? "").trim()}${r.stderr ? `\nstderr: ${r.stderr.trim().slice(0, 400)}` : ""}`;
+      const isHung = o.includes("HUNG") || !o.includes("FINISHED");
+      const started = /the wrapper's sleeper \d+ alive/.test(o);
+      if (isHung) {
+        hung++;
+        measured++;
+        outcomes.push(o);
+      } else if (!started) {
+        notMeasured++;
+        outcomes.push(`${o}\nnot measured: the wrapper did not start`);
+      } else {
+        measured++;
+        outcomes.push(o);
+      }
+    } finally {
+      fs.rmSync(d, { recursive: true, force: true });
+    }
+  }
+  return { measured, notMeasured, hung, attempts, outcomes };
+}
+
 describe("the budgeted step's process group: the deadline holds for a forking wrapper (or the mode says why not, loudly)", () => {
   it("the MODE: grouped on macOS and Linux; on Windows the direct-child bound with its reason (ruling a6aa5826), printed as a CI coverage gap", () => {
     const r = run("true");
@@ -321,46 +396,68 @@ describe("the budgeted step's process group: the deadline holds for a forking wr
         'print STDERR "supervisor pid " . $$ . " orig " . $orig . " grouped " . ($grouped ? 1 : 0) . " child " . $c . ": " . $how . "\\n";',
       ].join("\n"));
     });
-    const script = [
-      "#!/bin/bash",
-      'H="$1"; D="$2"',
-      '. "$H" 2>/dev/null',
-      // A Windows path (C:/...) in PATH splits at its drive colon: the shell's own form (cygpath -u) is prepended.
-      'PATH="$(cygpath -u "$D" 2>/dev/null || printf "%s" "$D"):$PATH"',
-      '( out=$(relay_run_streamed 1 fakecmd 2>"$D/sup.err"); echo "rc=$? out=$out" > "$D/res" ) &',
-      "w=$!",
-      "i=0",
-      'while [ $i -lt 60 ] && [ ! -s "$D/res" ]; do sleep 0.1; i=$((i+1)); done',
-      'if [ -s "$D/res" ]; then echo "FINISHED within ~$((i * 100)) ms: $(cat "$D/res")"; else echo "HUNG at 6 s"; fi',
-      'echo "supervisor: $(cat "$D/sup.err" 2>/dev/null)"',
-      's=$(cat "$D/pid" 2>/dev/null)',
-      'echo "the wrapper\'s sleeper $s alive: $(kill -0 "$s" 2>/dev/null && echo yes || echo no)"',
-      'echo "the table at the wrapper\'s start:"; cat "$D/ps-start" 2>/dev/null',
-      'echo "the table now:"; ps 2>/dev/null | head -40',
-      '[ -n "$s" ] && kill -KILL "$s" 2>/dev/null',
-      'wait "$w" 2>/dev/null',
-    ].join("\n");
     const host = hostMode();
     if (host.mode !== "1") return void console.log(`[row 2 x10] ${process.platform}: not measured: this host runs the direct-child bound (${host.err.trim()})`);
-    const outcomes: string[] = [];
-    for (let i = 0; i < 10; i++) {
-      const d = fs.mkdtempSync(path.join(os.tmpdir(), "step-group-diag-"));
-      try {
-        const D = fwd(d);
-        fs.writeFileSync(path.join(d, "diag.sh"), script + "\n", { mode: 0o755 });
-        fs.writeFileSync(path.join(d, "fakecmd"), `#!/bin/sh\nsleep 30 & echo $! > "${D}/pid"\nps > "${D}/ps-start" 2>&1\necho done\nexit 0\n`, { mode: 0o755 });
-        const r = spawnSync(BASH, [`${D}/diag.sh`, fwd(helper), D], { encoding: "utf8", env: { ...process.env, HOME: freshHome() }, timeout: 15_000 });
-        const o = `#${i + 1} signal=${r.signal} ${(r.stdout ?? "").trim()}${r.stderr ? `\nstderr: ${r.stderr.trim().slice(0, 400)}` : ""}`;
-        // NEVER VACUOUS: a run counts only if the wrapper RAN (its sleeper's pid recorded); else the row fails, named.
-        expect(o, `run #${i + 1}: the wrapper never ran (the measurement would be vacuous): ${o}`).toMatch(/the wrapper's sleeper \d+ alive/);
-        outcomes.push(o);
-      } finally {
-        fs.rmSync(d, { recursive: true, force: true });
+    const r = measureRow2({ n: 10, maxExtra: 3, helper });
+    console.log(
+      `[row 2 x10] ${process.platform}: ${r.measured} of 10 measured (${r.measured - r.hung} finished, ${r.hung} hung or cut); ` +
+        `${r.notMeasured} not measured (the wrapper did not start) and tried again; ${r.attempts} runs in all, at most 13\n` +
+        r.outcomes.map((o) => (o.includes("FINISHED") && !o.includes("alive: yes") && !o.includes("not measured") ? o.split("\n").slice(0, 3).join("\n") : o)).join("\n----\n"),
+    );
+    // NEVER VACUOUS: red when fewer than 10 runs had a wrapper that started (or hung), after the row's three extra tries.
+    expect(r.measured, `only ${r.measured} of 10 runs were measured after ${r.attempts} runs:\n${r.outcomes.join("\n----\n")}`).toBe(10);
+  }, 300_000);
+  it("the measured row's own rule, KNOWN-GOOD: a wrapper that does not start on the row's first run is not measured, tried again, and the row is measured in full", () => {
+    if (hostMode().mode !== "1") return void console.log(`[row 2 rule] ${process.platform}: not run: this host runs the direct-child bound`);
+    const late = (D: string) => `if [ "$(cat "${D}/attempt")" = 1 ]; then sleep 5; fi\n${ROW2_WRAPPER(D)}`;
+    const r = measureRow2({ n: 2, maxExtra: 3, helper: HELPER, wrapper: late });
+    // What the rule says, not more: a later run may miss its second too under load, and is then tried again as well.
+    const all = r.outcomes.join("\n----\n");
+    expect({ measured: r.measured, hung: r.hung }, all).toEqual({ measured: 2, hung: 0 });
+    expect(r.notMeasured, all).toBeGreaterThanOrEqual(1);
+    expect(r.attempts, all).toBe(2 + r.notMeasured);
+    expect(r.outcomes[0], "the FIRST run is the one not measured").toContain("not measured: the wrapper did not start");
+  }, 120_000);
+  it("the measured row's own rule, KNOWN-BAD: a wrapper that never starts is tried three extra times for the row, then fewer runs were measured than asked (red)", () => {
+    if (hostMode().mode !== "1") return void console.log(`[row 2 rule] ${process.platform}: not run: this host runs the direct-child bound`);
+    const never = (D: string) => `sleep 5\n${ROW2_WRAPPER(D)}`;
+    const r = measureRow2({ n: 2, maxExtra: 3, helper: HELPER, wrapper: never });
+    expect({ measured: r.measured, notMeasured: r.notMeasured, attempts: r.attempts }, r.outcomes.join("\n----\n")).toEqual({ measured: 0, notMeasured: 5, attempts: 5 });
+    expect(r.outcomes.every((o) => o.includes("rc=124")), "each run was cut at its second, as in the failure the rule is for").toBe(true);
+  }, 120_000);
+  it("the measured row's own rule, KNOWN-BAD: a HUNG run counts as measured and is never tried again", () => {
+    if (hostMode().mode !== "1") return void console.log(`[row 2 rule] ${process.platform}: not run: this host runs the direct-child bound`);
+    // The stand-in hangs 60 s: far longer than the diag's 60 polls on any runner (a poll is not 100 ms of real time on a
+    // slow one). Each run starts in a group of its own, and the row ends that group, also when it fails: nothing is left.
+    const hangs = helperCopy((src) => `${src}\nrelay_run_streamed() { sleep 60; }\n`);
+    const groups: number[] = [];
+    try {
+      const r = measureRow2({ n: 1, maxExtra: 3, helper: hangs, groups });
+      expect({ measured: r.measured, hung: r.hung, attempts: r.attempts }, r.outcomes.join("\n----\n")).toEqual({ measured: 1, hung: 1, attempts: 1 });
+      expect(r.outcomes[0]).toContain("HUNG at 6 s");
+    } finally {
+      for (const g of groups) {
+        try {
+          process.kill(-g, "SIGKILL");
+        } catch {
+          // the group has ended already
+        }
       }
     }
-    const hung = outcomes.filter((o) => o.includes("HUNG") || !o.includes("FINISHED")).length;
-    console.log(`[row 2 x10] ${process.platform}: ${10 - hung} finished, ${hung} hung or cut\n${outcomes.map((o) => (o.includes("FINISHED") && !o.includes("alive: yes") ? o.split("\n").slice(0, 3).join("\n") : o)).join("\n----\n")}`);
-  }, 200_000);
+    // Nothing of the row is left: every group it started is gone (a KILL is delivered at once; its exit is waited for).
+    const gone = (g: number) => {
+      try {
+        process.kill(-g, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    };
+    const end = Date.now() + 5_000;
+    while (groups.some((g) => !gone(g)) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    expect(groups.length, "the run's group was recorded").toBe(1);
+    expect(groups.filter((g) => !gone(g)), "groups of the row still running").toEqual([]);
+  }, 120_000);
   it("MEASURED, report only (ruling 40431fc6): what the shell reports for the fixed system ps/readlink paths (owner uid, mode, type)", () => {
     // GNU stat (Linux, msys) first, BSD stat (macOS) second: the owner as the SHELL sees it, which is what a hook checks.
     const r = spawnSync(BASH, ["-c", 'for p in /bin/ps /usr/bin/ps /usr/bin/readlink /bin/readlink; do if [ -e "$p" ]; then stat -L -c "%n uid=%u gid=%g mode=%a type=%F" "$p" 2>/dev/null || stat -L -f "%N uid=%u gid=%g mode=%Lp type=%HT" "$p"; else echo "$p absent"; fi; done; echo "id -u=$(id -u)"; for p in /usr/bin/ps /bin/ps; do [ -e "$p" ] || continue; o=$(TZ=UTC LC_ALL=C "$p" -o lstart= -p $$ 2>&1); echo "$p -o lstart= -p \\$\\$: rc=$? out=[$o]"; done'], { encoding: "utf8", timeout: 20_000 });
