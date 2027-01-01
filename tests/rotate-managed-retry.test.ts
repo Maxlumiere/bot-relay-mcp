@@ -231,6 +231,40 @@ describe("rotate_token, managed, with a grace window (mutator table row 5)", () 
     expect(graceMs).toBeGreaterThan(895_000);
     expect(graceMs).toBeLessThan(905_000);
   });
+
+  it.each([["0.5"], ["1e3"], ["-5"], ["60s"], ["abc"]])(
+    "RELAY_ROTATION_GRACE_SECONDS=%s is no whole number: the default 900 s (never a hard cut), with ONE line naming the variable",
+    async (value) => {
+      process.env.RELAY_ROTATION_GRACE_SECONDS = value;
+      const warn = vi.spyOn(log, "warn");
+      const name = `g5-w${value.replace(/[^a-z0-9]/gi, "")}`;
+      const oldTok = await register(name, [], true);
+      const rot = await rpc("rotate_token", { agent_name: name }, oldTok);
+      expect(rot.success, JSON.stringify(rot)).toBe(true);
+      const graceMs = new Date(rot.grace_expires_at).getTime() - new Date(rot.rotated_at).getTime();
+      expect(graceMs).toBeGreaterThan(895_000);
+      expect(graceMs).toBeLessThan(905_000);
+      // the old token still works inside the grace: no hard cut
+      const still = await rpc("get_messages", { agent_name: name, status: "pending" }, oldTok);
+      expect(still.error_code, JSON.stringify(still)).toBeUndefined();
+      const lines = warn.mock.calls.map((c) => c.join(" ")).filter((l) => /RELAY_ROTATION_GRACE_SECONDS/.test(l));
+      expect(lines, JSON.stringify(lines)).toHaveLength(1);
+      expect(lines[0]).toMatch(/not a whole number of seconds: the default 900 is used/);
+    },
+  );
+
+  it.each([["60", 60], [" 120 ", 120], ["", 900]])("CONTROL: RELAY_ROTATION_GRACE_SECONDS=%j is read as %i s, with no line", async (value, secs) => {
+    process.env.RELAY_ROTATION_GRACE_SECONDS = value;
+    const warn = vi.spyOn(log, "warn");
+    const name = `g5-c${secs}`;
+    const oldTok = await register(name, [], true);
+    const rot = await rpc("rotate_token", { agent_name: name }, oldTok);
+    expect(rot.success, JSON.stringify(rot)).toBe(true);
+    const graceMs = new Date(rot.grace_expires_at).getTime() - new Date(rot.rotated_at).getTime();
+    expect(graceMs).toBeGreaterThan(secs * 1000 - 5_000);
+    expect(graceMs).toBeLessThan(secs * 1000 + 5_000);
+    expect(warn.mock.calls.map((c) => c.join(" ")).filter((l) => /RELAY_ROTATION_GRACE_SECONDS/.test(l))).toEqual([]);
+  });
 });
 
 describe("rotate_token_admin, managed target, with a grace window (mutator table row 7)", () => {
